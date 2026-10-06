@@ -8255,6 +8255,14 @@ pub enum ResidentPortCallRecipe {
         data_argument: usize,
         options_argument: usize,
     },
+    /// Options and exact original target are already qualified. Bounded
+    /// source-detach retries retain them without resolving a replacement name.
+    BoundCommand {
+        port: dreamvm_term::Port,
+        home: usize,
+        data_argument: usize,
+        policy: dreamvm_port::ResidentPortCommandPolicy,
+    },
     /// `port_control/3`, retaining only the iodata role.
     ControlOwned {
         target: ResidentPortTarget,

@@ -4691,6 +4691,12 @@ impl Scheduler {
         use dreamvm_node_substrate::selected_port_home::{
             SelectedPortHomeCall, SelectedPortHomeCompletion, SelectedPortHomeDestination,
         };
+        if !self.io.port_table.accepts_original_port_home(&request.port).unwrap_or(false) {
+            if let Err(incident) = request.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            panic!("admitted Port source must reach its original table Home");
+        }
         if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion {
             let linked = self.io.port_table.classic_port_linked_to(&request.port, subject);
             let normal = matches!(&request.call,

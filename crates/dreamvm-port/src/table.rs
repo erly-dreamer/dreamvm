@@ -3196,6 +3196,17 @@ impl PortTable {
         Ok(self.id_gen.selected_port_home(port, &self.identity_domain))
     }
 
+    /// Qualify an admitted operation at its original table. A withdrawn Port
+    /// retains ordinary missing-port terminal semantics; a Live sibling row
+    /// cannot authorize an effect on this table.
+    ///
+    /// # Errors
+    /// Returns the original foreign identity refusal without effects.
+    #[doc(hidden)]
+    pub fn accepts_original_port_home(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
+        Ok(self.selected_port_home(port)?.is_none_or(|home| home == self.home))
+    }
+
     /// Borrow a weak provider locator from an exact canonical live seat.
     /// Pending rows are never observable through this lookup.
     ///

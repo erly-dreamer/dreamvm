@@ -42989,7 +42989,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 _ => None,
             },
         };
-        let original_home = match home_port {
+        let original_home = match &recipe {
+            ResidentPortCallRecipe::BoundCommand { port, home, .. } => Some((port.clone(), *home)),
+            _ => match home_port {
             Some(port) => port_table.selected_port_home(&port)
                     .or_else(|error| match error {
                         dreamvm_port::PortIdentityError::Storage => Err(error),
@@ -43000,6 +43002,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                 .map(|home| (port, home)),
             None => None,
+            },
         };
         // Once bound, a source-detach retry retains this exact Port rather
         // than resolving a replacement registered-name target next slot.
@@ -43023,6 +43026,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             });
         }
         let source_argument = match &recipe {
+            ResidentPortCallRecipe::BoundCommand { data_argument, .. } => Some(*data_argument),
             ResidentPortCallRecipe::SetData {
                 source_argument, ..
             } => Some(*source_argument),
@@ -43101,6 +43105,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 SelectedPortHomeCall, SelectedPortHomeRequest,
             };
             let call = match recipe {
+                ResidentPortCallRecipe::BoundCommand { policy, .. } => {
+                    let data = task.interp.take_direct_port_source(pending_request.as_ref())?
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                    SelectedPortHomeCall::CommandSource {
+                        data, policy, return_role: dreamvm_port::ResidentPortReturnRole::True,
+                    }
+                }
                 ResidentPortCallRecipe::Close { .. } =>
                     SelectedPortHomeCall::Call(ResidentPortCall::Close { port: port.clone() }),
                 ResidentPortCallRecipe::Connect { new_owner, .. } =>
@@ -43148,6 +43159,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut info_activity: Option<dreamvm_port::PreparedPortInfoActivity> = None;
         let mut charge_info = false;
         let settlement = match recipe {
+            ResidentPortCallRecipe::BoundCommand { .. } => {
+                unreachable!("a retained command always enters its originally bound Home")
+            }
             recipe @ (dreamvm_interp::ResidentPortCallRecipe::ClassicBirth(_)
             | dreamvm_interp::ResidentPortCallRecipe::ClassicBirthFailure(_)
             | dreamvm_interp::ResidentPortCallRecipe::ClassicAccept { .. }) => {
@@ -43456,97 +43470,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                 {
-                    if task.pending_resident_materialization.try_admit().is_err() {
-                        return Ok(RunningSelectedPortSettlement::Retry {
-                            request: pending_request.take().restore_recipe(ResidentPortCallRecipe::CommandOwned {
-                                target_argument, data_argument, options_argument,
-                            }),
-                        });
-                    }
-                let argument = data_argument;
-                {
-            use crate::root_inventory::{
-                RunningResidentDirectPortDetachFailure as DetachFailure,
-                RunningResidentDirectPortDetachOutcome as DetachOutcome,
-            };
-            // A completed immutable source needs no further source work.
-            if !task
-                .interp
-                .direct_port_source_ready(pending_request.as_ref())?
-            {
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let progress = self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        inventory.advance_resident_direct_port_source_detach(
-                            heap_scope,
-                            term_lease,
-                            pending_request.as_ref(),
-                            argument,
-                        )
-                    },
-                );
-                let retry = match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                        true
-                    }
-                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                        false
-                    }
-                    Ok(Err(DetachFailure::Request(failure))) => {
-                        task.interp.cancel_direct_port_source();
-                        return Err(failure);
-                    }
-                    Ok(Err(DetachFailure::Source {
-                        failure,
-                        work_charged,
-                        retry_safe,
-                    })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                        if !retry_safe {
-                            let _ = failure;
-                            task.interp.cancel_direct_port_source();
-                            return Err(ResidentStatelessBifFailure::TerminalInstall);
-                        }
-                        true
-                    }
-                    Err(_) => true,
-                };
-                if retry {
                     return Ok(RunningSelectedPortSettlement::Retry {
-                        request: pending_request.take().restore_recipe(ResidentPortCallRecipe::CommandOwned { target_argument, data_argument, options_argument }),
+                        request: pending_request.take().restore_recipe(ResidentPortCallRecipe::BoundCommand {
+                            port, home, data_argument, policy,
+                        }),
                     });
-                }
-            }
-        }
-                    let data = task.interp.take_direct_port_source(pending_request.as_ref())?
-                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
-                    self.classic_datagram_home.as_ref()
-                        .expect("production Port calls retain original caller ingress").clone(),
-                    self.process().pid.clone(), self.schedule_directory_generation(),
-                );
-                let request = pending_request.take();
-                let source = dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
-                    port: port.clone(), resume_ip: request.resume_ip(),
-                    call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::CommandSource { data, policy, return_role: dreamvm_port::ResidentPortReturnRole::True }, completion: completion.into(),
-                };
-                return Ok(RunningSelectedPortSettlement::PortHome(
-                    crate::port_home_operation::PendingResidentPortHome {
-                        port, home, request: Some(request),
-                        phase: crate::port_home_operation::PortHomePhase::Admission(source),
-                    },
-                ));
                 }
                 if !port_table.is_port_open(&port).unwrap_or(false) {
                     return self.finish_running_selected_port_error(
