@@ -88,8 +88,21 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 /// Lower + register `<caller>.beam`, spawn `caller:run()`, drive to
 /// completion. Returns the entry pid's exit value.
 fn drive_caller(dir: &Path, caller: &str) -> EtfTerm {
+    drive_caller_with_otp(dir, caller, false)
+}
+
+fn drive_caller_with_otp(dir: &Path, caller: &str, load_otp: bool) -> EtfTerm {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
+    if load_otp {
+        // spawn_opt/2 and spawn/1 are genuine preloaded Erlang wrappers.
+        // Their tuple form delegates to spawn_opt/4 with erlang:apply/2.
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("the compiler prerequisite supplies pinned OTP wrappers");
+        for ebin in otp.ebin_dirs().expect("pinned OTP code paths") {
+            sched.code_path_mut().add_pathz(ebin);
+        }
+    }
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
@@ -509,7 +522,7 @@ fn spawn_two_tuple_mf_exits_badfun_not_panic() {
     // If `spawn({M,F})` panicked the interpreter, `drive_caller` would never
     // reach a terminal state (or the scheduler would panic mid-slot). Reaching
     // this assertion at all proves the VM survived.
-    let value = drive_caller(&dir, "spawn_mf_badfun");
+    let value = drive_caller_with_otp(&dir, "spawn_mf_badfun", true);
     let EtfTerm::Tuple(down) = &value else {
         panic!(
             "expected {{down, Reason}}, got {value:?} -- the monitoring parent \
@@ -570,7 +583,7 @@ fn try_around_spawn_two_tuple_mf_does_not_panic_host() {
     // scheduler aborting on the interpreter `try_case` debug-assert -- is the
     // contract. The returned value is the post-fold garbage OTP also produces;
     // we only require the VM to have survived.
-    let _value = drive_caller(&dir, "try_spawn_mf");
+    let _value = drive_caller_with_otp(&dir, "try_spawn_mf", true);
 }
 
 /// Assert a reason matches OTP's `spawn({M,F})` child crash:
@@ -628,7 +641,7 @@ fn assert_badfun_apply_reason(reason: &EtfTerm, module: &str, function: &str) {
     assert_eq!(atom_str(&f[0]), "erlang", "frame module");
     assert_eq!(atom_str(&f[1]), "apply", "frame function");
     assert!(
-        matches!(f[2], EtfTerm::Integer(2)),
+        matches!(f[2], EtfTerm::SmallInteger(2) | EtfTerm::Integer(2)),
         "frame arity slot must be the integer 2, got {:?}",
         f[2]
     );
