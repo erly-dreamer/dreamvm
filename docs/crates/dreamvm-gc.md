@@ -700,3 +700,16 @@ Qualification and origin lookup work is charged before output admission;
 publication revalidates the same destination owner. Missing origins preserve
 the original request for the existing prepared import and inventory fallback.
 The result remains the canonical opaque argument publication cohort.
+
+
+Binary matching stages ordered results through the canonical graph transaction
+without constructing a disposable aggregation tuple. The cohort plan seals the
+complete output forest, including duplicate and standalone existing-root
+outputs. Resolution admits the ordered output scratch before destination writes.
+Fitting refusal retains its cardinality and source plan; moving installation
+validates reachability from all outputs. The existing heap accounting and root
+rewrite commit once. Only the opaque completed cohort fills the generation,
+current IP and count-qualified unpublished holder suffix, followed by ordinary
+same-IP replay. Single-result builders and consumers retain their existing law.
+This selected cohort uses existing source pins; fused imported sources decline
+before transit rather than dropping outputs. Match contexts remain immutable.

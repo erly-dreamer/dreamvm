@@ -16114,7 +16114,7 @@ impl ResidentDataConstructionAnswer {
 }
 
 enum PreparedResidentBinaryMatchPlan {
-    Matched(PreparedTermBuildPlan),
+    Matched(dreamvm_term::PreparedTermBuildCohortPlan),
     Mismatch,
 }
 
@@ -16385,7 +16385,7 @@ impl ResidentBinaryMatchAnswer {
         }
         // The original argument qualifies immutable match views after any
         // moving build. Prepared cursor/range scalars do not grant alias rights.
-        let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(1, move |builder, roots| {
             if roots.len() != 1 {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
@@ -16414,8 +16414,7 @@ impl ResidentBinaryMatchAnswer {
                     )?,
                 );
             }
-            let result = builder.tuple(&fields)?;
-            builder.select_result(result)
+            builder.select_cohort_results(&fields)
         })
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         Ok(PreparedResidentBinaryMatchPlan::Matched(plan))
@@ -42316,7 +42315,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 return Err(ResidentStatelessBifFailure::HolderAllocation);
                             }
                             arguments.push(0);
-                            (arguments.into_boxed_slice(), plan)
+                            (arguments.into_boxed_slice(), plan.into_transaction_plan())
                         }
                         PreparedResidentBinaryMatchPlan::Mismatch => {
                             return Ok(ResidentStatelessBifInvocation::Synchronous {
@@ -44296,14 +44295,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Install one binary-match result tuple into its unpublished root suffix.
+    /// Publish ordered binary-match results into the exact unpublished suffix.
     #[doc(hidden)]
     pub fn finish_resident_binary_match_build(
         &mut self,
         target: PreparedResidentStatelessBifTarget,
-        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         result: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), ResidentStatelessBifFailure> {
+        let current_ip = self.ip;
         let holder = self
             .resident_stateless_bif
             .as_mut()
@@ -44314,6 +44313,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .filter(|_| {
                 holder.generation == target.generation
+                    && holder.resume_ip == current_ip
                     && holder.target == ResidentBifTarget::BinaryMatch
                     && holder.terminal.is_none()
             })
@@ -44323,9 +44323,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .get_mut(answer.input_count..)
             .filter(|outputs| outputs.len() == answer.destinations.len())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        scope
-            .unpack_built_tuple_into_slice(result, outputs)
+        if result.cohort_len() != Some(outputs.len()) {
+            return Err(ResidentStatelessBifFailure::TerminalInstall);
+        }
+        let result = result
+            .into_cohort()
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        for (result, output) in result.into_values().zip(outputs) {
+            result.publish_into(output);
+        }
         holder.terminal = Some(ResidentStatelessBifTerminal::Return);
         Ok(())
     }

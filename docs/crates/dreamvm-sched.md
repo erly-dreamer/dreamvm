@@ -4422,3 +4422,16 @@ reduction callback. Success publishes the existing opaque cohort partition;
 allocation refusal retains the request, and an origin miss takes the unchanged
 complete-root import path. No module attachment or additional source owner is
 introduced.
+
+
+Binary matching stages ordered results through the canonical graph transaction
+without constructing a disposable aggregation tuple. The cohort plan seals the
+complete output forest, including duplicate and standalone existing-root
+outputs. Resolution admits the ordered output scratch before destination writes.
+Fitting refusal retains its cardinality and source plan; moving installation
+validates reachability from all outputs. The existing heap accounting and root
+rewrite commit once. Only the opaque completed cohort fills the generation,
+current IP and count-qualified unpublished holder suffix, followed by ordinary
+same-IP replay. Single-result builders and consumers retain their existing law.
+This selected cohort uses existing source pins; fused imported sources decline
+before transit rather than dropping outputs. Match contexts remain immutable.

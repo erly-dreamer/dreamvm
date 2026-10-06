@@ -2439,3 +2439,16 @@ Move literal materialization lends its request's exact activated selection for
 surviving-origin reuse before preparing an import owner. The current request,
 module, generation, IP and destination are qualified by the same target
 preparation; the original cohort remains the sole same-IP Move authority.
+
+
+Binary matching stages ordered results through the canonical graph transaction
+without constructing a disposable aggregation tuple. The cohort plan seals the
+complete output forest, including duplicate and standalone existing-root
+outputs. Resolution admits the ordered output scratch before destination writes.
+Fitting refusal retains its cardinality and source plan; moving installation
+validates reachability from all outputs. The existing heap accounting and root
+rewrite commit once. Only the opaque completed cohort fills the generation,
+current IP and count-qualified unpublished holder suffix, followed by ordinary
+same-IP replay. Single-result builders and consumers retain their existing law.
+This selected cohort uses existing source pins; fused imported sources decline
+before transit rather than dropping outputs. Match contexts remain immutable.

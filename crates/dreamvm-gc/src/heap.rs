@@ -3498,6 +3498,9 @@ impl ProcessTermScope<'_> {
         built: ProcessBuiltTerm,
         output_slots: &mut [ExecutionWord; N],
     ) -> Result<(), ProcessBuiltTupleProjectionRejection> {
+        if built.cohort_outputs.is_some() {
+            return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
+        }
         let arity = self
             .heap
             .region_set
@@ -3541,6 +3544,7 @@ impl ProcessTermScope<'_> {
         let mut words = [self.nil(); 2];
         self.unpack_built_tuple_into(built, &mut words)?;
         Ok(words.map(|word| ProcessBuiltTerm {
+            cohort_outputs: None,
             word,
             _thread_bound: core::marker::PhantomData,
         }))
@@ -3562,6 +3566,9 @@ impl ProcessTermScope<'_> {
         built: ProcessBuiltTerm,
         output_slots: &mut [ExecutionWord],
     ) -> Result<(), ProcessBuiltTupleProjectionRejection> {
+        if built.cohort_outputs.is_some() {
+            return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
+        }
         let arity = self
             .heap
             .region_set
@@ -4415,6 +4422,7 @@ impl ProcessTermScope<'_> {
         );
         Ok(Ok(ProcessRegionWritableAppendCommit {
             built_result: ProcessBuiltTerm {
+                cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -4680,6 +4688,7 @@ impl ProcessTermScope<'_> {
                 );
                 Ok(ProcessRegionRootlessPidBuildAttempt::Appended(
                     ProcessBuiltTerm {
+                        cohort_outputs: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
                     },
@@ -4794,6 +4803,7 @@ impl ProcessTermScope<'_> {
                     commit.replacement_old_binary_words,
                 );
                 Ok(ProcessRegionConsBuildAttempt::Appended(ProcessBuiltTerm {
+                    cohort_outputs: None,
                     word: commit.exported_root,
                     _thread_bound: core::marker::PhantomData,
                 }))
@@ -4926,6 +4936,7 @@ impl ProcessTermScope<'_> {
         );
         Ok((
             ProcessBuiltTerm {
+                cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -4974,6 +4985,7 @@ impl ProcessTermScope<'_> {
                     }
                     return Ok(ProcessRegionTermTailBuildAttempt::Appended(
                         ProcessBuiltTerm {
+                            cohort_outputs: None,
                             word,
                             _thread_bound: core::marker::PhantomData,
                         },
@@ -5032,6 +5044,7 @@ impl ProcessTermScope<'_> {
                 );
                 Ok(ProcessRegionTermTailBuildAttempt::Appended(
                     ProcessBuiltTerm {
+                        cohort_outputs: commit.cohort_outputs,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
                     },
@@ -5413,6 +5426,7 @@ impl ProcessTermScope<'_> {
                 );
                 Ok(ProcessRegionRecordBuildAttempt::Appended(
                     ProcessBuiltTerm {
+                        cohort_outputs: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
                     },
@@ -5904,6 +5918,7 @@ impl ProcessTermScope<'_> {
         );
         Ok(Some((
             ProcessBuiltTerm {
+                cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -7569,6 +7584,10 @@ impl<InventoryError, ResolveError>
 /// A rootless PID result or its unchanged capacity-miss receipt.
 #[doc(hidden)]
 #[must_use = "a PID result must publish or its inventory receipt must settle"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retaining the original prepared plan needs no allocation on a capacity miss"
+)]
 pub enum ProcessRegionRootlessPidBuildAttempt {
     /// Existing vacant record capacity committed without moving roots.
     Appended(ProcessBuiltTerm),
@@ -7800,6 +7819,7 @@ pub struct ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots> {
 #[must_use = "a built process term must publish into its reserved holder"]
 pub struct ProcessBuiltTerm {
     word: ExecutionWord,
+    cohort_outputs: Option<Box<[ExecutionWord]>>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -7823,18 +7843,47 @@ pub enum ProcessBuiltTupleProjectionRejection {
 }
 
 impl ProcessBuiltTerm {
+    /// Inspect the ordered output count before consuming its publication seat.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cohort_len(&self) -> Option<usize> {
+        self.cohort_outputs.as_ref().map(|words| words.len())
+    }
+
+    /// Transfer every ordered output of the same completed graph transaction.
+    ///
+    /// # Errors
+    /// A single-result transaction returns its original unpublished result.
+    #[doc(hidden)]
+    pub fn into_cohort(mut self) -> Result<ProcessBuiltTermCohort, Self> {
+        let Some(words) = self.cohort_outputs.take() else {
+            return Err(self);
+        };
+        Ok(ProcessBuiltTermCohort {
+            words,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
     /// Fill the exact private holder slot owned by a scheduler publication
     /// partition.
     ///
     /// This method is guarded to the sole scheduler partition implementation
     /// and focused authority tests. It exposes no word by value.
+    ///
+    /// # Panics
+    /// Panics if an ordered graph result bypasses its cohort consumer.
     #[doc(hidden)]
     pub fn publish_into(self, slot: &mut ExecutionWord) {
+        assert!(
+            self.cohort_outputs.is_none(),
+            "ordered results must publish through their cohort"
+        );
         *slot = self.word;
     }
 }
 
-/// Opaque ordered destination-owned results from one module-literal commit.
+/// Opaque ordered destination-owned results from one heap transaction.
 ///
 /// The cohort is move-only and exposes no word, root identity, Fragment
 /// owner, Store, or caller output slot. Consuming traversal retains the exact
@@ -7854,7 +7903,7 @@ pub struct ProcessBuiltTermCohortIter {
 }
 
 impl ProcessBuiltTermCohort {
-    /// Number of ordered roles produced by the atomic import.
+    /// Number of ordered roles produced by the atomic transaction.
     #[must_use]
     pub fn len(&self) -> usize {
         self.words.len()
@@ -7882,6 +7931,7 @@ impl Iterator for ProcessBuiltTermCohortIter {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.words.next().map(|word| ProcessBuiltTerm {
+            cohort_outputs: None,
             word,
             _thread_bound: core::marker::PhantomData,
         })
@@ -8058,6 +8108,7 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
         );
         Ok(ProcessRegionWritableAppendCommit {
             built_result: ProcessBuiltTerm {
+                cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -8199,6 +8250,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         let retirement_incident = commit.retirement_incident || injected_retirement_incident;
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
+                cohort_outputs: commit.cohort_outputs,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -8300,6 +8352,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionModuleLiteralTermBuildCommit {
             built_result: ProcessBuiltTerm {
+                cohort_outputs: None,
                 word: exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -8348,6 +8401,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
+                cohort_outputs: None,
                 word: exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -8444,6 +8498,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         Ok((
             ProcessRegionTermBuildCommit {
                 built_result: ProcessBuiltTerm {
+                    cohort_outputs: None,
                     word: exported_root,
                     _thread_bound: core::marker::PhantomData,
                 },
@@ -8846,6 +8901,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         self.heap.settle_region_set_install_report(&commit.report);
         Ok((
             ProcessBuiltTerm {
+                cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },

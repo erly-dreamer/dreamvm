@@ -3636,6 +3636,9 @@ where
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum TermBuildPlanPreparationRejection<ResolveError> {
+    /// Cohort outputs require existing inventoried source pins, not fused imports.
+    CohortImportedSource,
+
     /// The local root cohort and scheduler inventory map disagree.
     RootMapArity {
         /// Root count declared by the semantic plan.
@@ -3660,7 +3663,9 @@ pub enum TermBuildPlanPreparationRejection<ResolveError> {
 /// owner, complete-inventory ordinal, or publication capability.
 #[doc(hidden)]
 #[must_use = "a prepared term build must install or retire"]
-struct PreparedTermBuildCohortOutputs { values: Box<[usize]> }
+struct PreparedTermBuildCohortOutputs {
+    values: Box<[usize]>,
+}
 struct PreparedTermBuildCohortOutputScratch {
     values: Box<[usize]>,
     words: Option<Box<[ExecutionWord]>>,
@@ -3676,8 +3681,9 @@ impl PreparedTermBuildCohortPlan {
     /// Enter the existing canonical graph installer with cohort metadata intact.
     /// Only cohort completion may consume the returned plan's result.
     #[doc(hidden)]
-    #[must_use]
-    pub fn into_transaction_plan(self) -> PreparedTermBuildPlan { self.0 }
+    pub fn into_transaction_plan(self) -> PreparedTermBuildPlan {
+        self.0
+    }
 
     /// Build ordered results with the same branded builder and source roots.
     ///
@@ -3685,12 +3691,22 @@ impl PreparedTermBuildCohortPlan {
     /// Returns the ordinary graph, allocation, or result-selection rejection.
     pub fn build(
         local_root_count: usize,
-        build: impl for<'build> FnOnce(&mut TermBuilder<'build>, TermBuildRootCohort<'build>)
-            -> Result<(), RegionSetTermBuildRejection>,
+        build: impl for<'build> FnOnce(
+            &mut TermBuilder<'build>,
+            TermBuildRootCohort<'build>,
+        ) -> Result<(), RegionSetTermBuildRejection>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
         let mut builder = TermBuilder::new(local_root_count);
-        build(&mut builder, TermBuildRootCohort { len: local_root_count, _brand: PhantomData })?;
-        if builder.cohort_outputs.is_none() { return Err(RegionSetTermBuildRejection::ResultSelection); }
+        build(
+            &mut builder,
+            TermBuildRootCohort {
+                len: local_root_count,
+                _brand: PhantomData,
+            },
+        )?;
+        if builder.cohort_outputs.is_none() {
+            return Err(RegionSetTermBuildRejection::ResultSelection);
+        }
         builder.prepare().map(Self)
     }
 }
@@ -4154,7 +4170,9 @@ pub struct RegionSetWritableAppendCommit {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RegionSetTermBuildCommit {
-    cohort_outputs: Option<Box<[ExecutionWord]>>,
+    /// Ordered transaction outputs, present only for a cohort plan.
+    #[doc(hidden)]
+    pub cohort_outputs: Option<Box<[ExecutionWord]>>,
     /// Rewritten complete preexisting roots when the owner was replaced.
     pub rewritten_existing_roots: Option<Box<[ExecutionWord]>>,
     /// Exact destination-owned result root.
@@ -4177,7 +4195,9 @@ impl RegionSetTermBuildCommit {
     /// Transfer only the ordered output scratch of a cohort transaction.
     /// Ordinary single-result commits return `None`.
     #[doc(hidden)]
-    pub fn take_cohort_outputs(&mut self) -> Option<Box<[ExecutionWord]>> { self.cohort_outputs.take() }
+    pub fn take_cohort_outputs(&mut self) -> Option<Box<[ExecutionWord]>> {
+        self.cohort_outputs.take()
+    }
 }
 
 /// Successful fused activated-literal import and enclosing term build.
@@ -17451,19 +17471,25 @@ impl<'build> TermBuilder<'build> {
     /// # Errors
     /// Refuses empty, foreign, repeated selection or scratch admission failure.
     #[doc(hidden)]
-    pub fn select_cohort_results(&mut self, values: &[BuiltTerm<'build>]) -> Result<(), RegionSetTermBuildRejection> {
+    pub fn select_cohort_results(
+        &mut self,
+        values: &[BuiltTerm<'build>],
+    ) -> Result<(), RegionSetTermBuildRejection> {
         if values.is_empty() || self.root.is_some() || self.cohort_outputs.is_some() {
             return Err(RegionSetTermBuildRejection::ResultSelection);
         }
         let mut indices = Vec::new();
-        indices.try_reserve_exact(values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        indices
+            .try_reserve_exact(values.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         if !has_exact_capacity(&indices, values.len()) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for value in values {
             indices.push(self.validate_value(*value)?);
         }
-        let indices = finish_exact_box(indices, values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let indices = finish_exact_box(indices, values.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.root = Some(indices[0]);
         self.cohort_outputs = Some(PreparedTermBuildCohortOutputs { values: indices });
         Ok(())
@@ -17480,7 +17506,9 @@ impl<'build> TermBuilder<'build> {
         value: BuiltTerm<'build>,
     ) -> Result<(), RegionSetTermBuildRejection> {
         let value = self.validate_value(value)?;
-        if self.cohort_outputs.is_some() { return Err(RegionSetTermBuildRejection::ResultSelection); }
+        if self.cohort_outputs.is_some() {
+            return Err(RegionSetTermBuildRejection::ResultSelection);
+        }
         if self.root.replace(value).is_some() {
             return Err(RegionSetTermBuildRejection::ResultSelection);
         }
@@ -17506,10 +17534,17 @@ impl<'build> TermBuilder<'build> {
         if !has_exact_capacity(&work, node_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
-        let result_values = self.cohort_outputs.as_ref().map(|outputs| outputs.values.as_ref()).unwrap_or(core::slice::from_ref(&root));
+        let result_values = self
+            .cohort_outputs
+            .as_ref()
+            .map(|outputs| outputs.values.as_ref())
+            .unwrap_or(core::slice::from_ref(&root));
         for result in result_values {
-            if let TermBuildValue::Node(node) = &self.values[*result] {
-                if marks[*node] == 0 { marks[*node] = 1; work.push(*node); }
+            if let TermBuildValue::Node(node) = &self.values[*result]
+                && marks[*node] == 0
+            {
+                marks[*node] = 1;
+                work.push(*node);
             }
         }
         while let Some(node) = work.pop() {
@@ -19383,7 +19418,9 @@ impl PreparedTermBuildPlan {
                 _brand: PhantomData,
             },
         )?;
-        if builder.cohort_outputs.is_some() { return Err(RegionSetTermBuildRejection::ResultSelection); }
+        if builder.cohort_outputs.is_some() {
+            return Err(RegionSetTermBuildRejection::ResultSelection);
+        }
         builder.prepare()
     }
 
@@ -19398,7 +19435,8 @@ impl PreparedTermBuildPlan {
         &self,
         mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
     ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
-        if self.cohort_outputs.is_some() || self.local_root_count != 0
+        if self.cohort_outputs.is_some()
+            || self.local_root_count != 0
             || !self.nodes.is_empty()
             || self.direct_words != 0
             || self.allocation_words != 0
@@ -19437,7 +19475,9 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     #[must_use]
     pub fn is_bounded_cons_build(&self) -> bool {
-        if self.cohort_outputs.is_some() { return false; }
+        if self.cohort_outputs.is_some() {
+            return false;
+        }
         !self.nodes.is_empty()
             && self.nodes.len() <= 64
             && self.local_root_count <= 65
@@ -19453,7 +19493,9 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     #[must_use]
     pub fn is_rootless_pid_build(&self) -> bool {
-        if self.cohort_outputs.is_some() { return false; }
+        if self.cohort_outputs.is_some() {
+            return false;
+        }
         self.local_root_count == 0
             && matches!(self.nodes.as_slice(), [TermBuildNode::Pid { .. }])
             && matches!(self.values.get(self.root), Some(TermBuildValue::Node(0)))
@@ -19763,7 +19805,9 @@ impl PreparedTermBuildPlan {
         };
         mark(self.root);
         if let Some(outputs) = &self.cohort_outputs {
-            for value in outputs.values.iter().copied() { mark(value); }
+            for value in outputs.values.iter().copied() {
+                mark(value);
+            }
         }
         for node in &self.nodes {
             let count = node
@@ -20073,7 +20117,9 @@ impl PreparedTermBuildPlan {
             nodes.push(duplicate_node(node)?);
         }
 
-        if self.cohort_outputs.is_some() { return Err(()); }
+        if self.cohort_outputs.is_some() {
+            return Err(());
+        }
         Ok(Self {
             cohort_outputs: None,
             values,
@@ -20108,6 +20154,17 @@ impl PreparedTermBuildPlan {
         mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
         root_binding: PreparedTermBuildRootBinding,
     ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
+        if self.cohort_outputs.is_some()
+            && !matches!(
+                &root_binding,
+                PreparedTermBuildRootBinding::ExistingScratch(_)
+            )
+        {
+            return Err((
+                self,
+                TermBuildPlanPreparationRejection::CohortImportedSource,
+            ));
+        }
         if self.local_root_count != root_binding.len() {
             let expected = self.local_root_count;
             return Err((
@@ -20171,7 +20228,8 @@ impl PreparedTermBuildPlan {
         if let Some(outputs) = &self.cohort_outputs {
             let mut words = Vec::new();
             if words.try_reserve_exact(outputs.values.len()).is_err()
-                || !has_exact_capacity(&words, outputs.values.len()) {
+                || !has_exact_capacity(&words, outputs.values.len())
+            {
                 return Err((self, TermBuildPlanPreparationRejection::Allocation));
             }
             words.resize(outputs.values.len(), ExecutionWord::nil());
@@ -20195,7 +20253,10 @@ impl PreparedTermBuildPlan {
             _thread_bound: _,
         } = self;
         Ok(PreparedTermBuild {
-            cohort_outputs: cohort_outputs.map(|outputs| PreparedTermBuildCohortOutputScratch { values: outputs.values, words: cohort_words }),
+            cohort_outputs: cohort_outputs.map(|outputs| PreparedTermBuildCohortOutputScratch {
+                values: outputs.values,
+                words: cohort_words,
+            }),
             values,
             nodes,
             root,
@@ -24386,12 +24447,17 @@ impl RegionSetOwner {
             let exported_root =
                 resolve_immediate_term_build_value(&plan, plan.root, &existing_roots)?;
             let cohort_outputs = if let Some(mut outputs) = plan.cohort_outputs.take() {
-                let mut words = outputs.words.take().ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let mut words = outputs
+                    .words
+                    .take()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                 for (slot, value) in words.iter_mut().zip(outputs.values.iter().copied()) {
                     *slot = resolve_immediate_term_build_value(&plan, value, &existing_roots)?;
                 }
                 Some(words)
-            } else { None };
+            } else {
+                None
+            };
             return Ok(RegionSetTermBuildCommit {
                 cohort_outputs,
                 rewritten_existing_roots: None,
@@ -24423,7 +24489,8 @@ impl RegionSetOwner {
         // Ordinary result builders use the selected audited cons writer when
         // its complete plan fits vacant capacity. Capacity misses reuse the
         // existing complete-root growth transaction.
-        if plan.nodes.len() <= 64
+        if plan.cohort_outputs.is_none()
+            && plan.nodes.len() <= 64
             && plan.cold_descriptors == 0
             && plan.young_binary_words == 0
             && plan
@@ -25021,7 +25088,8 @@ impl RegionSetOwner {
                 Err(
                     TermBuildPlanPreparationRejection::RootMapArity { .. }
                     | TermBuildPlanPreparationRejection::AtomIdentity
-                    | TermBuildPlanPreparationRejection::ImmediateWord(_),
+                    | TermBuildPlanPreparationRejection::ImmediateWord(_)
+                    | TermBuildPlanPreparationRejection::CohortImportedSource,
                 ) => {
                     return Err(reject(
                         existing_roots,
@@ -25060,6 +25128,7 @@ impl RegionSetOwner {
                 }
             };
             let PreparedRegionSetTermBuild {
+                cohort_outputs,
                 mut candidate,
                 existing_roots: rewritten_existing_roots,
                 exported_root,
@@ -25071,6 +25140,7 @@ impl RegionSetOwner {
                 retirement,
                 active_writable_alias,
             } = prepared;
+            assert!(cohort_outputs.is_none());
             assert!(active_writable_alias.is_none());
             let retirement_incident = self.commit_stopped_replacement(
                 &mut candidate,
@@ -25322,6 +25392,7 @@ impl RegionSetOwner {
             }
         };
         let PreparedRegionSetTermBuild {
+            cohort_outputs,
             mut candidate,
             existing_roots: rewritten_existing_roots,
             exported_root,
@@ -25333,6 +25404,7 @@ impl RegionSetOwner {
             retirement,
             active_writable_alias,
         } = prepared;
+        assert!(cohort_outputs.is_none());
         let active_writable_alias = active_writable_alias
             .expect("an active writable append prepares exactly one result window");
         let retirement_incident = self.commit_stopped_replacement(
@@ -26900,8 +26972,16 @@ impl RegionSetOwner {
             RelocationWordLocation::Root(roots.len()),
             &mut work,
         )?;
-        let cohort_outputs = resolve_term_build_cohort_outputs(plan, roots, &source,
-            source.base, &source.direct, descriptor.young_len, descriptor.cold_len, &mut work)?;
+        resolve_term_build_cohort_outputs(
+            plan,
+            roots,
+            &source,
+            source.base,
+            &source.direct,
+            descriptor.young_len,
+            descriptor.cold_len,
+            &mut work,
+        )?;
         let replacement_young_binary_words = binary_base
             .young_binary_words
             .checked_add(plan.young_binary_words)
@@ -26940,6 +27020,7 @@ impl RegionSetOwner {
         };
         drop(source);
         self.commit_prepared_term_tail(tail);
+        let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
         Ok(Some(RegionSetTermBuildCommit {
             cohort_outputs,
             rewritten_existing_roots: None,
@@ -26960,7 +27041,9 @@ impl RegionSetOwner {
         plan: &PreparedTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        if plan.cohort_outputs.is_some() { return Ok(None); }
+        if plan.cohort_outputs.is_some() {
+            return Ok(None);
+        }
         let [TermBuildNode::Tuple { fields }] = plan.nodes.as_slice() else {
             return Ok(None);
         };
@@ -27202,7 +27285,8 @@ impl RegionSetOwner {
             {
                 return Ok(Some(commit));
             }
-            if !plan.nodes.is_empty()
+            if plan.cohort_outputs.is_none()
+                && !plan.nodes.is_empty()
                 && plan.nodes.len() <= 64
                 && plan.cold_descriptors == 0
                 && plan.young_binary_words == 0
@@ -27217,6 +27301,14 @@ impl RegionSetOwner {
             }
             self.try_install_prepared_term_tail(lease, local_roots, &mut plan, base)
         })();
+        if !matches!(&attempt, Ok(Some(_)))
+            && let Some(words) = plan
+                .cohort_outputs
+                .as_mut()
+                .and_then(|outputs| outputs.words.as_mut())
+        {
+            words.fill(ExecutionWord::nil());
+        }
         match attempt {
             Ok(Some(commit)) => Ok(Ok(commit)),
             Ok(None) => Ok(Err(plan)),
@@ -27295,6 +27387,9 @@ impl RegionSetOwner {
         plan: &PreparedTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        if plan.cohort_outputs.is_some() {
+            return Ok(None);
+        }
         let (pairs, result) = {
             let mut admission = self.validate_bounded_cons_plan(lease, local_roots, plan)?;
             // Root admission stays lazy for immediate-only inputs. Open at
@@ -27701,6 +27796,9 @@ impl RegionSetOwner {
         plan: &PreparedTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<(RegionSetTermBuildCommit, usize), RegionSetTermBuildRejection> {
+        if plan.cohort_outputs.is_some() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
         self.validate_bounded_cons_plan(lease, &existing_roots, plan)?;
         let mut pairs = Vec::new();
         pairs
@@ -42230,15 +42328,27 @@ impl RegionSetOwner {
                 &mut work,
             )?
         };
-        let cohort_outputs = resolve_term_build_cohort_outputs(&mut plan, existing_roots, &source,
-            draft.base(), &destination, source.descriptor.young_len, source.descriptor.cold_len, &mut work)?;
+        resolve_term_build_cohort_outputs(
+            &mut plan,
+            existing_roots,
+            &source,
+            draft.base(),
+            &destination,
+            source.descriptor.young_len,
+            source.descriptor.cold_len,
+            &mut work,
+        )?;
         draft
             .validate_before_publication(Some(descriptor))
             .map_err(map_term_build_build_rejection)?;
         let candidate = draft.publish();
         let candidate_source =
             LiveB5Source::open(&candidate).map_err(map_term_build_relocation_rejection)?;
-        let output_roots = cohort_outputs.as_deref().unwrap_or(core::slice::from_ref(&exported_root));
+        let output_roots = plan
+            .cohort_outputs
+            .as_ref()
+            .and_then(|outputs| outputs.words.as_deref())
+            .unwrap_or(core::slice::from_ref(&exported_root));
         let reachability = trace_b5_reachability(&candidate_source, output_roots)
             .map_err(map_term_build_relocation_rejection)?;
         for placement in plan.node_placements.iter().copied() {
@@ -42285,6 +42395,7 @@ impl RegionSetOwner {
             }
         }
         let active_writable_alias = plan.active_writable_alias.take();
+        let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
         Ok(PreparedRegionSetTermBuild {
             cohort_outputs,
             candidate,
@@ -50848,21 +50959,49 @@ fn map_term_build_fragment_rejection(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "value resolution keeps the sealed plan and exact relocation destination evidence explicit"
+    reason = "cohort outputs share the exact existing graph writer qualification"
 )]
-#[allow(clippy::too_many_arguments, reason = "cohort outputs share the exact existing graph writer qualification")]
 fn resolve_term_build_cohort_outputs(
-    plan: &mut PreparedTermBuild, roots: &[ExecutionWord],
-    source: &LiveB5Source<'_>, destination_base: NonNull<u8>, destination: &DirectLayout,
-    first_direct_index: usize, first_descriptor_index: usize, work: &mut B5RelocationWork,
-) -> Result<Option<Box<[ExecutionWord]>>, RegionSetTermBuildRejection> {
-    let Some(mut outputs) = plan.cohort_outputs.take() else { return Ok(None); };
-    let mut words = outputs.words.take().ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    plan: &mut PreparedTermBuild,
+    roots: &[ExecutionWord],
+    source: &LiveB5Source<'_>,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    work: &mut B5RelocationWork,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let Some(mut outputs) = plan.cohort_outputs.take() else {
+        return Ok(());
+    };
+    let mut words = outputs
+        .words
+        .take()
+        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     let attempt = (|| {
-        for (ordinal, (slot, value)) in words.iter_mut().zip(outputs.values.iter().copied()).enumerate() {
-            *slot = resolve_term_build_value(plan, roots, &[], value, source, destination_base,
-                destination, first_direct_index, first_descriptor_index,
-                RelocationWordLocation::Root(roots.len() + ordinal), work)?;
+        for (ordinal, (slot, value)) in words
+            .iter_mut()
+            .zip(outputs.values.iter().copied())
+            .enumerate()
+        {
+            *slot = resolve_term_build_value(
+                plan,
+                roots,
+                &[],
+                value,
+                source,
+                destination_base,
+                destination,
+                first_direct_index,
+                first_descriptor_index,
+                RelocationWordLocation::Root(
+                    roots
+                        .len()
+                        .checked_add(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                ),
+                work,
+            )?;
         }
         Ok(())
     })();
@@ -50872,9 +51011,15 @@ fn resolve_term_build_cohort_outputs(
         plan.cohort_outputs = Some(outputs);
         return Err(failure);
     }
-    Ok(Some(words))
+    outputs.words = Some(words);
+    plan.cohort_outputs = Some(outputs);
+    Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "value resolution keeps the sealed plan and exact relocation destination evidence explicit"
+)]
 fn resolve_term_build_value(
     plan: &PreparedTermBuild,
     existing_roots: &[ExecutionWord],
@@ -81241,6 +81386,131 @@ mod tests {
                 .unwrap();
             })
             .unwrap();
+
+        // Independently selected graphs and duplicate outputs survive the same
+        // moving transaction without a temporary aggregation tuple.
+        let mut cohort_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let make_cohort = || {
+            PreparedTermBuildCohortPlan::build(1, |builder, roots| {
+                let existing = builder.existing(roots.get(0).unwrap())?;
+                let first = builder.small(37)?;
+                let second = builder.small(41)?;
+                let nil = builder.nil()?;
+                let left = builder.cons(first, nil)?;
+                let right = builder.cons(second, nil)?;
+                builder.select_cohort_results(&[left, right, existing, left])?;
+                assert!(matches!(
+                    builder.select_result(existing),
+                    Err(RegionSetTermBuildRejection::ResultSelection)
+                ));
+                Ok(())
+            })
+            .unwrap()
+            .into_transaction_plan()
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                1,
+            )
+            .unwrap()
+        };
+        let cohort = cohort_owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([ExecutionWord::small(43).unwrap()]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 0,
+                    old_binary_words: 0,
+                },
+                make_cohort(),
+            )
+            .unwrap();
+        let outputs = cohort.cohort_outputs.unwrap();
+        assert_eq!(outputs.len(), 4);
+        assert_eq!(outputs[0], outputs[3]);
+        assert_eq!(outputs[2], ExecutionWord::small(43).unwrap());
+        for (word, expected) in outputs[..2].iter().copied().zip([37, 41]) {
+            cohort_owner
+                .with_owner_term_ref(word, |value| {
+                    value
+                        .with_cons(|head, tail| {
+                            assert_eq!(head.as_small(), Some(expected));
+                            assert!(tail.is_nil());
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap();
+        }
+        cohort_owner.close();
+
+        // A refusal after resolving every output retains the exact ordered
+        // plan and source pins. Retrying publishes the whole cohort once.
+        let mut fitting_owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(0, 64, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let binary_plan = PreparedTermBuildCohortPlan::build(1, |builder, roots| {
+            let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x73; 128]))?;
+            let existing = builder.existing(roots.get(0).unwrap())?;
+            builder.select_cohort_results(&[binary, existing, binary])
+        })
+        .unwrap()
+        .into_transaction_plan()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            1,
+        )
+        .unwrap();
+        let pin = ExecutionWord::small(47).unwrap();
+        let before = fitting_owner.root_scan_identity(&domain.lease).unwrap();
+        let retained = match fitting_owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[pin],
+            binary_plan,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: usize::MAX,
+                old_binary_words: 0,
+            },
+        ) {
+            Err((plan, _rejection)) => plan,
+            _ => panic!("binary accounting overflow must preserve the cohort plan"),
+        };
+        assert!(before.same_publication(&fitting_owner.root_scan_identity(&domain.lease).unwrap()));
+        assert_eq!(retained.cohort_outputs.as_ref().unwrap().values.len(), 3);
+        let retried = match fitting_owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[pin],
+            retained,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 0,
+                old_binary_words: 0,
+            },
+        ) {
+            Ok(Ok(commit)) => commit,
+            _ => panic!("the same admitted binary cohort fits after accounting refusal"),
+        };
+        let outputs = retried.cohort_outputs.unwrap();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0], outputs[2]);
+        assert_eq!(outputs[1], pin);
+        fitting_owner
+            .with_owner_term_ref(outputs[0], |value| {
+                assert_eq!(
+                    value.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                    vec![0x73; 128]
+                );
+            })
+            .unwrap();
+        fitting_owner.close();
         owner.close();
     }
 
