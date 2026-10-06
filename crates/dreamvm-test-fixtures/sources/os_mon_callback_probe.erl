@@ -129,7 +129,19 @@ run() ->
     after 1000 ->
         exit(cpu_sample_timeout)
     end,
-    {monitors, CpuMonitors} = process_info(CpuSup, monitors),
+    {monitors, CpuMonitors} =
+        case process_info(CpuSup, monitors) of
+            {monitors, _} = CpuMonitorInfo -> CpuMonitorInfo;
+            CpuMonitorFailure ->
+                CurrentCpuSup = whereis(cpu_sup),
+                CurrentCpuStatus = case CurrentCpuSup of
+                    undefined -> undefined;
+                    _ -> process_info(CurrentCpuSup, status)
+                end,
+                error({cpu_monitor_identity_failure, CpuMonitorFailure,
+                       {cached, CpuSup, process_info(CpuSup, status)},
+                       {current, CurrentCpuSup, CurrentCpuStatus}})
+        end,
     true = lists:member({process, CpuCaller}, CpuMonitors),
     CpuCallerMonitor = monitor(process, CpuCaller),
     CpuCaller ! stop,
