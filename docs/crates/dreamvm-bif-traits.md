@@ -194,3 +194,7 @@ owner-scoped terminal and destination publication without creating a resident
 pin or semantic build. Other projected values keep their original pinned
 return, retry, inventory and source-retirement protocol. Fixed atom terminals
 for irreversible effects still validate their exact preprepared destination.
+
+`TermRef::bitstring_is_inline` forwards the term owner's qualified storage
+observation within the original lexical call. It exposes no binary carrier,
+descriptor coordinate or owner and does not classify from visible length.

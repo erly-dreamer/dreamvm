@@ -13859,6 +13859,78 @@ impl RegionSetTermRef<'_> {
             .map(|source| source.etf_iovec_scattered_payload()))
     }
 
+    /// Observe whether a bitstring uses inline heap storage.
+    ///
+    /// Inline bitstrings correspond to OTP heap binaries. Leased windows and
+    /// match contexts correspond to OTP sub binaries, including short writable
+    /// windows. This observes qualified storage, not the visible byte length.
+    /// Non-bitstrings return `None`; no owner or descriptor escapes the borrow.
+    ///
+    /// # Errors
+    /// Returns a projection rejection if the current owner, window or descriptor
+    /// does not satisfy its canonical storage contract.
+    pub fn bitstring_is_inline(&self) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let decoded = self
+                .word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let reference = match decoded {
+                DecodedExecutionWord::Direct(reference) => reference,
+                DecodedExecutionWord::External(reference) => {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let slot = NonZeroU32::new(reference.owner_slot())
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let qualified = self
+                        .owner
+                        .descriptor_reference_in_source(slot, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let ResidentDescriptorView::MatchContext(context) = self
+                        .owner
+                        .project_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    else {
+                        return Ok(None);
+                    };
+                    source
+                        .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(Some(false));
+                }
+                DecodedExecutionWord::NonValue => {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                _ => return Ok(None),
+            };
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Boxed {
+                return Ok(None);
+            }
+            let header = match source
+                .word(space, start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_control()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                ObjectStorageControl::Header(header)
+                    if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+                {
+                    header
+                }
+                ObjectStorageControl::Header(_) => return Ok(None),
+                _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            };
+            let window = source
+                .validate_binary_window(space, start, header)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(window.lease.is_none()))
+        })
+    }
+
     /// Return the byte size of the allocation referenced by a bitstring.
     ///
     /// OTP reports the retained BinRef allocation for a leased window, even

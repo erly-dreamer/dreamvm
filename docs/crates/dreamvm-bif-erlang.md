@@ -2823,3 +2823,10 @@ metadata from each declaration and exposes it by the same slot index. This
 accessor does not itself perform module lookup or activate a NIF. The scheduler
 qualifier checks its rows against the exact module descriptors and loaded
 resource generation before granting callback authority.
+
+Selected `erts_internal:term_type/1` distinguishes heap binaries from sub
+binaries using the canonical qualified window mode. Short leased writable
+windows remain sub binaries; inline imported literals remain heap binaries.
+Match contexts use the checked source projection and OTP's SUB_BITS meaning.
+OTP `erl_map.c::erts_internal_term_type_1` owns the classification precedent;
+map classification remains the existing selected map contract.

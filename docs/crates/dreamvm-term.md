@@ -830,3 +830,12 @@ contents and nested source aliases without narrowing valid fun or resource
 graphs. Capacity refusal leaves the original owner unchanged; writable backing
 pins publish only after the entire Fragment succeeds. Suspended consumers keep
 the same stepwise materializer and complete-root refresh protocol.
+
+The lexical bitstring storage observation qualifies the current direct window
+or external match-context descriptor through its original RegionSet reader.
+Inline windows report heap-binary storage; leased and active writable windows
+report sub-binary storage. Match contexts validate their original source and
+report sub-binary storage, matching OTP's SUB_BITS header classification.
+Imported Fragment roots use the same canonical installed window observation.
+The observation returns only a scalar and introduces no payload copy, owner,
+representation metadata or byte-length classification rule.

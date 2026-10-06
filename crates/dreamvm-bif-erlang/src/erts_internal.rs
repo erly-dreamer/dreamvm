@@ -543,7 +543,8 @@ pub fn bif_erts_internal_cmp_term_selected<'call>(
 /// | tuple           | `tuple`             |
 /// | small map       | `flatmap`           |
 /// | large map       | `hashmap`           |
-/// | binary          | `sub_binary`        |
+/// | inline binary   | `heap_binary`       |
+/// | leased binary   | `sub_binary`        |
 /// | pid             | `pid`               |
 /// | reference       | `reference`         |
 /// | bignum          | `bignum`            |
@@ -574,9 +575,15 @@ pub fn bif_erts_internal_term_type_selected<'call>(
             LexicalTermClass::Tuple { .. } => "tuple",
             LexicalTermClass::Map { pairs } if pairs <= 32 => "flatmap",
             LexicalTermClass::Map { .. } => "hashmap",
-            // The selected binary family does not expose OTP's box-header
-            // distinctions; this keeps the inherited sub_binary result.
-            LexicalTermClass::Binary { .. } => "sub_binary",
+            LexicalTermClass::Binary { .. } => match term.bitstring_is_inline()? {
+                Some(true) => "heap_binary",
+                Some(false) => "sub_binary",
+                None => {
+                    return Err(
+                        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                    );
+                }
+            },
             LexicalTermClass::Pid => "pid",
             LexicalTermClass::Port => "port",
             LexicalTermClass::Reference | LexicalTermClass::Resource => "reference",

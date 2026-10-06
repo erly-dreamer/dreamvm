@@ -885,6 +885,19 @@ impl<'view> TermRef<'view> {
         self.joined.bitstring_bit_len()
     }
 
+    /// Observe whether a bitstring uses inline heap storage.
+    ///
+    /// Qualified inline storage corresponds to OTP heap binaries. Leased
+    /// windows and match contexts correspond to sub binaries, regardless of
+    /// visible length. Non-bitstrings return `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn bitstring_is_inline(self) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        self.joined.bitstring_is_inline()
+    }
+
     /// Return OTP's referenced allocation size for one bitstring.
     ///
     /// Inline values report complete bytes in their visible bit extent;
