@@ -328,7 +328,10 @@ impl ResidentSeqTraceMetadata {
         self.generation.clone()
     }
 
-    pub(crate) fn is_current(&self) -> bool {
+    /// Whether these token fields belong to the VM's active reset generation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_current(&self) -> bool {
         self.generation
             .as_ref()
             .is_none_or(|stamp| stamp.is_current())

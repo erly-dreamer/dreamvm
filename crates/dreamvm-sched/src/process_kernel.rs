@@ -10448,7 +10448,7 @@ fn install_pending_birth_terminal_token(
             term_lease,
             &mut owned,
             &mut plan,
-            |atom| atoms.intern(atom.as_str()),
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
             |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -10463,8 +10463,8 @@ fn install_pending_birth_terminal_token(
             return false;
         };
         let (built, _, _, incident) = commit.into_parts();
-        process.commit_selected_spawn_seq_trace(built, metadata, heap_scope.nil());
         drop(zero);
+        process.commit_selected_spawn_seq_trace(built, metadata, heap_scope.nil());
         report_running_resident_stateless_build_retirement(
             incident,
             "spawn-request-terminal-token",
@@ -35437,7 +35437,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let arguments = selected_local_spawn_arguments(source, arity)?;
-        let monitor_tag = if let Some(path) = monitor.and_then(|monitor| monitor.tag_path) {
+        let monitor_tag = if let Some(receipt) = remote.as_ref() {
+            receipt
+                .source
+                .as_ref()
+                .expect("birth retains the original monitor tag")
+                .monitor_tag
+                .clone()
+        } else if let Some(path) = monitor.and_then(|monitor| monitor.tag_path) {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -50646,6 +50653,8 @@ impl ProcessKernel {
 
             selected_tracer_runtime: _,
             selected_ingress_gate: _,
+            #[cfg(feature = "beam")]
+                beam_birth_routes: _,
         } = self;
         #[cfg(test)]
         {
@@ -50751,6 +50760,8 @@ impl ProcessKernel {
             persistent_term_table: _,
             selected_tracer_runtime: _,
             selected_ingress_gate: _,
+            #[cfg(feature = "beam")]
+                beam_birth_routes: _,
         } = self;
         #[cfg(test)]
         {
@@ -62763,14 +62774,6 @@ impl ProcessKernel {
         self.beam_birth_routes = Some(routes);
     }
 
-    /// Clone the scheduler-thread child-spawn sender.
-    #[must_use]
-    /// Clone the scheduler-thread child-spawn sender.
-    #[must_use]
-    /// Clone the scheduler-thread child-spawn sender.
-    #[must_use]
-    /// Clone the scheduler-thread child-spawn sender.
-    #[must_use]
     /// Clone the scheduler-thread child-spawn sender.
     #[must_use]
     pub fn spawn_child_sender(&self) -> crate::spawn_child::ChildRequestSender {

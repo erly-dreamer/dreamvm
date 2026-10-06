@@ -5391,13 +5391,6 @@ impl Scheduler {
         );
     }
 
-    /// Clone the runtime child-spawn request sender.
-    ///
-    /// A tokio-hosted supervisor's start / restart closure builds a
-    /// [`SpawnChildRequest`] containing a factory and reply channel, then waits
-    /// off the scheduler thread. The scheduler runs the factory under
-    /// `&mut Scheduler` at a slot boundary. Unclaimed successful replies retain
-    /// cleanup ownership and queue a reap request when dropped.
     pub(crate) fn install_selected_beam_birth_routes(
         &mut self,
         routes: Arc<[crate::spawn_child::SelectedBeamBirthRoute]>,
@@ -5405,6 +5398,13 @@ impl Scheduler {
         self.kernel.install_selected_beam_birth_routes(routes);
     }
 
+    /// Clone the runtime child-spawn request sender.
+    ///
+    /// A tokio-hosted supervisor's start / restart closure builds a
+    /// [`SpawnChildRequest`] containing a factory and reply channel, then waits
+    /// off the scheduler thread. The scheduler runs the factory under
+    /// `&mut Scheduler` at a slot boundary. Unclaimed successful replies retain
+    /// cleanup ownership and queue a reap request when dropped.
     pub fn spawn_child_sender(&self) -> crate::ChildRequestSender {
         self.kernel.spawn_child_sender()
     }

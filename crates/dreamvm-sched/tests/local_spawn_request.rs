@@ -913,3 +913,122 @@ fn local_spawn_request_erpc_multicall_shape() {
         "child/0 exits normally -- DOWN reason must be normal"
     );
 }
+
+/// The remote owner retains a gated child until the parent's actual reply
+/// publication. A pre-entry kill must not publish DOWN ahead of that reply.
+#[cfg(feature = "test-observability")]
+#[test]
+fn cross_home_spawn_request_reply_precedes_preentry_kill_down() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("cross-home-preentry-kill");
+    compile(
+        &erlc,
+        &dir,
+        "spawn_request_cross_home",
+        r#"
+-module(spawn_request_cross_home).
+-export([run/0, child/0]).
+child() -> erlang:error(child_user_code_ran).
+run() ->
+    Tag = {birth_reply, [42, {nested, []}]},
+    Ref = erts_internal:spawn_request(?MODULE, child, [],
+                                    [monitor, {reply_tag, Tag}, {scheduler, 2}]),
+    First = receive Message1 -> Message1 after 2000 -> no_first end,
+    {Tag, Ref, ok, Child} = First,
+    Second = receive Message2 -> Message2 after 2000 -> no_second end,
+    {'DOWN', Ref, process, Child, killed} = Second,
+    {reply_before_down, killed}.
+"#,
+    );
+    let bifs = BifTable::new();
+    let bytes =
+        std::fs::read(dir.join("spawn_request_cross_home.beam")).expect("read cross-home fixture");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse cross-home fixture");
+    let module = lower(&repr, &bifs).expect("lower cross-home fixture");
+    let mut primary = Scheduler::new(AtomTable::default(), bifs);
+    let owner = primary
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate cross-home fixture");
+    let set =
+        dreamvm_sched::SchedulerSet::build_with_home_of(primary, 2, std::sync::Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    assert_eq!(schedulers[0].scheduler_count(), 2);
+    assert_eq!(
+        schedulers[0]
+            .vm_registries()
+            .total_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    let before = schedulers[1].test_resident_pids();
+    let run = schedulers[0]
+        .atom_table()
+        .intern("run")
+        .expect("intern run");
+    let parent = schedulers[0].spawn_activated_module(
+        owner,
+        EntryPoint {
+            function: run,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let mut child = None;
+    for _ in 0..20_000 {
+        // Stop immediately after target admission, before another parent slot
+        // can accept the receipt, publish its reply, or send the final ACK.
+        let _ = schedulers[0].run_one();
+        let _ = schedulers[1].run_one();
+        child = schedulers[1]
+            .test_resident_pids()
+            .into_iter()
+            .find(|pid| !before.contains(pid));
+        if child.is_some() {
+            break;
+        }
+    }
+    let child = child.expect("the explicit second home admits one gated child");
+    assert!(schedulers[1].test_contains_resident(&child));
+    assert!(!schedulers[0].test_contains_resident(&child));
+    schedulers[1].terminate_process(&child, dreamvm_process::ExitReason::Kill);
+    let mut result = None;
+    for _ in 0..20_000 {
+        for scheduler in &mut schedulers {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, _, value) if pid == parent => {
+                    result = Some(
+                        dreamvm_etf::owned_to_etf(value).expect("project exact reply/DOWN result"),
+                    );
+                }
+                RunResult::Exception(pid, error) if pid == parent => {
+                    panic!("cross-home parent raised: {error:?}");
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("cross-home proof must not terminate the VM");
+                }
+                RunResult::Drained => {
+                    scheduler.park_for_pending_trap(1);
+                }
+                _ => {}
+            }
+        }
+        if result.is_some() && !schedulers[1].test_contains_resident(&child) {
+            break;
+        }
+    }
+    assert_eq!(
+        result,
+        Some(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(erly_symbols::Atom::known("reply_before_down")),
+            EtfTerm::Atom(erly_symbols::Atom::known("killed")),
+        ]))
+    );
+    assert!(
+        !schedulers[1].test_contains_resident(&child),
+        "the exact child physically retires after its ordered DOWN"
+    );
+    std::fs::remove_dir_all(dir).expect("remove cross-home fixture scratch");
+}
