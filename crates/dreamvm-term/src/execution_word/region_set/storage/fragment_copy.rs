@@ -942,7 +942,21 @@ impl FragmentCopyPlan {
                     FragmentObjectShape::Tuple | FragmentObjectShape::Cons
                 )
             {
-                if frame.root.shape() == FragmentObjectShape::Fun {
+                if matches!(
+                    frame.root.shape(),
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                ) {
+                    // Inline payloads need only direct words. Carrier-backed
+                    // windows retain the ordinary moving import boundary.
+                    if !matches!(
+                        source
+                            .joined_binary_projection(frame.root)
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?,
+                        JoinedFragmentBinaryProjection::Inline { .. }
+                    ) {
+                        return Ok(None);
+                    }
+                } else if frame.root.shape() == FragmentObjectShape::Fun {
                     let projection = source
                         .storage()
                         .fun_projection(frame.root)

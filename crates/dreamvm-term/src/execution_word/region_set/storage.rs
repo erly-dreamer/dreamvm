@@ -28306,8 +28306,12 @@ impl RegionSetOwner {
                             && fun.destination_children.is_empty()
                     }
                     _ => false,
-                }) || plan.binary_inputs.iter().any(Option::is_some)
-                    || plan.direct_starts.len() != plan.direct_words
+                }) || plan.binary_inputs.iter().any(|input| {
+                    matches!(
+                        input,
+                        Some(fragment_copy::PreparedFragmentBinary::Leased { .. })
+                    )
+                }) || plan.direct_starts.len() != plan.direct_words
                     || plan.objects().iter().any(|object| {
                         object.reused.is_none()
                             && (object.binary_lease_slot.is_some()
@@ -28315,6 +28319,13 @@ impl RegionSetOwner {
                                     (object.root.shape(), object.placement),
                                     (
                                         FragmentObjectShape::Tuple,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::Binary
+                                            | FragmentObjectShape::BitBinary,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,
                                             ..
@@ -41737,7 +41748,7 @@ impl RegionSetOwner {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for (fragment, plan) in fragments.iter().zip(plans) {
             let plan_start = words.len();
-            for object in plan.objects() {
+            for (object_ordinal, object) in plan.objects().iter().enumerate() {
                 if object.reused.is_some() {
                     continue;
                 }
@@ -41762,6 +41773,74 @@ impl RegionSetOwner {
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 if index != expected_index {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+                if matches!(
+                    object.root.shape(),
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                ) {
+                    let Some(Some(fragment_copy::PreparedFragmentBinary::Inline {
+                        kind: binary_kind,
+                        bit_len,
+                        data,
+                    })) = plan.binary_inputs.get(object_ordinal)
+                    else {
+                        return Err(FragmentHeapCopyRejection::InvalidBinary);
+                    };
+                    if kind != DirectKind::Boxed
+                        || object.binary_lease_slot.is_some()
+                        || object.initializes_binary_lease
+                        || !matches!(
+                            (object.root.shape(), *binary_kind),
+                            (FragmentObjectShape::Binary, ObjectKind::Binary)
+                                | (FragmentObjectShape::BitBinary, ObjectKind::BitBinary)
+                        )
+                    {
+                        return Err(FragmentHeapCopyRejection::InvalidBinary);
+                    }
+                    let first_plan_word = source
+                        .descriptor
+                        .young_len
+                        .checked_add(plan_start)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let local_start = index
+                        .checked_sub(first_plan_word)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let width = 3usize
+                        .checked_add(data.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let local_end = local_start
+                        .checked_add(width)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let object_starts = plan
+                        .direct_starts
+                        .get(local_start..local_end)
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    if object_starts.first() != Some(&DirectStartShape::Boxed)
+                        || object_starts[1..]
+                            .iter()
+                            .any(|shape| *shape != DirectStartShape::Interior)
+                    {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    let payload_words = width
+                        .checked_sub(1)
+                        .and_then(|n| u64::try_from(n).ok())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let metadata = [
+                        ObjectStorageWord::header(*binary_kind, payload_words)
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                        ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
+                        ObjectStorageWord::from_raw(*bit_len),
+                    ];
+                    for word in metadata
+                        .into_iter()
+                        .chain(data.iter().copied().map(ObjectStorageWord::from_raw))
+                    {
+                        words.push(word);
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    }
+                    continue;
                 }
                 let fields = fragment
                     .storage()
@@ -66907,6 +66986,8 @@ mod tests {
                 ],
                 tail: Box::new(EtfTerm::Tuple(vec![EtfTerm::SmallInteger(13)])),
             },
+            EtfTerm::Binary(vec![0x12, 0x34, 0x56]),
+            EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0xa0], 3).unwrap()),
         ]);
         let cohort = domain
             .lease
@@ -67041,7 +67122,7 @@ mod tests {
         for fault in [
             FragmentHeapCopyFaultPoint::AfterPlanning,
             FragmentHeapCopyFaultPoint::AfterImportedWord(1),
-            FragmentHeapCopyFaultPoint::AfterImportedWord(12),
+            FragmentHeapCopyFaultPoint::AfterImportedWord(22),
             FragmentHeapCopyFaultPoint::AfterImportedStartByte(1),
             FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
             FragmentHeapCopyFaultPoint::AfterCandidateValidation,
@@ -67119,7 +67200,7 @@ mod tests {
         assert_eq!(after.requested_bytes, before.requested_bytes);
         assert_eq!(after.descriptors, before.descriptors);
         assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
-        assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 12);
+        assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 22);
         for (previous, current) in before.direct_words.iter().zip(after.direct_words.iter()) {
             if previous.0 == DirectSpace::Old || previous.1 < before.descriptor.young_len {
                 assert_eq!(previous, current);
@@ -67136,9 +67217,34 @@ mod tests {
         );
         assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
         assert_eq!(commit.report.imported_young_binary_words, 0);
+        assert_eq!(commit.report.imported_young_binary_leases, 0);
+        assert_eq!(commit.report.imported_allocation_words, 0);
         owner
             .with_owner_term_ref(commit.exported_roots[0], |tuple| {
-                assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(4));
+                tuple
+                    .with_tuple_element(2, |binary| {
+                        assert_eq!(binary.bitstring_bit_len().unwrap(), Some(24));
+                        let mut bytes = [0; 3];
+                        assert!(binary.copy_binary_window(0, &mut bytes).unwrap());
+                        assert_eq!(bytes, [0x12, 0x34, 0x56]);
+                    })
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(3, |bits| {
+                        assert_eq!(bits.bitstring_bit_len().unwrap(), Some(3));
+                        let mut builder = BinaryBuilder::try_with_bit_capacity(3).unwrap();
+                        assert_eq!(
+                            bits.push_bitstring_into(&mut builder, None, 1)
+                                .unwrap()
+                                .unwrap(),
+                            3
+                        );
+                        assert_eq!(builder.finish_bits(), (vec![0xa0], 3));
+                    })
+                    .unwrap()
+                    .unwrap();
                 tuple
                     .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(73)))
                     .unwrap()

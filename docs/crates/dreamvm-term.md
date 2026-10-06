@@ -9,7 +9,13 @@ unmodified prepared plan. The ordinary moving installer still requires its
 complete root cohort.
 
 Shallow record updates can try the existing tuple writer over qualified local
-inputs. Shared tuple/cons and qualified empty map literals, together with the
+inputs. Selected activated-literal batches can also append canonical inline
+binary and bitstring windows into vacant direct capacity. Their sealed packed
+payload and exact start shapes are prepared before publication, with ordinary
+copy fault ordinals and source-preserving capacity fallback. They introduce
+no carrier descriptor or binary virtual-heap charge; leased windows retain
+the complete moving-root path.
+Shared tuple/cons and qualified empty map literals, together with the
 enclosing tuple, are prepared before one vacant-tail publication. Empty maps
 use the existing zero-child FlatMap descriptor with checked cold slots and
 typed record extents. They introduce no Store or binary lease charge.
