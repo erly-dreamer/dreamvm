@@ -338,18 +338,6 @@ fn memsup_largest_process_spans_every_scheduler() {
             PROBE_TIMEOUT,
         )
         .unwrap_or_else(|error| {
-            if matches!(&error, dreamvm_host_runtime::EvalError::Timeout) {
-                let snapshot = vm.node().eval_terms_blocking(
-                    "os_mon_callback_probe",
-                    "shutdown_snapshot",
-                    Vec::new(),
-                    std::time::Duration::from_secs(2),
-                );
-                eprintln!(
-                    "os_mon application-stop target snapshot: {:?}",
-                    snapshot.map(dreamvm_etf::owned_to_etf),
-                );
-            }
             if let dreamvm_host_runtime::EvalError::Raised(exception) = &error {
                 panic!(
                     "run multi-scheduler memsup probe: class={:?} reason={:?} stacktrace={:?}",

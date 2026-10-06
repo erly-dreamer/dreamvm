@@ -36,7 +36,7 @@
 -module(os_mon_callback_probe).
 
 -export([run/0, largest_process_across_schedulers/0,
-         sibling_memory_candidate/0, shutdown_snapshot/0]).
+         sibling_memory_candidate/0]).
 
 run() ->
     %% Configuration is application-owned even though collection is native.
@@ -313,40 +313,31 @@ largest_process_across_schedulers() ->
     2 = erlang:system_info(schedulers_online),
     %% Finish the startup collection before requesting a fresh sample.
     {_, _, _} = memsup:get_memory_data(),
-    CandidateStarted = erlang:monotonic_time(millisecond),
-    WorstPid = wait_for_sibling_memory_candidate(CandidateStarted + 30000),
-    erlang:display({sibling_memory_candidate_ready_ms,
-                    erlang:monotonic_time(millisecond) - CandidateStarted}),
-    erlang:display({memsup_probe_report,
-                    erlang:monotonic_time(millisecond) - CandidateStarted}),
+    %% Phase waits total 50 seconds inside the harness's 60-second eval cap.
+    %% Readiness includes the unchanged large payload construction; the rest
+    %% leaves time for actual application shutdown and terminal delivery.
+    ReadyDeadline = erlang:monotonic_time(millisecond) + 25000,
+    WorstPid = wait_for_sibling_memory_candidate(ReadyDeadline),
     WorstPid ! {report, self()},
     WorstBytes = receive
         {sibling_memory_candidate, WorstPid, 2, Bytes} ->
             Bytes;
         {sibling_memory_candidate, WorstPid, SchedulerId, _Bytes} ->
             exit({wrong_sibling_scheduler, SchedulerId})
-    after 10000 ->
+    after 5000 ->
         exit(sibling_memory_candidate_timeout)
     end,
-    erlang:display({memsup_probe_fresh_scan,
-                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     memsup ! time_to_collect,
-    Deadline = erlang:monotonic_time(millisecond) + 20000,
+    Deadline = erlang:monotonic_time(millisecond) + 15000,
     ok = wait_for_worst_process(WorstPid, WorstBytes, Deadline),
-    erlang:display({memsup_probe_stop,
-                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     Ref = monitor(process, WorstPid),
     WorstPid ! stop,
     receive
         {'DOWN', Ref, process, WorstPid, normal} -> ok
-    after 10000 ->
+    after 5000 ->
         exit(sibling_memory_candidate_stop_timeout)
     end,
-    erlang:display({memsup_probe_app_stop,
-                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     ok = application:stop(os_mon),
-    erlang:display({memsup_probe_app_stopped,
-                    erlang:monotonic_time(millisecond) - CandidateStarted}),
     undefined = whereis(cpu_sup),
     undefined = whereis(memsup),
     undefined = whereis(disksup),
@@ -392,8 +383,8 @@ make_payload(Count, Acc) ->
 %% count: under the full parallel test suite the schedulers are saturated, which
 %% stretches every `receive after` far past its nominal delay, so an
 %% attempt-counted budget could expire while the (eventual, never dropped) scan
-%% is still in flight. The 20s deadline the caller passes stays under its own 30s
-%% eval cap, so a genuinely stuck scan still surfaces as a bounded failure.
+%% is still in flight. The scan has a 15-second phase deadline within the
+%% harness's 60-second eval cap, preserving a distinct stuck-scan failure.
 wait_for_worst_process(Pid, MinimumBytes, Deadline) ->
     case memsup:get_memory_data() of
         {_, _, {Pid, Bytes}} when Bytes >= MinimumBytes ->
@@ -528,12 +519,3 @@ check_non_neg_ints([]) ->
 check_non_neg_ints([{K, V} | Rest]) when is_atom(K), is_integer(V), V >= 0 ->
     check_non_neg_ints(Rest).
 
-%% Failure-only harness query, never repeats application shutdown.
-shutdown_snapshot() ->
-    [case whereis(Name) of
-         undefined -> {Name, undefined};
-         Pid -> {Name, Pid,
-                 process_info(Pid, [status, current_function,
-                                    message_queue_len, messages, links])}
-     end || Name <- [application_controller, os_mon_sup,
-                     cpu_sup, memsup, disksup]].
