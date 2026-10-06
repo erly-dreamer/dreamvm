@@ -4167,6 +4167,22 @@ impl PortTable {
         Ok(crate::ResidentPortCommandAdmission::Write(write))
     }
 
+    /// Resolve the original canonical UDP reply route without a provider lookup.
+    #[doc(hidden)]
+    pub fn classic_datagram_delivery_route(
+        &self,
+        port: &DreamPort,
+    ) -> Result<
+        Option<Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>>,
+        PortIdentityError,
+    > {
+        let id = self.require_local_port(port)?;
+        Ok(match self.classic_ports.get(&id) {
+            Some(ClassicPortSeat::Live { resource, .. }) => resource.datagram_delivery_route(),
+            _ => None,
+        })
+    }
+
     /// Prepare the original canonical UDP command without a host effect.
     /// This borrows only the table's same-resource Live seat. The caller must
     /// decode and qualify the reference, admit its reply notice and activity,

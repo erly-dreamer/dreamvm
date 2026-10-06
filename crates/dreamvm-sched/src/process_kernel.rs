@@ -3289,6 +3289,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 pub(crate) enum RunningSelectedPortSettlement {
     /// Original classic birth moves to postlease admission in the same task.
     ClassicBirth(crate::task::PendingResidentClassicBirth),
+    ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
     /// Resume the original call after one bounded source detach step.
     Retry {
         request: dreamvm_interp::ResidentPortSettlementRequest,
@@ -3297,7 +3298,9 @@ pub(crate) enum RunningSelectedPortSettlement {
     Continue,
     /// An immediate driver callback captured profile edges. End this BEAM
     /// slot before another instruction so the VM-wide delivery gate drains.
-    ProfiledContinue { resume_ip: usize },
+    ProfiledContinue {
+        resume_ip: usize,
+    },
     /// A visible table effect committed, but retirement of its displaced
     /// source raised a contained host incident.
     PostpublicationIncident(PreparedRunningProcessBifContainment),
@@ -9235,16 +9238,16 @@ impl PendingSelectedResidentTerminal {
     /// Move root-free original birth sources without retiring them in a Store
     /// loan. Installed closing claims are separately qualified by that Store.
     #[cfg(feature = "beam")]
-    pub(crate) fn take_classic_birth_retirement(
+    pub(crate) fn take_classic_port_retirement(
         &mut self,
-    ) -> Option<crate::task::PendingResidentClassicBirth> {
+    ) -> Option<crate::task::PendingResidentMaterialization> {
         let prepared = match self {
             Self::Admission(_) => return None,
             Self::Prepare { prepared, .. } | Self::LivePanic { prepared, .. } => prepared,
             Self::DeferredOverride { prepared, .. }
             | Self::PreparedContainment { prepared, .. } => &mut prepared.prepared,
         };
-        take_classic_birth_retirement(&mut prepared.cleanup.trace_callback_retirement)
+        take_classic_port_retirement(&mut prepared.cleanup.trace_callback_retirement)
     }
 
     #[cfg(feature = "beam")]
@@ -11568,10 +11571,10 @@ impl std::ops::DerefMut for PreparedSelectedResidentTerminal {
 impl PreparedSelectedResidentTerminal {
     /// Extract only this terminal's original root-free classic birth sources.
     #[cfg(feature = "beam")]
-    pub(crate) fn take_classic_birth_retirement(
+    pub(crate) fn take_classic_port_retirement(
         &mut self,
-    ) -> Option<crate::task::PendingResidentClassicBirth> {
-        take_classic_birth_retirement(&mut self.prepared.cleanup.trace_callback_retirement)
+    ) -> Option<crate::task::PendingResidentMaterialization> {
+        take_classic_port_retirement(&mut self.prepared.cleanup.trace_callback_retirement)
     }
 
     /// Cancel the original birth withdrawn before execution-holder projection.
@@ -12334,23 +12337,22 @@ impl std::ops::DerefMut for PreparedResidentTerminalClose {
 }
 /// Withdraw only root-free classic sources from their existing cleanup seat.
 #[cfg(feature = "beam")]
-fn take_classic_birth_retirement(
+fn take_classic_port_retirement(
     retirement: &mut Option<crate::task::ResidentMaterializationSeat>,
-) -> Option<crate::task::PendingResidentClassicBirth> {
+) -> Option<crate::task::PendingResidentMaterialization> {
     if !matches!(
         retirement.as_ref().and_then(|seat| seat.as_ref()),
-        Some(crate::task::PendingResidentMaterialization::ClassicBirth(_))
+        Some(
+            crate::task::PendingResidentMaterialization::ClassicBirth(_)
+                | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
+        )
     ) {
         return None;
     }
-    let mut seat = retirement
+    retirement
         .take()
-        .expect("qualified classic retirement keeps its seat");
-    let Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) = seat.take()
-    else {
-        unreachable!("qualified classic retirement keeps its original purpose")
-    };
-    Some(pending)
+        .expect("qualified classic retirement keeps its seat")
+        .take()
 }
 
 #[cfg(feature = "beam")]
@@ -12358,8 +12360,14 @@ fn cancel_classic_birth_retirement(
     retirement: &mut Option<crate::task::ResidentMaterializationSeat>,
     table: &mut dreamvm_port::PortTable,
 ) -> std::thread::Result<()> {
-    match take_classic_birth_retirement(retirement) {
-        Some(pending) => pending.cancel_and_retire(table),
+    match take_classic_port_retirement(retirement) {
+        Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) => {
+            pending.cancel_and_retire(table)
+        }
+        Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
+            pending.retire_after_lease(false)
+        }
+        Some(_) => unreachable!("only original classic sources qualify"),
         None => Ok(()),
     }
 }
@@ -12445,6 +12453,7 @@ impl PreparedResidentTerminal {
                             | crate::task::PendingResidentMaterialization::RootlessTrace(_)
                             | crate::task::PendingResidentMaterialization::LocalSpawn(_)
                             | crate::task::PendingResidentMaterialization::ClassicBirth(_)
+                            | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
                             | crate::task::PendingResidentMaterialization::FailedNativeBuild(_)
                     )
                 ) {
@@ -14297,6 +14306,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     query_router: Option<&'scope SubstrateQueryRouter>,
     beam_birth_routes: Option<&'scope Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
 
+    classic_datagram_home: Option<dreamvm_node_substrate::HostOpSender>,
     query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
 
     query_wake: &'scope Arc<tokio::sync::Notify>,
@@ -15021,6 +15031,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             tracer_scheduler_id: _,
             beam_birth_routes: _,
             dist_buf_busy_limit: _,
+            classic_datagram_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -15206,6 +15217,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             tracer_scheduler_id: _,
             beam_birth_routes: _,
             dist_buf_busy_limit: _,
+            classic_datagram_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
@@ -42561,6 +42573,56 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
 
+                if let Some(deliveries) = port_table
+                    .classic_datagram_delivery_route(&port)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                {
+                    if task.pending_resident_materialization.try_admit().is_err() {
+                        return Ok(RunningSelectedPortSettlement::Retry {
+                            request: pending_request.take().restore_recipe(
+                                ResidentPortCallRecipe::CommandOwned {
+                                    target_argument,
+                                    data_argument,
+                                    options_argument,
+                                },
+                            ),
+                        });
+                    }
+                    let runtime = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?.clone();
+                    let command =
+                        match port_table.prepare_classic_datagram_command_owned(&port, data) {
+                            Ok(command) => command,
+                            Err((_failure, _original_data)) => {
+                                return self.finish_running_selected_port_error(
+                                    task,
+                                    heap_scope,
+                                    &mut pending_request,
+                                    "badarg",
+                                );
+                            }
+                        };
+                    return Ok(RunningSelectedPortSettlement::ClassicDatagram(
+                        crate::classic_datagram::PendingResidentClassicDatagram {
+                            request: Some(pending_request.take()),
+                            port,
+                            preparation: Some(
+                                crate::classic_datagram::ClassicDatagramPreparation::new(
+                                    command,
+                                    port_table.identity_domain().clone(),
+                                ),
+                            ),
+                            deliveries,
+                            home: self
+                                .classic_datagram_home
+                                .as_ref()
+                                .expect("a production UDP command retains its original Port home")
+                                .clone(),
+                            runtime,
+                            published: None,
+                        },
+                    ));
+                }
+
                 // Both possible synchronous terminals are allocation-complete
                 // before the lower table is borrowed. The asynchronous branch
                 // already owns its destination-scoped completion recipe.
@@ -44376,50 +44438,138 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         prepared: &dreamvm_port::PreparedOwnedPortExit<'_>,
         caller: &dreamvm_term::Pid,
     ) -> Result<Vec<dreamvm_process::PreparedResidentPortExitDelivery>, ()> {
-        let links = prepared.link_exits();
-        let mut deliveries = Vec::new();
-        deliveries.try_reserve_exact(links.len()).map_err(|_| ())?;
-        for link in links {
-            let (owner, from, reason) = match link {
-                dreamvm_port::PreparedPortLinkExit::Normal { owner, from } => (
-                    owner,
-                    from,
-                    dreamvm_process::PreparedResidentPortExitReason::Normal,
-                ),
-                dreamvm_port::PreparedPortLinkExit::Abnormal {
-                    owner,
-                    from,
-                    reason,
-                } => (
-                    owner,
-                    from,
-                    dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
-                ),
-            };
-            match self
-                .context
-                .state
-                .prepare_resident_port_exit(owner, caller, from, reason)
-            {
-                dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
-                    deliveries.push(delivery)
-                }
-                dreamvm_process::PreparedResidentPortExit::Missing => {}
-                dreamvm_process::PreparedResidentPortExit::Retry => {
-                    for delivery in deliveries {
-                        if let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                drop(delivery)
-                            }))
+        prepare_selected_port_link_cohort(self.context.state, prepared, caller)
+    }
+
+    pub(crate) fn settle_running_classic_datagram(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut pending: crate::classic_datagram::PendingResidentClassicDatagram,
+    ) -> RunningResidentMaterialization<
+        crate::classic_datagram::PendingResidentClassicDatagram,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::classic_datagram::ClassicDatagramPreparationProgress as Progress;
+        use dreamvm_etf::{
+            SelectedEtfDecodeEffect as Effect, SelectedEtfDecodeEffectResolution as Resolution,
+        };
+        let prepared = pending
+            .preparation
+            .as_mut()
+            .expect("one original UDP preparation");
+        let progress = prepared.advance(task.interp.fcalls.max(0) as usize);
+        let work = match &progress {
+            Progress::Pending { work_charged }
+            | Progress::Effect { work_charged }
+            | Progress::Ready { work_charged }
+            | Progress::Retry { work_charged } => *work_charged,
+        };
+        task.interp
+            .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+        match progress {
+            Progress::Effect { .. } => {
+                let resolution = match prepared.effect().expect("one original decode effect") {
+                    Effect::Atom { atom, .. } => {
+                        if self
+                            .context
+                            .state
+                            .atom_table()
+                            .intern(atom.as_str())
+                            .is_err()
                         {
-                            crate::host_attachment::retire_panic_contained(payload);
+                            return RunningResidentMaterialization::Retry(pending);
                         }
+                        Resolution::Accepted
                     }
-                    return Err(());
+                    Effect::Export {
+                        module,
+                        function,
+                        arity,
+                        ..
+                    } => {
+                        if let Some(exports) = self.context.state.export_lookup() {
+                            exports.stage_etf_export_entries(&[(
+                                module.clone(),
+                                function.clone(),
+                                *arity,
+                            )]);
+                        }
+                        Resolution::Accepted
+                    }
+                    // Driver external tags retain reference identity, without
+                    // creating a native NIF payload recovery publication.
+                    Effect::RecoverMagic { .. } => Resolution::Recovered(None),
+                };
+                prepared.resolve_effect(resolution);
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            Progress::Pending { .. } | Progress::Retry { .. } => {
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            Progress::Ready { .. } => {}
+        }
+        if prepared.prepare_payload().is_err() {
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        let activity = match prepared
+            .activity_source()
+            .expect("canonical UDP has its original profile source")
+            .reserve()
+        {
+            Ok(activity) => activity,
+            Err(()) => return RunningResidentMaterialization::Retry(pending),
+        };
+        let notice = if let Some(tag) = prepared.caller_tag() {
+            match pending.deliveries.prepare_inet_reply_notice(
+                self.process().pid.clone(),
+                pending.port.clone(),
+                std::sync::Arc::clone(tag),
+            ) {
+                Ok(notice) => Some(notice),
+                Err((_failure, _same_tag)) => {
+                    return RunningResidentMaterialization::Retry(pending);
                 }
             }
-        }
-        Ok(deliveries)
+        } else {
+            None
+        };
+        let atom = match self.context.state.arc_atom_table().intern("true") {
+            Ok(atom) => atom,
+            Err(_) => return RunningResidentMaterialization::Retry(pending),
+        };
+        let word = match task
+            .interp
+            .prepare_direct_port_atom_return(heap_scope, &atom)
+        {
+            Ok(word) => word,
+            Err(_) => return RunningResidentMaterialization::Retry(pending),
+        };
+        let request = pending
+            .request
+            .take()
+            .expect("one original command request");
+        let armed = match task.interp.arm_direct_port_call(request) {
+            Ok(armed) => armed,
+            Err((_failure, request)) => {
+                pending.request = Some(request);
+                return RunningResidentMaterialization::Retry(pending);
+            }
+        };
+        let preparation = pending
+            .preparation
+            .take()
+            .expect("one original callback source");
+        let callback = preparation.prepare_callback(
+            notice,
+            activity,
+            &pending.runtime,
+            pending.home.clone(),
+            pending.port.clone(),
+        );
+        task.interp.finish_direct_port_return_word(armed, word);
+        pending.published = Some(callback);
+        RunningResidentMaterialization::Retry(pending)
     }
 
     fn settle_running_selected_port_exit_effect(
@@ -47240,6 +47390,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             tracer_scheduler_id: _,
             beam_birth_routes: _,
             dist_buf_busy_limit: _,
+            classic_datagram_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
@@ -50727,7 +50878,8 @@ impl Drop for PendingSelectedHostRelationship {
             | HostOp::Link { ack: None, .. }
             | HostOp::Unlink { ack: None, .. }
             | HostOp::CommitMonitor { .. }
-            | HostOp::CommitLink { .. } => {}
+            | HostOp::CommitLink { .. }
+            | HostOp::ClassicDatagramFailed { .. } => {}
             _ => unreachable!("a retained host relationship has one classified variant"),
         }
     }
@@ -51464,6 +51616,7 @@ impl ProcessKernel {
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        let classic_datagram_home = self.captured_host_op_sender();
         let Self {
             state,
             residents,
@@ -51568,6 +51721,7 @@ impl ProcessKernel {
                         query_router: query_router.as_ref(),
                         beam_birth_routes: beam_birth_routes.as_ref(),
 
+                        classic_datagram_home: Some(classic_datagram_home),
                         query_sender: query_tx,
 
                         query_wake: external_ingress_notify,
@@ -61390,10 +61544,16 @@ impl ProcessKernel {
             .expect("classic cleanup remains on its Store home");
         let pending = self
             .residents
-            .take_shutdown_classic_birth(pid)
+            .take_shutdown_classic_port_sources(pid)
             .expect("classic cleanup retains exact live or closing authority");
         match pending {
-            Some(pending) => pending.cancel_and_retire(table),
+            Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) => {
+                pending.cancel_and_retire(table)
+            }
+            Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
+                pending.retire_after_lease(false)
+            }
+            Some(_) => unreachable!("only original classic sources qualify"),
             None => Ok(()),
         }
     }
@@ -63978,6 +64138,11 @@ impl ProcessKernel {
     #[must_use]
     pub fn host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
         self.external_ingress_active.store(true, Ordering::Relaxed);
+        self.captured_host_op_sender()
+    }
+
+    /// Capture this home's sender without activating application ingress.
+    fn captured_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
         let sender = dreamvm_node_substrate::HostOpSender::new(
             self.host_op_tx.clone(),
             Arc::clone(&self.external_ingress_notify),
@@ -67831,6 +67996,15 @@ impl ProcessKernel {
             })));
     }
 
+    /// Retain the original driver failure at the existing HostOp FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_classic_datagram_failure(&mut self, port: dreamvm_term::Port) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(Some(
+            HostOp::ClassicDatagramFailed { port },
+        )));
+    }
+
     /// Retain the original monitor operation, including its acknowledgement.
     #[cfg(feature = "beam")]
     pub(crate) fn retain_pending_host_monitor(&mut self, operation: HostOp) {
@@ -69340,6 +69514,8 @@ impl ProcessKernel {
             return;
         };
         match op {
+            // Native-only kernels have no canonical classic Port producer.
+            HostOp::ClassicDatagramFailed { .. } => {}
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.accept_selected_off_vm_send(from, dest, source)
             }
@@ -69527,6 +69703,30 @@ impl ProcessKernel {
                 unreachable!("resident effects are generation-validated before lowering")
             }
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_selected_classic_datagram(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<std::thread::Result<bool>> {
+        let pending = self.with_beam_task_mut(pid, |task| {
+            let Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            if pending.request.is_some() || pending.published.is_none() {
+                return None;
+            }
+            match task.pending_resident_materialization.take() {
+                Some(crate::task::PendingResidentMaterialization::ClassicDatagram(pending)) => {
+                    Some(pending)
+                }
+                _ => unreachable!("qualified original datagram remains in the same task seat"),
+            }
+        })??;
+        Some(pending.retire_after_lease(true).map(|()| true))
     }
 
     /// Advance only the original classic birth purpose after its invoking lease.
@@ -76725,6 +76925,7 @@ impl ProcessKernel {
                 dist_buf_busy_limit: None,
                 query_router,
                 beam_birth_routes: None,
+                classic_datagram_home: None,
                 query_sender,
                 query_wake,
                 context,
@@ -76787,6 +76988,7 @@ impl ProcessKernel {
                 dist_buf_busy_limit: None,
                 query_router,
                 beam_birth_routes: None,
+                classic_datagram_home: None,
                 query_sender,
                 query_wake,
                 context,
@@ -88129,4 +88331,48 @@ fn selected_local_spawn_request_view(
         monitor: source.monitor,
         asynchronous: source.asynchronous,
     }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn prepare_selected_port_link_cohort(
+    state: &ProcessState,
+    prepared: &dreamvm_port::PreparedOwnedPortExit<'_>,
+    caller: &dreamvm_term::Pid,
+) -> Result<Vec<dreamvm_process::PreparedResidentPortExitDelivery>, ()> {
+    let links = prepared.link_exits();
+    let mut deliveries = Vec::new();
+    deliveries.try_reserve_exact(links.len()).map_err(|_| ())?;
+    for link in links {
+        let (owner, from, reason) = match link {
+            dreamvm_port::PreparedPortLinkExit::Normal { owner, from } => (
+                owner,
+                from,
+                dreamvm_process::PreparedResidentPortExitReason::Normal,
+            ),
+            dreamvm_port::PreparedPortLinkExit::Abnormal {
+                owner,
+                from,
+                reason,
+            } => (
+                owner,
+                from,
+                dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
+            ),
+        };
+        match state.prepare_resident_port_exit(owner, caller, from, reason) {
+            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => deliveries.push(delivery),
+            dreamvm_process::PreparedResidentPortExit::Missing => {}
+            dreamvm_process::PreparedResidentPortExit::Retry => {
+                for delivery in deliveries {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
+                    {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                }
+                return Err(());
+            }
+        }
+    }
+    Ok(deliveries)
 }

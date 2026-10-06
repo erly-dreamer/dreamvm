@@ -128,6 +128,7 @@ pub(crate) enum PendingResidentMaterialization {
     DistSpawn(PendingResidentDistSpawn),
     LocalSpawn(PendingResidentLocalSpawn),
     ClassicBirth(PendingResidentClassicBirth),
+    ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistry),

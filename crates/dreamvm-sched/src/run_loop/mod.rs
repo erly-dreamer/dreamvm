@@ -158,6 +158,11 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 
 // A completed effect transfers its exact continuation without another
 // allocation; retries keep their original transaction holder.
+enum SelectedClassicPostlease {
+    Birth(dreamvm_term::Pid),
+    Datagram(dreamvm_term::Pid),
+}
+
 #[allow(clippy::large_enum_variant)]
 enum PendingResidentMaterializationAttempt {
     Installed,
@@ -177,6 +182,7 @@ enum PendingResidentMaterializationAttempt {
     },
     SpawnPostpublication(crate::process_kernel::PreparedRunningProcessBifContainment),
     ClassicBirthPostlease(crate::task::PendingResidentClassicBirth),
+    ClassicDatagramPostlease(crate::classic_datagram::PendingResidentClassicDatagram),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
 }
@@ -1370,6 +1376,17 @@ fn settle_running_non_send_materialization<'scope>(
                         InterpError::SelectedTracePatternSourceFailed(failure),
                     )
                 }
+            }
+        }
+        PendingResidentMaterialization::ClassicDatagram(pending) => {
+            match active_kernel.settle_running_classic_datagram(task, heap_scope, pending) {
+                RunningResidentMaterialization::Retry(pending) if pending.published.is_some() =>
+                    PendingResidentMaterializationAttempt::ClassicDatagramPostlease(pending),
+                RunningResidentMaterialization::Retry(pending) =>
+                    PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::ClassicDatagram(pending)),
+                RunningResidentMaterialization::Fatal(failure) =>
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(failure)),
+                RunningResidentMaterialization::Installed => unreachable!("UDP publication retains its original latch until postlease"),
             }
         }
         PendingResidentMaterialization::ClassicBirth(pending) => {
@@ -5679,11 +5696,17 @@ impl Scheduler {
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
+                                PendingResidentMaterializationAttempt::ClassicDatagramPostlease(pending) => {
+                                    task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ClassicDatagram(pending)));
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Datagram(erl_pid.clone())));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
                                 PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::ClassicBirth(pending)));
                                     active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                    selected_classic_birth_callback.replace(Some(erl_pid.clone()));
+                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Birth(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::SpawnPostpublication(containment) => {
@@ -7613,11 +7636,15 @@ impl Scheduler {
                                     )
                                 };
                                 match settlement {
+                            Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicDatagram(pending)) => {
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ClassicDatagram(pending)));
+                                finish_slot!(RunResult::Yielded(erl_pid));
+                            }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicBirth(pending)) => {
                                 task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::ClassicBirth(pending)));
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                selected_classic_birth_callback.replace(Some(erl_pid.clone()));
+                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Birth(erl_pid.clone())));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Retry { request }) => {
@@ -9967,12 +9994,20 @@ impl Scheduler {
                 self.drive_selected_send_trace_callback(&pid);
             }
 
-            if let Some(pid) = selected_classic_birth_callback.borrow_mut().take() {
-                match self.kernel.advance_selected_classic_birth(
-                    &pid, &mut self.io.port_table, Arc::clone(&self.env.inet_monitor_registry)) {
+            if let Some(callback) = selected_classic_birth_callback.borrow_mut().take() {
+                let (pid, progress) = match callback {
+                    SelectedClassicPostlease::Birth(pid) => {
+                        let progress = self.kernel.advance_selected_classic_birth(&pid, &mut self.io.port_table, Arc::clone(&self.env.inet_monitor_registry));
+                        (pid, progress)
+                    }
+                    SelectedClassicPostlease::Datagram(pid) => {
+                        let progress = self.kernel.advance_selected_classic_datagram(&pid);
+                        (pid, progress)
+                    }
+                };
+                match progress {
                     Some(Ok(true)) => self.nominate_selected_lexical_semantic_service(&pid, 0),
-                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(
-                        &pid, ExitReason::SystemLimit, incident),
+                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(&pid, ExitReason::SystemLimit, incident),
                     Some(Ok(false)) | None => {}
                 }
             }

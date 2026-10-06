@@ -2135,6 +2135,12 @@ pub enum SelectedNativeTimerDestination {
 
 #[derive(Debug)]
 pub enum HostOp {
+    /// Original classic UDP driver failure on its captured Port-table home.
+    /// This source-free completion has no caller PID or result-slot authority.
+    /// The scheduler qualifies the exact full Port before canonical close.
+    #[doc(hidden)]
+    ClassicDatagramFailed { port: dreamvm_term::Port },
+
     /// One generation-bound resident effect awaiting owner-side validation.
     Resident {
         /// Exact resident subject captured when the runtime was activated.

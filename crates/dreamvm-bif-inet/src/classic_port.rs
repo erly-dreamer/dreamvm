@@ -128,6 +128,15 @@ impl PreparedClassicOutputSubscriptions {
 }
 
 impl ClassicPortResource {
+    /// Borrow the captured original UDP delivery route before callback admission.
+    #[doc(hidden)]
+    pub fn datagram_delivery_route(
+        &self,
+    ) -> Option<std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>> {
+        matches!(self.resource, ClassicResource::Datagram(_))
+            .then(|| std::sync::Arc::clone(&self.deliveries))
+    }
+
     /// Prepare the private INET_REQ_SUBSCRIBE byte protocol from the loaded
     /// prim_inet encoder. No mailbox, socket, or subscription is changed.
     ///

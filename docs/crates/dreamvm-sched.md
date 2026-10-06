@@ -4617,3 +4617,19 @@ subscriber insertion together; its saved byte reply survives destination
 refusal without replay. Queue-zero notices retain the original caller and
 Port in the existing socket notice queue. Native sendfile is not ordinary
 queued output.
+
+Canonical UDP command preparation retains the original direct-port request
+in the task's existing materialization seat. The selected ETF decoder walks
+only the driver's length-framed caller tag, preserves arbitrary term tags and
+accepts trailing bytes after the first term. Invalid external tags suppress
+reply publication after the callback; truncated framing selects driver failure.
+The original worker waits until result publication and lease restoration.
+Once published, caller termination cannot cancel that accepted callback.
+Unpublished preparation retires without starting host work.
+
+Driver failure routes to the captured Port home independently of caller
+liveness. The existing HostOp FIFO head retains the failure if the complete
+original link cohort cannot be admitted. Close withdraws the live driver only
+after admission, publishes the original cohort, and retires displaced data
+and reason sources independently after table loans end. The ordinary classic
+birth switch remains inactive until command and owner-transfer joins complete.

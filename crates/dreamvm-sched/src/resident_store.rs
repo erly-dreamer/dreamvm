@@ -3157,10 +3157,10 @@ impl ResidentStore {
     /// Reuse the exact live or installed closing proof used for on-load effects;
     /// this does not reopen a closing directory or remove execution roots.
     #[cfg(feature = "beam")]
-    pub(crate) fn take_shutdown_classic_birth(
+    pub(crate) fn take_shutdown_classic_port_sources(
         &mut self,
         pid: &Pid,
-    ) -> Result<Option<crate::task::PendingResidentClassicBirth>, ResidentSeatError> {
+    ) -> Result<Option<crate::task::PendingResidentMaterialization>, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
@@ -3207,12 +3207,12 @@ impl ResidentStore {
             .as_mut()
             .expect("the exact qualified classic body remains installed");
         if let Some(pending) = body.pending_owner_exit.as_mut().and_then(
-            crate::process_kernel::PendingSelectedResidentTerminal::take_classic_birth_retirement,
+            crate::process_kernel::PendingSelectedResidentTerminal::take_classic_port_retirement,
         ) {
             return Ok(Some(pending));
         }
         if let Some(pending) = body.deferred_owner_exit.as_mut().and_then(
-            crate::process_kernel::PreparedSelectedResidentTerminal::take_classic_birth_retirement,
+            crate::process_kernel::PreparedSelectedResidentTerminal::take_classic_port_retirement,
         ) {
             return Ok(Some(pending));
         }
@@ -3221,16 +3221,14 @@ impl ResidentStore {
         };
         if !matches!(
             task.pending_resident_materialization.as_ref(),
-            Some(crate::task::PendingResidentMaterialization::ClassicBirth(_))
+            Some(
+                crate::task::PendingResidentMaterialization::ClassicBirth(_)
+                    | crate::task::PendingResidentMaterialization::ClassicDatagram(_)
+            )
         ) {
             return Ok(None);
         }
-        let Some(crate::task::PendingResidentMaterialization::ClassicBirth(pending)) =
-            task.pending_resident_materialization.take()
-        else {
-            unreachable!("qualified classic Task retains its original purpose")
-        };
-        Ok(Some(pending))
+        Ok(task.pending_resident_materialization.take())
     }
 
     /// Count active BEAM task residents while the owner is between slots.

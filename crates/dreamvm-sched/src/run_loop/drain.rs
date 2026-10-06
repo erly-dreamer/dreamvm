@@ -3942,6 +3942,70 @@ impl Scheduler {
     /// Split out of [`Self::drain_host_ops`] so the per-op mapping reads as a
     /// flat `match` over the wire enum. Every arm is a thin adapter onto an
     /// existing primitive -- no new node-state machinery lives here.
+    /// Close the original UDP Port independently of its command caller.
+    /// Reserve the complete link cohort before withdrawing the live driver.
+    fn apply_classic_datagram_failure(&mut self, port: DreamPort) {
+        if !matches!(self.io.port_table.classic_datagram_delivery_route(&port), Ok(Some(_))) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.kernel.retain_pending_classic_datagram_failure(port);
+            self.arm_selected_native_continuation_retry();
+            return;
+        };
+        let reason = OwnedTerm::portable_atom(Atom::known("einval"));
+        let prepared = match dreamvm_port::prepare_port_exit_owned(
+            port.clone(), reason, &mut self.io.port_table,
+        ) {
+            Ok(dreamvm_port::SelectedPortExitPreparation::Live(prepared)) => prepared,
+            Ok(missing @ dreamvm_port::SelectedPortExitPreparation::Missing(_)) => {
+                if let Err(incident) = missing.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return;
+            }
+            Err(rejection) => {
+                let (_, source) = rejection.into_parts();
+                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.kernel.retain_pending_classic_datagram_failure(port);
+                self.arm_selected_native_continuation_retry();
+                return;
+            }
+        };
+        let deliveries = match crate::process_kernel::prepare_selected_port_link_cohort(
+            self.kernel.state(), &prepared, &self.runtime_helper_pid,
+        ) {
+            Ok(deliveries) => deliveries,
+            Err(()) => {
+                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.kernel.retain_pending_classic_datagram_failure(port);
+                self.arm_selected_native_continuation_retry();
+                return;
+            }
+        };
+        let committed = prepared.commit(&handle);
+        let _ = self.kernel.services.unregister_port(&port);
+        for delivery in deliveries {
+            if let Err(incident) = self.kernel.commit_selected_natural_port_exit(delivery) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        let (closed, reason, replaced_reason) = committed.into_parts();
+        if let Err(incident) = closed.retire_port_data() {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
     fn apply_host_op(&mut self, op: HostOp) {
         let op = match op {
             HostOp::Resident {
@@ -4097,6 +4161,7 @@ impl Scheduler {
             return;
         };
         match op {
+            HostOp::ClassicDatagramFailed { port } => self.apply_classic_datagram_failure(port),
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.
