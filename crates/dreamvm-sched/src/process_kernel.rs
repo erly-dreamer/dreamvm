@@ -33728,7 +33728,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         },
                     )
                     .map_err(|failure| match failure.rejection {
-                        dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure => {
+                        dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                        | dreamvm_term::RegionSetFragmentInstallRejection::TermDomain(
+                            dreamvm_term::TermDomainClockRejection::Closing,
+                        ) => {
+                            // Shutdown seals new publication before every sibling
+                            // reaches its restored terminal boundary. Preserve the
+                            // exact request for that boundary instead of treating
+                            // this prepublication refusal as malformed literals.
                             ResidentStatelessBifFailure::RootInventory
                         }
                         _ => ResidentStatelessBifFailure::LiteralInstall,

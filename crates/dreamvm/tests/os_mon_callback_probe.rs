@@ -337,7 +337,17 @@ fn memsup_largest_process_spans_every_scheduler() {
             &[] as &[i64],
             PROBE_TIMEOUT,
         )
-        .expect("run multi-scheduler memsup probe");
+        .unwrap_or_else(|error| {
+            if let dreamvm_host_runtime::EvalError::Raised(exception) = &error {
+                panic!(
+                    "run multi-scheduler memsup probe: class={:?} reason={:?} stacktrace={:?}",
+                    exception.class,
+                    dreamvm_etf::owned_to_etf(exception.reason.clone()),
+                    dreamvm_etf::owned_to_etf(exception.stacktrace.clone()),
+                );
+            }
+            panic!("run multi-scheduler memsup probe: {error:?}");
+        });
     assert_eq!(result.as_str(), "ok");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
