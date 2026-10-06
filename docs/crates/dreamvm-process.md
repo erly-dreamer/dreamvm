@@ -2270,3 +2270,9 @@ retains its original permit in the existing cleanup cohort; successful Closing
 withdraws that same permit into the exact directory claim through Dead and
 physical cleanup. Directory close observers run outside the coordinator lock.
 VM halt cleanup continues after terminal takeover without fresh admission.
+
+Prepared runtime PID publication can borrow an allocation-complete scheduler
+commit under its original lifecycle permit. The commit runs only after exact
+PID and capacity publication succeeds. Lifecycle refusal is distinct from a
+stale private publication; neither invokes the borrowed commit or consumes its
+original sources. No source retirement or user callback runs in this loan.

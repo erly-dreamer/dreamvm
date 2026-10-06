@@ -4494,3 +4494,12 @@ continues accepted cleanup rather than reacquiring or pausing it. Refusal
 restores the same terminal/source and permit; physical Dead completion releases
 the permit after its directory claim. This is the lifecycle exclusion consumer,
 not a second process or cleanup authority.
+
+Same-home BEAM birth keeps its original lifecycle permit through the single
+allocation-complete PID, parent association, reply, trace inheritance and
+return publication loan. All destinations and route storage are prepared
+before that loan. Terminal takeover invokes no unpublished parent commit;
+the original interpreter call and input holder remain intact while the same
+LocalSpawn seat retains prepared immutable sources for guard-free retirement.
+Cross-home refusal retains its BeforeReply receipt and original permit for the
+existing startup-close compensation, without sending final ACK.

@@ -6989,7 +6989,10 @@ impl<'store> RunLease<'store> {
                 linked.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
                 None,
                 None,
-                None,
+                &mut None,
+                &mut None,
+                &mut false,
+                &mut |_| {},
             )
         })
         .map_err(|_| SpawnLimitError)?
@@ -8250,7 +8253,10 @@ impl ActiveBeamResidentScope<'_> {
         link: Option<dreamvm_process::SelectedLocalSpawnLink>,
         monitor: Option<dreamvm_process::SelectedLocalSpawnMonitor>,
         monitor_ref: Option<DreamRef>,
-        monitor_tag: Option<dreamvm_term::OwnedTerm>,
+        monitor_tag: &mut Option<dreamvm_term::OwnedTerm>,
+        lifecycle: &mut Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        revoked: &mut bool,
+        commit_parent_result: &mut impl FnMut(&mut dreamvm_process::Process),
     ) -> Result<Pid, SpawnLimitError> {
         self.prevalidate().map_err(|_| SpawnLimitError)?;
         let parent = self.process.pid.clone();
@@ -8318,31 +8324,42 @@ impl ActiveBeamResidentScope<'_> {
             }
             Some(dreamvm_process::SelectedLocalSpawnAliasMode::ExplicitUnalias) | None => None,
         };
-        self.process.commit_selected_local_spawn_parent(
-            child.clone(),
-            linked,
-            priority_link,
-            monitor_ref.clone(),
-            priority_monitor,
-            monitor_tag,
-            alias_mode,
-        );
         #[cfg(all(test, feature = "test-observability"))]
         if fail_publication {
             publication.corrupt_private_publication_for_test();
         }
-        if !publication.try_publish() {
-            self.process
-                .rollback_selected_local_spawn_parent(&child, linked, monitor_ref.as_ref());
-            return Err(SpawnLimitError);
-        }
-        let _ = resident.commit();
-        if let Some(alias) = alias_reservation {
-            assert!(
-                alias.commit(),
-                "a leased local spawn retains its alias reservation"
+        // Each move stays outside the coordinator until exact PID publication
+        // succeeds. A revoked publication invokes no prepared parent effect.
+        let mut resident = Some(resident);
+        let mut alias_reservation = alias_reservation;
+        let mut commit_parent = || {
+            self.process.commit_selected_local_spawn_parent(
+                child.clone(),
+                linked,
+                priority_link,
+                monitor_ref.clone(),
+                priority_monitor,
+                monitor_tag.take(),
+                alias_mode,
             );
+            commit_parent_result(self.process);
+            let _ = resident.take().expect("one private resident").commit();
+            if let Some(alias) = alias_reservation.take() {
+                assert!(
+                    alias.commit(),
+                    "a leased local spawn retains its alias reservation"
+                );
+            }
+        };
+        match publication.try_publish_with(&mut commit_parent) {
+            Some(true) => {}
+            Some(false) => return Err(SpawnLimitError),
+            None => {
+                *revoked = true;
+                return Err(SpawnLimitError);
+            }
         }
+        *lifecycle = publication.take_published_lifecycle_permit();
         Ok(child)
     }
 

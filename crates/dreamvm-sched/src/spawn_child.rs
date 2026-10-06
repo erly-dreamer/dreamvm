@@ -1008,6 +1008,16 @@ impl SelectedBeamBirthReceipt {
         });
     }
 
+    /// Borrow the original prepared ACK admission for parent publication.
+    /// No permission is minted; final target ACK consumes this same permit.
+    pub(crate) fn parent_publication_permit(
+        &self,
+    ) -> Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> {
+        self.acknowledgement
+            .as_ref()
+            .and_then(|ack| ack.lifecycle.as_ref())
+    }
+
     pub(crate) fn reply_published(&mut self) {
         assert!(self.acknowledgement.is_some());
         self.phase = BeamBirthReceiptPhase::ReplyPublished;

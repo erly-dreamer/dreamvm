@@ -2273,6 +2273,7 @@ enum PreparedSelectedCallerLinkRoute {
 /// No resident word or callback survives outside its existing task purpose.
 #[cfg(feature = "beam")]
 pub(crate) struct PendingSelectedRootlessTrace {
+    lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     cohorts: [Option<PreparedSelectedRelationshipTrace>; 3],
     next: usize,
     complete: bool,
@@ -2300,6 +2301,93 @@ impl PendingSelectedRootlessTrace {
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(std::mem::take(&mut self.route_sources))
+            })),
+            &mut first,
+        );
+        drop(self.lifecycle.take());
+        first.map_or(Ok(()), Err)
+    }
+}
+
+/// Prepared unpublished spawn sources held by the original LocalSpawn seat.
+/// Terminal takeover leaves its interpreter input holder untouched. Output
+/// words are not retained here; they remain ordinary unpublished arena words.
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedRevokedSpawn {
+    trace: PendingSelectedRootlessTrace,
+    trace_arguments: Option<dreamvm_term::OwnedTerm>,
+    reply_tag: Option<dreamvm_term::OwnedTerm>,
+    monitor_tag: Option<dreamvm_term::OwnedTerm>,
+    routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    target_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    ordinary_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+    child_trace: Option<dreamvm_trace::registry::PreparedSelectedLinkTraceTarget>,
+    unused_intent: Option<dreamvm_process::SpawnIntent>,
+    containment: Option<PreparedRunningProcessBifContainment>,
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedRevokedSpawn {
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        retain_first_panic(self.trace.retire(), &mut first);
+        // Each immutable source retires separately after the invoking lease.
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.trace_arguments.take())
+            })),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.reply_tag.take()))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.monitor_tag.take())
+            })),
+            &mut first,
+        );
+        for source in self.routes.drain(..) {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                &mut first,
+            );
+        }
+        for source in self.target_routes.drain(..) {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                &mut first,
+            );
+        }
+        for source in self.ordinary_routes.drain(..) {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                &mut first,
+            );
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.inheritance.take())
+            })),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.child_trace.take())
+            })),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.unused_intent.take())
+            })),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.containment.take())
             })),
             &mut first,
         );
@@ -34921,6 +35009,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return self
                 .start_running_selected_remote_spawn(task, heap_scope, call, request, target);
         }
+        let lifecycle = match self
+            .context
+            .state
+            .pid_directory_handle()
+            .try_admit_lifecycle()
+        {
+            Ok(permit) => permit,
+            Err(_) => {
+                return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
+                    crate::task::PendingResidentLocalSpawn {
+                        call: Some(call),
+                        request,
+                        phase: crate::task::PendingResidentLocalSpawnPhase::LifecycleAdmission {
+                            home,
+                        },
+                    },
+                ));
+            }
+        };
         self.settle_running_selected_local_spawn_admission(
             task,
             heap_scope,
@@ -34928,6 +35035,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &mut Some(call),
             request,
             None,
+            lifecycle,
         )
     }
 
@@ -35131,6 +35239,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .call
                     .take()
                     .expect("lifecycle retry retains the original call");
+                if self.context.state.resident_home() == Some(home) {
+                    return self.settle_running_selected_local_spawn(
+                        task,
+                        heap_scope,
+                        port_table,
+                        call,
+                        pending.request,
+                    );
+                }
                 return self.start_running_selected_remote_spawn(
                     task,
                     heap_scope,
@@ -35188,8 +35305,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut pending.call,
                     selected_local_spawn_request_view(&pending.request),
                     Some(&mut receipt),
+                    None,
                 );
                 match result {
+                    Ok(RunningSelectedProcessBifSettlement::LocalSpawn(mut revoked)) => {
+                        let Phase::Revoked { receipt: saved, .. } = &mut revoked.phase else {
+                            unreachable!("prepared spawn publication returns only revoked sources");
+                        };
+                        assert!(saved.is_none());
+                        *saved = Some(receipt);
+                        return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(revoked));
+                    }
                     Ok(settlement) => {
                         let traces = match task.pending_resident_materialization.take() {
                             Some(Materialization::RootlessTrace(traces)) => Some(traces),
@@ -35267,6 +35393,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 pending.phase = Phase::Published { receipt, traces }
             }
             Phase::CompletedRefusal(source) => pending.phase = Phase::CompletedRefusal(source),
+            Phase::Revoked { receipt, sources } => {
+                pending.phase = Phase::Revoked { receipt, sources }
+            }
             Phase::Ready => return Ok(RunningSelectedProcessBifSettlement::Continue),
         }
         Ok(RunningSelectedProcessBifSettlement::LocalSpawn(pending))
@@ -35279,9 +35408,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call_owner: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         request: dreamvm_process::SelectedLocalSpawnRequest,
         mut remote: Option<&mut crate::spawn_child::SelectedBeamBirthReceipt>,
+        mut lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         use dreamvm_interp::ResidentStatelessBifFailure;
+        let retry_request = selected_local_spawn_request_view(&request);
         let call = call_owner.as_ref().expect("one retained local spawn call");
 
         let dreamvm_process::SelectedLocalSpawnRequest {
@@ -35333,7 +35464,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             let pending_storage = crate::resident_store::PreparedPendingPlanStorage::try_new()
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-            let reserved = match self.context.state.reserve_child_process(opts, home) {
+            let reserved = match lifecycle.take() {
+                Some(permit) => self
+                    .context
+                    .state
+                    .reserve_child_process_with_lifecycle(opts, home, permit)
+                    .map_err(|refusal| {
+                        lifecycle = Some(refusal.permit);
+                    }),
+                None => self
+                    .context
+                    .state
+                    .reserve_child_process(opts, home)
+                    .map_err(|_| ()),
+            };
+            let reserved = match reserved {
                 Ok(reserved) => reserved,
                 Err(_) => {
                     if let Some(reply) = asynchronous {
@@ -35564,7 +35709,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let arguments = selected_local_spawn_arguments(source, arity)?;
-        let monitor_tag = if let Some(receipt) = remote.as_ref() {
+        let mut monitor_tag = if let Some(receipt) = remote.as_ref() {
             receipt
                 .source
                 .as_ref()
@@ -35603,7 +35748,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .arc_atom_table()
             .intern(function.as_str())
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        let intent = dreamvm_process::SpawnIntent::resident_mfa(module, function, arguments);
+        let mut intent = Some(dreamvm_process::SpawnIntent::resident_mfa(
+            module, function, arguments,
+        ));
         let (built, mut spawn_reply, mut spawn_label, retirement_incident) = self
             .build_selected_local_spawn_results(
                 task,
@@ -35793,7 +35940,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let mut reply_output = reply_output.into_boxed_slice();
-        let published = if let Some(receipt) = remote.as_mut() {
+        let mut reply_reservation = reply_reservation;
+        let mut built = Some(built);
+        let mut parent_token = parent_token;
+        let mut child_trace = child_trace;
+        let target_routes = child_trace
+            .as_mut()
+            .map_or_else(Vec::new, |prepared| prepared.take_retirement_routes());
+        let mut remote_alias = None;
+        let remote_publication = remote.is_some();
+        let mut remote_monitor_tag = if remote_publication {
+            monitor_tag.take()
+        } else {
+            None
+        };
+        if let Some(receipt) = remote.as_mut() {
             let linked = link.is_some();
             let priority_link = link.is_some_and(|link| link.priority);
             let priority_monitor = monitor.is_some_and(|monitor| monitor.priority);
@@ -35805,12 +35966,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     priority_link,
                     monitor_ref.is_some(),
                     priority_monitor,
-                    monitor_tag.is_some(),
+                    remote_monitor_tag.is_some(),
                     alias.is_some(),
                 )
                 .is_err()
             {
-                if let Some(reservation) = reply_reservation {
+                if let Some(reservation) = reply_reservation.take() {
                     parent
                         .process_mut()
                         .inbox
@@ -35828,7 +35989,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     {
                         Ok(reservation) => Some(reservation),
                         Err(_) => {
-                            if let Some(reservation) = reply_reservation {
+                            if let Some(reservation) = reply_reservation.take() {
                                 parent
                                     .process_mut()
                                     .inbox
@@ -35841,107 +36002,176 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 } else {
                     None
                 };
-            let alias_mode = match alias {
-                Some(dreamvm_process::SelectedLocalSpawnAliasMode::Demonitor) => {
-                    Some(dreamvm_process::AliasMonitorMode::Demonitor)
-                }
-                Some(dreamvm_process::SelectedLocalSpawnAliasMode::ReplyDemonitor) => {
-                    Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor)
-                }
-                Some(dreamvm_process::SelectedLocalSpawnAliasMode::ExplicitUnalias) | None => None,
-            };
-            // Complete detached token admission before parent effects.
-            receipt.prepare_acknowledgement(inherited, child_flags);
-            parent.process_mut().commit_selected_local_spawn_parent(
-                child.clone(),
-                linked,
-                priority_link,
-                monitor_ref.clone(),
-                priority_monitor,
-                monitor_tag,
-                alias_mode,
-            );
-            if let Some(alias) = alias_reservation {
-                assert!(alias.commit());
-            }
-            child.clone()
-        } else {
-            match parent.admit_selected_local_beam_child(
-                self.context.state,
-                reserved.expect("same-home private reservation"),
-                intent,
-                pending_storage.expect("same-home pending storage"),
-                inherited,
-                child_flags,
-                system_process,
-                link,
-                monitor,
-                monitor_ref,
-                monitor_tag,
-            ) {
-                Ok(published) => published,
-                Err(_) => {
-                    if let Some(reservation) = reply_reservation {
-                        parent
-                            .process_mut()
-                            .inbox
-                            .cancel_message_insertion(reservation)
-                            .expect("unpublished spawn reply retains its reservation");
+            remote_alias = alias_reservation;
+            // This is private ACK preparation, not parent effect publication.
+            receipt.prepare_acknowledgement(inherited.take(), child_flags);
+        }
+        let mut retired_associations = None;
+        let mut ordinary_refusal = false;
+        let published = {
+            let mut commit_parent_result = |process: &mut dreamvm_process::Process| {
+                if remote_publication {
+                    let alias = monitor.and_then(|monitor| monitor.alias);
+                    let alias_mode = match alias {
+                        Some(dreamvm_process::SelectedLocalSpawnAliasMode::Demonitor) => {
+                            Some(dreamvm_process::AliasMonitorMode::Demonitor)
+                        }
+                        Some(dreamvm_process::SelectedLocalSpawnAliasMode::ReplyDemonitor) => {
+                            Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                        }
+                        Some(dreamvm_process::SelectedLocalSpawnAliasMode::ExplicitUnalias)
+                        | None => None,
+                    };
+                    process.commit_selected_local_spawn_parent(
+                        child.clone(),
+                        link.is_some(),
+                        link.is_some_and(|link| link.priority),
+                        monitor_ref.clone(),
+                        monitor.is_some_and(|monitor| monitor.priority),
+                        remote_monitor_tag.take(),
+                        alias_mode,
+                    );
+                    if let Some(alias) = remote_alias.take() {
+                        assert!(alias.commit());
                     }
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
-            }
+                if let Some(reservation) = reply_reservation.take() {
+                    spawn_reply
+                        .take()
+                        .expect("reserved spawn reply")
+                        .publish_into(&mut reply_output[0]);
+                    if let Some(label) = spawn_label.take() {
+                        label.publish_into(&mut reply_output[1]);
+                    }
+                    process.inbox.publish_reserved_messages(
+                        reservation,
+                        std::mem::take(&mut reply_output),
+                        None,
+                    );
+                }
+                retired_associations = child_trace.take().map(|prepared| {
+                    trace_sessions
+                        .as_mut()
+                        .expect("spawn child retains its trace guard")
+                        .commit_selected_link_trace_target(child.clone(), prepared)
+                        .1
+                });
+                if let Some(inheritance) = inheritance.as_ref() {
+                    let flags = trace_sessions
+                        .as_mut()
+                        .expect("spawn source retains its trace guard")
+                        .commit_selected_link_trace_source(&observer, inheritance);
+                    process.flags.trace_flags = flags;
+                }
+                if let Some(prepared) = parent_token.take() {
+                    process.commit_selected_seq_trace_spawn(prepared);
+                    if asynchronous.is_none()
+                        && let Some(events) = seq_trace.as_ref()
+                    {
+                        process.commit_selected_spawn_reply_counters(&events.reply_metadata);
+                    }
+                }
+                task.interp
+                    .finish_direct_process_bif_return_build(
+                        call_owner.take().expect("one local spawn terminal"),
+                        built.take().expect("one prepared spawn return"),
+                    )
+                    .expect("a leased local-spawn call retains its prepared return destination");
+            };
+            let mut revoked = false;
+            let published = if let Some(receipt) = remote.as_ref() {
+                match receipt.parent_publication_permit() {
+                    Some(permit) => permit
+                        .with_publication(|| commit_parent_result(parent.process_mut()))
+                        .is_some(),
+                    None => {
+                        commit_parent_result(parent.process_mut());
+                        true
+                    }
+                }
+            } else {
+                let admission = parent.admit_selected_local_beam_child(
+                    self.context.state,
+                    reserved.expect("same-home private reservation"),
+                    intent.take().expect("one private intent"),
+                    pending_storage.expect("same-home pending storage"),
+                    inherited.take(),
+                    child_flags,
+                    system_process,
+                    link,
+                    monitor,
+                    monitor_ref.clone(),
+                    &mut monitor_tag,
+                    &mut lifecycle,
+                    &mut revoked,
+                    &mut commit_parent_result,
+                );
+                ordinary_refusal = admission.is_err() && !revoked;
+                admission.is_ok()
+            };
+            published
         };
-        if let Some(reservation) = reply_reservation {
-            spawn_reply
-                .take()
-                .expect("reserved spawn reply")
-                .publish_into(&mut reply_output[0]);
-            if let Some(label) = spawn_label.take() {
-                label.publish_into(&mut reply_output[1]);
+        if ordinary_refusal {
+            if let Some(reservation) = reply_reservation.take() {
+                parent
+                    .process_mut()
+                    .inbox
+                    .cancel_message_insertion(reservation)
+                    .expect("unpublished spawn reply retains its reservation");
             }
-            parent
-                .process_mut()
-                .inbox
-                .publish_reserved_messages(reservation, reply_output, None);
+            return Err(ResidentStatelessBifFailure::TerminalInstall);
+        }
+        drop(trace_sessions);
+        if !published {
+            if let Some(reservation) = reply_reservation.take() {
+                parent
+                    .process_mut()
+                    .inbox
+                    .cancel_message_insertion(reservation)
+                    .expect("unpublished spawn reply retains its reservation");
+            }
+            if remote_publication {
+                monitor_tag = remote_monitor_tag.take();
+            }
+            let (request, reply) = match seq_trace {
+                Some(events) => (Some(events.request), Some(events.reply)),
+                None => (None, None),
+            };
+            return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
+                crate::task::PendingResidentLocalSpawn {
+                    call: call_owner.take(),
+                    request: retry_request,
+                    phase: crate::task::PendingResidentLocalSpawnPhase::Revoked {
+                        receipt: None,
+                        sources: PendingSelectedRevokedSpawn {
+                            trace: PendingSelectedRootlessTrace {
+                                lifecycle: lifecycle.take(),
+                                cohorts: [request, Some(trace), reply],
+                                next: 0,
+                                complete: false,
+                                relationship: None,
+                                route_sources: Vec::new(),
+                                retired: false,
+                                terminal_incident: None,
+                            },
+                            trace_arguments,
+                            reply_tag,
+                            monitor_tag,
+                            routes,
+                            target_routes,
+                            ordinary_routes,
+                            inheritance,
+                            child_trace,
+                            unused_intent: intent,
+                            containment: Some(containment),
+                        },
+                    },
+                },
+            ));
         }
         if let Some(receipt) = remote.as_mut() {
             receipt.reply_published();
         }
-        assert_eq!(
-            published, child,
-            "one reserved local child publishes its exact PID"
-        );
-        let retired_associations = child_trace.map(|prepared| {
-            trace_sessions
-                .as_mut()
-                .expect("spawn child retains its trace guard")
-                .commit_selected_link_trace_target(child.clone(), prepared)
-                .1
-        });
-        if let Some(inheritance) = inheritance.as_ref() {
-            let flags = trace_sessions
-                .as_mut()
-                .expect("spawn source retains its trace guard")
-                .commit_selected_link_trace_source(&observer, inheritance);
-            self.process_mut().flags.trace_flags = flags;
-        }
-        drop(trace_sessions);
-        if let Some(prepared) = parent_token {
-            self.process_mut().commit_selected_seq_trace_spawn(prepared);
-            if asynchronous.is_none()
-                && let Some(events) = seq_trace.as_ref()
-            {
-                self.process_mut()
-                    .commit_selected_spawn_reply_counters(&events.reply_metadata);
-            }
-        }
-        task.interp
-            .finish_direct_process_bif_return_build(
-                call_owner.take().expect("one local spawn terminal"),
-                built,
-            )
-            .expect("a leased local-spawn call retains its prepared return destination");
         let publication = if trace.has_module() {
             assert!(task.pending_resident_materialization.is_none());
             let (request, reply) = match seq_trace {
@@ -35951,6 +36181,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::RootlessTrace(
                     PendingSelectedRootlessTrace {
+                        lifecycle: lifecycle.take(),
                         cohorts: [request, Some(trace), reply],
                         next: 0,
                         complete: false,
@@ -35993,6 +36224,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     trace_arguments,
                     reply_tag,
                     routes,
+                    target_routes,
                     ordinary_routes,
                     inheritance,
                     retired_associations,
@@ -36001,6 +36233,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &mut containment.terminal.holder_drop_panic,
         );
         report_running_resident_stateless_build_retirement(retirement_incident, "local-spawn");
+        drop(lifecycle.take());
         if containment.terminal.holder_drop_panic.is_some() {
             Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
         } else {
@@ -36395,6 +36628,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::RootlessTrace(
                     PendingSelectedRootlessTrace {
+                        lifecycle: None,
                         cohorts: [Some(trace), None, None],
                         next: 0,
                         complete: false,
@@ -54861,6 +55095,14 @@ impl ProcessKernel {
                 );
                 true
             }
+            Phase::Revoked { receipt, sources } => {
+                retain_first_panic(sources.retire(), &mut first);
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receipt))),
+                    &mut first,
+                );
+                true
+            }
             Phase::Ready => true,
             phase => {
                 pending.phase = phase;
@@ -54956,6 +55198,11 @@ impl ProcessKernel {
                 &mut first,
             );
             pending.retired = true;
+        }
+        if pending.complete && pending.relationship.is_none() && pending.retired {
+            // The original birth has no trace publication or source retirement
+            // left. Releasing here needs no ordinary slot while Gathering.
+            drop(pending.lifecycle.take());
         }
         let complete = pending.complete;
         let restored = self.with_beam_task_mut(pid, |task| {

@@ -194,3 +194,8 @@ fail and have no caps to enforce.
 - OTP source: `erts/emulator/beam/erl_process.h` (`F_TRACE_*`),
   `erl_trace.c` (`write_timestamp`, `erts_match_set_run_trace`),
   `erl_tracer_nif.c` (the trace-vs-trace_ts shape).
+
+Prepared target inheritance can withdraw its immutable route cohort before a
+lexical lifecycle publication loan. The scheduler retains that same cohort
+until the loan and registry guard end, including terminal refusal, so target
+publication retires no route owner while the lifecycle coordinator is locked.

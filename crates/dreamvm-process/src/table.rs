@@ -11527,6 +11527,17 @@ impl RuntimePidPublication {
         self.reservation.try_publish()
     }
 
+    /// Publish an allocation-complete resident and its prepared parent edges
+    /// under the same original lifecycle publication loan. The borrowed commit
+    /// runs only after exact PID publication succeeds, and may not allocate,
+    /// retire sources, invoke user callbacks, or acquire lifecycle admission.
+    /// None denotes lifecycle takeover; Some(false) denotes stale private
+    /// publication. Both leave rollback authority and borrowed sources intact.
+    #[doc(hidden)]
+    pub fn try_publish_with(&mut self, commit: &mut impl FnMut()) -> Option<bool> {
+        self.reservation.try_publish_with(commit)
+    }
+
     /// Move the exact published birth admission into its original completion.
     /// Target acknowledgement, rather than first PID visibility, ends an
     /// accepted cross-home birth's frozen-inheritance publication.

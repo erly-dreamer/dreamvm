@@ -4207,6 +4207,10 @@ pub(crate) enum PendingResidentLocalSpawnPhase {
         receipt: crate::spawn_child::SelectedBeamBirthReceipt,
         traces: Option<crate::process_kernel::PendingSelectedRootlessTrace>,
     },
+    Revoked {
+        receipt: Option<crate::spawn_child::SelectedBeamBirthReceipt>,
+        sources: crate::process_kernel::PendingSelectedRevokedSpawn,
+    },
     CompletedRefusal(crate::spawn_child::SelectedBeamBirthSource),
     Ready,
 }
@@ -4224,6 +4228,14 @@ impl PendingResidentLocalSpawn {
                     let _ = receipt.try_release();
                     drop(receipt);
                 }));
+                if let Err(incident) = result {
+                    if first.is_none() { first = Some(incident); }
+                    else { crate::host_attachment::retire_panic_contained(incident); }
+                }
+            }
+            PendingResidentLocalSpawnPhase::Revoked { receipt, sources } => {
+                if let Err(incident) = sources.retire() { first = Some(incident); }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receipt)));
                 if let Err(incident) = result {
                     if first.is_none() { first = Some(incident); }
                     else { crate::host_attachment::retire_panic_contained(incident); }

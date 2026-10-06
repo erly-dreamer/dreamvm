@@ -1110,6 +1110,14 @@ pub struct PreparedSelectedLinkTraceTarget {
 }
 
 impl PreparedSelectedLinkTraceTarget {
+    /// Withdraw the prepared immutable route cohort before lexical publication.
+    /// The caller retains these original sources until its registry and
+    /// lifecycle publication loans end, including terminal refusal.
+    #[doc(hidden)]
+    pub fn take_retirement_routes(&mut self) -> Vec<SelectedProcTraceRoute> {
+        core::mem::take(&mut self.routes)
+    }
+
     /// Derived process event gate for the admitted destination rows.
     #[doc(hidden)]
     #[must_use]

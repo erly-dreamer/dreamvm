@@ -1705,6 +1705,10 @@ impl FreshPidReservation {
     /// attachment seats, then let this reservation remove the private cell and
     /// restore `+P`.
     pub(crate) fn try_publish(&mut self) -> bool {
+        self.try_publish_with(&mut || {}).unwrap_or(false)
+    }
+
+    pub(crate) fn try_publish_with(&mut self, commit: &mut impl FnMut()) -> Option<bool> {
         let admission = &mut self.admission;
         let publication = &mut self.publication;
         let mut publish = || {
@@ -1721,11 +1725,12 @@ impl FreshPidReservation {
                 .take()
                 .expect("publication retains its +P reservation")
                 .commit();
+            commit();
             true
         };
         match self.lifecycle.as_ref() {
-            Some(permit) => permit.with_publication(publish).unwrap_or(false),
-            None => publish(),
+            Some(permit) => permit.with_publication(publish),
+            None => Some(publish()),
         }
     }
 
