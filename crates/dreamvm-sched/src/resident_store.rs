@@ -7440,6 +7440,8 @@ impl<'store> RunLease<'store> {
             .store()
             .directory
             .claim_resident_close(&self.body().process.pid, self.address.directory)
+            .ok()
+            .flatten()
         else {
             return Err(self);
         };
@@ -8769,6 +8771,7 @@ impl<'store> PeerWithdrawal<'store> {
                             .pid,
                         self.address.directory,
                     )
+                    .map_err(|_| ResidentSeatError::StaleDirectory)?
                     .ok_or(ResidentSeatError::StaleDirectory)?;
                 self.commit_current_origin(
                     current_address,

@@ -2262,3 +2262,11 @@ Canonical process-BIF registrations may carry source-free Rustler callback
 metadata alongside their lexical body. The metadata does not certify a loaded
 module: invocation must retain the exact VM-qualified committed NIF generation
 and its resource capability.
+
+The selected owner-exit producer obtains canonical lifecycle admission before
+any relationship snapshot or source fanout. Gathering refusal is a distinct
+typed retry and leaves the exact caller's source untouched. An accepted retry
+retains its original permit in the existing cleanup cohort; successful Closing
+withdraws that same permit into the exact directory claim through Dead and
+physical cleanup. Directory close observers run outside the coordinator lock.
+VM halt cleanup continues after terminal takeover without fresh admission.

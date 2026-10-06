@@ -4443,6 +4443,8 @@ enum SelectedOwnerExitPrepareCause<DetachError> {
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum SelectedOwnerExitPrepareError<DetachError> {
+    /// The canonical lifecycle control has not admitted this unchanged source.
+    Lifecycle(crate::PidReserveError),
     /// Exact retained role storage could not be reserved.
     Storage,
     /// The source graph could not detach into every destination cohort.
@@ -4465,7 +4467,7 @@ impl<DetachError> SelectedOwnerExitPrepareError<DetachError> {
     #[doc(hidden)]
     pub fn into_parts(self) -> Option<DetachError> {
         match self {
-            Self::Storage => None,
+            Self::Storage | Self::Lifecycle(_) => None,
             Self::Detach { error } => Some(error),
             Self::Replacement { retryable: _ } => None,
         }
@@ -4476,7 +4478,7 @@ impl<DetachError> SelectedOwnerExitPrepareError<DetachError> {
     pub fn replacement_retryable(&self) -> Option<bool> {
         match self {
             Self::Replacement { retryable, .. } => Some(*retryable),
-            Self::Storage | Self::Detach { .. } => None,
+            Self::Storage | Self::Lifecycle(_) | Self::Detach { .. } => None,
         }
     }
 }
@@ -5027,6 +5029,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
     reason: &ExitReason,
     generation: DirectoryGeneration,
     supplemental: SelectedOwnerExitSupplementalRoles,
+    trace_lifecycle: &mut Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     exit_traces: &mut Vec<SelectedExitTraceRequest>,
     preselection_replacement: &mut Option<OwnedTerm>,
     preselection_status: Option<ExitStatusReason>,
@@ -5040,6 +5043,13 @@ pub fn prepare_selected_owner_exit<DetachError>(
         Some(pid) => pid,
         None => return Ok(false),
     };
+    if trace_lifecycle.is_none() {
+        *trace_lifecycle = owner
+            .state()
+            .pid_directory
+            .try_admit_lifecycle()
+            .map_err(SelectedOwnerExitPrepareError::Lifecycle)?;
+    }
     let pending_dist_spawn_request_count = owner
         .state()
         .pending_dist_spawn_requests
@@ -5442,6 +5452,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         &exact_pid,
         generation,
         false,
+        trace_lifecycle,
         |term_domain_lease, off_vm_count| {
             let mut publications = Vec::new();
             publications
@@ -8038,6 +8049,7 @@ impl ProcessState {
         pid: &Pid,
         generation: DirectoryGeneration,
         vm_halt: bool,
+        trace_lifecycle: &mut Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         prepare: impl FnOnce(
             &SchedulerTermLease,
             usize,
@@ -8061,7 +8073,8 @@ impl ProcessState {
             self.pid_directory
                 .claim_resident_close_for_vm_halt(pid, generation)
         } else {
-            self.pid_directory.claim_resident_close(pid, generation)
+            self.pid_directory
+                .claim_resident_close_with_lifecycle(pid, generation, trace_lifecycle)
         }
         .expect("a prevalidated selected resident retains exact close authority");
         aliases.take_selected_channel_monitors_into(pid, &mut off_vm_callers);
@@ -15858,6 +15871,7 @@ mod selected_tests {
                 &ExitReason::Normal,
                 generation,
                 SelectedOwnerExitSupplementalRoles::default(),
+                &mut None,
                 &mut exit_traces,
                 &mut replacement,
                 None,
@@ -15917,6 +15931,7 @@ mod selected_tests {
                 &pid,
                 generation,
                 false,
+                &mut None,
                 |_, _| -> Result<((), Vec<SelectedClosedCaller>), &'static str> { Err(refusal) },
             );
             let Err(observed) = result else {
@@ -15931,9 +15946,13 @@ mod selected_tests {
         }
 
         let (mut close, marker) = state
-            .prepare_selected_resident_close(&pid, generation, false, |_, _| -> Result<_, ()> {
-                Ok((37_u8, Vec::<SelectedClosedCaller>::new()))
-            })
+            .prepare_selected_resident_close(
+                &pid,
+                generation,
+                false,
+                &mut None,
+                |_, _| -> Result<_, ()> { Ok((37_u8, Vec::<SelectedClosedCaller>::new())) },
+            )
             .expect("the admitted retry prepares the exact close");
         assert_eq!(marker, 37);
         let claim = close.take_directory_claim();

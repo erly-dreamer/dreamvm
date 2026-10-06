@@ -6914,6 +6914,7 @@ pub(crate) struct PreparedResidentTerminalCleanupOwner {
 }
 
 pub(crate) struct PreparedResidentTerminalCleanup {
+    trace_lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     record: Option<PreparedResidentTerminalRecord>,
     halted_reason_retirement: Option<ExitReason>,
     close_state: Option<PreparedSelectedResidentCloseState>,
@@ -7015,6 +7016,7 @@ impl PreparedResidentTerminalCleanup {
 
     fn empty() -> Self {
         Self {
+            trace_lifecycle: None,
             record: None,
             halted_reason_retirement: None,
             close_state: None,
@@ -9514,9 +9516,17 @@ fn prepare_selected_owner_exit_close_on_lease(
     exit_traces: &mut Vec<dreamvm_process::SelectedExitTraceRequest>,
     preselection_replacement: &mut Option<OwnedTerm>,
     preselection_status: Option<ExitStatusReason>,
+    trace_lifecycle: &mut Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     post_close: &mut Option<SelectedOwnerExitPostClose>,
 ) -> Result<(), ArmedSelectedResidentTerminalPrepareFailure> {
     assert!(!halted, "owner-exit preparation does not replace halt");
+    if trace_lifecycle.is_none() {
+        *trace_lifecycle = lease
+            .body()
+            .startup_cleanup
+            .as_ref()
+            .and_then(crate::spawn_child::ExactChildCleanup::take_lifecycle);
+    }
     let was_application_controller = state
         .registered_name(pid)
         .is_some_and(|name| name.as_str() == "application_controller");
@@ -9542,6 +9552,7 @@ fn prepare_selected_owner_exit_close_on_lease(
             reason,
             directory,
             supplemental,
+            trace_lifecycle,
             exit_traces,
             preselection_replacement,
             preselection_status,
@@ -9585,6 +9596,16 @@ fn prepare_selected_owner_exit_close_on_lease(
         Ok(true) => Ok(()),
         Ok(false) => unreachable!("an exact selected terminal remains resident"),
         Err(error) => {
+            if matches!(
+                error,
+                dreamvm_process::SelectedOwnerExitPrepareError::Lifecycle(_)
+            ) {
+                return Err(ArmedSelectedResidentTerminalPrepareFailure {
+                    lower: None,
+                    forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Retry),
+                });
+            }
+
             let replacement_retryable = error.replacement_retryable();
             let lower = error.into_parts();
             Err(ArmedSelectedResidentTerminalPrepareFailure {
@@ -10586,7 +10607,6 @@ fn advance_claimed_selected_owner_exit(
                         PreparedTerminalAttachment::RustHost(host) if host.is_live()
                     ),
                 );
-                #[cfg(feature = "beam")]
                 let cleanup = &mut *prepared.cleanup;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
@@ -10617,6 +10637,7 @@ fn advance_claimed_selected_owner_exit(
                         }
                     },
                     status,
+                    &mut cleanup.trace_lifecycle,
                     post_close,
                 )
             }
@@ -10646,6 +10667,7 @@ fn advance_claimed_selected_owner_exit(
                 );
                 let pid = selected.prepared.pid.clone();
                 let directory = selected.prepared.directory;
+                let cleanup = &mut *selected.prepared.cleanup;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
@@ -10657,7 +10679,7 @@ fn advance_claimed_selected_owner_exit(
                     {
                         #[cfg(feature = "beam")]
                         {
-                            &mut selected.prepared.cleanup.exit_traces
+                            &mut cleanup.exit_traces
                         }
                         #[cfg(not(feature = "beam"))]
                         {
@@ -10666,6 +10688,7 @@ fn advance_claimed_selected_owner_exit(
                     },
                     &mut no_replacement,
                     None,
+                    &mut cleanup.trace_lifecycle,
                     post_close,
                 )
             }
@@ -10697,6 +10720,7 @@ fn advance_claimed_selected_owner_exit(
                 );
                 let pid = selected.prepared.pid.clone();
                 let directory = selected.prepared.directory;
+                let cleanup = &mut *selected.prepared.cleanup;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
@@ -10708,7 +10732,7 @@ fn advance_claimed_selected_owner_exit(
                     {
                         #[cfg(feature = "beam")]
                         {
-                            &mut selected.prepared.cleanup.exit_traces
+                            &mut cleanup.exit_traces
                         }
                         #[cfg(not(feature = "beam"))]
                         {
@@ -10723,6 +10747,7 @@ fn advance_claimed_selected_owner_exit(
                                 .is_some_and(|atom| atom.as_str() == "normal")
                         }),
                     }),
+                    &mut cleanup.trace_lifecycle,
                     post_close,
                 )
             }
@@ -12530,7 +12555,9 @@ fn finish_prepared_resident_terminal_with_test_claim(
     let claim = if vm_halt {
         directory.claim_resident_close_for_vm_halt(&prepared.pid, prepared.directory)
     } else {
-        directory.claim_resident_close(&prepared.pid, prepared.directory)
+        directory
+            .claim_resident_close(&prepared.pid, prepared.directory)
+            .expect("the source-free test close is lifecycle-admitted")
     }
     .expect("the test-only close harness retains its exact directory claim");
     finish_prepared_resident_terminal_with_claim(lease, prepared, hosts, fibers, claim)
@@ -60460,6 +60487,7 @@ impl ProcessKernel {
             &mut exit_traces,
             &mut preselection_replacement,
             None,
+            &mut selected.prepared.cleanup.trace_lifecycle,
             &mut post_close,
         );
         if let Err(failure) = prepared {

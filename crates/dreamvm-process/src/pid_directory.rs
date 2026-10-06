@@ -502,9 +502,32 @@ impl PidDirectory {
         self: &Arc<Self>,
         pid: &Pid,
         generation: DirectoryGeneration,
+    ) -> Result<Option<ResidentCloseClaim>, PidReserveError> {
+        let mut lifecycle = self.try_admit_lifecycle()?;
+        Ok(self.claim_resident_close_with_lifecycle(pid, generation, &mut lifecycle))
+    }
+
+    /// Complete an already admitted close without a second lifecycle admission.
+    /// A missing/stale PID leaves the original permit in its retry carrier.
+    #[doc(hidden)]
+    pub fn claim_resident_close_with_lifecycle(
+        self: &Arc<Self>,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        lifecycle: &mut Option<TraceLifecyclePermit>,
     ) -> Option<ResidentCloseClaim> {
+        match (self.trace_lifecycle.get(), lifecycle.as_ref()) {
+            (Some(control), Some(permit)) => {
+                assert!(permit.belongs_to(control), "exact original close admission")
+            }
+            (None, None) => {}
+            _ => panic!("a VM close retains the exact original lifecycle admission"),
+        }
         self.begin_close_exact(pid, Some(generation), true)
-            .map(|inner| ResidentCloseClaim { inner })
+            .map(|mut inner| {
+                inner.lifecycle = lifecycle.take();
+                ResidentCloseClaim { inner }
+            })
     }
 
     /// Claim terminal publication for one exact resident during VM halt.
@@ -533,6 +556,7 @@ impl PidDirectory {
             .map(|inner| ClosingPid {
                 owner: Arc::clone(self),
                 inner: Some(inner),
+                lifecycle: None,
             })
     }
 
@@ -572,6 +596,7 @@ impl PidDirectory {
 pub(crate) struct ClosingPid {
     owner: Arc<PidDirectory>,
     inner: Option<ClosingProcessPublication>,
+    lifecycle: Option<TraceLifecyclePermit>,
 }
 
 /// Move-only exact PID-directory close authority for a scheduler resident.
@@ -627,6 +652,7 @@ impl ClosingPid {
         }
         self.owner.admission.release();
         drop(self.inner.take());
+        drop(self.lifecycle.take());
         true
     }
 }
@@ -2357,10 +2383,47 @@ mod tests {
             .unwrap_or_else(|_| panic!("rollback restored admission"));
         assert!(!directory.live_set.contains(&first_pid));
         exclusive.release();
-        let replacement = directory
+        let mut replacement = directory
             .reserve_fresh()
             .expect("dropping the candidate restores its +P slot");
         assert_ne!(replacement.pid(), &first_pid, "abandoned PIDs are burned");
+        let pid = replacement.pid().clone();
+        let generation = replacement
+            .prepare_publication(None, PublicationPhase::Active)
+            .expect("same private publication");
+        replacement.publish();
+        let blocked = control
+            .try_reserve()
+            .unwrap_or_else(|_| panic!("close exclusion"));
+        assert!(matches!(
+            directory.claim_resident_close(&pid, generation),
+            Err(PidReserveError::Lifecycle(TraceLifecycleRefusal::Busy))
+        ));
+        assert_eq!(
+            directory.directory_generation(&pid),
+            Some(generation),
+            "refused close preserves the original live publication"
+        );
+        drop(blocked);
+        let closing = directory
+            .claim_resident_close(&pid, generation)
+            .expect("ordinary close is admitted")
+            .expect("original exact close");
+        let exclusion = control
+            .try_reserve()
+            .unwrap_or_else(|_| panic!("accepted close drains"));
+        let request = control.request().expect("exact close boundary");
+        assert!(
+            !owners[0].acknowledge(&request),
+            "Closing retains the original admission"
+        );
+        assert!(closing.finish(), "same exact owner publishes Dead once");
+        assert!(owners[0].acknowledge(&request));
+        exclusion
+            .try_exclusive()
+            .unwrap_or_else(|_| panic!("physical close completed"))
+            .release();
+        assert!(!directory.live_set.contains(&pid));
     }
 
     #[test]

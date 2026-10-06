@@ -1088,6 +1088,14 @@ impl Drop for SelectedBeamBirthReceipt {
     }
 }
 
+impl ExactChildCleanup {
+    pub(crate) fn take_lifecycle(
+        &self,
+    ) -> Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> {
+        self.ticket.take_lifecycle()
+    }
+}
+
 #[cfg(feature = "beam")]
 impl ExactChildCleanup {
     pub(crate) fn beam_birth_reply_pending(&self) -> bool {
@@ -2711,6 +2719,7 @@ impl StartupCloseTicket {
     /// Move the original admitted birth into its existing startup compensation.
     /// This is not new admission. The exact close consumer must withdraw this
     /// permit before preparation and restore it on any source-preserving retry.
+    #[cfg(feature = "beam")]
     pub(crate) fn retain_lifecycle(
         &self,
         permit: dreamvm_resources::trace_lifecycle::TraceLifecyclePermit,

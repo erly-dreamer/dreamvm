@@ -4486,3 +4486,11 @@ current IP and count-qualified unpublished holder suffix, followed by ordinary
 same-IP replay. Single-result builders and consumers retain their existing law.
 This selected cohort uses existing source pins; fused imported sources decline
 before transit rather than dropping outputs. Match contexts remain immutable.
+
+Selected terminal preparation retains canonical lifecycle admission in its
+already admitted cleanup cohort before source withdrawal. Startup compensation
+withdraws the original birth permit from its existing exact ticket, so Gathering
+continues accepted cleanup rather than reacquiring or pausing it. Refusal
+restores the same terminal/source and permit; physical Dead completion releases
+the permit after its directory claim. This is the lifecycle exclusion consumer,
+not a second process or cleanup authority.
