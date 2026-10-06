@@ -149,7 +149,10 @@ B.p("loaded.from_b", loaded_b)
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(40));
+    // This bounds compiler startup and the complete reload sequence, not
+    // query latency. The exact OTP differential completes in about 67 seconds
+    // on the debug interpreter; leave headroom below nextest's 180-second cap.
+    let actual = run_bounded(dream, Duration::from_secs(90));
 
     assert!(
         !actual.timed_out,
