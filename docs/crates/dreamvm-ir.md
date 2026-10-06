@@ -475,6 +475,13 @@ Both indexes retain owned canonical `(Atom, arity)` keys but accept a borrowed
 lookup probe. Dispatch therefore uses the canonical identity directly without
 cloning the Arc-backed atom on every resolution.
 
+Canonical hidden native-entry images delegate with `CallExtOnly`. The image
+retains the target MFA for dispatch and introspection but publishes no helper
+return continuation. A root native entry therefore has no caller; an entry
+with a real incoming continuation preserves that continuation through values,
+traps, yields, exceptions, and call/return tracing. The interpreter owns those
+ordinary tail-call transitions and their source-preserving retries.
+
 Module-local caches are derived from immutable module data:
 
 - function, exported-function, and entry-offset indexes are built lazily;

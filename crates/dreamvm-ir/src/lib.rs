@@ -4288,9 +4288,10 @@ impl DreamModule {
     /// Process entry points normally resolve to an exported label in a loaded
     /// module. A native target has no such label: its loaded BEAM file usually
     /// carries only a `nif_error` stub. Each entry here executes an ordinary
-    /// non-tail `CallExt` followed by `Return`, preserving native dispatch,
-    /// traps, exceptions, higher-order continuations, and user-visible MFA
-    /// introspection without creating a public helper module.
+    /// tail `CallExtOnly`, preserving the actual incoming continuation rather
+    /// than publishing an internal entry frame as the caller. Native dispatch,
+    /// traps, exceptions, and higher-order continuations retain their ordinary
+    /// tail-call behavior without creating a public helper module.
     ///
     /// Input order does not affect the image. Exact duplicate MFAs collapse to
     /// one entry after canonical function-and-arity ordering. Every member must
@@ -4337,7 +4338,7 @@ impl DreamModule {
             .expect("the native module atom is retained");
         let instruction_capacity = entries
             .len()
-            .checked_mul(3)
+            .checked_mul(2)
             .ok_or(IrError::NativeEntryModuleIndexOverflow)?;
         let mut functions = Vec::new();
         functions
@@ -4366,7 +4367,7 @@ impl DreamModule {
             });
             instructions.extend([
                 Instruction::Label { n: label_number },
-                Instruction::CallExt {
+                Instruction::CallExtOnly {
                     arity: mfa.arity,
                     dest: ExtFunc {
                         module: module_locus,
@@ -4375,7 +4376,6 @@ impl DreamModule {
                         bif_slot: None,
                     },
                 },
-                Instruction::Return,
             ]);
         }
 
@@ -5422,8 +5422,8 @@ mod tests {
         assert_eq!(grouped.module_name(), &module);
         assert!(grouped.metadata.exports.is_empty());
         assert_eq!(grouped.functions.len(), 3, "the exact duplicate collapses");
-        assert_eq!(grouped.instructions.len(), 9);
-        let expected = [(&first, 1, 0), (&first, 2, 3), (&second, 0, 6)];
+        assert_eq!(grouped.instructions.len(), 6);
+        let expected = [(&first, 1, 0), (&first, 2, 2), (&second, 0, 4)];
         for (index, (function, arity, offset)) in expected.into_iter().enumerate() {
             let declared = &grouped.functions[index];
             assert_eq!(grouped.atom(declared.name), Some(function));
@@ -5431,10 +5431,10 @@ mod tests {
             assert_eq!(grouped.label_offsets.get(&declared.entry), Some(&offset));
             assert_eq!(grouped.resolve_function(function, arity), Some(offset));
             assert!(matches!(
-                &grouped.instructions[offset..offset + 3],
+                &grouped.instructions[offset..offset + 2],
                 [
                     Instruction::Label { .. },
-                    Instruction::CallExt {
+                    Instruction::CallExtOnly {
                         arity: call_arity,
                         dest: ExtFunc {
                             module: call_module,
@@ -5443,7 +5443,6 @@ mod tests {
                             bif_slot: None,
                         },
                     },
-                    Instruction::Return,
                 ] if *call_arity == arity
                     && *target_arity == arity
                     && grouped.atom(*call_module) == Some(&module)
