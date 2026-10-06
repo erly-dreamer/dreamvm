@@ -20612,7 +20612,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         same_owner: bool,
     ) -> Result<(), ResidentEtsFailure> {
         let Some(holder) = self.resident_ets.as_ref() else {
-            eprintln!("ETS_STALE absent-holder ip={} request={request:?}", self.ip);
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if self.ip != request.resume_ip
@@ -20624,17 +20623,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.destination != request.destination
             || !self.prepared_operand_destination_matches(Register::X(0), request.destination)
         {
-            eprintln!(
-                "ETS_STALE geometry ip={} request={request:?} same_owner={} generation={} holder_ip={} operation={:?} holder_owner={} destination={} x0_destination={}",
-                self.ip,
-                same_owner,
-                holder.generation,
-                holder.resume_ip,
-                holder.operation,
-                holder.owner.same_dispatch_owner(&request.owner),
-                holder.destination == request.destination,
-                self.prepared_operand_destination_matches(Register::X(0), request.destination),
-            );
             return Err(ResidentEtsFailure::StaleRequest);
         }
         Ok(())
@@ -20647,11 +20635,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         registry: Arc<ResidentEtsRegistry>,
     ) -> Result<(), ResidentEtsFailure> {
         if self.resident_ets.is_some() {
-            eprintln!(
-                "ETS_STALE begin-existing-holder ip={} requested={operation:?} existing={:?}",
-                self.ip,
-                self.resident_ets.as_ref().map(|holder| holder.operation)
-            );
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let next_generation = self
@@ -22778,17 +22761,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.operation != operation
             || !holder.owner.same_dispatch_owner(owner)
         {
-            eprintln!(
-                "ETS_STALE terminal-replay ip={} operation={operation:?} holder_ip={} holder_operation={:?} owner_matches={} generation={} ready={} badarg={} system_limit={}",
-                self.ip,
-                holder.resume_ip,
-                holder.operation,
-                holder.owner.same_dispatch_owner(owner),
-                holder.generation,
-                matches!(holder.stage, ResidentEtsStage::Ready),
-                matches!(holder.stage, ResidentEtsStage::Badarg),
-                matches!(holder.stage, ResidentEtsStage::SystemLimit),
-            );
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let terminal = match holder.stage {
@@ -23937,21 +23909,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentEtsStage::MissingOrderedInsert { .. }
             | ResidentEtsStage::BagCandidates { .. }
             | ResidentEtsStage::InsertSources { .. }
-            | ResidentEtsStage::Delete { .. } => {
-                eprintln!(
-                    "ETS_START_STAGE_REFUSAL stage={:?} operation={:?} batch={:?}",
-                    core::mem::discriminant(&holder.stage),
-                    request.operation,
-                    holder.insert_batch.as_ref().map(|batch| (
-                        batch.next,
-                        batch.roots.len(),
-                        batch.cursor.is_some(),
-                        batch.inserting,
-                        batch.list_tail,
-                    )),
-                );
-                Err(ResidentEtsFailure::StaleRequest)
-            }
+            | ResidentEtsStage::Delete { .. } => Err(ResidentEtsFailure::StaleRequest),
         }
     }
 

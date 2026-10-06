@@ -4869,3 +4869,10 @@ generation and lane checks remain mandatory. Direct kill keeps its existing
 out-of-band precedence through exclusion, wake and slot admission checks.
 Once removal or abort retires the candidate, the unchanged ordinary signal
 FIFO becomes eligible again.
+
+Rejected optimistic ETS insertion returns its original admitted batch to the
+interpreter-owned hash or ordered query. The completed commit action releases
+its scheduler request before that source transition resumes; generation and
+all inventoried input roots stay with the same holder. Allocation and root
+refusals retain the unchanged scheduler action instead. An accepted table
+publication never follows this restart path.
