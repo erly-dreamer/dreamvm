@@ -10499,7 +10499,9 @@ fn advance_claimed_selected_owner_exit(
         // Keep the same selected terminal and retry seat before any fanout.
         // Exact StartupClose has already claimed its existing ticket, so
         // cancellation proceeds without opening first-opcode eligibility.
-        return ClaimedSelectedOwnerExitAdvance::Deferred;
+        return ClaimedSelectedOwnerExitAdvance::Rejected(
+            SelectedOwnerExitPrepareDisposition::Retry,
+        );
     }
     #[cfg(feature = "beam")]
     if let (
@@ -10512,7 +10514,9 @@ fn advance_claimed_selected_owner_exit(
         && !selected.prepared.birth_seq_trace_installed
     {
         if !install_pending_birth_terminal_token(state, host_attachments, fibers, lease) {
-            return ClaimedSelectedOwnerExitAdvance::Deferred;
+            return ClaimedSelectedOwnerExitAdvance::Rejected(
+                SelectedOwnerExitPrepareDisposition::Retry,
+            );
         }
         selected.prepared.birth_seq_trace_installed = true;
     }
