@@ -187,6 +187,15 @@ proptest = { workspace = true }
 trybuild = { workspace = true }
 criterion = { workspace = true }
 
+# These real-BEAM tests use the selected owned-ingress/mailbox test hooks.
+[[test]]
+name = "mailbox_await"
+required-features = ["test-observability"]
+
+[[test]]
+name = "busy_dist_port_monitor"
+required-features = ["test-observability"]
+
 [[test]]
 name = "cross_sched_process_info_resume"
 required-features = ["test-observability"]
