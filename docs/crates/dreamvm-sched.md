@@ -4802,3 +4802,10 @@ Boot-time ERTS preloaded activation discards the parsed Line chunk before
 lowering, matching OTP's make_preload executable cohort. Installed ebin files
 may retain that chunk, but they are not the runtime's preloaded source origin.
 Ordinary module activation and later disk reload retain their own line metadata.
+
+Local and routed Port-monitor DOWN publication reserve the original private
+monitor reference alongside the existing inbox message token before heap
+installation. The Home demonitor ACK follows accepted DOWNs on the same raw
+FIFO. Caller flush removes that exact delivered identity after terminal return
+admission; it does not inspect arbitrary message tuples or replay publication
+after a capacity refusal.

@@ -2778,11 +2778,11 @@ impl Scheduler {
                     Ok(prepared) => prepared,
                     Err(_) => return Err(restore_routed_port_monitor_down(down)),
                 };
-                let publication = match self.kernel.publish_selected_message_owned_build_plan(
+                let publication = match self.kernel.publish_selected_port_monitor_down_plan(
                     &down.observer,
+                    down.mref.clone(),
                     plan,
                     owned,
-                    true,
                 ) {
                     Ok(publication) => publication,
                     Err(_) => return Err(restore_routed_port_monitor_down(down)),

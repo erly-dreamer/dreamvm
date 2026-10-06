@@ -56381,6 +56381,7 @@ impl ProcessKernel {
             priority,
             wake_target,
             Some(from),
+            None,
         )
     }
 
@@ -58532,6 +58533,7 @@ impl ProcessKernel {
             false,
             wake_target,
             None,
+            None,
         )
     }
 
@@ -58552,6 +58554,28 @@ impl ProcessKernel {
             false,
             wake_target,
             None,
+            None,
+        )
+    }
+
+    /// Publish the original Port DOWN with its exact private flush identity.
+    /// Reservation precedes heap installation; refusal leaves the source FIFO intact.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_selected_port_monitor_down_plan(
+        &mut self,
+        target: &DreamPid,
+        reference: DreamRef,
+        plan: PreparedTermBuildPlan,
+        owned: Vec<OwnedTerm>,
+    ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        self.publish_selected_mailbox_payload(
+            target,
+            SelectedMailboxPayload::BuildOwned { plan, owned },
+            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+            false,
+            true,
+            None,
+            Some(reference),
         )
     }
 
@@ -59617,6 +59641,7 @@ impl ProcessKernel {
         wake_target: bool,
         output_count: usize,
         from: Option<dreamvm_resources::SelectedMessageFrom>,
+        monitor_down: Option<DreamRef>,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
         let receive_vm = self.vm_registries.clone();
         let Some((directory, key)) = self.host_attachments.active_identity(target) else {
@@ -59651,10 +59676,18 @@ impl ProcessKernel {
                     .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
                 output.resize(output_count, heap_scope.non_value());
                 let mut output = output.into_boxed_slice();
-                let reservation = process
-                    .inbox
-                    .reserve_message_insertion(token, priority, output.len())
-                    .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+                let reservation = match monitor_down {
+                    Some(reference) => process.inbox.reserve_monitor_down_message_insertion(
+                        reference,
+                        token,
+                        priority,
+                        output.len(),
+                    ),
+                    None => process
+                        .inbox
+                        .reserve_message_insertion(token, priority, output.len()),
+                }
+                .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                 let receive_trace = from.and_then(|from| {
                     (!routes.is_empty()).then(|| dreamvm_process::SelectedPendingReceiveTrace {
                         bookmark: reservation.selected_message_bookmark(),
@@ -59752,6 +59785,10 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "message source, original monitor identity and delivery custody join the same transaction"
+    )]
     fn publish_selected_mailbox_payload(
         &mut self,
         target: &DreamPid,
@@ -59760,6 +59797,7 @@ impl ProcessKernel {
         priority: bool,
         wake_target: bool,
         from: Option<dreamvm_resources::SelectedMessageFrom>,
+        monitor_down: Option<DreamRef>,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
         let receive_vm = self.vm_registries.clone();
         let token_has_label = matches!(
@@ -59787,6 +59825,7 @@ impl ProcessKernel {
                 wake_target,
                 output_count,
                 from,
+                monitor_down,
             );
         }
         let atom_table = Arc::clone(&self.atom_table);
@@ -59827,11 +59866,23 @@ impl ProcessKernel {
                             .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
                         output.resize(output_count, heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
-                        let reservation = resident
-                            .process_mut()
-                            .inbox
-                            .reserve_message_insertion(token, priority, output.len())
-                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+                        let reservation = match monitor_down {
+                            Some(reference) => resident
+                                .process_mut()
+                                .inbox
+                                .reserve_monitor_down_message_insertion(
+                                    reference,
+                                    token,
+                                    priority,
+                                    output.len(),
+                                ),
+                            None => resident.process_mut().inbox.reserve_message_insertion(
+                                token,
+                                priority,
+                                output.len(),
+                            ),
+                        }
+                        .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                         let receive_trace = from.and_then(|from| {
                             (!routes.is_empty()).then(|| {
                                 dreamvm_process::SelectedPendingReceiveTrace {
@@ -59975,10 +60026,22 @@ impl ProcessKernel {
                             .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
                         output.resize(output_count, heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
-                        let reservation = process
-                            .inbox
-                            .reserve_message_insertion(token, priority, output.len())
-                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+                        let reservation = match monitor_down {
+                            Some(reference) => {
+                                process.inbox.reserve_monitor_down_message_insertion(
+                                    reference,
+                                    token,
+                                    priority,
+                                    output.len(),
+                                )
+                            }
+                            None => process.inbox.reserve_message_insertion(
+                                token,
+                                priority,
+                                output.len(),
+                            ),
+                        }
+                        .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                         let receive_trace = from.and_then(|from| {
                             (!routes.is_empty()).then(|| {
                                 dreamvm_process::SelectedPendingReceiveTrace {
@@ -83774,6 +83837,7 @@ mod tests {
                     Some(dreamvm_resources::SelectedMessageFrom::Process(
                         tracer.clone(),
                     )),
+                    None,
                 )
                 .expect("native destination publishes the source message")
                 .expect("native destination remains live");
@@ -89241,6 +89305,56 @@ mod tests {
             0,
             "a cancelled monitor must not deliver a stale DOWN"
         );
+        #[cfg(feature = "beam")]
+        {
+            // A Port DOWN already built into this same inbox must retain the
+            // private reference identity used by the real demonitor flush.
+            let reference = kernel.services.mint_ref();
+            let wrong_reference = kernel.services.mint_ref();
+            let port = kernel.state.identity_domain().mint_port(77).unwrap();
+            let down = dreamvm_port::PortMonitorDown {
+                owner_exit_receipt: None,
+                observer: observer.clone(),
+                mref: reference.clone(),
+                object: dreamvm_port::PortDownObject::Handle(port),
+                reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+            };
+            let (plan, owned) = dreamvm_port::prepare_selected_port_monitor_down_plan(
+                &down,
+                &kernel.state.local_node(),
+            )
+            .unwrap();
+            kernel
+                .publish_selected_port_monitor_down_plan(&observer, reference.clone(), plan, owned)
+                .unwrap()
+                .expect("the original Port DOWN publishes once");
+            let key = LocalPidKey::validated(kernel.state.identity_domain(), &observer).unwrap();
+            let state = &mut kernel.state;
+            let mut lease = kernel.residents.lease_pid(&observer).unwrap().unwrap();
+            lease.with_exact_resident(|resident, _heap| {
+                let mut context = ResidentCallbackContext {
+                    state,
+                    residents: ResidentAccess::Current(resident),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
+                ResidentOps::with_callbacks(
+                    &mut context,
+                    &ResidentCallbackContext::CALLBACKS,
+                    Some(CurrentResident::new(&observer, &key)),
+                    |ops| {
+                        assert!(ops.has_exact_current_delivered_monitor_down(&reference));
+                        assert!(!ops.remove_exact_current_delivered_monitor_down(&wrong_reference));
+                        assert!(ops.remove_exact_current_delivered_monitor_down(&reference));
+                        assert!(!ops.remove_exact_current_delivered_monitor_down(&reference));
+                    },
+                );
+            });
+            lease.finish_parked();
+            assert_eq!(
+                kernel.with_resident(&observer, |process| process.inbox.message_len()),
+                Some(0)
+            );
+        }
     }
 
     #[cfg(not(feature = "beam"))]

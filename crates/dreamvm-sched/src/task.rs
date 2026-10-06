@@ -4354,17 +4354,6 @@ impl PendingResidentClassicBirth {
         Ok(())
     }
 
-    /// Withdraw original cancellation/publication sources without destroying
-    /// them under a task loan. The caller retains this tuple through exact
-    /// rollback and independent guard-free retirement.
-    #[allow(dead_code, reason = "kernel classic birth cancellation is joined next")]
-    pub(crate) fn withdraw_sources(&mut self) -> (
-        Option<dreamvm_interp::ResidentPortSettlementRequest>, PendingResidentClassicBirthPhase,
-    ) {
-        (self.request.take(), std::mem::replace(
-            &mut self.phase, PendingResidentClassicBirthPhase::Withdrawn))
-    }
-
     /// Cancel and retire original sources outside every execution/table loan.
     /// The exact owning table must still retain this token's Pending seat.
     pub(crate) fn cancel_and_retire(mut self, table: &mut dreamvm_port::PortTable)

@@ -137,7 +137,7 @@ impl Scheduler {
                     };
                 match self
                     .kernel
-                    .publish_selected_message_owned_build_plan(&observer, plan, owned, true)
+                    .publish_selected_port_monitor_down_plan(&observer, mref.clone(), plan, owned)
                 {
                     Ok(publication) => publication,
                     Err(_) => break,
