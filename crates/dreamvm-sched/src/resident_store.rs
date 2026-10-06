@@ -3648,14 +3648,32 @@ impl ResidentStore {
 
     /// Observe one canonical arena seat before owner-local teardown.
     ///
-    /// Vacant seats return `None`. A live seat validates its current directory
-    /// and attachment identity, then returns an owned PID so every process
-    /// borrow ends before the caller advances cleanup or retires resources.
+    /// Vacant seats return `None`. Live and retained closing seats validate
+    /// their exact directory and attachment or prepared-close authority, then
+    /// return an owned PID for required cleanup outside the process borrow.
     /// The caller must settle abandoned leases before starting this walk.
     #[cfg(feature = "beam")]
     pub(crate) fn shutdown_resident_pid_at_seat(
         &self,
         seat: usize,
+    ) -> Result<Option<Pid>, ResidentSeatError> {
+        self.resident_pid_at_seat_for_cleanup(seat, true)
+    }
+
+    /// Trace visits exclude seats whose exact prepared close owns the body.
+    #[cfg(feature = "beam")]
+    pub(crate) fn live_resident_pid_at_seat(
+        &self,
+        seat: usize,
+    ) -> Result<Option<Pid>, ResidentSeatError> {
+        self.resident_pid_at_seat_for_cleanup(seat, false)
+    }
+
+    #[cfg(feature = "beam")]
+    fn resident_pid_at_seat_for_cleanup(
+        &self,
+        seat: usize,
+        include_prepared_closing: bool,
     ) -> Result<Option<Pid>, ResidentSeatError> {
         let slot = self
             .arena
@@ -3672,7 +3690,21 @@ impl ResidentStore {
         if indexed.index() != seat {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        self.current_address(indexed)?;
+        let pid = &slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?
+            .process
+            .pid;
+        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(slot.key) {
+            return Err(ResidentSeatError::ProcessIdentity);
+        }
+        // The existing writable observation validates a retained prepared close
+        // through its exact closing authority, without an ordinary heap loan.
+        let live = self.writable_address(pid)?.is_some();
+        if !live && !include_prepared_closing {
+            return Ok(None);
+        }
         Ok(Some(
             slot.body
                 .as_ref()

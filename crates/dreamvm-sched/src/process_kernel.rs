@@ -74916,7 +74916,7 @@ impl ProcessKernel {
             };
             if let Some(pid) = self
                 .residents
-                .shutdown_resident_pid_at_seat(seat)
+                .live_resident_pid_at_seat(seat)
                 .map_err(|_| Outcome::Retired)?
             {
                 match self.with_beam_task_mut(&pid, |task| {
@@ -74966,7 +74966,7 @@ impl ProcessKernel {
             }
             let pid = self
                 .residents
-                .shutdown_resident_pid_at_seat(visit.next)
+                .live_resident_pid_at_seat(visit.next)
                 .map_err(|_| Outcome::Retired)?;
             let Some(pid) = pid else {
                 if owner
