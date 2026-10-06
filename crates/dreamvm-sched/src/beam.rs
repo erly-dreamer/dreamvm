@@ -9012,6 +9012,7 @@ mod tests {
     #[test]
     fn abnormal_port_exit_revokes_the_non_trapping_owner_exactly_once() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        sched.kernel.claim_resident_home().expect("the proof owns the exact resident home");
         let pid = sched.test_admit_resident(SpawnOpts::default());
         let owner = sched
             .capture_resource_owner(&pid)
@@ -9037,6 +9038,17 @@ mod tests {
             .kernel
             .commit_selected_natural_port_exit(delivery)
             .unwrap();
+        assert!(sched.kernel.resident_has_staged_ingress(&pid));
+        let staged = sched.kernel.drain_selected_resident_staging_with_tracer_context(
+            &pid,
+            Some(&mut sched.io.port_table),
+            &crate::selected_tracer_event::SelectedTracerEventContext::new(&sched.env),
+            sched.id.0,
+        );
+        assert!(matches!(
+            staged,
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ), "the accepted Port exit reaches the original arrival-ordered inbox");
         sched.drain_taskless_process_work(&pid);
         assert_eq!(sched.kernel.pending_owner_exit_retry_len(), 1,
             "the original Port-signal terminal remains in scheduler cleanup custody");
