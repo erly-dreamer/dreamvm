@@ -3401,6 +3401,28 @@ impl Scheduler {
                 break;
             };
             match req.into_kind() {
+                crate::spawn_child::SpawnChildRequestKind::BeamBirthRelease {
+                    pid, generation, drive_gate, acknowledgement,
+                } => {
+                    let mut acknowledgement = Some(acknowledgement);
+                    self.kernel.release_selected_beam_birth(
+                        &pid, generation, &drive_gate, &mut acknowledgement,
+                    );
+                    // Stale/missing target sources retire here, outside a lease.
+                    drop(acknowledgement);
+                }
+                crate::spawn_child::SpawnChildRequestKind::BeamBirth { source, reply } => {
+                    if reply.is_closed() {
+                        // No target process exists yet. The detached source
+                        // cohort is withdrawn without a resident lease.
+                        drop(source);
+                        continue;
+                    }
+                    let result = self.kernel.admit_selected_beam_birth(source, cleanup.clone());
+                    // An abandoned accepted receipt closes that exact gated
+                    // child through the existing startup cleanup lane.
+                    let _ = reply.send(result);
+                }
                 crate::spawn_child::SpawnChildRequestKind::Admit {
                     opts,
                     builder,

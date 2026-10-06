@@ -4018,6 +4018,26 @@ argument list, and publication uses the existing process signal or Port frame
 transaction after child admission succeeds. Postpublication failures enter the
 existing contained caller terminal path, without replaying child admission.
 
+An explicit alternate scheduler for local spawn uses the existing child
+lifecycle lane. The requester detaches its authored roots and freezes trace
+inheritance before target admission. The target reserves the PID and pending
+BEAM plan on its own physical home, retaining the existing startup ticket as
+a gate. The caller's existing cold materialization seat holds the reply and
+cancellation phases. Parent link, monitor, alias and reply publication precede
+the move-only acknowledgement that installs the child's final sequential token
+and trace flags before opening the gate. The same gate withholds pre-entry
+terminal fanout, so a pending exit cannot publish DOWN before the spawn reply.
+
+Private cancellation claims the existing startup close ticket without opening
+first-opcode eligibility. A published birth instead sends its acknowledgement
+from the same postlease completion or terminal retirement carrier. The existing
+unbounded child sender refuses only sealed or disconnected owners, whose
+teardown owns the remaining gated seat. Spawn discovery capacity is reserved
+against the live resident bound before PID publication; acknowledgement does
+not add a fallible discovery allocation after the parent effects. Detached
+sources and trace cohorts retire after the resident loan ends, independently
+containing cleanup incidents.
+
 Selected-send source normalization completes in a separate call before the
 prepared destination stage can import an inbox cohort. The original move-only
 carrier crosses this boundary unchanged, including retries and early terminal

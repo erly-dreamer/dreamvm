@@ -896,7 +896,198 @@ pub(crate) fn resolve_child_request_link(
     Ok(Some(link))
 }
 
+/// Immutable source cohort retained by the existing child lifecycle lane.
+/// Its requester route binds the original parent generation, not a wire PID.
+#[cfg(feature = "beam")]
+pub(crate) struct SelectedBeamBirthSource {
+    pub(crate) requester: dreamvm_process::ResolvedPidRoute,
+    pub(crate) requester_directory: Arc<dreamvm_process::PidDirectory>,
+    pub(crate) target_wake: Arc<tokio::sync::Notify>,
+    pub(crate) proc_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    pub(crate) trace_inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+    pub(crate) parent_seq_trace: Option<crate::resident_store::PendingBeamSeqTrace>,
+    pub(crate) request: dreamvm_process::SelectedLocalSpawnRequest,
+    pub(crate) request_ref: Option<dreamvm_term::Ref>,
+    pub(crate) group_leader: Pid,
+    pub(crate) trace_flags: Option<u32>,
+    pub(crate) arguments: Vec<OwnedTerm>,
+    pub(crate) monitor_tag: Option<OwnedTerm>,
+    pub(crate) seq_trace: Option<crate::resident_store::PendingBeamSeqTrace>,
+}
+
+/// The source remains available on effect-free target admission refusal.
+#[cfg(feature = "beam")]
+pub(crate) enum SelectedBeamBirthReply {
+    Accepted(SelectedBeamBirthReceipt),
+    Refused(SelectedBeamBirthSource),
+    RequesterGone(SelectedBeamBirthSource),
+}
+
+/// The same startup cleanup baton changes purpose at parent publication.
+#[cfg(feature = "beam")]
+enum BeamBirthReceiptPhase {
+    BeforeReply,
+    ReplyPublished,
+}
+
+/// Move-only response of one target-owner birth transaction.
+/// Before publication, dropping it closes the exact gated child. Afterwards,
+/// cleanup requests gate release rather than killing a successfully born child.
+#[cfg(feature = "beam")]
+pub(crate) struct SelectedBeamBirthReceipt {
+    pub(crate) pid: Pid,
+    pub(crate) generation: DirectoryGeneration,
+    pub(crate) source: Option<SelectedBeamBirthSource>,
+    cleanup: Option<ChildCleanupRequest>,
+    drive_gate: ChildDriveGate,
+    phase: BeamBirthReceiptPhase,
+    acknowledgement: Option<SelectedBeamBirthAcknowledgement>,
+}
+
+#[cfg(feature = "beam")]
+impl SelectedBeamBirthReceipt {
+    pub(crate) fn prepare(
+        pid: Pid,
+        generation: DirectoryGeneration,
+        source: SelectedBeamBirthSource,
+        sender: ChildRequestSender,
+    ) -> (Self, ExactChildCleanup) {
+        let cleanup =
+            ExactChildCleanup::new(pid.clone(), generation, ChildExecutionKind::BeamIntent);
+        let drive_gate = ChildDriveGate::closed();
+        cleanup.bind_drive_gate(drive_gate.clone());
+        let receipt = Self {
+            pid: pid.clone(),
+            generation,
+            source: Some(source),
+            cleanup: Some(ChildCleanupRequest {
+                pid,
+                generation,
+                kind: ChildExecutionKind::BeamIntent,
+                sender,
+                ticket: cleanup.ticket.clone(),
+            }),
+            drive_gate,
+            phase: BeamBirthReceiptPhase::BeforeReply,
+            acknowledgement: None,
+        };
+        (receipt, cleanup)
+    }
+
+    /// A failed PID publication remains private to the original seat rollback.
+    pub(crate) fn disarm_private_rollback(&mut self) {
+        self.cleanup.take();
+    }
+
+    pub(crate) fn into_source(mut self) -> SelectedBeamBirthSource {
+        assert!(self.cleanup.is_none());
+        self.source
+            .take()
+            .expect("birth receipt retains its source cohort")
+    }
+
+    /// Prepare the final child token before any parent semantic publication.
+    pub(crate) fn prepare_acknowledgement(
+        &mut self,
+        seq_trace: Option<crate::resident_store::PendingBeamSeqTrace>,
+        trace_flags: Option<u32>,
+    ) {
+        assert!(matches!(self.phase, BeamBirthReceiptPhase::BeforeReply));
+        assert!(self.acknowledgement.is_none());
+        self.acknowledgement = Some(SelectedBeamBirthAcknowledgement {
+            seq_trace,
+            trace_flags,
+        });
+    }
+
+    pub(crate) fn reply_published(&mut self) {
+        assert!(self.acknowledgement.is_some());
+        self.phase = BeamBirthReceiptPhase::ReplyPublished;
+    }
+
+    /// Accepted enqueue moves the complete acknowledgement once. Refusal
+    /// returns its original detached sources to this same completion receipt.
+    pub(crate) fn try_release(&mut self) -> bool {
+        assert!(matches!(self.phase, BeamBirthReceiptPhase::ReplyPublished));
+        let Some(cleanup) = self.cleanup.as_ref() else {
+            return true;
+        };
+        let request = SpawnChildRequest(SpawnChildRequestKind::BeamBirthRelease {
+            pid: self.pid.clone(),
+            generation: self.generation,
+            drive_gate: self.drive_gate.clone(),
+            acknowledgement: self
+                .acknowledgement
+                .take()
+                .expect("one prepared birth acknowledgement"),
+        });
+        if let Err(error) = cleanup.sender.send(request) {
+            let SpawnChildRequestKind::BeamBirthRelease {
+                acknowledgement, ..
+            } = error.into_request().into_kind()
+            else {
+                unreachable!("the existing lane returns the original birth acknowledgement")
+            };
+            self.acknowledgement = Some(acknowledgement);
+            // This lane is unbounded. Its only refusal proves sealed ingress
+            // or a disconnected receiver, so target teardown owns the seat.
+            self.cleanup.take();
+            return true;
+        }
+        self.source
+            .as_ref()
+            .expect("birth source remains retained through acknowledgement")
+            .target_wake
+            .notify_one();
+        self.cleanup.take();
+        true
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for SelectedBeamBirthReceipt {
+    fn drop(&mut self) {
+        if matches!(self.phase, BeamBirthReceiptPhase::ReplyPublished) {
+            // A successfully published unlinked child belongs to the runtime,
+            // even if its caller exits before consuming the acknowledgement.
+            let _ = self.try_release();
+            // This unbounded mpsc lane refuses only after its ingress is sealed
+            // or its receiver is disconnected. Target teardown then owns the
+            // gated seat. Never reinterpret an
+            // already published birth as a cancellation of the child.
+            self.cleanup.take();
+            return;
+        }
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup.close();
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl ExactChildCleanup {
+    pub(crate) fn beam_birth_reply_pending(&self) -> bool {
+        self.kind == ChildExecutionKind::BeamIntent
+            && !self
+                .ticket
+                .claimed
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.drive_allowed()
+    }
+}
 pub(crate) enum SpawnChildRequestKind {
+    #[cfg(feature = "beam")]
+    BeamBirthRelease {
+        pid: Pid,
+        generation: DirectoryGeneration,
+        drive_gate: ChildDriveGate,
+        acknowledgement: SelectedBeamBirthAcknowledgement,
+    },
+    #[cfg(feature = "beam")]
+    BeamBirth {
+        source: SelectedBeamBirthSource,
+        reply: tokio::sync::oneshot::Sender<SelectedBeamBirthReply>,
+    },
     Admit {
         opts: SpawnOpts,
         builder: ChildBuilder,
@@ -949,6 +1140,17 @@ pub(crate) enum SpawnChildRequestKind {
 pub struct SpawnChildRequest(SpawnChildRequestKind);
 
 impl SpawnChildRequest {
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_beam_birth(
+        source: SelectedBeamBirthSource,
+    ) -> (Self, tokio::sync::oneshot::Receiver<SelectedBeamBirthReply>) {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        (
+            Self(SpawnChildRequestKind::BeamBirth { source, reply }),
+            receiver,
+        )
+    }
+
     /// Build a request whose reply can be awaited without blocking a Tokio
     /// worker.
     pub fn new_async(plan: ChildPlan) -> (Self, ChildReplyFuture) {
@@ -1037,6 +1239,11 @@ impl SpawnChildRequest {
                     });
                 }
                 *slot = Some(Box::new(requester));
+            }
+            #[cfg(feature = "beam")]
+            SpawnChildRequestKind::BeamBirth { .. }
+            | SpawnChildRequestKind::BeamBirthRelease { .. } => {
+                panic!("BEAM birth already carries its exact requester route")
             }
             SpawnChildRequestKind::Close { .. }
             | SpawnChildRequestKind::Activate { .. }
@@ -1451,6 +1658,8 @@ pub(crate) fn activate_child(
             .then_some(())
             .ok_or(ChildAdmissionError::ActivationFailed),
         #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamIntent => Err(ChildAdmissionError::ActivationFailed),
+        #[cfg(feature = "beam")]
         ChildExecutionKind::BeamFiber => {
             scheduler.activate_pending_child_fiber(pid, generation, drive_gate)
         }
@@ -1472,6 +1681,11 @@ pub(crate) fn release_child_drive(
     match kind {
         ChildExecutionKind::RustHost(key) => {
             scheduler_kernel_mut(scheduler).release_rust_host_gate(pid, generation, key, drive_gate)
+        }
+        #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamIntent => {
+            // BEAM births require their complete token acknowledgement.
+            false
         }
         #[cfg(feature = "beam")]
         ChildExecutionKind::BeamFiber => {
@@ -1500,6 +1714,10 @@ pub(crate) fn child_drive_gate_matches(
             kernel.rust_host_gate_matches(pid, generation, key, drive_gate)
         }
         #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamIntent => {
+            kernel.selected_beam_birth_gate_matches(pid, generation, drive_gate)
+        }
+        #[cfg(feature = "beam")]
         ChildExecutionKind::BeamFiber => {
             kernel.fiber_drive_gate_matches(pid, generation, drive_gate)
         }
@@ -1519,6 +1737,8 @@ pub(crate) fn release_child_startup_wait(
     match kind {
         ChildExecutionKind::RustHost(_) => false,
         #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamIntent => false,
+        #[cfg(feature = "beam")]
         ChildExecutionKind::BeamFiber => {
             scheduler.release_pending_child_startup_wait(pid, generation)
         }
@@ -1534,6 +1754,8 @@ pub(crate) enum ChildExecutionKind {
     RustHost(HostAttachmentKey),
     #[cfg(feature = "beam")]
     BeamFiber,
+    #[cfg(feature = "beam")]
+    BeamIntent,
     #[cfg(not(feature = "beam"))]
     NativeFiber,
 }
@@ -3454,6 +3676,8 @@ impl ResidentRuntimeSlot {
             match cleanup.kind {
                 ChildExecutionKind::RustHost(_) => Ok(()),
                 #[cfg(feature = "beam")]
+                ChildExecutionKind::BeamIntent => Err(()),
+                #[cfg(feature = "beam")]
                 ChildExecutionKind::BeamFiber => cleanup
                     .sender
                     .send(SpawnChildRequest::release_startup_wait(
@@ -4484,6 +4708,21 @@ impl std::fmt::Debug for ActiveChildReceipt {
             .field("pid", &self.core.as_ref().map(ChildReceiptCore::pid))
             .finish_non_exhaustive()
     }
+}
+
+/// Final child sequence source prepared by the original parent completion.
+#[cfg(feature = "beam")]
+pub(crate) struct SelectedBeamBirthAcknowledgement {
+    pub(crate) seq_trace: Option<crate::resident_store::PendingBeamSeqTrace>,
+    pub(crate) trace_flags: Option<u32>,
+}
+
+/// Existing target lane paired with its owner's existing wake notification.
+#[cfg(feature = "beam")]
+#[derive(Clone)]
+pub(crate) struct SelectedBeamBirthRoute {
+    pub(crate) sender: ChildRequestSender,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]

@@ -414,6 +414,13 @@ fn wire_scheduler_refs(
             )
             .collect::<Vec<_>>(),
     );
+    let beam_birth_routes: Arc<[crate::spawn_child::SelectedBeamBirthRoute]> = Arc::from(
+        scheds.iter().zip(notifies.iter()).map(|(scheduler, wake)| {
+            crate::spawn_child::SelectedBeamBirthRoute {
+                sender: scheduler.spawn_child_sender(), wake: Arc::clone(wake),
+            }
+        }).collect::<Vec<_>>(),
+    );
     let query_senders: Vec<_> = scheds
         .iter()
         .map(|scheduler| scheduler.substrate_query_sender())
@@ -434,6 +441,7 @@ fn wire_scheduler_refs(
         scheduler.install_process_capacity_notifies(notifies.clone());
 
         scheduler.install_trace_delivered_routes(Arc::clone(&trace_delivered_routes));
+        scheduler.install_selected_beam_birth_routes(Arc::clone(&beam_birth_routes));
     }
 
     // Every scheduler shares one PID directory. Selected process delivery

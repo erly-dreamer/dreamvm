@@ -175,6 +175,7 @@ enum PendingResidentMaterializationAttempt {
         request: dreamvm_interp::ResidentNifInitRequest,
         allocation_retry: bool,
     },
+    SpawnPostpublication(crate::process_kernel::PreparedRunningProcessBifContainment),
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
 }
@@ -1368,6 +1369,19 @@ fn settle_running_non_send_materialization<'scope>(
                         InterpError::SelectedTracePatternSourceFailed(failure),
                     )
                 }
+            }
+        }
+        PendingResidentMaterialization::LocalSpawn(pending) => {
+            use crate::process_kernel::RunningSelectedProcessBifSettlement as Settlement;
+            match active_kernel.settle_running_selected_remote_spawn(task, heap_scope, &mut slot.io.port_table, pending) {
+                Ok(Settlement::Continue) => PendingResidentMaterializationAttempt::Installed,
+                Ok(Settlement::LocalSpawn(pending)) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::LocalSpawn(pending)),
+                Ok(Settlement::PostpublicationIncident(containment)) =>
+                    PendingResidentMaterializationAttempt::SpawnPostpublication(containment),
+                Ok(_) => unreachable!("remote birth completion retains only its exact purpose"),
+                Err(failure) => PendingResidentMaterializationAttempt::Fatal(
+                    InterpError::StatelessBifDispatchFailed(failure)),
             }
         }
         PendingResidentMaterialization::RootlessTrace(pending) => {
@@ -5567,7 +5581,17 @@ impl Scheduler {
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
+                                PendingResidentMaterializationAttempt::SpawnPostpublication(containment) => {
+                                    let completion = PendingActiveBeamCompletion::new(
+                                        erl_pid.clone(), OwnedTerm::portable_nil(), PostBeamSlotEffect::None);
+                                    active_kernel.contain_running_process_bif_postpublication(
+                                        task, &mut heap_scope, containment, completion);
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
                                 PendingResidentMaterializationAttempt::Retry(request) => {
+                                    if matches!(&request, PendingResidentMaterialization::LocalSpawn(_)) {
+                                        selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                    }
                                     if matches!(
                                         &request,
                                         PendingResidentMaterialization::ReceiveRemoval(_)
@@ -7296,6 +7320,11 @@ impl Scheduler {
                             Arc::clone(slot.code_service),
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::LocalSpawn(pending)) => {
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::LocalSpawn(pending)));
+                                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Yielded(erl_pid));
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NameRegistry(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NameRegistry(pending)));
                                 finish_slot!(RunResult::Yielded(erl_pid));
@@ -9838,9 +9867,8 @@ impl Scheduler {
             }
 
             if let Some(pid) = selected_rootless_trace_callback.borrow_mut().take() {
-                match self
-                    .kernel
-                    .advance_selected_rootless_trace(&pid, &mut self.io.port_table)
+                let completion = self.kernel.advance_selected_local_spawn(&pid, &mut self.io.port_table);
+                match completion.or_else(|| self.kernel.advance_selected_rootless_trace(&pid, &mut self.io.port_table))
                 {
                     Some(Ok(true)) => self.nominate_selected_resident_service(&pid, 0),
                     Some(Err(incident)) => self.terminate_process_immediately_with_incident(

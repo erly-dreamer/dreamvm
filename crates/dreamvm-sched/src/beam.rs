@@ -5398,6 +5398,13 @@ impl Scheduler {
     /// off the scheduler thread. The scheduler runs the factory under
     /// `&mut Scheduler` at a slot boundary. Unclaimed successful replies retain
     /// cleanup ownership and queue a reap request when dropped.
+    pub(crate) fn install_selected_beam_birth_routes(
+        &mut self,
+        routes: Arc<[crate::spawn_child::SelectedBeamBirthRoute]>,
+    ) {
+        self.kernel.install_selected_beam_birth_routes(routes);
+    }
+
     pub fn spawn_child_sender(&self) -> crate::ChildRequestSender {
         self.kernel.spawn_child_sender()
     }

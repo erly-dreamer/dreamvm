@@ -126,6 +126,7 @@ pub(crate) enum PendingResidentMaterialization {
     WritableConstructionException(WritableConstructionSettlementRequest),
     WritableInitialization(WritableInitializationRequest),
     DistSpawn(PendingResidentDistSpawn),
+    LocalSpawn(PendingResidentLocalSpawn),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistry),
@@ -4181,6 +4182,63 @@ impl<P: SchedulingPolicy> Task<P> {
             outcome,
             retry_after_capacity_epoch: None,
         })
+    }
+}
+
+/// Completion of one target-owner BEAM birth in the existing cold task seat.
+/// Its sources are immutable owned roles; the original call retains only its
+/// qualified module and destination coordinates, never executable words.
+pub(crate) struct PendingResidentLocalSpawn {
+    pub(crate) call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    pub(crate) request: dreamvm_process::SelectedLocalSpawnRequest,
+    pub(crate) phase: PendingResidentLocalSpawnPhase,
+}
+
+pub(crate) enum PendingResidentLocalSpawnPhase {
+    Enqueue {
+        source: crate::spawn_child::SelectedBeamBirthSource,
+        route: crate::spawn_child::SelectedBeamBirthRoute,
+    },
+    AwaitTarget(tokio::sync::oneshot::Receiver<crate::spawn_child::SelectedBeamBirthReply>),
+    Accepted(crate::spawn_child::SelectedBeamBirthReceipt),
+    Refused(crate::spawn_child::SelectedBeamBirthSource),
+    Published {
+        receipt: crate::spawn_child::SelectedBeamBirthReceipt,
+        traces: Option<crate::process_kernel::PendingSelectedRootlessTrace>,
+    },
+    CompletedRefusal(crate::spawn_child::SelectedBeamBirthSource),
+    Ready,
+}
+
+impl PendingResidentLocalSpawn {
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        let phase = std::mem::replace(&mut self.phase, PendingResidentLocalSpawnPhase::Ready);
+        match phase {
+            PendingResidentLocalSpawnPhase::Published { mut receipt, traces } => {
+                if let Some(traces) = traces {
+                    if let Err(incident) = traces.retire() { first = Some(incident); }
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = receipt.try_release();
+                    drop(receipt);
+                }));
+                if let Err(incident) = result {
+                    if first.is_none() { first = Some(incident); }
+                    else { crate::host_attachment::retire_panic_contained(incident); }
+                }
+            }
+            phase => {
+                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(phase))) {
+                    first = Some(incident);
+                }
+            }
+        }
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self))) {
+            if first.is_none() { first = Some(incident); }
+            else { crate::host_attachment::retire_panic_contained(incident); }
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 

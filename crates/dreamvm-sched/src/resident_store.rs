@@ -651,6 +651,14 @@ impl ResidentExecution {
                 crate::spawn_child::ChildExecutionKind::RustHost(*attachment),
             ),
             #[cfg(feature = "beam")]
+            ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _)) => {
+                Some(crate::spawn_child::ChildExecutionKind::BeamIntent)
+            }
+            #[cfg(feature = "beam")]
+            ResidentExecutionView::Active(ActiveExecution::Beam(_)) if !process.flags.is_fiber => {
+                Some(crate::spawn_child::ChildExecutionKind::BeamIntent)
+            }
+            #[cfg(feature = "beam")]
             ResidentExecutionView::PendingSpawn(PendingPlan::BeamFiber { .. }) => {
                 Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
             }
@@ -1637,6 +1645,25 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
 }
 
 impl CommittedResidentSeat<'_> {
+    /// Bind the existing startup ticket before the private seat becomes public.
+    #[cfg(feature = "beam")]
+    fn bind_beam_birth_cleanup(&mut self, cleanup: crate::spawn_child::ExactChildCleanup) {
+        let store = self
+            .store
+            .as_deref_mut()
+            .expect("private seat retains its store");
+        let body = store.resident_body_mut(self.address);
+        assert!(matches!(
+            body.execution.view(),
+            ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _))
+        ));
+        assert!(body.startup_cleanup.is_none());
+        body.startup_cleanup = Some(cleanup);
+        // The existing FIFO is discovery, not the startup gate. A gated
+        // birth must not obstruct unrelated pending BEAM children.
+        store.pending_spawn.remove(self.address.slot);
+    }
+
     /// Disarm private rollback after the directory publication succeeds.
     pub(crate) fn commit(mut self) -> ResidentAddress {
         self.store = None;
@@ -2085,6 +2112,156 @@ impl ResidentStore {
         Ok(child)
     }
 
+    /// Reserve and seat a BEAM child on this physical owner, without borrowing
+    /// the requester process or moving a process reserved on another home.
+    /// All fallible preparation precedes PID publication. Original detached
+    /// sources remain in the reply receipt throughout private candidate rollback.
+    #[cfg(feature = "beam")]
+    pub(crate) fn admit_selected_beam_birth(
+        &mut self,
+        state: &mut ProcessState,
+        source: crate::spawn_child::SelectedBeamBirthSource,
+        sender: crate::spawn_child::ChildRequestSender,
+    ) -> crate::spawn_child::SelectedBeamBirthReply {
+        use crate::spawn_child::{SelectedBeamBirthReceipt, SelectedBeamBirthReply};
+        if !Arc::ptr_eq(&source.requester_directory, &state.pid_directory_handle())
+            || !matches!(
+                state.re_resolve_pid_route(&source.requester),
+                dreamvm_process::PidRouteRelation::Current
+            )
+        {
+            return SelectedBeamBirthReply::RequesterGone(source);
+        }
+        // These copies retain canonical immutable roots while the original
+        // cohort protects rollback from final resource destruction.
+        let mut arguments = Vec::new();
+        if arguments.try_reserve_exact(source.arguments.len()).is_err() {
+            return SelectedBeamBirthReply::Refused(source);
+        }
+        arguments.extend(source.arguments.iter().cloned());
+        let table = state.arc_atom_table();
+        let Ok(module) = table.intern(source.request.module.as_str()) else {
+            return SelectedBeamBirthReply::Refused(source);
+        };
+        let Ok(function) = table.intern(source.request.function.as_str()) else {
+            return SelectedBeamBirthReply::Refused(source);
+        };
+        let Ok(pending) = PreparedPendingPlanStorage::try_new() else {
+            return SelectedBeamBirthReply::Refused(source);
+        };
+        let Ok(reserved) = state.reserve_child_process(source.request.opts.clone(), self.home())
+        else {
+            return SelectedBeamBirthReply::Refused(source);
+        };
+        let Ok((mut candidate, mut publication)) = reserved.into_runtime_admission() else {
+            return SelectedBeamBirthReply::Refused(source);
+        };
+        let parent = source.requester.key().pid().clone();
+        let monitor_ref = source.request.monitor.and(source.request_ref.clone());
+        if candidate
+            .prepare_selected_local_spawn_child(
+                parent,
+                source.group_leader.clone(),
+                source.request.system_process,
+                source.trace_flags,
+                source.request.link.is_some(),
+                source.request.link.is_some_and(|link| link.priority),
+                monitor_ref,
+            )
+            .is_err()
+        {
+            return SelectedBeamBirthReply::Refused(source);
+        }
+        let pid = candidate.pid().clone();
+        let generation = candidate.directory_generation();
+        let trace = source.seq_trace.as_ref().map(|trace| PendingBeamSeqTrace {
+            label: trace.label.clone(),
+            metadata: trace.metadata.clone(),
+        });
+        let intent = SpawnIntent::resident_mfa(module, function, arguments);
+        let Ok(seat) = self.prepare_runtime_seat(
+            candidate,
+            &publication,
+            ResidentExecution::PendingSpawn(pending.install(PendingPlan::Beam(intent, trace))),
+            InitialMembership::Parked,
+        ) else {
+            return SelectedBeamBirthReply::Refused(source);
+        };
+        let (mut receipt, cleanup) =
+            SelectedBeamBirthReceipt::prepare(pid, generation, source, sender);
+        let mut resident = seat.install();
+        resident.bind_beam_birth_cleanup(cleanup);
+        if !publication.try_publish() {
+            // The seat is still private. Disarm its external close baton;
+            // rollback owns removal, then return the exact original sources.
+            receipt.disarm_private_rollback();
+            drop(resident);
+            return SelectedBeamBirthReply::Refused(receipt.into_source());
+        }
+        let _ = resident.commit();
+        SelectedBeamBirthReply::Accepted(receipt)
+    }
+
+    /// Restore the existing spawn discovery seat after parent publication.
+    /// The receipt has already released this exact shared gate; no new gate
+    /// or process identity is admitted here.
+    #[cfg(feature = "beam")]
+    pub(crate) fn release_selected_beam_birth(
+        &mut self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        gate: &ChildDriveGate,
+        acknowledgement: &mut Option<crate::spawn_child::SelectedBeamBirthAcknowledgement>,
+    ) -> Result<bool, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(false);
+        };
+        if address.directory != generation {
+            return Ok(false);
+        }
+        let body = self.resident_body(address);
+        if gate.is_released()
+            || !body.startup_cleanup.as_ref().is_some_and(|cleanup| {
+                cleanup.matches(pid, generation, ChildExecutionKind::BeamIntent)
+                    && cleanup.drive_gate_matches(gate)
+            })
+        {
+            return Ok(false);
+        }
+        let terminal_pending = body.pending_owner_exit.is_some();
+        if !matches!(
+            body.execution.view(),
+            ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _))
+        ) {
+            return Ok(false);
+        }
+        let pending = if terminal_pending {
+            None
+        } else {
+            Some(self.prepare_pending_pid(pid, PendingResidentKind::Spawn)?)
+        };
+        let body = self.resident_body_mut(address);
+        let ResidentExecution::PendingSpawn(plan) = &mut body.execution else {
+            unreachable!("the exact private birth retains its pending plan")
+        };
+        let PendingPlan::Beam(_, token) = plan.plan_mut() else {
+            unreachable!("the checked pending plan retains its BEAM purpose")
+        };
+        assert!(token.is_none(), "one birth installs its final token once");
+        let accepted = acknowledgement
+            .take()
+            .expect("one complete birth acknowledgement");
+        *token = accepted.seq_trace;
+        if let Some(flags) = accepted.trace_flags {
+            body.process.flags.trace_flags = flags;
+        }
+        gate.release();
+        if let Some(pending) = pending {
+            self.commit_prepared_pending(pending);
+        }
+        Ok(true)
+    }
+
     /// Admit one inbound distributed-spawn child and publish its reply seat
     /// through the same allocation-complete terminal.
     #[cfg(feature = "beam")]
@@ -2301,6 +2478,12 @@ impl ResidentStore {
         self.index
             .try_reserve(1)
             .map_err(|_| ResidentSeatError::Allocation)?;
+
+        // Birth acknowledgement may restore a parked intent after arbitrary
+        // intervening admissions. Reserve against the same live-seat bound,
+        // so that restoring discovery cannot allocate after parent publication.
+        self.pending_spawn
+            .prepare_live_resident_bound(self.index.len().saturating_add(1))?;
 
         self.pending_owner_exit
             .prepare_live_resident_bound(self.index.len().saturating_add(1))?;
@@ -5230,6 +5413,10 @@ impl PendingBeamIntentClaim<'_, '_> {
         self.seq_trace = token;
     }
 
+    pub(crate) fn seq_trace(&self) -> Option<&PendingBeamSeqTrace> {
+        self.seq_trace.as_ref()
+    }
+
     pub(crate) fn process(&self) -> &Process {
         self.lease.process()
     }
@@ -5306,13 +5493,10 @@ impl PendingBeamIntentClaim<'_, '_> {
 #[cfg(feature = "beam")]
 impl Drop for PendingBeamIntentClaim<'_, '_> {
     fn drop(&mut self) {
-        let Some(pending) = self.pending.take() else {
+        let pending = self.pending.take();
+        let Some(intent) = self.intent.take() else {
             return;
         };
-        let intent = self
-            .intent
-            .take()
-            .expect("an uncommitted pending-spawn claim retains its intent");
         let prior = std::mem::replace(
             &mut self.lease.body_mut().execution,
             ResidentExecution::PendingSpawn(
@@ -5326,7 +5510,9 @@ impl Drop for PendingBeamIntentClaim<'_, '_> {
             matches!(prior, ResidentExecution::Active(ActiveExecution::Taskless)),
             "pending-spawn rollback restores only its private zero-task shape"
         );
-        self.lease.restore_pending_front(pending);
+        if let Some(pending) = pending {
+            self.lease.restore_pending_front(pending);
+        }
     }
 }
 
@@ -5458,6 +5644,43 @@ impl<'store> RunLease<'store> {
 
     pub(crate) fn execution_kind(&self) -> ResidentExecutionKind {
         self.body().execution.kind()
+    }
+
+    /// Lend the same immutable pending birth plan during its terminal's
+    /// taskless heap build, without inserting it into spawn discovery.
+    #[cfg(feature = "beam")]
+    pub(crate) fn claim_selected_birth_terminal_intent(
+        &mut self,
+    ) -> Result<PendingBeamIntentClaim<'_, 'store>, ResidentSeatError> {
+        if !self.body().startup_cleanup.as_ref().is_some_and(|cleanup| {
+            cleanup.matches(
+                &self.process().pid,
+                self.address.directory,
+                ChildExecutionKind::BeamIntent,
+            )
+        }) || !matches!(
+            self.body().execution.view(),
+            ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _))
+        ) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let prior = std::mem::replace(
+            &mut self.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Taskless),
+        );
+        let ResidentExecution::PendingSpawn(plan) = prior else {
+            unreachable!()
+        };
+        let (PendingPlan::Beam(intent, seq_trace), storage) = plan.into_parts() else {
+            unreachable!()
+        };
+        Ok(PendingBeamIntentClaim {
+            lease: self,
+            intent: Some(intent),
+            storage: Some(storage),
+            seq_trace,
+            pending: None,
+        })
     }
 
     /// Claim the exact selected spawn FIFO front after all lease checks.
@@ -6249,6 +6472,19 @@ impl<'store> RunLease<'store> {
         })
     }
 
+    /// Fence ordinary child fanout until the parent's birth reply is committed.
+    /// Exact startup cancellation bypasses this fence in the terminal driver.
+    #[cfg(feature = "beam")]
+    pub(crate) fn beam_birth_reply_pending(&self) -> bool {
+        self.body().startup_cleanup.as_ref().is_some_and(|cleanup| {
+            cleanup.matches(
+                &self.process().pid,
+                self.address.directory,
+                ChildExecutionKind::BeamIntent,
+            ) && cleanup.beam_birth_reply_pending()
+        })
+    }
+
     /// Validate the resident-owned startup terminal against its exact body.
     pub(crate) fn startup_cleanup_matches(&self) -> bool {
         let Some(cleanup) = self.body().startup_cleanup.as_ref() else {
@@ -6457,6 +6693,8 @@ impl<'store> RunLease<'store> {
                 self.process_mut().status = ProcessStatus::Runnable;
             }
             #[cfg(feature = "beam")]
+            crate::spawn_child::ChildExecutionKind::BeamIntent => return false,
+            #[cfg(feature = "beam")]
             crate::spawn_child::ChildExecutionKind::BeamFiber => {
                 self.process_mut().status = ProcessStatus::TrapWaiting;
             }
@@ -6608,6 +6846,14 @@ impl<'store> RunLease<'store> {
                     ResidentExecution::Active(ActiveExecution::RustHost(attachment)),
                     crate::spawn_child::ChildExecutionKind::RustHost(expected),
                 ) => *attachment == expected,
+                #[cfg(feature = "beam")]
+                (
+                    ResidentExecution::PendingSpawn(_),
+                    crate::spawn_child::ChildExecutionKind::BeamIntent,
+                ) => matches!(
+                    self.body().execution.view(),
+                    ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _))
+                ),
                 #[cfg(feature = "beam")]
                 (
                     ResidentExecution::Active(ActiveExecution::Beam(_)),
@@ -8705,6 +8951,7 @@ impl CloseTransaction<'_> {
                     | crate::task::PendingResidentMaterialization::Send(_)
                     | crate::task::PendingResidentMaterialization::NameRegistry(_)
                     | crate::task::PendingResidentMaterialization::RootlessTrace(_)
+                    | crate::task::PendingResidentMaterialization::LocalSpawn(_)
                     | crate::task::PendingResidentMaterialization::FailedNativeBuild(_)
             )
         ) {
