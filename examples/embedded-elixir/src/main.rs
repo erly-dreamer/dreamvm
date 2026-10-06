@@ -162,7 +162,7 @@ fn elixir_config() -> Result<VmConfig, Error> {
 }
 
 fn compile_elixir_blocking(node: &Node, source: &str) -> Result<(), Error> {
-    let _: OwnedTerm = node.eval_blocking(
+    let _: Vec<(Atom, Bytes)> = node.eval_blocking(
         "Elixir.Code",
         "compile_string",
         &[source],
@@ -172,7 +172,7 @@ fn compile_elixir_blocking(node: &Node, source: &str) -> Result<(), Error> {
 }
 
 async fn compile_elixir(node: &Node, source: &str) -> Result<(), Error> {
-    let _: OwnedTerm = node
+    let _: Vec<(Atom, Bytes)> = node
         .eval(
             "Elixir.Code",
             "compile_string",
