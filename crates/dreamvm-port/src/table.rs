@@ -973,6 +973,12 @@ pub struct PreparedIpTracerPortControl<'table> {
 }
 
 impl PreparedIpTracerPortControl<'_> {
+    /// Withdraw the original callback activity for guard-free observation.
+    #[doc(hidden)]
+    pub fn into_profile_activity(self) -> Arc<crate::profile_activity::PortActivityToken> {
+        self.profile_activity
+    }
+
     /// OTP's `<<0, ListenPort:16>>` reply for `$p`.
     #[must_use]
     pub fn reply_bytes(&self) -> &[u8; 3] {
@@ -1005,6 +1011,14 @@ enum PreparedInetPortControlEffect<'table> {
 }
 
 impl PreparedInetPortControl<'_> {
+    /// Retain the original activity outside the borrowing driver commit.
+    #[doc(hidden)]
+    pub fn take_profile_activity(
+        &mut self,
+    ) -> Option<Arc<crate::profile_activity::PortActivityToken>> {
+        self.profile_activity.take()
+    }
+
     /// Exact `port_control/3` reply bytes, including the OTP status byte.
     #[must_use]
     pub fn reply_bytes(&self) -> &[u8] {
@@ -1039,6 +1053,12 @@ pub struct PreparedInetPortActivity {
 }
 
 impl PreparedInetPortActivity {
+    /// Withdraw original admitted activity before an independent host callback.
+    #[doc(hidden)]
+    pub fn into_profile_activity(self) -> Arc<crate::profile_activity::PortActivityToken> {
+        self.profile_activity
+    }
+
     /// Start the admitted callback after its reply terminal is installed.
     pub fn start(self) -> ActiveInetPortActivity {
         let captured = self.profile_activity.activate();
@@ -4014,6 +4034,38 @@ impl PortTable {
         self.membership
             .linked_ports(owner)
             .map_err(|_| PortIdentityError::Storage)
+    }
+
+    /// Observe one original local classic seat linked to the exiting process.
+    /// This borrows the actual graph; a connected owner without a link is not
+    /// an exit-signal endpoint. Removing one seat or endpoint makes progress
+    /// without a second owner index or a snapshot allocation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn first_classic_linked_port(&self, owner: &DreamPid) -> Option<DreamPort> {
+        self.classic_ports.iter().find_map(|(id, seat)| {
+            let ClassicPortSeat::Live { port, .. } = seat else {
+                return None;
+            };
+            self.id_gen
+                .selected_port_linked_to(*id, owner)
+                .then(|| port.clone())
+        })
+    }
+
+    /// Consume one original process-death link after its normal signal is
+    /// ignored by a different connected owner. This is the original graph
+    /// endpoint withdrawal, not a new port callback or observer operation.
+    #[doc(hidden)]
+    pub fn withdraw_classic_exit_link(&mut self, port: &DreamPort, owner: &DreamPid) {
+        if let Some(id) = port.local_parts(&self.identity_domain)
+            && matches!(
+                self.classic_ports.get(&id),
+                Some(ClassicPortSeat::Live { .. })
+            )
+        {
+            self.id_gen.unlink_selected_port(id, owner);
+        }
     }
 
     /// Prepare the unordered selected `ports/0` destination build input.

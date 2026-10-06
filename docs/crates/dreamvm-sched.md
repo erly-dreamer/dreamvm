@@ -4681,3 +4681,10 @@ request IP and full Port without requiring an already executed operation's Port
 to remain Live. Withdrawn input and stale results retire outside owner loans.
 The caller/owner dispatcher remains inactive until all effect and terminal
 consumers are joined; these carriers alone do not activate the transport.
+
+Original Port-home controls preadmit byte-response storage before committing a
+driver callback. The existing Home result retains the driver binary/list shape
+and any first contained incident across caller build refusal. Callback activity
+is withdrawn from the borrowing transaction and observed and retired
+independently, so an observer failure cannot skip an accepted host callback.
+A callback panic carries an incident-only terminal rather than an invented reply.

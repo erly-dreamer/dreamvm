@@ -462,7 +462,7 @@ enum RunningSelectedPortControlEffect<'table> {
 /// refused destination rebuilds from those bytes without repeating a syscall.
 #[cfg(feature = "beam")]
 #[derive(Clone, Copy)]
-enum SelectedInetControlReply {
+pub(crate) enum SelectedInetControlReply {
     Bind(dreamvm_port::SelectedInetBindReply),
     ListenOk,
     ListenError(dreamvm_port::SelectedInetBindReply),
@@ -470,14 +470,16 @@ enum SelectedInetControlReply {
 
 #[cfg(feature = "beam")]
 impl SelectedInetControlReply {
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Bind(reply) | Self::ListenError(reply) => reply.as_bytes(),
             Self::ListenOk => &[1],
         }
     }
 
-    fn listen_result(result: Result<(), dreamvm_bif_inet::InetDriverListenError>) -> Self {
+    pub(crate) fn listen_result(
+        result: Result<(), dreamvm_bif_inet::InetDriverListenError>,
+    ) -> Self {
         match result {
             Ok(()) => Self::ListenOk,
             Err(error) => {

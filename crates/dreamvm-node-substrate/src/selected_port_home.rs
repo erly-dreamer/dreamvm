@@ -246,7 +246,13 @@ impl SelectedPortHomeTerminal {
 #[must_use = "a home result must install or retire its sole source"]
 pub enum SelectedPortHomeResult {
     Call(Result<SelectedPortHomeTerminal, ResidentPortCallError>),
-    Control(Result<Vec<u8>, ResidentPortControlError>),
+    /// A contained callback incident has no invented operation result.
+    IncidentOnly,
+    Control {
+        result: Result<Vec<u8>, ResidentPortControlError>,
+        /// The original driver control flag determines binary versus byte list.
+        binary_reply: bool,
+    },
 }
 
 impl SelectedPortHomeResult {
@@ -257,10 +263,12 @@ impl SelectedPortHomeResult {
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::Call(Ok(result)) => result.retire(),
-            Self::Control(Ok(bytes)) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bytes)))
+            Self::Control {
+                result: Ok(bytes), ..
+            } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bytes))),
+            Self::Call(Err(_)) | Self::Control { result: Err(_), .. } | Self::IncidentOnly => {
+                Ok(())
             }
-            Self::Call(Err(_)) | Self::Control(Err(_)) => Ok(()),
         }
     }
 }

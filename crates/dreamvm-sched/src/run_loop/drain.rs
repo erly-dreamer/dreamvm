@@ -4283,6 +4283,170 @@ impl Scheduler {
         Ok((if accepted { terminal() } else { ResultCall::Call(Err(ResidentPortCallError::Badarg)) }, incident))
     }
 
+    /// Admit the complete byte reply before executing one original driver
+    /// callback. Once accepted, destination refusal cannot replay this effect.
+    #[allow(clippy::result_large_err, reason = "retry returns the original control source without allocation")]
+    fn settle_original_home_port_control(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        operation: u32,
+        data: Vec<u8>,
+    ) -> Result<
+        (dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+         Option<Box<dyn std::any::Any + Send>>),
+        Vec<u8>,
+    > {
+        use dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult as ResultSource;
+        use dreamvm_port::ResidentPortControlError as Error;
+        let terminal = |result, binary_reply| ResultSource::Control { result, binary_reply };
+        fn retain_incident(first: &mut Option<Box<dyn std::any::Any + Send>>, payload: Box<dyn std::any::Any + Send>) {
+            if first.is_none() { *first = Some(payload); }
+            else { crate::host_attachment::retire_panic_contained(payload); }
+        }
+        if operation == 0x03f1_a318 {
+            let prepared = match self.io.port_table
+                .prepare_classic_output_subscriptions(port, caller, &data)
+            {
+                Ok(prepared) => prepared,
+                Err(Error::SystemLimit) => return Err(data),
+                Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+            };
+            if let Some(prepared) = prepared {
+                // The response and duplicate notice credits are already admitted.
+                // No table/heap loan exists while quantity and notices commit.
+                return Ok(match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.commit())) {
+                    Ok(reply) => (terminal(Ok(reply), false), None),
+                    Err(incident) => (ResultSource::IncidentOnly, Some(incident)),
+                });
+            }
+        }
+        if operation == u32::from(b'p') {
+            let prepared = match self.io.port_table.prepare_ip_tracer_control(port, operation) {
+                Ok(prepared) => prepared,
+                Err(Error::SystemLimit) => return Err(data),
+                Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+            };
+            if let Some(prepared) = prepared {
+                let mut reply = Vec::new();
+                if reply.try_reserve_exact(prepared.reply_bytes().len()).is_err() {
+                    return Err(data);
+                }
+                reply.extend_from_slice(prepared.reply_bytes());
+                let activity = prepared.into_profile_activity();
+                let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = activity.activate();
+                })).err();
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+                    retain_incident(&mut incident, payload);
+                }
+                return Ok((terminal(Ok(reply), true), incident));
+            }
+        }
+        if operation == 0x03f1_a306 || operation == 0x03f1_a31b {
+            // The fixed reply representation bounds every host errno encoding.
+            // Destination storage exists before the one-shot host callback.
+            let mut reply = Vec::new();
+            if reply.try_reserve_exact(32).is_err() { return Err(data); }
+            let parsed_bind = if operation == 0x03f1_a306 {
+                match self.io.port_table.prepare_inet_bind_request(port, &data) {
+                    Ok(parsed) => parsed,
+                    Err(Error::SystemLimit) => return Err(data),
+                    Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+                }
+            } else { None };
+            let parsed_listen = if operation == 0x03f1_a31b {
+                match self.io.port_table.prepare_inet_listen_request(port, &data) {
+                    Ok(parsed) => parsed,
+                    Err(Error::SystemLimit) => return Err(data),
+                    Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+                }
+            } else { None };
+            if parsed_bind.is_some() || parsed_listen.is_some() {
+                let activity = match self.io.port_table.prepare_inet_driver_callback_activity(port) {
+                    Ok(Some(activity)) => activity,
+                    Err(Error::SystemLimit) => return Err(data),
+                    Ok(None) | Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+                };
+                let activity = activity.into_profile_activity();
+                let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = activity.activate();
+                })).err();
+                let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let saved = if let Some(bind) = parsed_bind {
+                        let result = match bind {
+                            Err(error) => Err(error),
+                            Ok(request) => match self.io.port_table.bind_inet_driver_after_admission(port, &request) {
+                                Ok(Some(dreamvm_bif_inet::InetDriverBindEffectResult::Finished(result))) => result,
+                                Ok(Some(dreamvm_bif_inet::InetDriverBindEffectResult::Stale)) | Ok(None) | Err(_) =>
+                                    Err(dreamvm_bif_inet::InetDriverBindError::BadPort),
+                            },
+                        };
+                        crate::process_kernel::SelectedInetControlReply::Bind(
+                            dreamvm_port::SelectedInetBindReply::from_result(result))
+                    } else {
+                        let result = match parsed_listen.expect("one parsed callback") {
+                            Err(error) => Err(error),
+                            Ok(request) => match self.io.port_table.listen_inet_driver_after_admission(port, &request) {
+                                Ok(Some(dreamvm_bif_inet::InetDriverListenEffectResult::Finished(result))) => result,
+                                Ok(Some(dreamvm_bif_inet::InetDriverListenEffectResult::Stale)) | Ok(None) | Err(_) =>
+                                    Err(dreamvm_bif_inet::InetDriverListenError::BadPort),
+                            },
+                        };
+                        crate::process_kernel::SelectedInetControlReply::listen_result(result)
+                    };
+                    reply.extend_from_slice(saved.as_bytes());
+                }));
+                let result = match executed {
+                    Ok(()) => terminal(Ok(reply), false),
+                    Err(payload) => {
+                        retain_incident(&mut incident, payload);
+                        ResultSource::IncidentOnly
+                    }
+                };
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+                    retain_incident(&mut incident, payload);
+                }
+                return Ok((result, incident));
+            }
+        }
+        let prepared = match self.io.port_table.prepare_inet_driver_control(port, operation, &data) {
+            Ok(prepared) => prepared,
+            Err(Error::SystemLimit) => return Err(data),
+            Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+        };
+        let Some(mut prepared) = prepared else {
+            return Ok((terminal(Err(Error::Badarg), false), None));
+        };
+        let mut reply = Vec::new();
+        if reply.try_reserve_exact(prepared.reply_bytes().len()).is_err() {
+            return Err(data);
+        }
+        reply.extend_from_slice(prepared.reply_bytes());
+        let activity = prepared.take_profile_activity();
+        let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = prepared.commit();
+        }));
+        let mut incident = None;
+        let result = match executed {
+            Ok(()) => terminal(Ok(reply), false),
+            Err(payload) => {
+                retain_incident(&mut incident, payload);
+                ResultSource::IncidentOnly
+            }
+        };
+        // The borrowing effect guard is gone before observer or source retirement.
+        if let Some(activity) = activity {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = activity.activate(); })) {
+                retain_incident(&mut incident, payload);
+            }
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))) {
+                retain_incident(&mut incident, payload);
+            }
+        }
+        Ok((result, incident))
+    }
+
     fn apply_original_home_port_request(
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
@@ -4294,6 +4458,31 @@ impl Scheduler {
             port, resume_ip, call, completion,
         } = request;
         let call = match call {
+            SelectedPortHomeCall::Control { operation, data } => {
+                let (result, incident) = match self.settle_original_home_port_control(
+                    &port, completion.pid(), operation, data,
+                ) {
+                    Ok(executed) => executed,
+                    Err(data) => {
+                        self.kernel.retain_pending_port_home(
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                port, resume_ip,
+                                call: SelectedPortHomeCall::Control { operation, data },
+                                completion,
+                            });
+                        self.arm_selected_native_continuation_retry();
+                        return;
+                    }
+                };
+                let result = SelectedPortHomeCompletion { port, resume_ip, result, incident };
+                if let Err(rejected) = completion.send_recovering(
+                    dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result))
+                {
+                    rejected.into_op().reject_process_gone();
+                }
+                drop(completion);
+                return;
+            }
             call @ (SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Connect { .. })
                 | SelectedPortHomeCall::ConnectAwait { .. }
                 | SelectedPortHomeCall::BangConnect { .. }) => {
