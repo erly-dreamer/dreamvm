@@ -17,6 +17,71 @@ impl ResidentStatelessBifOwner {
         assert!(self.0.is_empty() && self.0.capacity() >= 1);
         self.0.push(holder);
     }
+    /// Consume only a plain lexical cohort while its exact module lender lives.
+    /// A declined attempt returns the sole original owner unchanged.
+    pub(super) fn try_retire_nonfinal(self, lender: &ExecutionModuleOwner) -> Result<(), Self> {
+        let holder = self.0.first().expect("occupied stateless owner");
+        // Exhaustive field classification makes a new owning field require an
+        // explicit decision here. Words remain the original lexical seats.
+        let ResidentStatelessBifCohort {
+            retirement,
+            generation: _,
+            resume_ip: _,
+            target: _,
+            site: _,
+            destination: _,
+            fail: _,
+            tail: _,
+            owner,
+            arguments: _,
+            literals_ready: _,
+            init_get_argument,
+            config_fd,
+            code_atomic_load,
+            system_info_sequential_tracer,
+            system_logger_next,
+            net_kernel_result,
+            compatibility_build,
+            init_notification,
+            runtime_debugger_notify,
+            make_fun3,
+            data_construction,
+            binary_match,
+            erl_debugger_breakpoint,
+            result: _,
+            exception,
+            terminal,
+            once_terminal,
+        } = holder;
+        if !owner.same_owner(lender)
+            || !retirement
+                .as_ref()
+                .is_some_and(|cleanup| cleanup.0.is_empty())
+            || init_get_argument.is_some()
+            || config_fd.is_some()
+            || code_atomic_load.is_some()
+            || system_info_sequential_tracer.is_some()
+            || system_logger_next.is_some()
+            || net_kernel_result.is_some()
+            || compatibility_build.is_some()
+            || init_notification.is_some()
+            || runtime_debugger_notify.is_some()
+            || make_fun3.is_some()
+            || data_construction.is_some()
+            || binary_match.is_some()
+            || erl_debugger_breakpoint.is_some()
+            || exception.is_some()
+            || terminal.is_some()
+            || once_terminal.is_some()
+        {
+            return Err(self);
+        }
+        // The immutable lender reference spans this complete drop. Its exact
+        // Arc record remains strong, so no module/code finalizer can run here.
+        // Empty cleanup backing and scalar/word arrays have no owned sources.
+        drop(self);
+        Ok(())
+    }
     fn into_retirement(mut self) -> StatelessRetirement {
         let mut holder = self.0.pop().expect("occupied stateless owner");
         let mut cleanup = holder

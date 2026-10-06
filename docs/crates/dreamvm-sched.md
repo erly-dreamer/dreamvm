@@ -4399,3 +4399,9 @@ The cold collection baseline adds one machine word to the heap header. The
 recorded resident structure includes that word, while the vacant slot and
 lazy execution guards retain their existing bounds. This structural observation
 does not replace current population density and retained-allocation evidence.
+
+A completed plain stateless replay needs no source-retirement stop when its
+interpreter releases the holder under an exact durable execution lender and
+has no immutable special owners. Cohorts with any possible finalizer retain
+the existing guard-free same-slot retirement and exact reacquisition, including
+its reduction, signal, tracing and code-owner laws.

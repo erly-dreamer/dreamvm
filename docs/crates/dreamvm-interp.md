@@ -2409,3 +2409,12 @@ A loaned writable phase-one payload permits one source pin only after its
 original request, generation, IP, live extent, SizedReady stage and resident
 source ordinal match. The existing holder keeps that word inventoried until
 normal writer publication or source-preserving payload restoration.
+
+Successful plain stateless replay can release its lexical holder against the
+exact current move-only execution module owner. Pointer identity proves that
+owner record remains strong through the local drop; every owned special,
+terminal and exception field must be absent and the preadmitted cleanup empty.
+Words disappear with their original lexical holder. Cancellation, mismatched
+records, callbacks, traps, yielding and exceptional replay retain the existing
+postlease source retirement. No reference-count observation substitutes for
+the borrowed durable lender.

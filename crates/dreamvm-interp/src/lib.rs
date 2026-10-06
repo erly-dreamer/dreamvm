@@ -70623,7 +70623,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }));
         if let Some(owner) = owner {
-            self.process.retire_stateless_owner(owner);
+            let retained = if matches!(&result, Ok(Ok(DispatchStep::Continue))) {
+                // Ordinary replay retains the move-only owner in cur_module.
+                // A saved terminal may instead have moved it back to Process.
+                match self
+                    .cur_module
+                    .0
+                    .as_ref()
+                    .or(self.process.dispatch_module.as_ref())
+                {
+                    Some(lender) => owner.try_retire_nonfinal(lender).err(),
+                    None => Some(owner),
+                }
+            } else {
+                Some(owner)
+            };
+            if let Some(owner) = retained {
+                self.process.retire_stateless_owner(owner);
+            }
         }
         match result {
             Ok(result) => result,
@@ -78805,7 +78822,7 @@ mod tests {
             Register::X(0),
             Label::NO_FAIL,
             false,
-            test_dispatch_borrow(&module),
+            process.dispatch_module.as_ref().unwrap().dispatch_borrow(),
             vec![original],
             Vec::new(),
             Vec::new(),
@@ -78883,6 +78900,12 @@ mod tests {
         );
         let retirement = heap.with_term_scope(|_| {
             in_scope.store(true, Ordering::SeqCst);
+            let owner = process.resident_stateless_bif.take().unwrap();
+            let owner = match owner.try_retire_nonfinal(process.dispatch_module.as_ref().unwrap()) {
+                Err(owner) => owner,
+                Ok(()) => panic!("a callback-bearing cohort must retain postlease retirement"),
+            };
+            process.resident_stateless_bif = Some(owner);
             let retirement = process.take_resident_nif_init_cancellation().unwrap();
             assert!(process.resident_stateless_bif.is_none());
             assert_eq!(process.ip, ip);
@@ -78903,6 +78926,48 @@ mod tests {
         assert_eq!(source_drops.load(Ordering::SeqCst), 1);
         assert!(!guarded.load(Ordering::SeqCst));
         assert!(process.take_resident_code_mutation_retirement().is_none());
+        // A plain completed lexical cohort can release only against the exact
+        // durable record. Equal module generations in distinct records decline.
+        let request = match process.reserve_resident_stateless_bif(
+            ResidentBifTarget::Stateless(bifs.lookup("erlang", "length", 1).unwrap()),
+            ResidentStatelessBifSite::Bif,
+            Register::X(0),
+            Label::NO_FAIL,
+            false,
+            process.dispatch_module.as_ref().unwrap().dispatch_borrow(),
+            vec![original],
+            Vec::new(),
+            Vec::new(),
+            None,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+            _ => panic!("one plain operation is admitted"),
+        };
+        process.prepare_resident_stateless_bif(&request).unwrap();
+        drop(request);
+        let owner = process.resident_stateless_bif.take().unwrap();
+        let mismatch = ExecutionModuleOwner::activated(Arc::clone(&module));
+        let owner = match owner.try_retire_nonfinal(&mismatch) {
+            Err(owner) => owner,
+            Ok(()) => panic!("same generation does not substitute for exact record identity"),
+        };
+        assert_eq!(owner.arguments.len(), 1);
+        assert_eq!(owner.arguments[0], original);
+        let durable = process.dispatch_module.as_ref().unwrap();
+        let record = Arc::downgrade(&durable.record);
+        assert!(owner.try_retire_nonfinal(durable).is_ok());
+        assert!(
+            record.upgrade().is_some(),
+            "the execution lender retains the record through local drop"
+        );
+        assert!(process.take_resident_code_mutation_retirement().is_none());
+        assert_eq!(process.ip, ip);
+        assert_eq!(process.x_regs[0], original);
+        drop(process.dispatch_module.take());
+        assert!(
+            record.upgrade().is_none(),
+            "only the durable lender remains after local retirement"
+        );
     }
 
     // Constructed state tests retain only canonical immediates before admission.
