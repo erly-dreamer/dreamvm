@@ -69,6 +69,12 @@ the same pending-close guard across header and payload reads, preserving file
 position, unsigned big-endian header words, maximum-size and partial-EOF
 semantics. Numeric and allocation errors follow the pinned NIF contract.
 
+Handle metadata uses only `prim_file:read_handle_info_nif/1`. Its worker
+borrows the canonical live handle and returns the bare file-info record with
+POSIX times. The shipped OTP wrapper owns descriptor Data matching, option
+parsing, time conversion and its `error:_` catch. Public `read_handle_info`
+interception does not duplicate those rules.
+
 ## Native surface
 
 The ordinary crate build uses the canonical lexical term boundary. Native

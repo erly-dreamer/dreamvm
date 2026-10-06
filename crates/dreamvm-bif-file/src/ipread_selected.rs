@@ -145,15 +145,23 @@ fn indirect_read(
     if offset < 0 || maximum >= (1_i64 << 31) {
         return reply(FileReply::error_named("einval"));
     }
-    let read = |buffer: &mut [u8], offset: u64| loop {
-        if token.is_cancelled() {
-            break Err(erly_symbols::Atom::known("closed"));
+    let read = |buffer: &mut [u8], mut offset: u64| {
+        let mut read = 0;
+        while read < buffer.len() {
+            if token.is_cancelled() {
+                return Err(erly_symbols::Atom::known("closed"));
+            }
+            match rustix::io::pread(file.as_fd(), &mut buffer[read..], offset) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(crate::errno::errno_to_atom(error)),
+                Ok(0) => break,
+                Ok(count) => {
+                    read += count;
+                    offset += count as u64;
+                }
+            }
         }
-        match rustix::io::pread(file.as_fd(), &mut *buffer, offset) {
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => break Err(crate::errno::errno_to_atom(error)),
-            Ok(count) => break Ok(count),
-        }
+        Ok(read)
     };
     let mut header = [0_u8; 8];
     match read(&mut header, offset as u64) {

@@ -197,7 +197,7 @@ pub(crate) fn selected_error_atom() -> FileReply {
 // Term construction helpers
 // ---------------------------------------------------------------------------
 
-fn selected_file_info_record(info: FileInfo) -> FileReply {
+pub(crate) fn selected_file_info_record(info: FileInfo) -> FileReply {
     let undefined = || FileReply::atom("undefined");
     let file_type = info.file_type.map_or_else(undefined, |value| {
         FileReply::atom(match value {

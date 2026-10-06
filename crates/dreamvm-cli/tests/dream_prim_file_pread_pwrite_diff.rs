@@ -62,8 +62,29 @@ main([Dir]) ->
     emit(cached_pwrite,
          {cached_write(Path, scalar), cached_write(Path, bad_scalar),
           cached_write(Path, empty), cached_write(Path, bad_list)}),
+    emit(indirect_read, indirect_read(Dir)),
     file:delete(Path),
     halt(0).
+
+indirect_read(Dir) ->
+    Path = filename:join(Dir, "indirect.bin"),
+    Headers = <<3:32,64:32, 5:32,64:32, 0:32,64:32,
+                4:32,999:32, 16#80000000:32,64:32>>,
+    ok = file:write_file(Path, <<Headers/binary, 0:192, "abc">>),
+    {ok, Fd} = file:open(Path, [raw, binary, read]),
+    {ok, 2} = prim_file:position(Fd, 2),
+    Result = {prim_file:ipread_s32bu_p32bu(Fd, 0, 3),
+              prim_file:ipread_s32bu_p32bu(Fd, 8, 5),
+              prim_file:ipread_s32bu_p32bu(Fd, 16, 0),
+              prim_file:ipread_s32bu_p32bu(Fd, 24, 4),
+              prim_file:ipread_s32bu_p32bu(Fd, 32, infinity),
+              prim_file:ipread_s32bu_p32bu(Fd, 60, infinity),
+              prim_file:ipread_s32bu_p32bu(Fd, 0, -1),
+              prim_file:ipread_s32bu_p32bu(Fd, 0, 2),
+              prim_file:position(Fd, cur)},
+    ok = prim_file:close(Fd),
+    ok = file:delete(Path),
+    Result.
 
 cached_write(Path, Mode) ->
     {ok, Fd} = file:open(Path, [raw, binary, read, write, {read_ahead, 2}]),
@@ -107,7 +128,7 @@ fn prim_file_pread_pwrite_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        30,
+        31,
         "OTP positioned-I/O oracle incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file positioned I/O");

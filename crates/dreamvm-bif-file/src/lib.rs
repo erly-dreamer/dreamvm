@@ -80,6 +80,7 @@
 mod classic_sendfile_selected;
 mod encoding;
 mod errno;
+mod handle_info_selected;
 mod handles;
 mod ipread_selected;
 #[path = "ops_selected.rs"]
@@ -114,8 +115,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         selected::prim_file_datasync_selected_shim as *const (),
         selected::prim_file_advise_selected_shim as *const (),
         selected::prim_file_allocate_selected_shim as *const (),
-        selected::prim_file_read_handle_info1_selected_shim as *const (),
-        selected::prim_file_read_handle_info2_selected_shim as *const (),
+        handle_info_selected::read_handle_info_selected_shim as *const (),
+        ipread_selected::ipread_selected_shim as *const (),
         selected::prim_file_get_handle_selected_shim as *const (),
         selected::prim_file_set_cwd_selected_shim as *const (),
         selected::prim_file_delete_selected_shim as *const (),
