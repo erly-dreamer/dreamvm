@@ -18,6 +18,8 @@ const FIXTURE: &str = "selected_exception_trace";
 const EXPECTED: &str = "exception_from_before_continuation_and_exit";
 
 fn run_dream() -> String {
+    // The loaded OTP lists wrapper delegates reverse/2 to this selected leaf.
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse selected exception-trace fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower fixture");
@@ -85,7 +87,8 @@ fn run_pinned_otp() -> Option<String> {
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
-        "{{module,selected_exception_trace}} = code:load_abs(\"{}\"), \
+        "ok = logger:set_primary_config(level, none), \
+         {{module,selected_exception_trace}} = code:load_abs(\"{}\"), \
          io:format(\"~0p~n\", [selected_exception_trace:run()]), halt().",
         fixture_stem.display()
     );
