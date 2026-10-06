@@ -131,6 +131,15 @@ pub struct SelectedPortHomeRequest {
     pub cancellation: CancelToken,
 }
 
+impl std::fmt::Debug for SelectedPortHomeRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SelectedPortHomeRequest")
+            .field("port", &self.port)
+            .field("resume_ip", &self.resume_ip)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SelectedPortHomeRequest {
     /// Qualify the original full Port and call without effects or source loss.
     ///
@@ -189,11 +198,46 @@ impl SelectedPortHomeRequest {
     }
 }
 
+/// Executed terminal, excluding a deferred original-table effect recipe.
+#[doc(hidden)]
+#[must_use = "a home terminal must install or retire its sole source"]
+pub struct SelectedPortHomeTerminal(ResidentPortSettlementPlan);
+
+impl SelectedPortHomeTerminal {
+    /// Preserve the complete original plan if its table effect is still deferred.
+    /// Accepted writers retain their same admitted outcome and return role.
+    ///
+    /// # Errors
+    /// Returns the original unexecuted effect plan, without consuming its source.
+    #[allow(clippy::result_large_err, reason = "refusal retains the complete original plan")]
+    pub fn try_new(plan: ResidentPortSettlementPlan) -> Result<Self, ResidentPortSettlementPlan> {
+        if matches!(&plan, ResidentPortSettlementPlan::Effect(_)) {
+            Err(plan)
+        } else {
+            Ok(Self(plan))
+        }
+    }
+
+    /// Move the same executed result to the original caller's canonical builder.
+    #[must_use]
+    pub fn into_plan(self) -> ResidentPortSettlementPlan {
+        self.0
+    }
+
+    /// Retire an executed result outside every original table and heap loan.
+    ///
+    /// # Errors
+    /// Returns the original contained result retirement incident.
+    pub fn retire(self) -> std::thread::Result<()> {
+        self.0.retire()
+    }
+}
+
 /// Terminal produced after the original home has completed its table operation.
 #[doc(hidden)]
 #[must_use = "a home result must install or retire its sole source"]
 pub enum SelectedPortHomeResult {
-    Call(Result<ResidentPortSettlementPlan, ResidentPortCallError>),
+    Call(Result<SelectedPortHomeTerminal, ResidentPortCallError>),
     Control(Result<Vec<u8>, ResidentPortControlError>),
 }
 
@@ -222,6 +266,15 @@ pub struct SelectedPortHomeCompletion {
     pub port: Port,
     pub resume_ip: usize,
     pub result: SelectedPortHomeResult,
+}
+
+impl std::fmt::Debug for SelectedPortHomeCompletion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SelectedPortHomeCompletion")
+            .field("port", &self.port)
+            .field("resume_ip", &self.resume_ip)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SelectedPortHomeCompletion {

@@ -4540,7 +4540,7 @@ impl Scheduler {
             };
             let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
                 let mut slot_guard = slot.borrow_mut();
-                let mut slot = &mut *slot_guard;
+                let slot = &mut *slot_guard;
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
 
                 // Timer expiry can publish Store membership directly without

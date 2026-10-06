@@ -119,6 +119,9 @@ mod classic_datagram;
 mod host_attachment;
 #[cfg(feature = "beam")]
 mod primitive_port_connect;
+#[cfg(feature = "beam")]
+#[allow(dead_code, reason = "original Port-home caller and owner consumers are joined next")]
+mod port_home_operation;
 mod process_kernel;
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.

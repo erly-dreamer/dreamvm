@@ -64886,6 +64886,36 @@ impl ProcessKernel {
         Arc::clone(&self.quiescence_wake)
     }
 
+    /// Queue the original prepared Port source to its already bound table home.
+    /// Local and sibling mutations use this same ordered ingress. The original
+    /// caller request and complete X-prefix remain in the caller's Task.
+    #[cfg(feature = "beam")]
+    #[allow(dead_code, clippy::result_large_err, reason = "original source is retained without extra allocation while consumers are joined")]
+    pub(crate) fn enqueue_selected_port_home(
+        &self,
+        home: usize,
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
+    ) -> Result<(), dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest> {
+        let request = request.qualify()?;
+        let sender = match &self.host_op_router {
+            Some(router) => router.senders.get(home)
+                .expect("an original Live Port home has one installed ingress").clone(),
+            // A standalone kernel has only its own original table. The caller
+            // binds its home through that table before preparing this source.
+            None => self.captured_host_op_sender(),
+        };
+        let operation = HostOp::SelectedPortHome(request);
+        match sender.send_recovering(operation) {
+            Ok(()) => Ok(()),
+            Err(rejected) => {
+                let HostOp::SelectedPortHome(request) = rejected.into_op() else {
+                    unreachable!("original Port home refusal returns the same operation")
+                };
+                Err(request)
+            }
+        }
+    }
+
     /// Forward a substrate timer operation to the scheduler that owns its
     /// wheel. Returns `None` after a successful forward and the original value
     /// when this scheduler should apply it locally.

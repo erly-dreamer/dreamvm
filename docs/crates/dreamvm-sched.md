@@ -4672,3 +4672,12 @@ immutable sources, completion incident and token retire independently after the
 lease, retaining the first incident. Original Port-home routing must preserve
 operation ordering through target acknowledgement before this consumer can
 activate ordinary classic birth.
+
+The original Port-home caller holder retains the original interpreter request,
+full Port and cooperative cancellation guard. The owner lane carries the sole
+prepared input, then sole executed result. Local classic mutation uses the same
+ordered lane as sibling callers. Completion qualifies original PID generation,
+request IP and full Port without requiring an already executed operation's Port
+to remain Live. Withdrawn input and stale results retire outside owner loans.
+The caller/owner dispatcher remains inactive until all effect and terminal
+consumers are joined; these carriers alone do not activate the transport.

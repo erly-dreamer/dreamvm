@@ -442,3 +442,10 @@ Target resident signals still progress while later HostOps are withheld. No
 self-completion is queued behind that blocked head.
 The carrier is dormant until both target effects and original task completion
 are joined. It does not authorize caller-local table settlement for sibling Ports.
+
+Original Port-home completion wraps only an executed terminal. Deferred Effect
+plans return unchanged to the owner rather than entering caller completion.
+Accepted Write outcomes retain their original writer admission, suspension and
+return role, so caller capacity refusal cannot issue the write again. The
+original head may retain its connect token and target Wait while resident signal
+service continues; it never queues the acknowledgement behind its own cutoff.

@@ -2135,6 +2135,12 @@ pub enum SelectedNativeTimerDestination {
 
 #[derive(Debug)]
 pub enum HostOp {
+    /// Sole prepared operation serving the original canonical Port home.
+    /// The owner retains this same FIFO head while its target grant waits.
+    /// The caller retains its interpreter request and argument roots.
+    #[doc(hidden)]
+    SelectedPortHome(crate::selected_port_home::SelectedPortHomeRequest),
+
     /// Original classic UDP driver failure on its captured Port-table home.
     /// This source-free completion has no caller PID or result-slot authority.
     /// The scheduler qualifies the exact full Port before canonical close.
@@ -2600,6 +2606,12 @@ pub enum HostOp {
 
 #[derive(Debug)]
 pub enum ResidentHostOp {
+    /// Complete the original parked Port call without replaying its effect.
+    /// The scheduler qualifies original request IP and full Port, not current
+    /// Live membership after an already accepted effect.
+    #[doc(hidden)]
+    PortHomeCompleted(crate::selected_port_home::SelectedPortHomeCompletion),
+
     /// Complete the same original target-ordered primitive connect request.
     #[doc(hidden)]
     PrimitivePortConnectCompleted {
@@ -2827,6 +2839,12 @@ impl ResidentHostOp {
     #[must_use]
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
+            Self::PortHomeCompleted(completion) => {
+                if let Err(incident) = completion.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+                panic!("Port home completion requires its original task terminal")
+            }
             Self::PrimitivePortConnectCompleted { outcome, .. } => {
                 if let Err(incident) = outcome.retire() {
                     retire_primitive_connect_incident(incident);
@@ -2964,6 +2982,11 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
+            Self::PortHomeCompleted(completion) => {
+                if let Err(incident) = completion.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+            }
             Self::PrimitivePortConnectCompleted { outcome, .. } => {
                 if let Err(incident) = outcome.retire() {
                     retire_primitive_connect_incident(incident);
