@@ -2476,3 +2476,10 @@ current IP and count-qualified unpublished holder suffix, followed by ordinary
 same-IP replay. Single-result builders and consumers retain their existing law.
 This selected cohort uses existing source pins; fused imported sources decline
 before transit rather than dropping outputs. Match contexts remain immutable.
+
+The selected port request retains its original canonical callee atoms together
+with the original X-prefix extent, module lender, IP and destination. Rich
+classic birth failures qualify this same request before pinning arguments and
+installing the synthetic exception frame. Error publication consumes the call
+once; its immutable plan and rollback sources remain in the original task
+purpose until postlease retirement.

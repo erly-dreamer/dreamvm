@@ -339,7 +339,7 @@ mod tests {
             ))
             .unwrap();
         assert!(route.remove_classic_locator(&port, &domain).is_none());
-        assert!(resource.with_value(ListenerState::owner).is_ok());
+        assert!(resource.with_value(ListenerState::owner).is_err());
         assert!(canonical.as_resource_ref().ptr_eq(&external));
     }
 }

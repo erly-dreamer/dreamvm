@@ -4217,6 +4217,7 @@ pub(crate) struct PendingResidentClassicBirth {
 #[allow(dead_code, reason = "kernel classic birth settlement is joined next")]
 pub(crate) enum PendingResidentClassicBirthPhase {
     Admission(dreamvm_bif_inet::ClassicBirthPlan),
+    Failure { failure: dreamvm_bif_inet::ClassicBirthFailure },
     Rejected {
         plan: dreamvm_bif_inet::ClassicBirthPlan,
         failure: dreamvm_bif_inet::ClassicBirthFailure,
@@ -4368,6 +4369,10 @@ impl PendingResidentClassicBirth {
                 retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))));
                 None
             }
+            PendingResidentClassicBirthPhase::Failure { failure } => {
+                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure))));
+                None
+            }
             PendingResidentClassicBirthPhase::Rejected { plan, failure } => {
                 retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))));
                 retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure))));
@@ -4425,6 +4430,7 @@ impl PendingResidentClassicBirth {
             | PendingResidentClassicBirthPhase::Completed { worker, .. }
             | PendingResidentClassicBirthPhase::Published { worker, .. } => worker.abort(),
             PendingResidentClassicBirthPhase::Admission(_)
+            | PendingResidentClassicBirthPhase::Failure { .. }
             | PendingResidentClassicBirthPhase::Rejected { .. }
             | PendingResidentClassicBirthPhase::Withdrawn => {}
         }

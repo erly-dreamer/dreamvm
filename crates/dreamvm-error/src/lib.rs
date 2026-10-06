@@ -2836,6 +2836,9 @@ pub enum YieldingTraceTarget {
     Process(dreamvm_term::Pid),
     /// A registered process name resolved at the mutation boundary.
     Registered(erly_symbols::Atom),
+    /// Internal process-domain disable operation, including future processes.
+    /// The public all-domain mapper must join ports before selecting this path.
+    DisableAllProcesses,
 }
 
 /// Result and flag rules for the existing selected trace mutation transaction.

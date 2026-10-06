@@ -15,11 +15,54 @@ enum Phase {
     Terminal,
 }
 
+#[derive(Clone, Copy, Default)]
+struct OwnerControlSlot {
+    acknowledged: u64,
+    process_extent: Option<usize>,
+    next_process: usize,
+    process_count: usize,
+    failed: bool,
+    next_issuer_seat: usize,
+}
+
+/// Failure of a qualified visit, without retaining a panic payload under locks.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum TraceLifecycleVisitFailure {
+    /// The original operation is no longer exclusive.
+    Revoked,
+    /// An installed owner reported a terminal service failure.
+    OwnerService,
+    /// The exact combined count exceeds its scalar extent.
+    Exhausted,
+}
+
+/// Scalar operation observation; the installed home grant supplies authority.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct TraceLifecycleProcessVisit {
+    /// Original parsed session identity.
+    pub session_id: u64,
+    /// Original parsed flags removed by this operation.
+    pub mask: u32,
+    /// Next physical canonical Store seat.
+    pub next: usize,
+    /// This home's frozen physical Store extent.
+    pub extent: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DisableAllSpec {
+    session_id: u64,
+    mask: u32,
+}
+
 struct State {
     phase: Phase,
     generation: u64,
     admitted: usize,
-    acknowledged: Vec<u64>,
+    acknowledged: Vec<OwnerControlSlot>,
+    disable_all: Option<DisableAllSpec>,
     topology: u64,
 }
 
@@ -96,7 +139,8 @@ impl TraceLifecycleControl {
                 phase: Phase::Open,
                 generation: 0,
                 admitted: 0,
-                acknowledged: vec![0; owners],
+                acknowledged: vec![OwnerControlSlot::default(); owners],
+                disable_all: None,
                 topology: 0,
             }),
             changed: tokio::sync::Notify::new(),
@@ -119,7 +163,7 @@ impl TraceLifecycleControl {
         assert_ne!(owners, 0, "trace exclusion needs an actual runtime owner");
         let mut acknowledged = Vec::new();
         acknowledged.try_reserve_exact(owners)?;
-        acknowledged.resize(owners, 0);
+        acknowledged.resize(owners, OwnerControlSlot::default());
         let mut grants = Vec::new();
         grants.try_reserve_exact(owners)?;
         let mut state = self
@@ -200,6 +244,8 @@ impl TraceLifecycleControl {
             .checked_add(1)
             .ok_or(TraceLifecycleRefusal::Exhausted)?;
         state.generation = generation;
+        state.disable_all = None;
+        state.acknowledged.fill(OwnerControlSlot::default());
         state.phase = Phase::Gathering;
         drop(state);
         self.wake_pending.store(true, Ordering::Release);
@@ -251,6 +297,13 @@ impl TraceLifecycleControl {
 }
 
 impl TraceLifecycleRequest {
+    /// Compare the retained unique operation, without granting publication rights.
+    #[doc(hidden)]
+    pub fn matches_reservation(&self, reservation: &TraceLifecycleReservation) -> bool {
+        self.generation == reservation.generation
+            && self.owner.ptr_eq(&Arc::downgrade(&reservation.owner))
+    }
+
     /// Whether this exact control still needs an already admitted producer.
     /// Stale, released and terminal requests grant no dispatch permission.
     pub fn needs_accepted_progress(&self) -> bool {
@@ -268,6 +321,150 @@ impl TraceLifecycleRequest {
 }
 
 impl TraceLifecycleOwnerGrant {
+    /// Visit a physical issuer seat under this installed home, without a PID list.
+    /// Only the original retained purpose can advance the reservation found there.
+    #[doc(hidden)]
+    pub fn next_issuer_seat(
+        &mut self,
+        request: &TraceLifecycleRequest,
+        extent: usize,
+    ) -> Option<usize> {
+        if extent == 0 || !Weak::ptr_eq(&self.owner, &request.owner) {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        let mut state = owner.state.lock().expect("trace lifecycle lock poisoned");
+        if state.generation != request.generation
+            || state.topology != self.topology
+            || !matches!(state.phase, Phase::Gathering | Phase::Exclusive)
+            || state.disable_all.is_none()
+            || self.index >= state.acknowledged.len()
+            || state.acknowledged[self.index].acknowledged != request.generation
+        {
+            return None;
+        }
+        let slot = &mut state.acknowledged[self.index];
+        let next = slot.next_issuer_seat.min(extent - 1);
+        slot.next_issuer_seat = if next + 1 == extent { 0 } else { next + 1 };
+        Some(next)
+    }
+
+    /// Borrow this home's scalar canonical-seat progress after every home pauses.
+    /// The physical extent comes from this owner's restored Store, not a PID list.
+    pub fn process_visit(
+        &mut self,
+        request: &TraceLifecycleRequest,
+        extent: usize,
+    ) -> Option<TraceLifecycleProcessVisit> {
+        if !Weak::ptr_eq(&self.owner, &request.owner) {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        let mut state = owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.phase != Phase::Exclusive
+            || state.generation != request.generation
+            || state.topology != self.topology
+            || state.acknowledged[self.index].acknowledged != request.generation
+        {
+            return None;
+        }
+        let spec = state.disable_all?;
+        let slot = &mut state.acknowledged[self.index];
+        if slot.failed {
+            return None;
+        }
+        let extent = *slot.process_extent.get_or_insert(extent);
+        Some(TraceLifecycleProcessVisit {
+            session_id: spec.session_id,
+            mask: spec.mask,
+            next: slot.next_process,
+            extent,
+        })
+    }
+
+    /// Commit one prepared row plus this home's exact scalar progress.
+    /// Preparation, allocation and source retirement must be outside this loan.
+    /// A stale coordinate, exhausted count or Immediate takeover invokes nothing.
+    ///
+    /// # Errors
+    /// Returns exhaustion before invoking the prepared publication.
+    pub fn commit_process_visit<R>(
+        &mut self,
+        request: &TraceLifecycleRequest,
+        expected_next: usize,
+        count: usize,
+        publish: impl FnOnce() -> R,
+    ) -> Result<Option<R>, TraceLifecycleRefusal> {
+        if !Weak::ptr_eq(&self.owner, &request.owner) {
+            return Ok(None);
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return Ok(None);
+        };
+        let mut state = owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.phase != Phase::Exclusive
+            || state.generation != request.generation
+            || state.topology != self.topology
+            || state.disable_all.is_none()
+            || state.acknowledged[self.index].acknowledged != request.generation
+        {
+            return Ok(None);
+        }
+        let slot = &mut state.acknowledged[self.index];
+        if slot.next_process != expected_next
+            || slot
+                .process_extent
+                .is_none_or(|extent| expected_next >= extent)
+        {
+            return Ok(None);
+        }
+        let next = expected_next
+            .checked_add(1)
+            .ok_or(TraceLifecycleRefusal::Exhausted)?;
+        let total = slot
+            .process_count
+            .checked_add(count)
+            .ok_or(TraceLifecycleRefusal::Exhausted)?;
+        let result = publish();
+        slot.next_process = next;
+        slot.process_count = total;
+        drop(state);
+        owner.wake_pending.store(true, Ordering::Release);
+        Ok(Some(result))
+    }
+
+    /// Record a terminal service failure after source retirement leaves all loans.
+    /// Only this installed home can complete its own current operation slot.
+    pub fn fail_process_visit(&mut self, request: &TraceLifecycleRequest) -> bool {
+        if !Weak::ptr_eq(&self.owner, &request.owner) {
+            return false;
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let mut state = owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.phase != Phase::Exclusive
+            || state.generation != request.generation
+            || state.topology != self.topology
+            || state.acknowledged[self.index].acknowledged != request.generation
+        {
+            return false;
+        }
+        state.acknowledged[self.index].failed = true;
+        drop(state);
+        owner.wake_pending.store(true, Ordering::Release);
+        true
+    }
+
     /// Acknowledge this original owner after restoring every lease and effect.
     /// No owner may pause while an earlier admitted producer could still need
     /// accepted control progress on another home. On success this owner remains
@@ -291,7 +488,7 @@ impl TraceLifecycleOwnerGrant {
         {
             return false;
         }
-        state.acknowledged[self.index] = request.generation;
+        state.acknowledged[self.index].acknowledged = request.generation;
         drop(state);
         owner.wake_pending.store(true, Ordering::Release);
         true
@@ -299,6 +496,24 @@ impl TraceLifecycleOwnerGrant {
 }
 
 impl TraceLifecycleReservation {
+    /// Configure parsed operation scalars while retaining the unique reservation.
+    /// No trace row or caller source is stored in the coordinator.
+    pub fn prepare_disable_all(&self, session_id: u64, mask: u32) -> bool {
+        let mut state = self
+            .owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.phase != Phase::Gathering
+            || state.generation != self.generation
+            || state.disable_all.is_some()
+        {
+            return false;
+        }
+        state.disable_all = Some(DisableAllSpec { session_id, mask });
+        true
+    }
+
     /// Acquire only after every configured owner paused and prior permits drained.
     /// Pending returns this same unique reservation without changing its request.
     ///
@@ -317,7 +532,7 @@ impl TraceLifecycleReservation {
                 && state
                     .acknowledged
                     .iter()
-                    .all(|generation| *generation == self.generation)
+                    .all(|slot| slot.acknowledged == self.generation)
             {
                 state.phase = Phase::Exclusive;
                 true
@@ -334,6 +549,61 @@ impl TraceLifecycleReservation {
 }
 
 impl TraceLifecycleExclusive {
+    /// Borrow parsed scalars from this exact granted operation.
+    #[doc(hidden)]
+    pub fn disable_all_spec(&self) -> Option<(u64, u32)> {
+        let state = self
+            .reservation
+            .owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.phase != Phase::Exclusive || state.generation != self.reservation.generation {
+            return None;
+        }
+        state.disable_all.map(|spec| (spec.session_id, spec.mask))
+    }
+
+    /// Qualify the original issuer purpose without exposing its reservation.
+    #[doc(hidden)]
+    pub fn matches_request(&self, request: &TraceLifecycleRequest) -> bool {
+        request.matches_reservation(&self.reservation)
+    }
+
+    /// Observe the completed process domain only. Port and future defaults still
+    /// require their canonical visits before the caller can publish an all count.
+    pub fn process_visit_count(&self) -> Result<Option<usize>, TraceLifecycleVisitFailure> {
+        let state = self
+            .reservation
+            .owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.phase != Phase::Exclusive || state.generation != self.reservation.generation {
+            return Err(TraceLifecycleVisitFailure::Revoked);
+        }
+        if state.acknowledged.iter().any(|slot| slot.failed) {
+            return Err(TraceLifecycleVisitFailure::OwnerService);
+        }
+        if state.disable_all.is_none()
+            || state.acknowledged.iter().any(|slot| {
+                slot.process_extent
+                    .is_none_or(|extent| slot.next_process != extent)
+            })
+        {
+            return Ok(None);
+        }
+        state
+            .acknowledged
+            .iter()
+            .try_fold(0usize, |count, slot| {
+                count
+                    .checked_add(slot.process_count)
+                    .ok_or(TraceLifecycleVisitFailure::Exhausted)
+            })
+            .map(Some)
+    }
+
     /// Serialize one bounded control publication against Immediate takeover.
     /// The closure must allocate no storage, retire no source, acquire no new
     /// lifecycle admission, and invoke no user callback. All such preparation
@@ -433,6 +703,7 @@ mod tests {
         let reservation = control
             .try_reserve()
             .unwrap_or_else(|_| panic!("first request"));
+        assert!(reservation.prepare_disable_all(0, u32::MAX));
         assert!(matches!(
             control.try_admit(),
             Err(TraceLifecycleRefusal::Busy)
@@ -455,6 +726,44 @@ mod tests {
             .try_exclusive()
             .unwrap_or_else(|_| panic!("all owners restored"));
         assert_eq!(exclusive.with_current(|| 42), Some(42));
+        assert!(
+            exclusive
+                .process_visit_count()
+                .expect("current operation")
+                .is_none()
+        );
+        let first = owners[0]
+            .process_visit(&request, 2)
+            .expect("first home extent");
+        assert_eq!((first.next, first.extent), (0, 2));
+        assert_eq!(
+            owners[0]
+                .commit_process_visit(&request, 0, 1, || 7)
+                .expect("prepared first row"),
+            Some(7)
+        );
+        assert_eq!(
+            owners[0]
+                .commit_process_visit(&request, 0, 1, || panic!("stale ordinal must not publish"))
+                .expect("stale scalar refusal"),
+            None::<()>
+        );
+        assert_eq!(
+            owners[0]
+                .commit_process_visit(&request, 1, 0, || ())
+                .expect("vacant seat"),
+            Some(())
+        );
+        let second = owners[1]
+            .process_visit(&request, 0)
+            .expect("empty home extent");
+        assert_eq!((second.next, second.extent), (0, 0));
+        assert_eq!(
+            exclusive
+                .process_visit_count()
+                .expect("all exact homes complete"),
+            Some(1)
+        );
         exclusive.release();
         assert!(control.try_admit().is_ok());
     }
@@ -490,12 +799,20 @@ mod tests {
         let reservation = control
             .try_reserve()
             .unwrap_or_else(|_| panic!("first request"));
+        assert!(reservation.prepare_disable_all(0, u32::MAX));
         let request = control.request().expect("accepted coordinate");
         assert!(owners[0].acknowledge(&request));
         let exclusive = reservation
             .try_exclusive()
             .unwrap_or_else(|_| panic!("owner restored"));
+        assert!(owners[0].process_visit(&request, 1).is_some());
         control.take_over_for_halt();
+        assert_eq!(
+            owners[0]
+                .commit_process_visit(&request, 0, 1, || panic!("revoked row must not publish"))
+                .expect("revoked scalar refusal"),
+            None::<()>
+        );
         assert_eq!(
             exclusive.with_current(|| panic!("revoked control cannot publish")),
             None::<()>

@@ -41417,90 +41417,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let entry = process_table
                                 .entry_view(call.bif().slot())
                                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                            if matches!(
-                                spec,
-                                dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted
-                            ) {
-                                return Err(ResidentStatelessBifFailure::Dispatch);
-                            }
-                            let error_info_module = dreamvm_interp::bif_format_module(entry.module)
-                                .unwrap_or("erl_erts_errors");
-                            let is_exit =
-                                matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
-                            let is_nif_error =
-                                matches!(spec, dreamvm_bif_traits::ExceptionSpec::NifError);
-                            if is_nif_error
-                                && (entry.module != "erlang"
-                                    || entry.function != "nif_error"
-                                    || !matches!(entry.arity, 1 | 2))
-                            {
-                                return Err(ResidentStatelessBifFailure::Dispatch);
-                            }
-                            let is_rustler = entry.cost_metadata.authoring_surface
-                                == dreamvm_bif_traits::NativeAuthoringSurface::Rustler;
-                            let is_crypto_nif = matches!(
-                                spec,
-                                dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
-                            );
-                            let is_socket_invalid = matches!(
-                                spec,
-                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
-                                    | dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
-                                    | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
-                            );
-                            let reason = match spec {
-                                dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
-                                dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
-                                dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
-                                dreamvm_bif_traits::ExceptionSpec::RegisterCause(_) => {
-                                    ("badarg", 3, true)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
-                                dreamvm_bif_traits::ExceptionSpec::Badarith => {
-                                    ("badarith", 4, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
-                                    ("function_clause", 6, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::SystemLimit => {
-                                    ("system_limit", 15, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::NoRuntime => {
-                                    ("no_runtime", 0, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => {
-                                    (name, 0, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted => {
-                                    return Err(ResidentStatelessBifFailure::Dispatch);
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::NifError => {
-                                    ("undefined", 0, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
-                                    ("invalid", 0, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
-                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData => {
-                                    ("invalid", 0, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
-                                    kind, ..
-                                } => (kind, 0, false),
-                                dreamvm_bif_traits::ExceptionSpec::ExitBadarg => {
-                                    ("badarg", 0, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::RustPanic => {
-                                    ("rust_panic", 0, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::CaseClause => {
-                                    ("case_clause", 7, false)
-                                }
-                                dreamvm_bif_traits::ExceptionSpec::Badmap => ("badmap", 18, false),
-                                dreamvm_bif_traits::ExceptionSpec::PgNotLocal => {
-                                    ("nolocal", 3, false)
-                                }
-                            };
                             let mut selected = Vec::new();
                             selected
                                 .try_reserve_exact(
@@ -41514,155 +41430,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     )?,
                                 );
                             }
-                            let case_role = value.map(|pin| {
-                                let role = selected.len();
-                                selected.push(pin);
-                                role
-                            });
                             let module = erly_symbols::Atom::from_utf8(entry.module.as_bytes())
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                             let function = erly_symbols::Atom::from_utf8(entry.function.as_bytes())
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                            let arity = entry.arity as usize;
-                            let plan = PreparedTermBuildPlan::build(
-                                selected.len(),
-                                move |builder, roots| {
-                                    let mut args = builder.nil()?;
-                                    for ordinal in (0..arity).rev() {
-                                        let argument =
-                                            selected_existing_build_root(builder, roots, ordinal)?;
-                                        args = builder.cons(argument, args)?;
-                                    }
-                                    let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
-                                    let built_reason = if is_nif_error {
-                                        selected_existing_build_root(builder, roots, 0)?
-                                    } else if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
-                                        file,
-                                        line,
-                                        argument,
-                                        message,
-                                        ..
-                                    } = spec {
-                                        let c_file_name = selected_static_charlist(builder, file)?;
-                                        let c_file_line = builder.small(line)?;
-                                        let c_argument = builder.small(argument)?;
-                                        let details = builder.ordered_atom_map(&[
-                                            (erly_symbols::Atom::known("c_file_line_num"), c_file_line),
-                                            (erly_symbols::Atom::known("c_file_name"), c_file_name),
-                                            (erly_symbols::Atom::known("c_function_arg_num"), c_argument),
-                                        ])?;
-                                        let message = selected_static_charlist(builder, message)?;
-                                        builder.tuple(&[tag, details, message])?
-                                    } else if matches!(spec,
-                                        dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
-                                            | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
-                                    ) {
-                                        let role = case_role
-                                            .expect("invalid socket value terminal pins its lexical value");
-                                        let field = if spec == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow { "how" } else { "data" };
-                                    let field = builder.atom(erly_symbols::Atom::known(field))?;
-                                        let value = selected_existing_build_root(builder, roots, role)?;
-                                        let detail = builder.tuple(&[field, value])?;
-                                        builder.tuple(&[tag, detail])?
-                                    } else if is_socket_invalid {
-                                        let state =
-                                            builder.atom(erly_symbols::Atom::known("state"))?;
-                                        builder.tuple(&[tag, state])?
-                                    } else {
-                                        match case_role {
-                                            Some(role) => {
-                                                let value = selected_existing_build_root(builder, roots, role)?;
-                                                builder.tuple(&[tag, value])?
-                                            }
-                                            None => tag,
-                                        }
-                                    };
-                                    let module = builder.atom(module.clone())?;
-                                    let function = builder.atom(function.clone())?;
-                                    let roles = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
-                                        builder.tuple(&[built_reason, module, function, args])?
-                                    } else {
-                                        let error_module = builder
-                                            .atom(erly_symbols::Atom::known(error_info_module))?;
-                                        let error_info = if reason.2 {
-                                            let cause = builder.atom(erly_symbols::Atom::known(
-                                                if let dreamvm_bif_traits::ExceptionSpec::RegisterCause(cause) = spec {
-                                                    cause.atom_name()
-                                                } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
-                                                    "session"
-                                                } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
-                                                    "time"
-                                                } else {
-                                                    "badopt"
-                                                },
-                                            ))?;
-                                            builder.ordered_atom_map(&[
-                                                (erly_symbols::Atom::known("cause"), cause),
-                                                (erly_symbols::Atom::known("module"), error_module),
-                                            ])?
-                                        } else {
-                                            let key =
-                                                builder.atom(erly_symbols::Atom::known("module"))?;
-                                            builder.singleton_map(key, error_module)?
-                                        };
-                                        builder.tuple(&[
-                                            built_reason,
-                                            module,
-                                            function,
-                                            args,
-                                            error_info,
-                                        ])?
-                                    };
-                                    builder.select_result(roles)
-                                },
-                            )
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                            let RunningResidentStatelessBuild {
-                                built,
-                                retirement_incident,
-                            } = self.build_running_resident_stateless_term(
-                                task, heap_scope, plan, selected,
+                            let (exception, retirement_incident) = self.build_running_selected_exception(
+                                task, heap_scope, spec, value, selected, module, function,
+                                entry.arity as usize,
+                                entry.cost_metadata.authoring_surface == dreamvm_bif_traits::NativeAuthoringSurface::Rustler,
+                                call.site() == dreamvm_interp::ResidentStatelessBifSite::NifStartBifIntercept,
                             )?;
-                            let owner_nil = heap_scope.nil();
-                            let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
-                            let mut roles = [owner_nil; 5];
-                            let role_count =
-                                if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
-                                    4
-                                } else {
-                                    5
-                                };
-                            if heap_scope
-                                .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
-                                .is_err()
-                            {
-                                report_running_resident_stateless_build_retirement(
-                                    retirement_incident,
-                                    "direct-process-bif",
-                                );
-                                return Err(ResidentStatelessBifFailure::TerminalInstall);
-                            }
-                            installed[..role_count].copy_from_slice(&roles[..role_count]);
-                            let metadata = if is_exit {
-                                ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
-                            } else if is_rustler {
-                                ResidentExceptionInstallMetadata::private_nif_error(
-                                    reason.1,
-                                    call.site() == dreamvm_interp::ResidentStatelessBifSite::NifStartBifIntercept,
-                                )
-                            } else if is_crypto_nif {
-                                ResidentExceptionInstallMetadata::crypto_private_nif_error(false)
-                            } else if is_nif_error {
-                                ResidentExceptionInstallMetadata::nif_error_with_synthetic_frame(
-                                    entry.arity == 2,
-                                )
-                            } else {
-                                ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
-                                    reason.1,
-                                )
-                            };
                             PreparedDirectTerminal::Exception {
-                                exception: metadata.finish_installed(installed, owner_nil),
+                                exception,
                                 retirement_incident,
                             }
                         }
@@ -41772,6 +41551,311 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Build the existing rich selected exception using its exact callee and pins.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "callee, original X prefix and exception metadata are independent qualifications"
+    )]
+    fn build_running_selected_exception(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        spec: dreamvm_bif_traits::ExceptionSpec,
+        value: Option<dreamvm_term::RegionSetPinnedTerm>,
+        mut selected: Vec<dreamvm_term::RegionSetPinnedTerm>,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: usize,
+        is_rustler: bool,
+        nif_start_intercept: bool,
+    ) -> Result<(dreamvm_error::ResidentException, bool), dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata};
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        use dreamvm_term::PreparedTermBuildPlan;
+        if matches!(
+            spec,
+            dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted
+        ) {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        let error_info_module =
+            dreamvm_interp::bif_format_module(module.as_str()).unwrap_or("erl_erts_errors");
+        let is_exit = matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
+        let is_nif_error = matches!(spec, dreamvm_bif_traits::ExceptionSpec::NifError);
+        if is_nif_error
+            && (module.as_str() != "erlang"
+                || function.as_str() != "nif_error"
+                || !matches!(arity, 1 | 2))
+        {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        let is_crypto_nif = matches!(
+            spec,
+            dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
+        );
+        let is_socket_invalid = matches!(
+            spec,
+            dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
+                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
+        );
+        let reason = match spec {
+            dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
+            dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+            dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
+            dreamvm_bif_traits::ExceptionSpec::RegisterCause(_) => ("badarg", 3, true),
+            dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
+            dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4, false),
+            dreamvm_bif_traits::ExceptionSpec::FunctionClause => ("function_clause", 6, false),
+            dreamvm_bif_traits::ExceptionSpec::SystemLimit => ("system_limit", 15, false),
+            dreamvm_bif_traits::ExceptionSpec::NoRuntime => ("no_runtime", 0, false),
+            dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
+            dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted => {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+            dreamvm_bif_traits::ExceptionSpec::NifError => ("undefined", 0, false),
+            dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => ("invalid", 0, false),
+            dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+            | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData => ("invalid", 0, false),
+            dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => (kind, 0, false),
+            dreamvm_bif_traits::ExceptionSpec::ExitBadarg => ("badarg", 0, false),
+            dreamvm_bif_traits::ExceptionSpec::RustPanic => ("rust_panic", 0, false),
+            dreamvm_bif_traits::ExceptionSpec::CaseClause => ("case_clause", 7, false),
+            dreamvm_bif_traits::ExceptionSpec::Badmap => ("badmap", 18, false),
+            dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3, false),
+        };
+        let case_role = value.map(|pin| {
+            let role = selected.len();
+            selected.push(pin);
+            role
+        });
+        let plan = PreparedTermBuildPlan::build(selected.len(), move |builder, roots| {
+            let mut args = builder.nil()?;
+            for ordinal in (0..arity).rev() {
+                let argument = selected_existing_build_root(builder, roots, ordinal)?;
+                args = builder.cons(argument, args)?;
+            }
+            let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
+            let built_reason = if is_nif_error {
+                selected_existing_build_root(builder, roots, 0)?
+            } else if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
+                file,
+                line,
+                argument,
+                message,
+                ..
+            } = spec
+            {
+                let c_file_name = selected_static_charlist(builder, file)?;
+                let c_file_line = builder.small(line)?;
+                let c_argument = builder.small(argument)?;
+                let details = builder.ordered_atom_map(&[
+                    (erly_symbols::Atom::known("c_file_line_num"), c_file_line),
+                    (erly_symbols::Atom::known("c_file_name"), c_file_name),
+                    (erly_symbols::Atom::known("c_function_arg_num"), c_argument),
+                ])?;
+                let message = selected_static_charlist(builder, message)?;
+                builder.tuple(&[tag, details, message])?
+            } else if matches!(
+                spec,
+                dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                    | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
+            ) {
+                let role = case_role.expect("invalid socket value terminal pins its lexical value");
+                let field = if spec == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow {
+                    "how"
+                } else {
+                    "data"
+                };
+                let field = builder.atom(erly_symbols::Atom::known(field))?;
+                let value = selected_existing_build_root(builder, roots, role)?;
+                let detail = builder.tuple(&[field, value])?;
+                builder.tuple(&[tag, detail])?
+            } else if is_socket_invalid {
+                let state = builder.atom(erly_symbols::Atom::known("state"))?;
+                builder.tuple(&[tag, state])?
+            } else {
+                match case_role {
+                    Some(role) => {
+                        let value = selected_existing_build_root(builder, roots, role)?;
+                        builder.tuple(&[tag, value])?
+                    }
+                    None => tag,
+                }
+            };
+            let module = builder.atom(module.clone())?;
+            let function = builder.atom(function.clone())?;
+            let roles = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
+                builder.tuple(&[built_reason, module, function, args])?
+            } else {
+                let error_module = builder.atom(erly_symbols::Atom::known(error_info_module))?;
+                let error_info = if reason.2 {
+                    let cause = builder.atom(erly_symbols::Atom::known(
+                        if let dreamvm_bif_traits::ExceptionSpec::RegisterCause(cause) = spec {
+                            cause.atom_name()
+                        } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
+                            "session"
+                        } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
+                            "time"
+                        } else {
+                            "badopt"
+                        },
+                    ))?;
+                    builder.ordered_atom_map(&[
+                        (erly_symbols::Atom::known("cause"), cause),
+                        (erly_symbols::Atom::known("module"), error_module),
+                    ])?
+                } else {
+                    let key = builder.atom(erly_symbols::Atom::known("module"))?;
+                    builder.singleton_map(key, error_module)?
+                };
+                builder.tuple(&[built_reason, module, function, args, error_info])?
+            };
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let RunningResidentStatelessBuild {
+            built,
+            retirement_incident,
+        } = self.build_running_resident_stateless_term(task, heap_scope, plan, selected)?;
+        let owner_nil = heap_scope.nil();
+        let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+        let mut roles = [owner_nil; 5];
+        let role_count = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
+            4
+        } else {
+            5
+        };
+        if heap_scope
+            .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
+            .is_err()
+        {
+            report_running_resident_stateless_build_retirement(
+                retirement_incident,
+                "direct-process-bif",
+            );
+            return Err(ResidentStatelessBifFailure::TerminalInstall);
+        }
+        installed[..role_count].copy_from_slice(&roles[..role_count]);
+        let metadata = if is_exit {
+            ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+        } else if is_rustler {
+            ResidentExceptionInstallMetadata::private_nif_error(reason.1, nif_start_intercept)
+        } else if is_crypto_nif {
+            ResidentExceptionInstallMetadata::crypto_private_nif_error(false)
+        } else if is_nif_error {
+            ResidentExceptionInstallMetadata::nif_error_with_synthetic_frame(arity == 2)
+        } else {
+            ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(reason.1)
+        };
+        Ok((
+            metadata.finish_installed(installed, owner_nil),
+            retirement_incident,
+        ))
+    }
+
+    /// Publish one retained classic failure using its original call frame.
+    /// Error atoms are values; raised failures retain the selected rich frame.
+    fn settle_running_classic_birth_failure(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut pending: crate::task::PendingResidentClassicBirth,
+    ) -> RunningResidentMaterialization<
+        crate::task::PendingResidentClassicBirth,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::task::PendingResidentClassicBirthPhase as Phase;
+        use dreamvm_bif_inet::ClassicBirthFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let outcome = (|| -> Result<(), Failure> {
+            let failure = match &pending.phase {
+                Phase::Completed {
+                    result: Err(failure),
+                    ..
+                }
+                | Phase::Rejected { failure, .. }
+                | Phase::Failure { failure } => failure,
+                _ => return Err(Failure::Dispatch),
+            };
+            let request = pending.request.as_ref().ok_or(Failure::StaleRequest)?;
+            let (module, function, arity) = task.interp.direct_port_exception_origin(request)?;
+            let (terminal, retirement_incident) = match failure {
+                ClassicBirthFailure::Error(atom) => {
+                    let atom = atom.clone();
+                    let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+                        let tag = builder.atom(erly_symbols::Atom::known("error"))?;
+                        let reason = builder.atom(atom)?;
+                        let value = builder.tuple(&[tag, reason])?;
+                        builder.select_result(value)
+                    })
+                    .map_err(|_| Failure::TerminalInstall)?;
+                    let build = self.build_running_resident_stateless_term(
+                        task,
+                        heap_scope,
+                        plan,
+                        Vec::new(),
+                    )?;
+                    (Ok(build.built), build.retirement_incident)
+                }
+                ClassicBirthFailure::Raise(spec) => {
+                    let mut selected = Vec::new();
+                    selected
+                        .try_reserve_exact(arity)
+                        .map_err(|_| Failure::TerminalInstall)?;
+                    for index in 0..arity {
+                        selected.push(
+                            task.interp
+                                .prepare_direct_port_argument_pin(request, index)?
+                                .pin(heap_scope)?,
+                        );
+                    }
+                    let (exception, incident) = self.build_running_selected_exception(
+                        task, heap_scope, *spec, None, selected, module, function, arity, false,
+                        false,
+                    )?;
+                    (Err(exception), incident)
+                }
+            };
+            let request = pending
+                .request
+                .take()
+                .expect("the original failed call stays retained until its terminal is built");
+            let armed = match task.interp.arm_direct_port_call(request) {
+                Ok(armed) => armed,
+                Err((failure, request)) => {
+                    pending.request = Some(request);
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "classic-birth-failure",
+                    );
+                    return Err(failure);
+                }
+            };
+            match terminal {
+                Ok(built) => task.interp.finish_direct_port_return_build(armed, built),
+                Err(exception) => task.interp.finish_direct_port_exception(armed, exception),
+            }
+            report_running_resident_stateless_build_retirement(
+                retirement_incident,
+                "classic-birth-failure",
+            );
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) | Err(Failure::RootInventory | Failure::TerminalInstall) => {
+                RunningResidentMaterialization::Retry(pending)
+            }
+            Err(failure) => {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::ClassicBirth(pending),
+                ));
+                RunningResidentMaterialization::Fatal(failure)
+            }
+        }
+    }
+
     /// Invoke and settle one selected lexical port call while its originating
     /// BEAM slot remains withdrawn.
     ///
@@ -41797,6 +41881,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     > {
         use crate::task::PendingResidentClassicBirthPhase as Phase;
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        if matches!(
+            &pending.phase,
+            Phase::Completed { result: Err(_), .. }
+                | Phase::Rejected { .. }
+                | Phase::Failure { .. }
+        ) {
+            return self.settle_running_classic_birth_failure(task, heap_scope, pending);
+        }
         let Phase::Completed {
             admission,
             route,
@@ -42038,14 +42130,45 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut info_activity: Option<dreamvm_port::PreparedPortInfoActivity> = None;
         let mut charge_info = false;
         let settlement = match recipe {
-            ResidentPortCallRecipe::ClassicBirth(plan) => {
-                task.pending_resident_materialization
-                    .try_admit()
-                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            recipe @ (dreamvm_interp::ResidentPortCallRecipe::ClassicBirth(_)
+            | dreamvm_interp::ResidentPortCallRecipe::ClassicBirthFailure(_)
+            | dreamvm_interp::ResidentPortCallRecipe::ClassicAccept { .. }) => {
+                if task.pending_resident_materialization.try_admit().is_err() {
+                    return Ok(RunningSelectedPortSettlement::Retry {
+                        request: pending_request.take().restore_recipe(recipe),
+                    });
+                }
+                use crate::task::PendingResidentClassicBirthPhase as Phase;
+                let phase = match recipe {
+                    dreamvm_interp::ResidentPortCallRecipe::ClassicBirth(plan) => {
+                        Phase::Admission(plan)
+                    }
+                    dreamvm_interp::ResidentPortCallRecipe::ClassicBirthFailure(failure) => {
+                        Phase::Failure { failure }
+                    }
+                    dreamvm_interp::ResidentPortCallRecipe::ClassicAccept { listener, timeout } => {
+                        let plan = port_table
+                            .classic_port_locator(&listener)
+                            .ok()
+                            .flatten()
+                            .and_then(|locator| locator.resolve(&listener))
+                            .ok_or(dreamvm_bif_inet::ClassicBirthFailure::Error(
+                                erly_symbols::Atom::known("closed"),
+                            ))
+                            .and_then(|resource| {
+                                dreamvm_bif_inet::ClassicBirthPlan::tcp_accept(&resource, timeout)
+                            });
+                        match plan {
+                            Ok(plan) => Phase::Admission(plan),
+                            Err(failure) => Phase::Failure { failure },
+                        }
+                    }
+                    _ => unreachable!("only original classic recipes enter this arm"),
+                };
                 return Ok(RunningSelectedPortSettlement::ClassicBirth(
                     crate::task::PendingResidentClassicBirth {
                         request: Some(pending_request.take()),
-                        phase: crate::task::PendingResidentClassicBirthPhase::Admission(plan),
+                        phase,
                     },
                 ));
             }
@@ -48313,8 +48436,69 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             SelectedTraceChangeOutcome as Outcome, YieldingBuildTarget, YieldingResumeFailure,
             YieldingTrace4Purpose, YieldingTrace4Settlement,
         };
+        if matches!(
+            request.target,
+            dreamvm_error::YieldingTraceTarget::DisableAllProcesses
+        ) {
+            if request.enable || !matches!(request.purpose, YieldingTrace4Purpose::Ordinary) {
+                self.install_badarg()?;
+                return Ok(YieldingTrace4Settlement::Raised);
+            }
+            if !self.task.interp.has_resident_yielding_trace_change() {
+                let target = self
+                    .task
+                    .interp
+                    .prepare_resident_yielding_build_target(YieldingBuildTarget::Return)?;
+                let returned = self.task.interp.retain_resident_yielding_nil_root()?;
+                let reservation = match self.environment.trace_lifecycle.try_reserve() {
+                    Ok(reservation) => reservation,
+                    Err(dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy) => {
+                        self.task.interp.release_resident_yielding_root(returned)?;
+                        return Ok(YieldingTrace4Settlement::Pending);
+                    }
+                    Err(_) => {
+                        self.task.interp.release_resident_yielding_root(returned)?;
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    }
+                };
+                if !reservation.prepare_disable_all(request.session_id, request.flags) {
+                    self.task.interp.release_resident_yielding_root(returned)?;
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+                self.task
+                    .interp
+                    .prepare_resident_yielding_trace_disable_all_processes(
+                        reservation,
+                        target,
+                        returned,
+                    )?;
+                return Ok(YieldingTrace4Settlement::Pending);
+            }
+            let Some(count) = self
+                .task
+                .interp
+                .step_resident_yielding_trace_disable_all_processes()?
+            else {
+                return Ok(YieldingTrace4Settlement::Pending);
+            };
+            let count =
+                i64::try_from(count).map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let count = builder.small(count)?;
+                builder.select_result(count)
+            })
+            .map_err(|_| YieldingResumeFailure::Build)?;
+            let built = self.build_plan(plan, &[])?;
+            self.task
+                .interp
+                .finish_resident_trace_disable_all_processes(built)?;
+            return Ok(YieldingTrace4Settlement::Returned);
+        }
         if !self.task.interp.has_resident_yielding_trace_change() {
             let tracee = match &request.target {
+                dreamvm_error::YieldingTraceTarget::DisableAllProcesses => {
+                    unreachable!("process-domain branch precedes target resolution")
+                }
                 dreamvm_error::YieldingTraceTarget::Process(pid) => pid.clone(),
                 dreamvm_error::YieldingTraceTarget::Registered(name) => {
                     let name = self
@@ -69332,11 +69516,17 @@ impl ProcessKernel {
                     None => Ok(true),
                 });
             }
+            phase @ (Phase::Completed { result: Err(_), .. } | Phase::Failure { .. })
+                if pending.request.is_none() =>
+            {
+                pending.phase = phase;
+                return Some(pending.cancel_and_retire(table).map(|()| true));
+            }
             Phase::Rejected { plan, failure } if pending.request.is_none() => {
                 pending.phase = Phase::Rejected { plan, failure };
                 return Some(pending.cancel_and_retire(table).map(|()| true));
             }
-            phase @ (Phase::Completed { .. } | Phase::Rejected { .. }) => {
+            phase @ (Phase::Completed { .. } | Phase::Rejected { .. } | Phase::Failure { .. }) => {
                 pending.phase = phase;
                 true
             }
@@ -71225,6 +71415,266 @@ impl ProcessKernel {
         } else {
             SelectedSocketDataAdmission::Retry
         }
+    }
+
+    /// Finish the process domain at its original restored issuer seat. All
+    /// default-source retirement precedes release of the original exclusion.
+    #[cfg(feature = "beam")]
+    fn complete_exclusive_trace_process_domain(
+        &mut self,
+        pid: &DreamPid,
+        count: usize,
+    ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        use dreamvm_trace::registry::{
+            SelectedTraceePublication, SelectedTraceePublicationRejection as Rejection,
+        };
+        let Some(Some(Some((session_id, mask)))) = self.with_beam_task(pid, |task| {
+            task.interp
+                .with_resident_trace_disable_all_exclusive(|exclusive| exclusive.disable_all_spec())
+        }) else {
+            return Ok(Ok(false));
+        };
+        let vm = self
+            .vm_registries
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(Outcome::Retired)?;
+        let reservation;
+        let mut publication;
+        let mut displaced = None;
+        let committed = {
+            let mut sessions = vm
+                .trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reservation = Some(match sessions.reserve_selected_tracee(session_id, 0) {
+                Ok(reservation) => reservation,
+                Err(Rejection::Allocation) => return Ok(Ok(false)),
+                Err(Rejection::MissingSession) => return Err(Outcome::MissingSession),
+                Err(Rejection::IdentityExhausted) => return Err(Outcome::Retired),
+            });
+            publication = Some(match sessions.selected_new_process_trace(session_id) {
+                Some((flags, association)) if flags & !mask != 0 => {
+                    SelectedTraceePublication::Set {
+                        flags: flags & !mask,
+                        association: association.clone(),
+                    }
+                }
+                _ => SelectedTraceePublication::Remove,
+            });
+            self.with_beam_task(pid, |task| {
+                task.interp
+                    .with_resident_trace_disable_all_exclusive(|exclusive| {
+                        exclusive.with_current(|| {
+                            displaced = sessions
+                                .publish_selected_new_process_trace(
+                                    reservation.as_ref().expect("same prepared session"),
+                                    publication.take().expect("one future-process publication"),
+                                )
+                                .expect("same guard retains the prepared session");
+                        })
+                    })
+            })
+            .flatten()
+            .flatten()
+            .is_some()
+        };
+        let mut first = None;
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reservation))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(publication))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+            &mut first,
+        );
+        if let Some(incident) = first {
+            let controls = self.with_beam_task_mut(pid, |task| {
+                task.interp.fail_resident_trace_disable_all_processes()
+            });
+            drop(controls);
+            return Ok(Err(incident));
+        }
+        if !committed {
+            return Ok(Ok(false));
+        }
+        let exclusive = self.with_beam_task_mut(pid, |task| {
+            task.interp
+                .complete_resident_trace_disable_all_processes(count)
+        });
+        drop(exclusive);
+        Ok(Ok(true))
+    }
+
+    /// Visit canonical process seats while ordinary opcodes and arrivals pause.
+    /// The original global operation owns reservation and result; this home owns
+    /// only its installed grant and scalar position. Every displaced association
+    /// leaves both registry and coordinator loans before retirement.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_exclusive_trace_process_visits(
+        &mut self,
+        owner: &mut dreamvm_resources::trace_lifecycle::TraceLifecycleOwnerGrant,
+        request: &dreamvm_resources::trace_lifecycle::TraceLifecycleRequest,
+        budget: usize,
+    ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        use dreamvm_trace::registry::{
+            SelectedTraceePrepareRejection as Prepare,
+            SelectedTraceePublicationRejection as Rejection,
+        };
+        // Poll only the original issuer purpose under its ordinary task loan.
+        // The installed home scans physical seats, never a second PID cohort.
+        let issuer_extent = self.residents.shutdown_resident_seat_count();
+        for _ in 0..budget {
+            let Some(seat) = owner.next_issuer_seat(request, issuer_extent) else {
+                break;
+            };
+            if let Some(pid) = self
+                .residents
+                .shutdown_resident_pid_at_seat(seat)
+                .map_err(|_| Outcome::Retired)?
+            {
+                match self.with_beam_task_mut(&pid, |task| {
+                    task.interp
+                        .poll_resident_yielding_trace_disable_all_processes(request)
+                }) {
+                    Some(Ok(Some(count))) => {
+                        match self.complete_exclusive_trace_process_domain(&pid, count) {
+                            Ok(Ok(true)) => return Ok(Ok(true)),
+                            Ok(Ok(false)) => {}
+                            Ok(Err(incident)) => return Ok(Err(incident)),
+                            Err(error) => {
+                                let controls = self.with_beam_task_mut(&pid, |task| {
+                                    task.interp.fail_resident_trace_disable_all_processes()
+                                });
+                                drop(controls);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Some(Err(_)) => {
+                        let _ = owner.fail_process_visit(request);
+                        let controls = self.with_beam_task_mut(&pid, |task| {
+                            task.interp.fail_resident_trace_disable_all_processes()
+                        });
+                        drop(controls);
+                        return Err(Outcome::Retired);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let vm = self
+            .vm_registries
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(Outcome::Retired)?;
+        let extent = self.residents.shutdown_resident_seat_count();
+        let mut first = None;
+        for _ in 0..budget {
+            let Some(visit) = owner.process_visit(request, extent) else {
+                return Ok(Ok(false));
+            };
+            if visit.next == visit.extent {
+                return Ok(first.map_or(Ok(true), Err));
+            }
+            let pid = self
+                .residents
+                .shutdown_resident_pid_at_seat(visit.next)
+                .map_err(|_| Outcome::Retired)?;
+            let Some(pid) = pid else {
+                if owner
+                    .commit_process_visit(request, visit.next, 0, || ())
+                    .map_err(|_| Outcome::Retired)?
+                    .is_none()
+                {
+                    return Ok(first.map_or(Ok(false), Err));
+                }
+                continue;
+            };
+            let mut prepared;
+            let reservation;
+            let mut displaced = None;
+            let mut publication_pid = Some(pid.clone());
+            let applied = {
+                let mut sessions = vm
+                    .trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                reservation = Some(
+                    match sessions.reserve_selected_tracee(visit.session_id, 0) {
+                        Ok(reservation) => reservation,
+                        Err(Rejection::Allocation) => return Ok(first.map_or(Ok(false), Err)),
+                        Err(Rejection::MissingSession) => return Err(Outcome::MissingSession),
+                        Err(Rejection::IdentityExhausted) => return Err(Outcome::Retired),
+                    },
+                );
+                prepared = Some(
+                    match sessions.prepare_selected_tracee_change::<()>(
+                        visit.session_id,
+                        &pid,
+                        false,
+                        visit.mask,
+                        None,
+                        |_, _| Ok(false),
+                        |_, _| Ok(false),
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(Prepare::MissingSession) => return Err(Outcome::MissingSession),
+                        Err(_) => return Err(Outcome::Retired),
+                    },
+                );
+                let aggregate = prepared
+                    .as_ref()
+                    .expect("prepared current row")
+                    .aggregate_process_flags;
+                owner
+                    .commit_process_visit(request, visit.next, 1, || {
+                        self.with_resident_ops(|ops| {
+                            ops.with_selected_tracee_aggregate(&pid, aggregate, || {
+                                displaced = sessions
+                                    .publish_selected_tracee(
+                                        reservation.as_ref().expect("preadmitted session"),
+                                        publication_pid.take().expect("preadmitted exact PID"),
+                                        prepared.take().expect("one prepared row").publication,
+                                    )
+                                    .expect("the same registry guard keeps the exact row");
+                            })
+                        })
+                    })
+                    .map_err(|_| Outcome::Retired)?
+            };
+            // These owners are declared before both guards. Even refusal or
+            // takeover retires unchanged preparation only after those guards end.
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reservation))),
+                &mut first,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))),
+                &mut first,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+                &mut first,
+            );
+            if let Some(incident) = first.take() {
+                return Ok(Err(incident));
+            }
+            if applied.is_none() {
+                return Ok(Ok(false));
+            }
+            assert!(
+                applied.flatten().is_some(),
+                "exclusive published seat remains this owner's live row"
+            );
+        }
+        Ok(first.map_or(Ok(false), Err))
     }
 
     #[cfg(feature = "beam")]

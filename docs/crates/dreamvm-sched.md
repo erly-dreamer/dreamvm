@@ -4564,8 +4564,8 @@ only the assembly-minted home grant acknowledges the admitted-zero boundary.
 The wait carries no PID snapshot or alternative membership. Existing bounded
 owner waits also observe the coordinator notification after restoration.
 After acknowledgement, ordinary arrival service is withheld along with
-opcodes. The dedicated exclusive visit and stronger terminal lane remain
-unjoined, so the public bulk trace mapper stays inactive.
+opcodes. Dedicated process visits progress through the original exclusion;
+canonical port visits and defaults still precede public mapper activation.
 
 Classic socket birth progresses through the original materialization purpose
 outside its invoking resident and heap loans. Lifecycle admission precedes the
@@ -4578,3 +4578,32 @@ plan with the selected error until publication. Successful publication activates
 the original dormant result outside loans, then independently retires the
 original sources before releasing the lifecycle permit. The canonical Live
 seat continues to own the same backing throughout this cleanup.
+
+### Exclusive trace process visits
+
+An installed home grant visits the canonical Store arena at a restored
+boundary. Its topology slot retains only an extent, cursor and count. The
+original yielding trace purpose retains the unique reservation and its
+existing input and return roots. A dedicated issuer poll advances only that
+reservation, never an opcode or an ordinary continuation. Process association
+publication uses the same coordinator loan as lifecycle publication; displaced
+associations retire after both registry and coordinator guards end. Immediate
+takeover revokes later visits. Ordinary arrivals, including previously queued
+inheritance, stay withheld until release.
+
+This process-domain component does not activate the public disable-all mapper.
+The process-domain issuer also clears future-process defaults, retires their
+displaced sources at the restored boundary, captures the blocked process count
+and releases exclusion. Its original continuation then builds and publishes
+that captured scalar through its original return root. Canonical port trace
+state and future-port defaults must join before the public all-domain mapper
+can select this operation.
+
+Classic birth failure settlement uses the existing selected rich exception
+builder shared with direct process BIFs. Error atoms build the ordinary error
+tuple; raised failures preserve the original callee, X arguments and error
+metadata. The same pending purpose retains its failed host result, admission,
+weak route and lifecycle through publication. A consumed request then selects
+postlease rollback and independent source retirement, releasing lifecycle last.
+Accept resolves only the exact canonical Live listener seat. Cold task admission
+refusal restores the original recipe without starting host work.

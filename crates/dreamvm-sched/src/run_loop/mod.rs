@@ -4127,6 +4127,16 @@ impl Scheduler {
                     if let Some(owner) = &mut self.trace_lifecycle_owner {
                         let _ = owner.acknowledge(&request);
                     }
+                    if let Some(owner) = &mut self.trace_lifecycle_owner {
+                        match self.kernel.advance_exclusive_trace_process_visits(owner, &request, 32) {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(incident)) => {
+                                let _ = owner.fail_process_visit(&request);
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            Err(_) => { let _ = owner.fail_process_visit(&request); }
+                        }
+                    }
                     return RunResult::TraceLifecycleWait;
                 }
                 if !self.drain_selected_profile_events() {

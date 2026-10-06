@@ -8358,6 +8358,7 @@ pub struct ResidentPortSettlementRequest {
     /// Keep the decoded call's exact module generation alive through handoff.
     _retained_owner: ExecutionModuleDispatchBorrow,
     argument_count: usize,
+    callee: (erly_symbols::Atom, erly_symbols::Atom),
     recipe: Option<ResidentPortCallRecipe>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -13719,7 +13720,26 @@ struct ResidentYieldingTraceChange {
     target: PreparedYieldingBuildTarget,
     returned: dreamvm_error::YieldingRootId,
     unchanged: Option<dreamvm_error::YieldingRootId>,
-    continuation: dreamvm_process::SelectedTraceChangeContinuation,
+    continuation: ResidentYieldingTraceChangePurpose,
+}
+
+enum ResidentYieldingTraceChangePurpose {
+    Target(dreamvm_process::SelectedTraceChangeContinuation),
+    DisableAllProcesses {
+        reservation: Option<dreamvm_resources::trace_lifecycle::TraceLifecycleReservation>,
+        exclusive: Option<dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive>,
+        completed: Option<usize>,
+        failed: bool,
+    },
+}
+
+impl ResidentYieldingTraceChangePurpose {
+    fn take_unsubmitted_source(&mut self) -> Option<dreamvm_process::SelectedTraceChangeRequest> {
+        match self {
+            Self::Target(continuation) => continuation.take_unsubmitted_source(),
+            Self::DisableAllProcesses { .. } => None,
+        }
+    }
 }
 
 /// Canonical process-resident owner of one selected yielding continuation and
@@ -32038,6 +32058,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact callee joins the existing destination, owner and recipe qualifications"
+    )]
     fn prepare_direct_port_call(
         &mut self,
         destination: Register,
@@ -32045,6 +32069,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: ExecutionModuleDispatchBorrow,
         argument_count: usize,
         recipe: ResidentPortCallRecipe,
+        module_name: &str,
+        function_name: &str,
     ) -> Result<ResidentPortSettlementRequest, ResidentStatelessBifFailure> {
         if argument_count > self.x_regs.len() || self.resident_stateless_bif.is_some() {
             return Err(ResidentStatelessBifFailure::ForeignOperand);
@@ -32052,6 +32078,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if tail && (self.direct_tail_return_pending || self.direct_tail_return_after_yielding) {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        let callee = (
+            erly_symbols::Atom::from_utf8(module_name.as_bytes())
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            erly_symbols::Atom::from_utf8(function_name.as_bytes())
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+        );
         let prepared_destination = self
             .reserve_operand_destination(destination)
             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
@@ -32073,6 +32105,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             tail,
             _retained_owner: owner,
             argument_count,
+            callee,
             recipe: Some(recipe),
             _thread_bound: core::marker::PhantomData,
         })
@@ -43370,6 +43403,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(source)
     }
 
+    /// Qualify the original callee and X prefix before building its exception.
+    ///
+    /// # Errors
+    /// Returns the original direct port request qualification refusal.
+    #[doc(hidden)]
+    pub fn direct_port_exception_origin(
+        &self,
+        request: &ResidentPortSettlementRequest,
+    ) -> Result<(erly_symbols::Atom, erly_symbols::Atom, usize), ResidentStatelessBifFailure> {
+        self.validate_direct_port_call(request)?;
+        Ok((
+            request.callee.0.clone(),
+            request.callee.1.clone(),
+            request.argument_count,
+        ))
+    }
+
     fn validate_direct_port_call(
         &self,
         request: &ResidentPortSettlementRequest,
@@ -48359,8 +48409,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             target,
             returned,
             unchanged,
-            continuation: dreamvm_process::SelectedTraceChangeContinuation::new_with_admission(
-                target_pid, request, session, admission,
+            continuation: ResidentYieldingTraceChangePurpose::Target(
+                dreamvm_process::SelectedTraceChangeContinuation::new_with_admission(
+                    target_pid, request, session, admission,
+                ),
             ),
         });
         Ok(())
@@ -48376,19 +48428,258 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         residents: &mut dreamvm_process::ResidentOps<'_>,
     ) -> std::thread::Result<Option<dreamvm_error::SelectedTraceChangeOutcome>> {
-        self.yielding_bif
+        match &mut self
+            .yielding_bif
             .as_mut()
             .expect("trace polling retains its yielding holder")
             .trace_change
             .as_mut()
             .expect("trace polling retains its request")
             .continuation
-            .step(residents)
+        {
+            ResidentYieldingTraceChangePurpose::Target(continuation) => {
+                continuation.step(residents)
+            }
+            ResidentYieldingTraceChangePurpose::DisableAllProcesses { .. } => Ok(None),
+        }
+    }
+
+    /// Retain the unique operation in the original yielding trace purpose.
+    /// Existing input roots and preadmitted return slots remain in the same slab.
+    /// This prepares only the process visit domain; it cannot publish an all
+    /// terminal until canonical port and future-default work is joined.
+    #[doc(hidden)]
+    pub fn prepare_resident_yielding_trace_disable_all_processes(
+        &mut self,
+        reservation: dreamvm_resources::trace_lifecycle::TraceLifecycleReservation,
+        target: PreparedYieldingBuildTarget,
+        returned: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let holder = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        if holder.continuation.is_some() || holder.trace_change.is_some() {
+            return Err(Failure::InvalidRoot);
+        }
+        holder.roots.validate(returned)?;
+        holder.trace_change = Some(ResidentYieldingTraceChange {
+            target,
+            returned,
+            unchanged: None,
+            continuation: ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                reservation: Some(reservation),
+                exclusive: None,
+                completed: None,
+                failed: false,
+            },
+        });
+        Ok(())
+    }
+
+    /// Poll exact Gathering and completed process visits without replaying a row.
+    /// The original holder keeps the exclusive owner on Pending and completion;
+    /// caller cancellation releases that same reservation through holder cleanup.
+    #[doc(hidden)]
+    pub fn step_resident_yielding_trace_disable_all_processes(
+        &mut self,
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let purpose = &mut self
+            .yielding_bif
+            .as_mut()
+            .ok_or(Failure::InvalidRoot)?
+            .trace_change
+            .as_mut()
+            .ok_or(Failure::InvalidRoot)?
+            .continuation;
+        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+            reservation,
+            exclusive,
+            completed,
+            failed,
+        } = purpose
+        else {
+            return Err(Failure::InvalidRoot);
+        };
+        if *failed {
+            return Err(Failure::BackendInvariant);
+        }
+        if let Some(count) = *completed {
+            return Ok(Some(count));
+        }
+        if let Some(original) = reservation.take() {
+            match original.try_exclusive() {
+                Ok(granted) => *exclusive = Some(granted),
+                Err(original) => {
+                    *reservation = Some(original);
+                    return Ok(None);
+                }
+            }
+        }
+        exclusive
+            .as_ref()
+            .ok_or(Failure::InvalidRoot)?
+            .process_visit_count()
+            .map_err(|_| Failure::BackendInvariant)
+    }
+
+    /// Service only the exact retained global-control purpose at a restored seat.
+    /// This advances reservation state, never the continuation, opcode or result.
+    #[doc(hidden)]
+    pub fn poll_resident_yielding_trace_disable_all_processes(
+        &mut self,
+        request: &dreamvm_resources::trace_lifecycle::TraceLifecycleRequest,
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        let exact = self
+            .yielding_bif
+            .as_ref()
+            .and_then(|holder| holder.trace_change.as_ref())
+            .is_some_and(|change| match &change.continuation {
+                ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                    reservation: Some(original),
+                    ..
+                } => request.matches_reservation(original),
+                ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                    reservation: None,
+                    exclusive: Some(original),
+                    ..
+                } => original.matches_request(request),
+                _ => false,
+            });
+        if !exact {
+            return Ok(None);
+        }
+        self.step_resident_yielding_trace_disable_all_processes()
+    }
+
+    /// Borrow only the original exclusive publication authority. The callback
+    /// must return every displaced owner for retirement after this task loan.
+    #[doc(hidden)]
+    pub fn with_resident_trace_disable_all_exclusive<R>(
+        &self,
+        publish: impl FnOnce(&dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive) -> R,
+    ) -> Option<R> {
+        let purpose = &self
+            .yielding_bif
+            .as_ref()?
+            .trace_change
+            .as_ref()?
+            .continuation;
+        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+            exclusive: Some(exclusive),
+            ..
+        } = purpose
+        else {
+            return None;
+        };
+        Some(publish(exclusive))
+    }
+
+    /// Capture the exact blocked count and return the scalar exclusion owner.
+    /// The caller releases it only after displaced default sources retire.
+    #[doc(hidden)]
+    pub fn complete_resident_trace_disable_all_processes(
+        &mut self,
+        count: usize,
+    ) -> Option<dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive> {
+        let purpose = &mut self
+            .yielding_bif
+            .as_mut()?
+            .trace_change
+            .as_mut()?
+            .continuation;
+        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+            completed,
+            exclusive,
+            ..
+        } = purpose
+        else {
+            return None;
+        };
+        *completed = Some(count);
+        exclusive.take()
+    }
+
+    /// Preserve the original call while returning revoked scalar control owners.
+    #[doc(hidden)]
+    pub fn fail_resident_trace_disable_all_processes(
+        &mut self,
+    ) -> (
+        Option<dreamvm_resources::trace_lifecycle::TraceLifecycleReservation>,
+        Option<dreamvm_resources::trace_lifecycle::TraceLifecycleExclusive>,
+    ) {
+        let Some(change) = self
+            .yielding_bif
+            .as_mut()
+            .and_then(|holder| holder.trace_change.as_mut())
+        else {
+            return (None, None);
+        };
+        let ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+            reservation,
+            exclusive,
+            failed,
+            ..
+        } = &mut change.continuation
+        else {
+            return (None, None);
+        };
+        *failed = true;
+        (reservation.take(), exclusive.take())
+    }
+
+    /// Publish the prepared captured count through the original return root.
+    #[doc(hidden)]
+    pub fn finish_resident_trace_disable_all_processes(
+        &mut self,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let change = self
+            .yielding_bif
+            .as_ref()
+            .and_then(|holder| holder.trace_change.as_ref())
+            .ok_or(Failure::InvalidRoot)?;
+        if !matches!(
+            &change.continuation,
+            ResidentYieldingTraceChangePurpose::DisableAllProcesses {
+                completed: Some(_),
+                exclusive: None,
+                reservation: None,
+                failed: false,
+            }
+        ) {
+            return Err(Failure::InvalidRoot);
+        }
+        let root = change.returned;
+        let target = self.prepare_resident_yielding_build_target(
+            dreamvm_error::YieldingBuildTarget::Retained(root),
+        )?;
+        self.resident_yielding_build_result_partition(target)
+            .publish(built);
+        let change = self
+            .yielding_bif
+            .as_mut()
+            .expect("same yielding holder")
+            .trace_change
+            .take()
+            .expect("completed process control");
+        self.publish_resident_yielding_return_root(change.target, change.returned);
+        Ok(())
     }
 
     /// Publish an acknowledged change through its preadmitted scalar terminal.
     #[doc(hidden)]
     pub fn finish_resident_yielding_trace_change(&mut self, changed: bool) {
+        assert!(
+            self.yielding_bif
+                .as_ref()
+                .and_then(|holder| holder.trace_change.as_ref())
+                .is_some_and(|change| matches!(
+                    &change.continuation,
+                    ResidentYieldingTraceChangePurpose::Target(_)
+                )),
+            "ordinary trace completion cannot consume a global-control purpose"
+        );
         let holder = self
             .yielding_bif
             .as_mut()
@@ -65892,6 +66183,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.cur_module.owner().dispatch_borrow(),
             arity as usize,
             decoded,
+            module_name,
+            func_name,
         ) {
             Ok(request) => request,
             Err(failure) => {
@@ -65949,6 +66242,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.cur_module.owner().dispatch_borrow(),
             2,
             ResidentPortCallRecipe::Monitor { target: decoded },
+            module_name,
+            func_name,
         ) {
             Ok(request) => request,
             Err(failure) => {
@@ -66048,6 +66343,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.cur_module.owner().dispatch_borrow(),
             arity as usize,
             ResidentPortCallRecipe::Demonitor { reference, options },
+            module_name,
+            func_name,
         ) {
             Ok(request) => request,
             Err(failure) => {
@@ -66432,6 +66729,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.cur_module.owner().dispatch_borrow(),
             arity as usize,
             recipe,
+            module_name,
+            func_name,
         ) {
             Ok(request) => request,
             Err(failure) => {
@@ -66481,6 +66780,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.cur_module.owner().dispatch_borrow(),
             arity as usize,
             recipe,
+            module_name,
+            func_name,
         ) {
             Ok(request) => request,
             Err(failure) => {
