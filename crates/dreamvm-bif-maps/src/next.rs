@@ -367,11 +367,20 @@ impl YieldingBifContinuation for Next {
                     } else {
                         YieldingMapSnapshotDirection::Forward
                     };
+                    // Large key/value enumeration already orders all rows by
+                    // routing hash and exact collision keys in Collect/Sort.
+                    // Keep the complete association schedule in representation
+                    // order instead of sorting the same keys beforehand.
+                    let order = if self.large && !self.ordered && self.enumeration.is_some() {
+                        YieldingMapSnapshotOrder::Representation
+                    } else {
+                        YieldingMapSnapshotOrder::ExactKey
+                    };
                     self.snapshot = context.open_map_snapshot(
                         self.map,
                         direction,
                         YieldingMapSnapshotRole::Association,
-                        YieldingMapSnapshotOrder::ExactKey,
+                        order,
                     )?;
                     if self.snapshot.is_none() {
                         return Err(YieldingResumeFailure::BackendInvariant);
