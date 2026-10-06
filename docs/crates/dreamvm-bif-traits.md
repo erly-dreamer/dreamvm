@@ -19,6 +19,13 @@ a named process or runtime operation with its own holder and terminal.
 Every Cargo composition exposes this boundary; the crate has no migration
 feature or alternate owning-value callback vocabulary.
 
+Prepared binary ranges carry a private original-argument ordinal only when
+lent directly by `BifArgs`. A return build resolves that ordinal through its
+admitted argument cohort and uses the term owner's source-rooted match view.
+Nested term projections and ranges whose source is not admitted keep the
+portable path. The scalar ordinal grants no storage authority; the installer
+qualifies the exact source carrier and window under the current lease.
+
 ## Public surface
 
 - `NativeCall`, `BifArgs`, `TermScope`, and `TermRef` lend arguments through a

@@ -46697,20 +46697,23 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         else {
             return Err(dreamvm_error::YieldingResumeFailure::Projection);
         };
-        let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let plan = PreparedTermBuildPlan::build(2, move |builder, roots| {
             let tail = builder.existing(
                 roots
-                    .first()
+                    .last()
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
-            let head = builder.binary_match_value(&source, &part)?;
+            let source_root = roots
+                .first()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let head = builder.binary_match_value_from_root(source_root, &source, &part)?;
             let result = builder.cons(head, tail)?;
             builder.select_result(result)
         })
         .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
         self.install_term_plan(
             plan,
-            &[parts],
+            &[subject, parts],
             dreamvm_error::YieldingBuildTarget::Retained(parts),
         )
     }

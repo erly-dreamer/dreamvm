@@ -140,6 +140,7 @@ impl<'call> TermScope<'call> {
 /// lent through nested higher-ranked callbacks.
 #[derive(Clone, Copy)]
 pub struct TermRef<'view> {
+    original_argument: Option<usize>,
     brand: &'view NativeCallBrand,
     joined: &'view RegionSetTermRef<'view>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
@@ -154,6 +155,7 @@ pub struct TermRef<'view> {
 #[doc(hidden)]
 #[must_use = "a prepared binary-part range must be built or retired"]
 pub struct NativeBinaryPartRange<'view> {
+    original_argument: Option<usize>,
     brand: &'view NativeCallBrand,
     source: PreparedResidentBinaryMatchSource,
     bit_start: u64,
@@ -577,6 +579,7 @@ impl<'view> TermRef<'view> {
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
         self.joined.with_native_record_field(field, |child| {
             read(TermRef {
+                original_argument: None,
                 brand: self.brand,
                 joined: &child,
                 _thread_bound: PhantomData,
@@ -972,6 +975,7 @@ impl<'view> TermRef<'view> {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         }
         Ok(Some(NativeBinaryPartRange {
+            original_argument: self.original_argument,
             brand: self.brand,
             source,
             bit_start,
@@ -1044,6 +1048,7 @@ impl<'view> TermRef<'view> {
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
         self.joined.with_tuple_element(index, |child| {
             read(TermRef {
+                original_argument: None,
                 brand: self.brand,
                 joined: &child,
                 _thread_bound: PhantomData,
@@ -1063,11 +1068,13 @@ impl<'view> TermRef<'view> {
         self.joined.with_cons(|head, tail| {
             read(
                 TermRef {
+                    original_argument: None,
                     brand: self.brand,
                     joined: &head,
                     _thread_bound: PhantomData,
                 },
                 TermRef {
+                    original_argument: None,
                     brand: self.brand,
                     joined: &tail,
                     _thread_bound: PhantomData,
@@ -1094,12 +1101,14 @@ impl<'view> TermRef<'view> {
     ) -> Result<TermRefListVisit, RegionSetTermProjectionRejection> {
         let result = self.joined.visit_list(element_limit, |item| match item {
             RegionSetListItem::Element(value) => visit(TermRefListItem::Element(TermRef {
+                original_argument: None,
                 brand: self.brand,
                 joined: &value,
                 _thread_bound: PhantomData,
             })),
             RegionSetListItem::ImproperTail(value) => {
                 visit(TermRefListItem::ImproperTail(TermRef {
+                    original_argument: None,
                     brand: self.brand,
                     joined: &value,
                     _thread_bound: PhantomData,
@@ -1137,6 +1146,7 @@ impl<'view> TermRef<'view> {
                 let control = visit(TermRefWalkEvent::Enter {
                     edge: term_ref_walk_edge(edge),
                     value: TermRef {
+                        original_argument: None,
                         brand: self.brand,
                         joined: &value,
                         _thread_bound: PhantomData,
@@ -1230,6 +1240,7 @@ impl<'call> BifArgs<'call> {
     ) -> Result<R, BifArgAccessRejection> {
         struct Bridge<'brand, F, R> {
             brand: &'brand NativeCallBrand,
+            original_argument: usize,
             read: Option<F>,
             result: Option<R>,
             invalid: bool,
@@ -1241,6 +1252,7 @@ impl<'call> BifArgs<'call> {
             fn visit<'view>(&mut self, joined: RegionSetTermRef<'view>) {
                 if let Some(read) = self.read.take() {
                     self.result = Some(read(TermRef {
+                        original_argument: Some(self.original_argument),
                         brand: self.brand,
                         joined: &joined,
                         _thread_bound: PhantomData,
@@ -1259,6 +1271,7 @@ impl<'call> BifArgs<'call> {
         }
         let mut bridge = Bridge {
             brand: self.scope.brand,
+            original_argument: index,
             read: Some(read),
             result: None,
             invalid: false,
@@ -1284,6 +1297,8 @@ impl<'call> BifArgs<'call> {
     ) -> Result<R, BifArgAccessRejection> {
         struct Bridge<'brand, F, R> {
             brand: &'brand NativeCallBrand,
+            left_argument: usize,
+            right_argument: usize,
             read: Option<F>,
             result: Option<R>,
             invalid: bool,
@@ -1300,11 +1315,13 @@ impl<'call> BifArgs<'call> {
                 if let Some(read) = self.read.take() {
                     self.result = Some(read(
                         TermRef {
+                            original_argument: Some(self.left_argument),
                             brand: self.brand,
                             joined: &left,
                             _thread_bound: PhantomData,
                         },
                         TermRef {
+                            original_argument: Some(self.right_argument),
                             brand: self.brand,
                             joined: &right,
                             _thread_bound: PhantomData,
@@ -1325,6 +1342,8 @@ impl<'call> BifArgs<'call> {
         }
         let mut bridge = Bridge {
             brand: self.scope.brand,
+            left_argument: left,
+            right_argument: right,
             read: Some(read),
             result: None,
             invalid: false,
@@ -1491,7 +1510,7 @@ pub struct NativeBuild<'borrow, 'build> {
     brand: &'borrow NativeCallBrand,
     inner: &'borrow mut TermBuilder<'build>,
     roots: TermBuildRootCohort<'build>,
-    argument_count: usize,
+    arguments: &'borrow [usize],
 }
 
 impl<'build> NativeBuild<'_, 'build> {
@@ -1523,7 +1542,8 @@ impl<'build> NativeBuild<'_, 'build> {
         local_ordinal: usize,
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
         let root = self
-            .argument_count
+            .arguments
+            .len()
             .checked_add(local_ordinal)
             .and_then(|ordinal| self.roots.get(ordinal))
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
@@ -1723,8 +1743,10 @@ impl<'build> NativeBuild<'_, 'build> {
     ///
     /// The lower builder applies OTP's small-copy versus retained-root
     /// boundary, including canonical repacking for an unaligned retained
-    /// range. The move-only recipe exposes neither its source owner nor its
-    /// bit coordinates.
+    /// range. A top-level argument range reuses its exact admitted source
+    /// root when present in this build. Nested views and ranges without an
+    /// admitted source root retain the portable preparation path. The
+    /// move-only recipe exposes neither its source owner nor bit coordinates.
     ///
     /// # Errors
     ///
@@ -1741,9 +1763,19 @@ impl<'build> NativeBuild<'_, 'build> {
             bit_start: range.bit_start,
             bit_len: range.bit_len,
         };
-        self.inner
-            .binary_match_value(&range.source, &value)
-            .map(|inner| NativeBuilt { inner })
+        let source_root = range.original_argument.and_then(|original| {
+            self.arguments
+                .iter()
+                .position(|argument| *argument == original)
+                .and_then(|local| self.roots.get(local))
+        });
+        match source_root {
+            Some(root) => self
+                .inner
+                .binary_match_value_from_root(root, &range.source, &value),
+            None => self.inner.binary_match_value(&range.source, &value),
+        }
+        .map(|inner| NativeBuilt { inner })
     }
 
     /// Stage one cons cell.
@@ -2223,7 +2255,7 @@ impl<'call> NativeCall<'call> {
                 brand: self.brand,
                 inner: builder,
                 roots,
-                argument_count: arguments.len(),
+                arguments,
             })
         })
         .map_err(NativeCallInstallRejection::Build)?;

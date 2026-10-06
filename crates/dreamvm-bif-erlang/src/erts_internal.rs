@@ -899,7 +899,7 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
                 let range = source.prepare_binary_part_range(start, len)?;
                 Ok(match range {
                     Some(range) => call
-                        .return_built(args, &[], move |builder| {
+                        .return_built(args, &[0], move |builder| {
                             let chunk = builder.binary_part_range(range)?;
                             builder.select(chunk)
                         })

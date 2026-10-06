@@ -10026,7 +10026,7 @@ fn selected_binary_part_return<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let terminal = args.with_term_ref(0, |subject| {
         match subject.prepare_binary_part_range(byte_start, byte_len) {
-            Ok(Some(range)) => match call.return_built(args, &[], move |builder| {
+            Ok(Some(range)) => match call.return_built(args, &[0], move |builder| {
                 let binary = builder.binary_part_range(range)?;
                 builder.select(binary)
             }) {
@@ -10127,7 +10127,7 @@ pub fn bif_split_binary_2_selected<'call>(
         let second = subject.prepare_bitstring_range(split_bits, bit_len - split_bits);
         match (first, second) {
             (Ok(Some(first)), Ok(Some(second))) => {
-                match call.return_built(args, &[], move |builder| {
+                match call.return_built(args, &[0], move |builder| {
                     let first = builder.binary_part_range(first)?;
                     let second = builder.binary_part_range(second)?;
                     let pair = builder.tuple(&[first, second])?;
