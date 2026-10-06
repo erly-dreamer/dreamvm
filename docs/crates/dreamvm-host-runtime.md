@@ -548,8 +548,16 @@ Application boot failure after construction also invokes abort before the
 scheduler is joined. The service is owned by one `SchedulerRuntime`; two
 embedded VMs never share one accidentally.
 
-OTP-profile startup installs the real init relay before application boot, so
-OTP's asynchronous stop wrappers address the registered runtime owner.
+OTP-profile startup installs the canonical kernel I/O servers and the real
+init relay before application boot. The existing idempotent kernel I/O
+bootstrap registers `user`, `standard_error`, and `user_drv` only when absent;
+this fulfills the selected `standard_error:start_link/0` replacement's
+preboot premise. Application output and compiler warnings use those ordinary
+I/O request/reply processes. Minimal startup without applications retains its
+existing no-OTP-boot behavior.
+
+The init relay gives OTP's asynchronous stop wrappers the registered runtime
+owner.
 Selected init-stop notices retain the same accepted action while runtime
 workers perform cooperative shutdown. The primary settles applications and
 advances the exact boot-heart notification before waiting for sibling drain

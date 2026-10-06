@@ -1134,11 +1134,20 @@ fn boot_applications(
         .run(&BootScript {
             name: "embedded_init_relay".into(),
             version: "1.0".into(),
-            instructions: vec![BootInstruction::Apply(ApplyEntry {
-                module: atom("dreamvm_user_io")?,
-                function: atom("ensure_init_relay")?,
-                args: vec![],
-            })],
+            instructions: vec![
+                BootInstruction::Apply(ApplyEntry {
+                    module: atom("dreamvm_user_io")?,
+                    function: atom("ensure_init_relay")?,
+                    args: vec![],
+                }),
+                // Kernel standard_error:start_link is replaced only because
+                // this canonical I/O server is installed before kernel boot.
+                BootInstruction::Apply(ApplyEntry {
+                    module: atom("dreamvm_user_io")?,
+                    function: atom("ensure_kernel_io")?,
+                    args: vec![],
+                }),
+            ],
         })
         .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))?;
 
