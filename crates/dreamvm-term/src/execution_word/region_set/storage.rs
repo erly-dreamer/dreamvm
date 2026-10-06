@@ -33209,13 +33209,17 @@ impl RegionSetOwner {
             && new_cold_len <= source.descriptor.cold_capacity
             // A new young HAMT descriptor separately retains its Store's
             // external leases. Origin children do not account for leases
-            // retained separately by unchanged Store values.
-            && replacement_store
-                .external_lease_census()
-                .map_err(map_map_update_point_persistent_rejection)?
-                .observation
-                .retained_words
-                == 0
+            // retained separately by unchanged Store values. An empty Store
+            // has no key/value roots, hence no Fragment or nested Store edge
+            // that could retain an external lease. Its order lineage retains
+            // only scalar positions, so no census scratch is needed.
+            && (replacement_store.len() == 0
+                || replacement_store
+                    .external_lease_census()
+                    .map_err(map_map_update_point_persistent_rejection)?
+                    .observation
+                    .retained_words
+                    == 0)
         {
             let last_record = source
                 .record_pointer(source.descriptor.cold_len - 1)
