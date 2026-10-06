@@ -71714,6 +71714,7 @@ impl ProcessKernel {
                 _ => unreachable!("the original classic purpose owns this Task seat"),
             }
         })??;
+        let mut activation_incident = None;
         let phase = std::mem::replace(&mut pending.phase, Phase::Withdrawn);
         let nominate = match phase {
             Phase::Admission(plan) => {
@@ -71784,10 +71785,15 @@ impl ProcessKernel {
                                     pid.clone(),
                                     generation,
                                 );
+                                // Capture an observer failure without unwinding the admitted
+                                // Port, original call or lifecycle source. Enqueue activation
+                                // still precedes the first worker poll; accepted start and
+                                // restoration finish before existing owner containment runs.
+                                activation_incident = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| admission.birth_activity().activate()),
+                                ).err();
                                 let request =
                                     pending.request.take().expect("one original birth request");
-                                // The original token is activated once before any future poll.
-                                let _ = admission.birth_activity().activate();
                                 pending = Pending::start_admitted(
                                     request, plan, admission, lifecycle, effects,
                                 );
@@ -71858,7 +71864,10 @@ impl ProcessKernel {
             lease.process_mut().status = ProcessStatus::TrapWaiting;
             lease.finish_parked();
         }
-        Some(Ok(nominate))
+        Some(match activation_incident {
+            Some(incident) => Err(incident),
+            None => Ok(nominate),
+        })
     }
 
     /// Transfer the sole executed result to the original parked Port home call.

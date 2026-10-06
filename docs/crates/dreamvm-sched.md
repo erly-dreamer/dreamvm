@@ -4756,3 +4756,10 @@ original Home. Normal death of a different connected process withdraws only
 that dead endpoint; other accepted exits close and fan out to surviving links.
 Ordinary cleanup does not bulk-close Ports by connected owner. Native Resource
 socket cleanup and physical all-table Halt cleanup retain their own substrate.
+
+Classic birth enqueue activation contains a profile observer panic before the
+first worker poll. The accepted worker, original request, Pending Port and
+lifecycle permit return to the same Running purpose before the first incident
+enters ordinary owner containment. Its existing postlease cancellation aborts
+the worker, rolls back unpublished membership and independently retires the
+original activity token and remaining sources, including secondary incidents.
