@@ -57841,22 +57841,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         append(mfa(&current, self.process.ip))?;
         let mut active = None;
         for frame in self.process.call_stack.iter().rev() {
-            if frame
-                .return_trace
-                .as_ref()
-                .is_some_and(|mark| mark.native_origin.is_some())
+            if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
+                || frame
+                    .return_trace
+                    .as_ref()
+                    .is_some_and(|mark| mark.native_origin.is_some())
             {
                 continue;
             }
 
-            let module = match &frame.return_module {
-                Some(owner) => {
-                    active = Some(owner.dispatch_borrow());
-                    active.as_ref().expect("a return owner was installed")
-                }
-                None => active.as_ref().unwrap_or(&current),
+            let (module, cp) = if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                // The root termination sentinel is not a BEAM continuation.
+                // ETS callbacks retain their actual caller in the parked fold.
+                let parent = frame.resident_ets_fold.and_then(|sentinel| {
+                    self.process
+                        .parked_resident_ets_folds
+                        .iter()
+                        .rev()
+                        .find(|holder| holder.generation == sentinel.generation)
+                });
+                let Some(parent) = parent else {
+                    break;
+                };
+                (&parent.owner, parent.resume_ip.saturating_add(1))
+            } else {
+                let module = match &frame.return_module {
+                    Some(owner) => {
+                        active = Some(owner.dispatch_borrow());
+                        active.as_ref().expect("a return owner was installed")
+                    }
+                    None => active.as_ref().unwrap_or(&current),
+                };
+                (module, frame.return_ip)
             };
-            let frame = mfa(module, frame.return_ip);
+            let frame = mfa(module, cp);
             if tail_call && caller.is_none() {
                 caller = frame.clone();
             }
