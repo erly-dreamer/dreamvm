@@ -4790,3 +4790,9 @@ or second message queue participates in this ordering join.
 Fatal arrival-prefix containment retains its selected reason and first incident
 in the same prepared owner-exit retry purpose. Scheduler-owned port cleanup
 and relationship publication precede physical resident removal.
+
+Non-trapping abnormal Port signals retain their exact selected terminal in the
+existing scheduler owner-exit purpose. Their forced-terminal qualification and
+original reason survive external Port, name, ETS, and resource cleanup before
+relationship fanout and owner-hook publication. Native-only terminal driving
+keeps its existing direct completion law.

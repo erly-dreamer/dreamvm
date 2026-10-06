@@ -65591,9 +65591,15 @@ impl ProcessKernel {
             .expect("a port signal terminal retains exact owner authority")
         {
             ResidentTerminalStart::Ready(selected) => {
+                #[cfg(feature = "beam")]
+                self.park_selected_owner_exit_retry(selected, 0, dreamvm_timer::now_ms());
+                #[cfg(not(feature = "beam"))]
                 self.finish_selected_resident_terminal(selected);
             }
             ResidentTerminalStart::Prepared(prepared) => {
+                #[cfg(feature = "beam")]
+                self.park_prepared_selected_owner_exit_retry(prepared, 0, dreamvm_timer::now_ms());
+                #[cfg(not(feature = "beam"))]
                 self.finish_prepared_selected_resident_terminal(prepared);
             }
             ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}

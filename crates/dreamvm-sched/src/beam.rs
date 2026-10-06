@@ -9038,6 +9038,11 @@ mod tests {
             .commit_selected_natural_port_exit(delivery)
             .unwrap();
         sched.drain_taskless_process_work(&pid);
+        assert_eq!(sched.kernel.pending_owner_exit_retry_len(), 1,
+            "the original Port-signal terminal remains in scheduler cleanup custody");
+        assert!(down_rx.try_recv().is_err(),
+            "owner hooks wait for the canonical external cleanup join");
+        let _ = sched.run_one();
 
         assert!(!sched.is_alive(&pid));
         assert_eq!(
