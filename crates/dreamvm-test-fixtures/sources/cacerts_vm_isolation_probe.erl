@@ -26,6 +26,7 @@ get_with_progress() ->
 
 cancelled_load_preserves(SeedPath, ReplacementPath) ->
     ok = public_key:cacerts_load(SeedPath),
+    erlang:display(ca_cancel_seed_loaded),
     Parent = self(),
     {Loader, Ref} = spawn_monitor(fun() ->
         process_flag(priority, high),
@@ -33,8 +34,11 @@ cancelled_load_preserves(SeedPath, ReplacementPath) ->
         public_key:cacerts_load(ReplacementPath)
     end),
     receive loader_started -> ok end,
+    erlang:display(ca_cancel_loader_started),
     exit(Loader, kill),
+    erlang:display(ca_cancel_kill_sent),
     receive {'DOWN', Ref, process, Loader, killed} -> ok end,
+    erlang:display(ca_cancel_down_received),
     length(public_key:cacerts_get()).
 
 with_ticker(Operation) ->
