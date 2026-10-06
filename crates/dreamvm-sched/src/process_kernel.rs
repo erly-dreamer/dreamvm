@@ -36580,6 +36580,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifStagedTerminal,
         };
         use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
+        // An accepted local link can freeze set_on_link inheritance before its
+        // trace callback completes. Keep the original sender admission until
+        // actual enqueue and source one-shot clearing, never target consumption.
+        let mut lifecycle = if !unlink
+            && target.as_ref().is_ok_and(|target| {
+                target
+                    .local_parts(self.context.state.identity_domain())
+                    .is_some()
+            }) {
+            match self
+                .context
+                .state
+                .pid_directory_handle()
+                .try_admit_lifecycle()
+            {
+                Ok(permit) => permit,
+                Err(_) => {
+                    // No result, IP, source root, trace snapshot, or relationship
+                    // has changed. The original admitted instruction retries.
+                    return Ok(RunningSelectedProcessBifSettlement::Yield);
+                }
+            }
+        } else {
+            None
+        };
         let observer = self.process().pid.clone();
         let event_target = target
             .as_ref()
@@ -36684,7 +36709,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::RootlessTrace(
                     PendingSelectedRootlessTrace {
-                        lifecycle: None,
+                        lifecycle: lifecycle.take(),
                         cohorts: [Some(trace), None, None],
                         next: 0,
                         complete: false,
@@ -36727,6 +36752,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             })),
             &mut containment.terminal.holder_drop_panic,
         );
+        // A module callback moved this permit into the original RootlessTrace
+        // seat. Synchronous commit releases only after sender source retirement.
+        drop(lifecycle);
         if containment.terminal.holder_drop_panic.is_some() {
             Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
         } else {

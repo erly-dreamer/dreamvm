@@ -4511,3 +4511,14 @@ combining cleanup uses fixed inline storage. No finalizer or storage admission
 runs inside the lifecycle publication loan. Private publication failure keeps
 its ordinary terminal-install outcome, while only lifecycle takeover enters
 the unpublished-source retirement phase.
+
+Selected local link inheritance acquires canonical lifecycle admission before
+freezing source trace associations. Refusal preserves the issuing instruction
+and input holder. Module trace preparation retains that admission in its
+existing RootlessTrace seat through sender enqueue, source one-shot clearing,
+and source retirement. Already enqueued target inheritance keeps its original
+arrival order: OTP-29.0.5 `erl_proc_sig_queue.c` snapshots trace-change state at
+link enqueue and applies it later without revalidating the source trace row.
+A bulk trace clear does not drain that queued state before clearing current
+rows (`erl_bif_trace.c`). Target consumption therefore does not extend sender
+lifecycle admission.
