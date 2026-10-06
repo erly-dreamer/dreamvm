@@ -49835,6 +49835,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         }
                     }
                 };
+                let inet_wrapper = module == "inet";
                 let module = builder.atom(Atom::known(module))?;
                 let function = builder.atom(Atom::known(name))?;
                 let args_or_arity = if ordinal == 0 {
@@ -49854,7 +49855,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 } else {
                     builder.small(arity)?
                 };
-                let location = builder.nil()?;
+                let mut location = builder.nil()?;
+                if inet_wrapper {
+                    // This qualified native entry replaces the pinned OTP
+                    // 29.0.5 inet:getopts/2 wrapper, whose prim_inet call is
+                    // inet.erl:1623. The wrapper need not be activated, so no
+                    // loaded generation can supply this synthetic frame's
+                    // line map. Keep its source-defined location, while the
+                    // ordinary caller frames above use their actual owners.
+                    let line_key = builder.atom(Atom::known("line"))?;
+                    let line = builder.small(1623)?;
+                    let line_row = builder.tuple(&[line_key, line])?;
+                    location = builder.cons(line_row, location)?;
+                    let mut file = builder.nil()?;
+                    for character in "inet.erl".chars().rev() {
+                        let character = builder.small(i64::from(u32::from(character)))?;
+                        file = builder.cons(character, file)?;
+                    }
+                    let file_key = builder.atom(Atom::known("file"))?;
+                    let file_row = builder.tuple(&[file_key, file])?;
+                    location = builder.cons(file_row, location)?;
+                }
                 let frame = builder.tuple(&[module, function, args_or_arity, location])?;
                 stack = builder.cons(frame, stack)?;
             }

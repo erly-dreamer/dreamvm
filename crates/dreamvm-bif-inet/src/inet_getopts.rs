@@ -726,12 +726,12 @@ fn parse_key(
     };
     let size_root = context.retain_tuple_element(root, 3)?;
     let result = (|| {
-        if let dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(size) =
-            context.integer_sign_magnitude(size_root)?
-        {
-            let Some(size) = u32::try_from(size).ok() else {
+        // binary_or_uint accepts every nonnegative integer. int32 emits its
+        // low bits, including when the magnitude exceeds one machine word.
+        if let Some((negative, size)) = low_integer(context, size_root)? {
+            if negative {
                 return Ok(None);
-            };
+            }
             return Ok(Some(Key::Raw {
                 level,
                 name,
@@ -740,7 +740,10 @@ fn parse_key(
                 bytes: Vec::new(),
             }));
         }
-        let Some(size) = context.binary_len(size_root)? else {
+        let Some(size) = context
+            .binary_len(size_root)?
+            .filter(|size| u32::try_from(*size).is_ok())
+        else {
             return Ok(None);
         };
         Ok(Some(Key::Raw {
@@ -952,23 +955,42 @@ pub fn getopts_2<'call>(
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     let classic = args.with_term_ref(0, |value| {
-        let resource = value.retain_resource()?;
-        Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(resource.is_some_and(|resource| {
-            crate::tcp::lookup_socket(&resource).is_some()
-                || crate::tcp::lookup_listener(&resource).is_some()
-                || crate::udp::lookup_udp(&resource).is_some()
-                || crate::tcp::is_closed_handle_pub(&resource)
-        }))
+        use dreamvm_term::{LexicalTermClass, RegionSetTermProjectionRejection};
+        if let Some(reference) = value.retain_resource()? {
+            return Ok::<_, RegionSetTermProjectionRejection>(Some(
+                crate::tcp::lookup_socket(&reference).is_some()
+                    || crate::tcp::lookup_listener(&reference).is_some()
+                    || crate::udp::lookup_udp(&reference).is_some()
+                    || crate::tcp::is_closed_handle_pub(&reference),
+            ));
+        }
+        // These forms have their own genuine port or module backend. This
+        // classic resource bridge does not replace that dispatch authority.
+        if value.class()? == LexicalTermClass::Port {
+            return Ok(None);
+        }
+        if value.tuple_arity()? == Some(3) {
+            let tag = value
+                .with_tuple_element(0, |part| part.as_atom())?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)??;
+            let module = value
+                .with_tuple_element(1, |part| part.as_atom())?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)??;
+            if tag.is_some_and(|tag| tag.as_str() == "$inet") && module.is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(false))
     });
-    match classic {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return NativeOutcome::NotHandled,
+    let invalid_socket = match classic {
+        Ok(Ok(Some(valid))) => !valid,
+        Ok(Ok(None)) => return NativeOutcome::NotHandled,
         _ => {
             return call
                 .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
-                .expect("query terminal available");
+                .expect("options projection leaves the terminal available");
         }
-    }
+    };
     let malformed = match args.with_term_ref(1, |value| value.class()) {
         Ok(Ok(dreamvm_term::LexicalTermClass::Nil | dreamvm_term::LexicalTermClass::ListCell)) => {
             false
@@ -980,5 +1002,7 @@ pub fn getopts_2<'call>(
                 .expect("query terminal available");
         }
     };
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { malformed }))
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
+        malformed: invalid_socket || malformed,
+    }))
 }
