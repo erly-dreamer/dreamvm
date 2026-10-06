@@ -2833,6 +2833,17 @@ impl Hash for RetainedBinaryRange {
 }
 
 impl PreparedResidentBinaryMatchSource {
+    /// Whether this validated source still has its original match cursor.
+    ///
+    /// Ordinary binary sources have no original context and return false.
+    /// This scalar observation grants no root or backing authority; a builder
+    /// must still use the independently admitted original source root.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_unchanged_context_cursor(&self) -> bool {
+        self.original_context_cursor == Some((self.bit_position, self.bit_end))
+    }
+
     /// Retain OTP's common `term_to_iovec` copied buffer without another copy.
     ///
     /// Every copied result element is a leased window over this one owner,

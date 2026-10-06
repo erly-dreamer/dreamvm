@@ -16398,14 +16398,14 @@ impl ResidentBinaryMatchAnswer {
                 .try_reserve_exact(self.destinations.len())
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             if include_context {
-                fields.push(
-                    builder.binary_match_context_from_root(
-                        roots
-                            .get(0)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        &source,
-                    )?,
-                );
+                let root = roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                fields.push(if source.has_unchanged_context_cursor() {
+                    builder.existing(root)?
+                } else {
+                    builder.binary_match_context_from_root(root, &source)?
+                });
             }
             for value in &values {
                 fields.push(

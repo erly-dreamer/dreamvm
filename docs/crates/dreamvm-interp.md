@@ -9,6 +9,11 @@ the canonical small integer range. It reads the source before writing an
 aliased destination. Larger positions and activated operands retain the
 canonical selected build path; no context cursor is mutated.
 
+A successful binary-match result with an unchanged validated context cursor
+selects its admitted original context root in the same atomic result cohort.
+Plain binary sources and changed cursors still construct a context through the
+qualified source-rooted builder. Source preparation and retirement are unchanged.
+
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
 UpdateRecord prepares its coordinate storage and checks update ordinals and
