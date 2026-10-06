@@ -47103,7 +47103,14 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         )?;
                     return pending(work_charged);
                 }
-                Progress::Ready { work_charged, .. } => return pending(work_charged),
+                Progress::Ready { work_charged, .. } => {
+                    // The semantic loan has ended and the exact ready entry is
+                    // retained. Charge destination-owned work before a build
+                    // can refuse, then publish through the same inventory path.
+                    self.task.interp.charge_resident_yielding_reductions(
+                        u32::try_from(work_charged.max(1)).unwrap_or(u32::MAX),
+                    );
+                }
                 Progress::End { work_charged: _ } => {
                     self.task
                         .interp

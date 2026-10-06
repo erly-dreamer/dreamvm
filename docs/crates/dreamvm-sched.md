@@ -283,6 +283,15 @@ moving installation.
 Larger pin cohorts retain the original complete-inventory route. Preparation
 and inventory work remain conservatively charged before fallible admission.
 
+A ready yielding map snapshot publishes through its existing exact inventory
+in the same destination call after the semantic loan ends. The destination
+charges the completed ready step, with its existing minimum charge, before
+attempting publication. Build refusal retains the ready entry, so a retry
+skips semantic preparation and cannot repeat that debit. Pending semantic work
+and capacity requests keep their existing nominated yield boundaries.
+Continuation-reported reductions exclude this destination-owned work, as they
+already exclude destination build and inventory charges.
+
 The selected yielding map snapshot keeps each prepared resident key or value
 root in the complete running inventory while the heap appends its result cons.
 On B5 growth the same inventory rewrites every holder and refreshes the

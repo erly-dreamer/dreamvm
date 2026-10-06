@@ -2314,9 +2314,12 @@ mod resume_context_tests {
 
 /// One completed slice of a process-owned yielding BIF.
 ///
-/// `reductions` describes work that has already happened in this slice. The
-/// interpreter charges it before either yielding again or exposing the final
-/// value/exception, so unfinished work is never billed speculatively.
+/// `reductions` describes continuation-owned work that has already happened
+/// in this slice. The interpreter charges it before either yielding again or
+/// exposing the final value/exception. Destination operations separately
+/// charge their completed build, inventory, and ready-snapshot work; that work
+/// must not also appear in this field. Unfinished work is never billed
+/// speculatively.
 #[doc(hidden)]
 pub enum YieldingBifStep {
     /// More CPU work remains; keep the continuation on the process and put the
