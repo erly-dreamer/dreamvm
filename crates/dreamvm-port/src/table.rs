@@ -7579,6 +7579,7 @@ mod tests {
             VmIdentityDomain::new(),
             1,
         );
+        let identity_domain = table.identity_domain.clone();
         let owner = make_pid(&table, 1);
         let live_on_sibling = table.id_generator();
         table.set_max_ports(1);
@@ -7632,7 +7633,7 @@ mod tests {
         assert_eq!(prepared.table.is_port_open(&port), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(key));
         assert_eq!(
-            live_on_sibling.selected_port_home(&port, &table.identity_domain),
+            live_on_sibling.selected_port_home(&port, &identity_domain),
             None
         );
         assert_eq!(live_on_sibling.selected_port_count(), 0);
@@ -7640,7 +7641,7 @@ mod tests {
         assert_eq!(table.is_port_open(&port), Ok(true));
         assert!(live_on_sibling.selected_port_is_live(key));
         assert_eq!(
-            live_on_sibling.selected_port_home(&port, &table.identity_domain),
+            live_on_sibling.selected_port_home(&port, &identity_domain),
             Some(1)
         );
         let foreign_domain = VmIdentityDomain::new();

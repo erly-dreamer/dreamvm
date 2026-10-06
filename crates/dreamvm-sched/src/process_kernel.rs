@@ -41979,6 +41979,129 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         ))
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn settle_running_primitive_port_connect(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &mut dreamvm_port::PortTable,
+        mut pending: crate::primitive_port_connect::PendingResidentPrimitivePortConnect,
+    ) -> RunningResidentMaterialization<
+        crate::primitive_port_connect::PendingResidentPrimitivePortConnect,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::primitive_port_connect::{
+            PrimitiveConnectCall as Call, PrimitiveConnectPhase as Phase,
+        };
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let outcome = (|| -> Result<(), Failure> {
+            let Phase::Completed(outcome) = &pending.phase else {
+                return Ok(());
+            };
+            let Call::Bif(Some(request)) = &pending.call else {
+                return Err(Failure::Dispatch);
+            };
+            if outcome.accepted {
+                let atom = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("true")
+                    .map_err(|_| Failure::TerminalInstall)?;
+                let word = task
+                    .interp
+                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                pending
+                    .prepared
+                    .as_mut()
+                    .ok_or(Failure::StaleRequest)?
+                    .finish_target_outcome(outcome);
+                let Call::Bif(request) = &mut pending.call else {
+                    unreachable!("qualified BIF request");
+                };
+                let original = request.take().expect("same original request");
+                let armed = match task.interp.arm_direct_port_call(original) {
+                    Ok(armed) => armed,
+                    Err((error, original)) => {
+                        *request = Some(original);
+                        return Err(error);
+                    }
+                };
+                // The token is borrowed here and retires only after this lease.
+                let _ = pending
+                    .prepared
+                    .as_mut()
+                    .expect("original accepted token")
+                    .finish_target_publication(table);
+                task.interp.finish_direct_port_return_word(armed, word);
+            } else {
+                let (module, function, arity) =
+                    task.interp.direct_port_exception_origin(request)?;
+                let mut selected = Vec::new();
+                selected
+                    .try_reserve_exact(arity)
+                    .map_err(|_| Failure::TerminalInstall)?;
+                for index in 0..arity {
+                    selected.push(
+                        task.interp
+                            .prepare_direct_port_argument_pin(request, index)?
+                            .pin(heap_scope)?,
+                    );
+                }
+                let (exception, incident) = self.build_running_selected_exception(
+                    task,
+                    heap_scope,
+                    dreamvm_bif_traits::ExceptionSpec::Badarg,
+                    None,
+                    selected,
+                    module,
+                    function,
+                    arity,
+                    false,
+                    false,
+                )?;
+                let Call::Bif(request) = &mut pending.call else {
+                    unreachable!("qualified BIF request");
+                };
+                let original = request.take().expect("original refused request");
+                let armed = match task.interp.arm_direct_port_call(original) {
+                    Ok(armed) => armed,
+                    Err((error, original)) => {
+                        *request = Some(original);
+                        report_running_resident_stateless_build_retirement(
+                            incident,
+                            "primitive-port-connect",
+                        );
+                        return Err(error);
+                    }
+                };
+                task.interp.finish_direct_port_exception(armed, exception);
+                report_running_resident_stateless_build_retirement(
+                    incident,
+                    "primitive-port-connect",
+                );
+            }
+            let Phase::Completed(mut outcome) =
+                std::mem::replace(&mut pending.phase, Phase::Running)
+            else {
+                unreachable!("same completed outcome");
+            };
+            pending.phase = Phase::Published(outcome.incident.take());
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) | Err(Failure::RootInventory | Failure::TerminalInstall) => {
+                RunningResidentMaterialization::Retry(pending)
+            }
+            Err(failure) => {
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::PrimitivePortConnect(pending),
+                ));
+                RunningResidentMaterialization::Fatal(failure)
+            }
+        }
+    }
+
     /// Publish one retained classic failure using its original call frame.
     /// Error atoms are values; raised failures retain the selected rich frame.
     fn settle_running_classic_birth_failure(
@@ -42371,20 +42494,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Phase::Failure { failure }
                     }
                     dreamvm_interp::ResidentPortCallRecipe::ClassicAccept { listener, timeout } => {
-                        let plan = port_table
-                            .classic_port_locator(&listener)
-                            .ok()
-                            .flatten()
-                            .and_then(|locator| locator.resolve(&listener))
-                            .ok_or(dreamvm_bif_inet::ClassicBirthFailure::Error(
-                                erly_symbols::Atom::known("closed"),
-                            ))
-                            .and_then(|resource| {
-                                dreamvm_bif_inet::ClassicBirthPlan::tcp_accept(&resource, timeout)
-                            });
-                        match plan {
-                            Ok(plan) => Phase::Admission(plan),
-                            Err(failure) => Phase::Failure { failure },
+                        // Capture the original attributed caller before leaving its lease.
+                        // The restored purpose resolves the global weak listener locator.
+                        match (
+                            dreamvm_bif_inet::ClassicBirthContext::capture(),
+                            dreamvm_bif_inet::snapshot_current_tcp_registry(),
+                        ) {
+                            (Ok(context), Some(registry)) => Phase::AcceptAdmission {
+                                listener,
+                                timeout,
+                                context,
+                                registry,
+                            },
+                            (Err(failure), _) => Phase::Failure {
+                                failure: dreamvm_bif_inet::ClassicBirthFailure::Raise(failure),
+                            },
+                            (Ok(_), None) => Phase::Failure {
+                                failure: dreamvm_bif_inet::ClassicBirthFailure::Raise(
+                                    dreamvm_bif_traits::ExceptionSpec::RustPanic,
+                                ),
+                            },
                         }
                     }
                     _ => unreachable!("only original classic recipes enter this arm"),
@@ -70397,129 +70526,6 @@ impl ProcessKernel {
         if let Some(outcome) = source {
             if let Err(incident) = outcome.retire() {
                 crate::host_attachment::retire_panic_contained(incident);
-            }
-        }
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn settle_running_primitive_port_connect(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        table: &mut dreamvm_port::PortTable,
-        mut pending: crate::primitive_port_connect::PendingResidentPrimitivePortConnect,
-    ) -> RunningResidentMaterialization<
-        crate::primitive_port_connect::PendingResidentPrimitivePortConnect,
-        dreamvm_interp::ResidentStatelessBifFailure,
-    > {
-        use crate::primitive_port_connect::{
-            PrimitiveConnectCall as Call, PrimitiveConnectPhase as Phase,
-        };
-        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
-        let outcome = (|| -> Result<(), Failure> {
-            let Phase::Completed(outcome) = &pending.phase else {
-                return Ok(());
-            };
-            let Call::Bif(Some(request)) = &pending.call else {
-                return Err(Failure::Dispatch);
-            };
-            if outcome.accepted {
-                let atom = self
-                    .context
-                    .state
-                    .arc_atom_table()
-                    .intern("true")
-                    .map_err(|_| Failure::TerminalInstall)?;
-                let word = task
-                    .interp
-                    .prepare_direct_port_atom_return(heap_scope, &atom)?;
-                pending
-                    .prepared
-                    .as_mut()
-                    .ok_or(Failure::StaleRequest)?
-                    .finish_target_outcome(outcome);
-                let Call::Bif(request) = &mut pending.call else {
-                    unreachable!("qualified BIF request");
-                };
-                let original = request.take().expect("same original request");
-                let armed = match task.interp.arm_direct_port_call(original) {
-                    Ok(armed) => armed,
-                    Err((error, original)) => {
-                        *request = Some(original);
-                        return Err(error);
-                    }
-                };
-                // The token is borrowed here and retires only after this lease.
-                let _ = pending
-                    .prepared
-                    .as_mut()
-                    .expect("original accepted token")
-                    .finish_target_publication(table);
-                task.interp.finish_direct_port_return_word(armed, word);
-            } else {
-                let (module, function, arity) =
-                    task.interp.direct_port_exception_origin(request)?;
-                let mut selected = Vec::new();
-                selected
-                    .try_reserve_exact(arity)
-                    .map_err(|_| Failure::TerminalInstall)?;
-                for index in 0..arity {
-                    selected.push(
-                        task.interp
-                            .prepare_direct_port_argument_pin(request, index)?
-                            .pin(heap_scope)?,
-                    );
-                }
-                let (exception, incident) = self.build_running_selected_exception(
-                    task,
-                    heap_scope,
-                    dreamvm_bif_traits::ExceptionSpec::Badarg,
-                    None,
-                    selected,
-                    module,
-                    function,
-                    arity,
-                    false,
-                    false,
-                )?;
-                let Call::Bif(request) = &mut pending.call else {
-                    unreachable!("qualified BIF request");
-                };
-                let original = request.take().expect("original refused request");
-                let armed = match task.interp.arm_direct_port_call(original) {
-                    Ok(armed) => armed,
-                    Err((error, original)) => {
-                        *request = Some(original);
-                        report_running_resident_stateless_build_retirement(
-                            incident,
-                            "primitive-port-connect",
-                        );
-                        return Err(error);
-                    }
-                };
-                task.interp.finish_direct_port_exception(armed, exception);
-                report_running_resident_stateless_build_retirement(
-                    incident,
-                    "primitive-port-connect",
-                );
-            }
-            let Phase::Completed(mut outcome) =
-                std::mem::replace(&mut pending.phase, Phase::Running)
-            else {
-                unreachable!("same completed outcome");
-            };
-            pending.phase = Phase::Published(outcome.incident.take());
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) | Err(Failure::RootInventory | Failure::TerminalInstall) => {
-                RunningResidentMaterialization::Retry(pending)
-            }
-            Err(failure) => {
-                task.pending_resident_materialization.set(Some(
-                    crate::task::PendingResidentMaterialization::PrimitivePortConnect(pending),
-                ));
-                RunningResidentMaterialization::Fatal(failure)
             }
         }
     }
