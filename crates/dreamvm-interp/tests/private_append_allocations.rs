@@ -72,11 +72,10 @@ mod collection_phases {
         phases[index] = Some((snapshot, stats));
     }
     pub fn take() -> [Option<(CollectionAllocationSnapshot, stats_alloc::Stats)>; 5] {
-        std::mem::replace(
+        std::mem::take(
             &mut *PHASES
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            [None; 5],
         )
     }
 }

@@ -8906,6 +8906,7 @@ pub(crate) struct TerminalCleanupAdmission {
     pending_work_overflow: Option<PendingWorkOverflowReason>,
     #[cfg(feature = "beam")]
     port_signal_terminal: bool,
+    #[cfg(feature = "beam")]
     schedule_exit_entry_published: bool,
     attempt: u8,
     retry_not_before_ms: u64,
@@ -57997,6 +57998,7 @@ impl ProcessKernel {
                     pending_work_overflow,
                     #[cfg(feature = "beam")]
                     port_signal_terminal,
+                    #[cfg(feature = "beam")]
                     schedule_exit_entry_published: false,
                     attempt: 0,
                     retry_not_before_ms: dreamvm_timer::now_ms(),
