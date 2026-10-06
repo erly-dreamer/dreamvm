@@ -3660,7 +3660,36 @@ pub enum TermBuildPlanPreparationRejection<ResolveError> {
 /// owner, complete-inventory ordinal, or publication capability.
 #[doc(hidden)]
 #[must_use = "a prepared term build must install or retire"]
+struct PreparedTermBuildCohortOutputs {
+    values: Box<[usize]>,
+    words: Option<Box<[ExecutionWord]>>,
+}
+
+/// One ordered result cohort built by a single canonical graph transaction.
+/// No aggregate tuple is added to the process heap.
+#[doc(hidden)]
+#[must_use = "a cohort plan must install or retire its original sources"]
+pub struct PreparedTermBuildCohortPlan(PreparedTermBuildPlan);
+
+impl PreparedTermBuildCohortPlan {
+    /// Build ordered results with the same branded builder and source roots.
+    ///
+    /// # Errors
+    /// Returns the ordinary graph, allocation, or result-selection rejection.
+    pub fn build(
+        local_root_count: usize,
+        build: impl for<'build> FnOnce(&mut TermBuilder<'build>, TermBuildRootCohort<'build>)
+            -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let mut builder = TermBuilder::new(local_root_count);
+        build(&mut builder, TermBuildRootCohort { len: local_root_count, _brand: PhantomData })?;
+        if builder.cohort_outputs.is_none() { return Err(RegionSetTermBuildRejection::ResultSelection); }
+        builder.prepare().map(Self)
+    }
+}
+
 pub struct PreparedTermBuildPlan {
+    cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
     values: Vec<TermBuildValue>,
     nodes: Vec<TermBuildNode>,
     root: usize,
@@ -3687,6 +3716,7 @@ struct TermBuildChargeView<'plan> {
 #[doc(hidden)]
 #[must_use = "a resolved term build must install or retire"]
 pub struct PreparedTermBuild {
+    cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
     values: Box<[PreparedTermBuildValue]>,
     nodes: Vec<TermBuildNode>,
     root: usize,
@@ -3884,6 +3914,7 @@ impl<ResolveError: core::fmt::Debug> core::fmt::Debug
 /// inventory and replacement candidate have both validated.
 #[doc(hidden)]
 pub struct TermBuilder<'build> {
+    cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
     local_root_count: usize,
     values: Vec<TermBuildValue>,
     nodes: Vec<TermBuildNode>,
@@ -15505,6 +15536,7 @@ impl<'build> TermBuilder<'build> {
             values: Vec::new(),
             nodes: Vec::new(),
             root: None,
+            cohort_outputs: None,
             _brand: PhantomData,
             _thread_bound: PhantomData,
         }
@@ -17395,6 +17427,34 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Select ordered outputs for a canonical cohort plan without a heap tuple.
+    /// Only [`PreparedTermBuildCohortPlan::build`] accepts this selection.
+    ///
+    /// # Errors
+    /// Refuses empty, foreign, repeated selection or scratch admission failure.
+    #[doc(hidden)]
+    pub fn select_cohort_results(&mut self, values: &[BuiltTerm<'build>]) -> Result<(), RegionSetTermBuildRejection> {
+        if values.is_empty() || self.root.is_some() || self.cohort_outputs.is_some() {
+            return Err(RegionSetTermBuildRejection::ResultSelection);
+        }
+        let mut indices = Vec::new();
+        let mut words = Vec::new();
+        indices.try_reserve_exact(values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        words.try_reserve_exact(values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&indices, values.len()) || !has_exact_capacity(&words, values.len()) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        for value in values {
+            indices.push(self.validate_value(*value)?);
+            words.push(ExecutionWord::nil());
+        }
+        let indices = finish_exact_box(indices, values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let words = finish_exact_box(words, values.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.root = Some(indices[0]);
+        self.cohort_outputs = Some(PreparedTermBuildCohortOutputs { values: indices, words: Some(words) });
+        Ok(())
+    }
+
     /// Select the sole result installed by this transaction.
     ///
     /// # Errors
@@ -17431,10 +17491,11 @@ impl<'build> TermBuilder<'build> {
         if !has_exact_capacity(&work, node_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
-        if let TermBuildValue::Node(node) = &self.values[root] {
-            let node = *node;
-            marks[node] = 1;
-            work.push(node);
+        let result_values = self.cohort_outputs.as_ref().map(|outputs| outputs.values.as_ref()).unwrap_or(core::slice::from_ref(&root));
+        for result in result_values {
+            if let TermBuildValue::Node(node) = &self.values[*result] {
+                if marks[*node] == 0 { marks[*node] = 1; work.push(*node); }
+            }
         }
         while let Some(node) = work.pop() {
             let mut visit = |value: usize| -> Result<(), RegionSetTermBuildRejection> {
@@ -17745,6 +17806,7 @@ impl<'build> TermBuilder<'build> {
         let direct_starts = finish_exact_box(starts, direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(PreparedTermBuildPlan {
+            cohort_outputs: self.cohort_outputs,
             values: self.values,
             nodes: self.nodes,
             root,
@@ -18052,6 +18114,7 @@ impl SelectedTermBuildSeal {
         let direct_starts = finish_exact_box(self.starts, self.direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(PreparedTermBuildPlan {
+            cohort_outputs: builder.cohort_outputs,
             values: builder.values,
             nodes: builder.nodes,
             root: self.root,
@@ -19305,6 +19368,7 @@ impl PreparedTermBuildPlan {
                 _brand: PhantomData,
             },
         )?;
+        if builder.cohort_outputs.is_some() { return Err(RegionSetTermBuildRejection::ResultSelection); }
         builder.prepare()
     }
 
@@ -19681,6 +19745,9 @@ impl PreparedTermBuildPlan {
             }
         };
         mark(self.root);
+        if let Some(outputs) = &self.cohort_outputs {
+            for value in outputs.values.iter().copied() { mark(value); }
+        }
         for node in &self.nodes {
             let count = node
                 .selected_census_child_count()
@@ -19989,7 +20056,9 @@ impl PreparedTermBuildPlan {
             nodes.push(duplicate_node(node)?);
         }
 
+        if self.cohort_outputs.is_some() { return Err(()); }
         Ok(Self {
+            cohort_outputs: None,
             values,
             nodes,
             root: self.root,
@@ -20083,6 +20152,7 @@ impl PreparedTermBuildPlan {
         };
         let Self {
             values: _,
+            cohort_outputs,
             nodes,
             root,
             local_root_count: _,
@@ -20095,6 +20165,7 @@ impl PreparedTermBuildPlan {
             _thread_bound: _,
         } = self;
         Ok(PreparedTermBuild {
+            cohort_outputs,
             values,
             nodes,
             root,
@@ -25168,6 +25239,7 @@ impl RegionSetOwner {
         ]
         .into_boxed_slice();
         let plan = PreparedTermBuild {
+            cohort_outputs: None,
             values: vec![PreparedTermBuildValue::Inline(ExecutionWord::nil())].into_boxed_slice(),
             nodes: Vec::new(),
             root: 0,
