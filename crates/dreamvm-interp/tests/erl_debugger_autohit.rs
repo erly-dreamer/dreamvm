@@ -1,25 +1,24 @@
 //! `erl_debugger` AUTO-HIT differential test (OTP 28+ line-breakpoint debugger).
 //!
-//! The companion to `erl_debugger_attach`: that test drives the hit via an
-//! explicit `erts_internal:breakpoint/4` call; THIS test proves the AUTO-HIT
-//! path -- a line breakpoint installed purely via `erl_debugger:breakpoint/3`
-//! (with NO explicit `erts_internal:breakpoint/4` anywhere in the source) must
-//! suspend a worker that RUNS the instrumented line. That is exactly what a
-//! `+beam_debug_info`-compiled module's executable line does in OTP (the
-//! emulator's `i_enabled_line_breakpoint` calls `erts_internal:breakpoint(M, F,
-//! A, Line)` with the current function's MFA -- `beam_bp.c`
-//! `erts_line_breakpoint_hit__prepare_call`). DREAM's `line`-marker hook
-//! (`ProcessImpl::op_line_marker`) checks the debugger's line-breakpoint
-//! registry on each `line` marker and fires the identical notify + suspend path.
+//! The companion attach test drives a hit through an explicit
+//! `erts_internal:breakpoint/4` call. This test installs a line breakpoint
+//! through `erl_debugger:breakpoint/3` and runs the instrumented line without
+//! an explicit helper call in the worker source.
 //!
-//! OTP 29.0.5 oracle (verified live, `erlc +beam_debug_info` + `erl +D`):
+//! OTP's enabled body breakpoint enters `erts_internal:breakpoint/4` with the
+//! current MFA and source line. DREAM retains the `debug_line` live extent,
+//! saves those X words in the canonical Y root inventory, and enters the same
+//! loaded helper. Return restores the bank; unwind retires it.
+//!
+//! Pinned OTP 29.0.5 with `+D` returns:
 //!   erl_debugger_autohit_test:run/0 ->
 //!     {true, {erl_debugger_autohit_test, target, 1}, 26, suspended, 43}
 //!
-//! The fixture is compiled with `+beam_debug_info` (recipe
-//! fixtures/autohit_gen/gen.escript) so line 26 carries the debug_line markers
-//! the OTP line debugger installs on; DREAM installs on its ordinary line-marker
-//! for the same line.
+//! `dreamvm-test-fixtures/fixtures/autohit_gen/gen.escript` compiles with
+//! `+beam_debug_info`, retaining the body marker and its live extent. The
+//! extended probe collects the suspended worker, verifies restored compound
+//! arguments, observes the helper call and return, and checks future-process
+//! trace subset-disable semantics against the pinned oracle.
 
 #[path = "support/portable_terms.rs"]
 mod portable_terms;
