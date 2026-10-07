@@ -38964,6 +38964,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Operation::Register { name, .. } => (name.atom().clone(), true),
             Operation::Unregister { name } => (name.atom().clone(), false),
         };
+        let containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let trace_sessions = self.vm_registries.map(|vm| {
+            vm.trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let registry = self.context.state.name_registry_handle();
         let mut registry = registry
             .write()
@@ -38979,7 +38985,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => port_table.is_port_open(port).unwrap_or(false),
             Operation::Unregister { .. } => false,
         };
-        let containment = self.prepare_running_process_bif_postpublication_containment()?;
         let mut prepared = None;
         let mut events = Vec::new();
         let mut retired_routes = Vec::new();
@@ -38996,6 +39001,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             expected_target = Some(target.clone());
             match self.prepare_running_selected_name_registry_trace(
                 port_table,
+                trace_sessions.as_deref(),
                 target,
                 &name,
                 registered,
@@ -39030,6 +39036,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )]
         drop(terminal);
         drop(registry);
+        drop(trace_sessions);
         if !committed && (!events.is_empty() || !retired_routes.is_empty()) {
             let (port_batch, work) = prepared.unwrap_or((None, 0));
             task.interp
@@ -39119,6 +39126,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn prepare_running_selected_name_registry_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
+        sessions: Option<&dreamvm_trace::registry::SessionMap>,
         target: RegName,
         name: &erly_symbols::Atom,
         registered: bool,
@@ -39130,11 +39138,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let RegName::Pid(tracee) = target else {
             return Ok((None, 0));
         };
-        let Some(vm) = self.vm_registries else {
+        let Some(sessions) = sessions else {
             return Ok((None, 0));
         };
-        *retired_routes = dreamvm_bif_erlang::trace::snapshot_selected_proc_routes(vm, &tracee)
-            .map_err(|_| ())?;
+        *retired_routes = sessions.selected_proc_routes(&tracee).map_err(|_| ())?;
         events
             .try_reserve_exact(retired_routes.len())
             .map_err(|_| ())?;

@@ -1617,6 +1617,11 @@ The global lock order is:
 ets_registry -> code_server -> code_path -> modules
 ```
 
+Trace-qualified name mutation acquires the trace session guard before the
+canonical name-registry guard. Route preparation borrows that existing trace
+guard rather than acquiring it while holding the name registry. Both guards
+end before source retirement or terminal publication.
+
 The opaque native-code close coordinator is not part of scheduler dispatch and
 is never nested with that order. It releases its mutex while the consuming
 owner close and worker join run; concurrent shutdown callers wait on its
