@@ -10587,6 +10587,39 @@ fn observe_serve_run_result(
 ) -> ServeRunObservation {
     use dreamvm_sched::RunResult;
 
+    // Temporary failure attribution for the original interactive serve drive.
+    struct ServeOwnedDiagnostic<'a>(&'a dreamvm_term::OwnedTerm);
+    impl std::fmt::Display for ServeOwnedDiagnostic<'_> {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            dreamvm_nif::format_owned_reason(self.0, formatter)
+        }
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        match &result {
+            RunResult::Exception(
+                pid,
+                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+            ) => {
+                eprintln!(
+                    "IEX_SERVE_FAILURE pid={pid:?} class={:?} reason={} stack={}",
+                    error.class(),
+                    ServeOwnedDiagnostic(error.reason()),
+                    ServeOwnedDiagnostic(error.stacktrace()),
+                );
+            }
+            RunResult::Exception(pid, error) => {
+                eprintln!("IEX_SERVE_FAILURE pid={pid:?} interpreter={error:?}");
+            }
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _) => {
+                eprintln!(
+                    "IEX_SERVE_FAILURE pid={pid:?} exited={}",
+                    ServeOwnedDiagnostic(reason),
+                );
+            }
+            _ => {}
+        }
+    }
+
     match result {
         RunResult::ProcessCapacityWait(wait) => ServeRunObservation::ProcessCapacityWait(wait),
 
