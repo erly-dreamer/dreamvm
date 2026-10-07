@@ -71098,18 +71098,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> MfaDispatchOutcome {
         let module_name = module.as_str();
         let func_name = function.as_str();
-        if matches!(
-            (module_name, func_name, arity),
-            ("iex", "start", 2)
-                | ("elixir", "start_cli", 0)
-                | ("Elixir.Kernel.CLI", "main", 1)
-                | ("Elixir.IEx.Server", "run_from_shell", 2)
-                | ("Elixir.IEx.Server", "start_evaluator", 2)
-                | ("Elixir.IEx.Evaluator", "init", 5)
-        ) {
+        if self.cur_module.module_name().as_str() == "iex"
+            || matches!(
+                (module_name, func_name, arity),
+                ("iex", "start", 2)
+                    | ("elixir", "start_cli", 0)
+                    | ("Elixir.Kernel.CLI", "main", 1)
+                    | ("Elixir.IEx.Server", "run_from_shell", 2)
+                    | ("Elixir.IEx.Server", "start_evaluator", 2)
+                    | ("Elixir.IEx.Evaluator", "init", 5)
+            )
+        {
             eprintln!(
-                "IEX_OWNER_ENTRY pid={:?} ip={} target={module_name}:{func_name}/{arity}",
-                self.process.pid, self.process.ip,
+                "IEX_OWNER_ENTRY pid={:?} caller={} ip={} target={module_name}:{func_name}/{arity}",
+                self.process.pid,
+                self.cur_module.module_name().as_str(),
+                self.process.ip,
             );
         }
         let MfaDispatchHints {

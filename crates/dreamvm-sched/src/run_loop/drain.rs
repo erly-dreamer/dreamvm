@@ -6801,7 +6801,17 @@ impl Scheduler {
                 None
             } else {
                 self.kernel.with_beam_task(&runner, |task| {
+                    let module = task
+                        .interp
+                        .current_dispatch_module()
+                        .unwrap_or_else(|| task.module.module());
+                    let instruction = module
+                        .instructions
+                        .get(task.interp.ip)
+                        .map(|instruction| format!("{instruction:?}"));
                     (
+                        module.module_name().as_str().to_owned(),
+                        instruction,
                         task.interp.ip,
                         task.pending_resident_materialization
                             .as_ref()
@@ -6811,8 +6821,18 @@ impl Scheduler {
                     )
                 })
             };
+            let resident = if closing {
+                None
+            } else {
+                self.kernel.with_resident(&runner, |process| {
+                    (
+                        format!("{:?}", process.status),
+                        process.pending_trap.is_some(),
+                    )
+                })
+            };
             eprintln!(
-                "EVAL_CANCEL_RUNNER alias={alias:?} runner={runner:?} closing={closing} observation={observation:?}"
+                "EVAL_CANCEL_RUNNER alias={alias:?} runner={runner:?} closing={closing} observation={observation:?} resident={resident:?}"
             );
             // Drop the runner's result route first so its teardown cannot try to
             // deliver a (now-unregistered) reply, then reclaim the slot with an
