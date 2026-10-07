@@ -53208,13 +53208,24 @@ impl ProcessKernel {
         pid: &DreamPid,
     ) -> Result<Option<OwnedTerm>, SelectedFileDeviceMailboxTakeFailure> {
         self.with_resident_mut(pid, |process| process.inbox.reset_save());
-        FileDeviceServiceContext {
-            state: &mut self.state,
-            residents: &mut self.residents,
-            _scope: std::marker::PhantomData,
+        // Initial source admission deliberately yields before the inventory
+        // recount. Each retry opens and restores the exact original lease;
+        // the process-owned detach session retains the unconsumed candidate.
+        for attempt in 0..64 {
+            let result = FileDeviceServiceContext {
+                state: &mut self.state,
+                residents: &mut self.residents,
+                _scope: std::marker::PhantomData,
+            }
+            .take_mailbox_message_with_disposition(pid, true);
+            match result {
+                Err(SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) if attempt < 63 => {}
+                result => return result.map(|message| message.map(|(term, _)| term)),
+            }
         }
-        .take_mailbox_message_with_disposition(pid, true)
-        .map(|message| message.map(|(term, _)| term))
+        unreachable!("the final bounded attempt returns its typed outcome")
     }
 
     /// Force the next callback-complete counters build to retain its exact
