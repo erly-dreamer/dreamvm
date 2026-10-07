@@ -7384,6 +7384,112 @@ mod tests {
                 .contains_key(&port)
         );
         drop(sessions);
+        // Exercise the newly retained input phase through the same real Home
+        // ingress. The installed OS driver closes only after RECEIVE has
+        // published the original {Caller,close} input to a resident tracer.
+        let tracer = sched.test_admit_resident(SpawnOpts::default());
+        let (ack, mut wait) = SelectedTraceChangeAck::channel();
+        let source = SelectedTraceChangeRequest {
+            request: YieldingTrace4Request {
+                purpose: YieldingTrace4Purpose::Ordinary,
+                session_id: dreamvm_trace::registry::SESSION_DEFAULT,
+                target: YieldingTraceTarget::Port(port.clone()),
+                enable: true,
+                flags: dreamvm_trace::flags::TRACE_RECEIVE,
+                destination: Some(YieldingTraceDestination::Process(tracer.clone())),
+            },
+            session: None,
+            admission: Some(Arc::clone(&admission)),
+            probe: None,
+            ack,
+        };
+        sched
+            .raw_host_op_sender()
+            .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortTraceMutation(
+                SelectedPortTraceMutation::new(
+                    domain.clone(),
+                    actor.clone(),
+                    Box::new(Signal::SelectedTraceChange { request: source }),
+                ),
+            ))
+            .expect("original RECEIVE association ingress");
+        for _ in 0..64 {
+            let _ = sched.run_one();
+            if matches!(Pin::new(&mut wait).poll(&mut context), Poll::Ready(_)) {
+                break;
+            }
+        }
+        assert_eq!(
+            Pin::new(&mut wait).poll(&mut context),
+            Poll::Ready(Outcome::Applied { changed: false })
+        );
+        let receipt =
+            dreamvm_port::PortOwnerExitReceipt::new(Arc::clone(sched.io.port_table.data_notify()));
+        sched.raw_host_op_sender().send_recovering(
+            dreamvm_node_substrate::HostOp::SelectedPortHome(
+                dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                    port: port.clone(),
+                    resume_ip: 0,
+                    call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::Call(
+                        dreamvm_port::ResidentPortCall::Close { port: port.clone() },
+                    ),
+                    completion: dreamvm_node_substrate::selected_port_home::SelectedPortHomeDestination::OwnerExit {
+                        subject: actor.clone(),
+                        domain: domain.clone(),
+                        receipt: dreamvm_node_substrate::selected_port_home::SelectedPortOwnerExitCompletion(receipt.clone()),
+                    },
+                },
+            ),
+        ).expect("original close ingress");
+        let mut observed_input_before_close = false;
+        for _ in 0..64 {
+            let _ = sched.run_one();
+            let messages = sched
+                .test_with_resident(&tracer, |process| process.inbox.message_len())
+                .expect("original tracer remains live");
+            let live = sched.io.port_table.is_port_open(&port).unwrap();
+            observed_input_before_close |= live && messages == 1;
+            if !live {
+                assert_eq!(
+                    messages, 1,
+                    "close effect follows actual RECEIVE publication"
+                );
+            }
+            if receipt.is_settled() {
+                break;
+            }
+        }
+        assert!(
+            observed_input_before_close,
+            "the input callback completes while the original driver is still live"
+        );
+        assert!(receipt.is_settled(), "the same close completion retires");
+        assert!(!sched.io.port_table.is_port_open(&port).unwrap());
+        let mut message = None;
+        for _ in 0..64 {
+            match sched.test_take_mailbox_message(&tracer) {
+                Ok(value) => {
+                    message = value;
+                    break;
+                }
+                Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => {}
+                Err(error) => panic!("original input observation failed: {error:?}"),
+            }
+        }
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(message.expect("original RECEIVE message")).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("trace")),
+                erly_etf::Term::Port(port.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("receive")),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Pid(actor.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("close")),
+                ]),
+            ])
+        );
         admission
             .retire()
             .expect("original code admission retires offloan");
