@@ -11,6 +11,11 @@ This crate is an internal VM boundary, not part of the application-facing Rust
 SDK. Applications normally load code through `dreamvm-native`, the assembled
 runtime, or the scheduler's module-loading APIs.
 
+Instrumented body `debug_line` instructions retain their location and live X
+register extent in the portable instruction image. Entry instrumentation is
+removed during lowering; ordinary source and coverage markers carry location
+only. Runtime debugger suspension belongs to the interpreter.
+
 ## Lowering a module
 
 `lower` is the canonical `ModuleRepr -> DreamModule` pass. It walks functions
@@ -572,8 +577,9 @@ reported as `<module>.erl`, while named files from the line chunk retain their
 recorded path. Modules compiled without line information return no location.
 The coverage and line-debugger markers (`executable_line` from
 `cover:compile_beam/1`, `debug_line` from `erlc +beam_debug_info`) carry a
-location index in the same space as `line` and lower to `Line` instructions, so
-their locations enter `LineMap` exactly as OTP's loader records them in the
+location index in the same space as `line`. Coverage markers lower to `Line`;
+body debugger markers lower to `DebugLine` with their original live X extent.
+Their locations enter `LineMap` exactly as OTP's loader records them in the
 module line table. The `entry`-kind `debug_line` is the one exception: OTP
 deletes it before it can contribute an entry, and lowering emits nothing for it.
 
@@ -582,8 +588,8 @@ the line debugger may arm: `(function index, source line)` for every `line`-kind
 `debug_line`, and nothing else. It is what lets `erl_debugger:breakpoints/1,3`
 enumerate a module and `erl_debugger:breakpoint/3` separate "no such line" from
 "that line cannot hold a breakpoint". Empty for every module compiled without
-`+beam_debug_info`. Like `OperandTypeFacts`, populating it does not change the
-lowered instruction stream.
+`+beam_debug_info`. The table qualifies armable locations; the original `DebugLine` instruction
+retains the register extent needed by runtime suspension.
 
 `RecordDef` and `RecordFieldDef` describe OTP 29 native records. A default is
 an inline `ModuleValue` or an exact index in the module's portable image.
@@ -615,13 +621,14 @@ module payload that defines their image. Decoding first constructs that
 payload's images, then mints every `ModuleAtomIndex`, `ModuleTermIndex`, and
 `ModuleValue` coordinate against those exact images. The current Rust
 representation therefore does not make an ordinal globally meaningful and
-does not change schema 10's bytes. A future change that alters the encoded
+does not change schema 11's bytes. A future change that alters the encoded
 meaning or omits the containing image requires a schema-version change rather
 than a compatibility inference.
 
-Schema 10 carries the exact source `LitT` prefix, every deterministic appended
+Schema 11 carries the exact source `LitT` prefix, every deterministic appended
 ETF or local-fun root, and all complete-image indices used by operands,
-metadata, record defaults, and select cases. It rejects schema 9 before any VM
+metadata, record defaults, and select cases. It additionally retains debugger
+body-marker liveness and rejects schema 10 before any VM
 activation. The current schema also carries the complete ordered `FunT`
 declaration table, including unreferenced and duplicate rows. Lowering
 validates the entire table before portable module publication. A
@@ -658,10 +665,10 @@ The payload preserves the complete BEAM import table in declaration order as a
 top-level `DreamModule::imports` field. Imports are runtime linkage input, not
 reflection metadata: keeping them outside `ModuleMetadata` lets artifact
 binding reconstruct OTP export-entry visibility even when an import is never
-reached by a lowered instruction. Schema 3 added this field; schema 10 rejects
+reached by a lowered instruction. Schema 3 added this field; schema 11 rejects
 every older payload before module decoding.
 
-The schema-2 `NifStart` rule remains in schema 10: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 11: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA
@@ -809,7 +816,7 @@ instruction, operand, module value, portable image entry, binary command,
 binary segment, operand role, fact kind, and fact-bound shape. Focused tests
 prove that equal source literals retain distinct indices, repeated occurrences
 reuse the exact source root, each zero-environment `FunT` row contributes one
-root, schema 9 rejects before module decoding, and schema 10 preserves the
+root, schema 9 rejects before module decoding, and schema 11 preserves the
 complete image and every reference to it. Corruption tests cover payload,
 instruction, collection, string, and ETF limits; truncation; unknown primary
 and secondary tags; dangling labels; trailing bytes; hidden atom identities;

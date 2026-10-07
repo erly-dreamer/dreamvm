@@ -525,7 +525,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
                 // empty `+deterministic` source) collapses to `<module>.erl`.
                 let file = resolve_frame_file(&loc.file, &named_files, &module_source_default);
                 for (i, ir) in instructions.iter().enumerate().skip(before) {
-                    if matches!(ir, Instruction::Line { .. }) {
+                    if matches!(ir, Instruction::Line { .. } | Instruction::DebugLine { .. }) {
                         line_map.push(i, file, loc.line);
                     }
                 }
@@ -545,7 +545,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
                 )
             {
                 for (i, ir) in instructions.iter().enumerate().skip(before) {
-                    if matches!(ir, Instruction::Line { .. }) {
+                    if matches!(ir, Instruction::Line { .. } | Instruction::DebugLine { .. }) {
                         line_map.push(i, &file, line);
                     }
                 }
@@ -972,7 +972,10 @@ fn first_body_instruction_index(instructions: &[Instruction], func_start: usize)
         .find(|(_, ir)| {
             !matches!(
                 ir,
-                Instruction::Label { .. } | Instruction::Line { .. } | Instruction::FuncInfo { .. }
+                Instruction::Label { .. }
+                    | Instruction::Line { .. }
+                    | Instruction::DebugLine { .. }
+                    | Instruction::FuncInfo { .. }
             )
         })
         .map(|(i, _)| i)
@@ -1081,7 +1084,8 @@ fn lower_instruction_into(
             let kind = require_atom(op, args, 0, "debug_line kind")?;
             let index = require_u(op, args, 1, "debug_line location index")?;
             if kind.as_str() != "entry" {
-                out.push(Instruction::Line { index });
+                let live = require_u(op, args, 3, "debug_line live registers")?;
+                out.push(Instruction::DebugLine { index, live });
             }
         }
 

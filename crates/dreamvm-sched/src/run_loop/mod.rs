@@ -2299,7 +2299,9 @@ impl BeamSlotDriver<'_> {
             .find(|instruction| {
                 !matches!(
                     instruction,
-                    dreamvm_ir::Instruction::Label { .. } | dreamvm_ir::Instruction::Line { .. }
+                    dreamvm_ir::Instruction::Label { .. }
+                        | dreamvm_ir::Instruction::Line { .. }
+                        | dreamvm_ir::Instruction::DebugLine { .. }
                 )
             })
             .is_some_and(|instruction| {

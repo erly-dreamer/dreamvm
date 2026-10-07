@@ -7191,6 +7191,7 @@ fn summarize_ext_raw_fixnum(
             match instr {
                 Instruction::Label { .. }
                 | Instruction::Line { .. }
+                | Instruction::DebugLine { .. }
                 | Instruction::TestHeap { .. } => {
                     continue;
                 }
@@ -7202,6 +7203,7 @@ fn summarize_ext_raw_fixnum(
         match instr {
             Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::TestHeap { .. }
             | Instruction::IsInteger { .. } => {}
             Instruction::GcBif2 { bif, a, b, dst, .. }
@@ -7527,6 +7529,7 @@ fn fused_non_tail_typed_hot_admitted(
             match instr {
                 Instruction::Label { .. }
                 | Instruction::Line { .. }
+                | Instruction::DebugLine { .. }
                 | Instruction::TestHeap { .. }
                 | Instruction::Return => {}
                 Instruction::SelectVal { src, cases, .. } => {
@@ -8209,6 +8212,7 @@ fn emit_instrs(
                     | Instruction::Move { .. }
                     | Instruction::Swap { .. }
                     | Instruction::Line { .. }
+                    | Instruction::DebugLine { .. }
                     | Instruction::TestHeap { .. }
                     | Instruction::Label { .. }
                     | Instruction::Allocate { .. }
@@ -8260,7 +8264,7 @@ fn emit_instrs(
             // No-ops. (`Trim` is NOT here: it renumbers Y registers in the
             // interpreter, which no shim models -- `unsupported_name` rejects
             // any trimming region, so it can never reach the emitter.)
-            Instruction::Line { .. } => {}
+            Instruction::Line { .. } | Instruction::DebugLine { .. } => {}
 
             Instruction::TestHeap { heap_need, .. } => {
                 if block_terminated {
@@ -13575,6 +13579,7 @@ fn leaf_lattice_eligible(instrs: &[Instruction], bif_table: &BifTable) -> bool {
             Instruction::Label { .. }
             | Instruction::FuncInfo { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::TestHeap { .. }
             | Instruction::Return => {}
             Instruction::Move { src, dst } if leaf_lattice_move_eligible(src, *dst) => {}
@@ -15227,7 +15232,7 @@ fn unsupported_name(
 
         // Supported at Tier 1 with no Y-register restrictions:
         Instruction::Label { .. }
-        | Instruction::Line { .. }
+        | Instruction::Line { .. } | Instruction::DebugLine { .. }
         | Instruction::FuncInfo { .. }
         | Instruction::Return
         | Instruction::Move { .. }     // emit_move handles all Y-reg combos

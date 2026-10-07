@@ -330,6 +330,7 @@ impl Instruction {
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::OnLoad
             | Instruction::Allocate { .. }
@@ -471,6 +472,7 @@ impl Instruction {
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::OnLoad
             | Instruction::Deallocate { .. }
@@ -560,6 +562,7 @@ impl Instruction {
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::NifStartBifIntercept { .. }
             | Instruction::OnLoad
@@ -697,6 +700,7 @@ impl Instruction {
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::NifStartBifIntercept { .. }
             | Instruction::OnLoad
@@ -925,6 +929,7 @@ impl Instruction {
             | Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::OnLoad
             | Instruction::Move { .. }
@@ -1009,7 +1014,9 @@ impl DreamModule {
                     while end > start
                         && matches!(
                             self.instructions[end - 1],
-                            Instruction::Label { .. } | Instruction::Line { .. }
+                            Instruction::Label { .. }
+                                | Instruction::Line { .. }
+                                | Instruction::DebugLine { .. }
                         )
                     {
                         end -= 1;

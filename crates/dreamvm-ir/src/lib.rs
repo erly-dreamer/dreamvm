@@ -1035,6 +1035,17 @@ pub enum Instruction {
         index: u32,
     },
 
+    /// Instrumented body line with the compiler's live X register extent.
+    ///
+    /// Entry markers are removed during lowering. Ordinary source and coverage
+    /// markers remain [`Instruction::Line`] and are not breakpoint sites.
+    DebugLine {
+        /// Raw index into the module's line table.
+        index: u32,
+        /// Live X registers to preserve while the debugger helper runs.
+        live: u32,
+    },
+
     /// `nif_start/0` -- marker emitted by the OTP compiler at the head of a
     /// function declared in a `-nifs([...])` attribute. The function's body
     /// is a NIF stub (typically `erlang:nif_error(undef)`); in C BEAM the
@@ -3176,6 +3187,7 @@ impl Instruction {
             | Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::NifStartBifIntercept { .. }
             | Instruction::OnLoad

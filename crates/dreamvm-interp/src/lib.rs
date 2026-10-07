@@ -6109,7 +6109,9 @@ fn resident_catch_handler_builds_value(
         .find(|instruction| {
             !matches!(
                 instruction,
-                Instruction::Label { .. } | Instruction::Line { .. }
+                Instruction::Label { .. }
+                    | Instruction::Line { .. }
+                    | Instruction::DebugLine { .. }
             )
         })
         .map(|instruction| matches!(instruction, Instruction::CatchEnd { .. }))
@@ -55491,7 +55493,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // attached with a line breakpoint installed: the handler gates on a
             // single relaxed atomic load, so the no-debugger hot path is
             // unchanged. See [`Self::op_line_marker`].
-            Instruction::Line { .. } => self.op_line_marker(module, ip),
+            Instruction::Line { .. } | Instruction::DebugLine { .. } => {
+                self.op_line_marker(module, ip)
+            }
 
             Instruction::Move { src, dst } => self.op_move_local(src, dst, ip),
 
@@ -58175,6 +58179,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match instr {
             Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::OnLoad => self.op_marker(module),
 
@@ -60706,7 +60711,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .find(|instruction| {
                 !matches!(
                     instruction,
-                    Instruction::Label { .. } | Instruction::Line { .. }
+                    Instruction::Label { .. }
+                        | Instruction::Line { .. }
+                        | Instruction::DebugLine { .. }
                 )
             })?;
         if matches!(first, Instruction::NifStartBifIntercept { .. }) {
@@ -70444,31 +70451,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// `line`-marker hook: fire an auto-installed line breakpoint.
+    /// Advance a source marker without changing process state.
     ///
-    /// OTP compiles a module built with `+beam_debug_info` so every source line
-    /// carries an `executable_line` instruction; when a line breakpoint is
-    /// enabled on it (`erl_debugger:breakpoint(M, Line, true)`), the emulator's
-    /// `i_enabled_line_breakpoint` calls `erts_internal:breakpoint(M, F, A,
-    /// Line)` with the *current function's* MFA + line, which notifies the
-    /// debugger and suspends the process (`beam_bp.c`
-    /// `erts_line_breakpoint_hit__prepare_call`). DREAM has no per-line
-    /// instruction flag; instead every `line` marker checks the debugger's
-    /// line-breakpoint registry here and, on a match, drives the identical
-    /// notify + park path -- so a breakpoint set purely via
-    /// `erl_debugger:breakpoint/3` auto-suspends a worker running the line, with
-    /// no explicit `erts_internal:breakpoint/4` call in the source.
-    ///
-    /// The check is gated on [`dreamvm_bif_erlang::debugger::attached`] (one
-    /// relaxed atomic load) so a VM with no debugger attached pays nothing on
-    /// this hot marker; the second gate
-    /// ([`dreamvm_bif_erlang::debugger::any_line_breakpoint`]) skips the
-    /// per-marker location resolve unless a line breakpoint is actually
-    /// installed.
-    ///
-    /// OTP source: `erts/emulator/beam/emu/instrs.tab`
-    /// `i_enabled_line_breakpoint`; `erts/emulator/beam/beam_bp.c`
-    /// `erts_line_breakpoint_hit__prepare_call`.
+    /// Instrumented body markers retain their live register extent separately
+    /// from ordinary source and coverage markers. Their debugger call joins
+    /// the selected return-frame protocol.
     fn op_line_marker(
         &mut self,
         module: &ExecutionModuleDispatchBorrow,
@@ -70504,41 +70491,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|server| server.lock().unwrap().acquire_current_for_dispatch(name))
     }
 
-    /// `erl_debugger:breakpoint/3` error-taxonomy intercept.
+    /// Prepare the debugger breakpoint verdict through the original holder.
     ///
-    /// Supplies every verdict OTP's `erl_debugger_breakpoint_3` reaches before
-    /// installing, all of which need the code table this layer-6 `#[bif]` cannot
-    /// see:
-    ///
-    /// - `{error, {badkey, Module}}` -- the module has no current code
-    ///   (`erts_get_module` / `code_hdr` null).
-    /// - `{error, {badkey, Line}}` -- the module's location table never names
-    ///   the line: a comment, a blank line, or a line past the end of the source
-    ///   (`erts_find_next_code_for_line` finds nothing at all).
-    /// - `{error, {unsupported, Line}}` -- the location table names the line but
-    ///   no line-breakpoint site sits on it: a function head (whose
-    ///   `entry`-kind `debug_line` OTP deletes at load), a `cover`-instrumented
-    ///   `executable_line`, or any line in a module built without
-    ///   `+beam_debug_info`.
-    ///
-    /// Returns `None` -- fall through to the installing `#[bif]`, which answers
-    /// `ok` -- when the line IS a breakpoint site, or when any argument is
-    /// malformed (a non-atom module, non-`pos_integer` line, or non-boolean
-    /// flag). Deferring the malformed cases preserves OTP's validation order:
-    /// `breakpoint/3` raises the argument `badarg` *before* the module-loaded
-    /// `badkey` check, so a bad line on an unloaded module must surface
-    /// `badarg`, not `badkey`.
-    ///
-    /// **Not reachable here: `{error, {unsupported, Module}}`.** OTP raises that
-    /// when the module's code header snapshot of the *global* line-breakpoint
-    /// instrumentation flag was off at load time -- i.e. the node ran without
-    /// `+D`, or `erl_debugger:toggle_instrumentations/1` disabled
-    /// `line_breakpoint` before the module was loaded. It is NOT the verdict for
-    /// a module compiled without `+beam_debug_info`: such a module loaded on an
-    /// instrumented node answers `{badkey, Line}` / `{unsupported, Line}` off
-    /// its location table, exactly as DREAM does here. DREAM models a node whose
-    /// instrumentation is always on (see [`dreamvm_bif_erlang::erl_debugger`]),
-    /// so no module can carry the off snapshot.
+    /// Disabled debugger configuration raises `undef`. Enabled calls validate
+    /// the original arguments before looking up current code and its genuine
+    /// instrumented body sites. The prepared result and registry change publish
+    /// once through the selected holder; malformed arguments do not fall through
+    /// to a second installing provider.
     ///
     /// OTP source: `erts/emulator/beam/erl_debugger.c::erl_debugger_breakpoint_3`.
     fn try_intercept_erl_debugger_breakpoint(
@@ -75416,7 +75375,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             };
             match instr {
-                Instruction::Label { .. } | Instruction::Line { .. } => ip += 1,
+                Instruction::Label { .. }
+                | Instruction::Line { .. }
+                | Instruction::DebugLine { .. } => ip += 1,
                 Instruction::LoopRec { .. } => return Ok(true),
                 _ => return Ok(false),
             }

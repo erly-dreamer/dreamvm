@@ -26,7 +26,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 10;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 11;
 
 /// Canonical atoms of one module image, in image order, without its identity.
 ///
@@ -745,7 +745,7 @@ fn function_owner_starts(
                 latest_label = None;
                 next_function += 1;
             }
-            Instruction::Line { .. } => {}
+            Instruction::Line { .. } | Instruction::DebugLine { .. } => {}
             _ => latest_label = None,
         }
     }
@@ -780,7 +780,10 @@ fn first_body_instruction_index(
         .position(|instruction| {
             !matches!(
                 instruction,
-                Instruction::Label { .. } | Instruction::Line { .. } | Instruction::FuncInfo { .. }
+                Instruction::Label { .. }
+                    | Instruction::Line { .. }
+                    | Instruction::DebugLine { .. }
+                    | Instruction::FuncInfo { .. }
             )
         })
         .map(|offset| start + offset)
@@ -1254,6 +1257,11 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
             Instruction::Label { n } => {
                 self.u32(2);
                 self.u32(*n);
+            }
+            Instruction::DebugLine { index, live } => {
+                self.u32(131);
+                self.u32(*index);
+                self.u32(*live);
             }
             Instruction::Line { index } => {
                 self.u32(3);
@@ -3842,6 +3850,10 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 src: self.operand()?,
             },
             130 => Instruction::IfEnd,
+            131 => Instruction::DebugLine {
+                index: self.u32()?,
+                live: self.u32()?,
+            },
             tag => {
                 return Err(RelocatableCodecError::UnknownTag {
                     kind: "instruction",
@@ -4209,6 +4221,22 @@ mod tests {
         let mut cursor = Decoder::new(bytes, &NoBifs, RelocatableDecodeLimits::default());
         cursor.header_and_atom_image().unwrap();
         cursor.pos
+    }
+
+    #[test]
+    fn debug_line_codec_preserves_location_and_live_register_extent() {
+        let image = test_atom_image();
+        let terms = PortableModuleTermImage::empty();
+        let mut encoder = Encoder::new(&image, &terms, &NoBifs).unwrap();
+        encoder
+            .instruction(&Instruction::DebugLine { index: 37, live: 5 })
+            .unwrap();
+        let mut decoder = Decoder::new(&encoder.bytes, &NoBifs, RelocatableDecodeLimits::default());
+        assert!(matches!(
+            decoder.instruction().unwrap(),
+            Instruction::DebugLine { index: 37, live: 5 }
+        ));
+        assert_eq!(decoder.pos, encoder.bytes.len());
     }
 
     #[test]

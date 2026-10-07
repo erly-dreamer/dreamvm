@@ -224,6 +224,7 @@ fn every_instruction_variant(image: &PortableModuleAtomImage) -> Vec<Instruction
             arity: 0,
         },
         Instruction::Line { index: 1 },
+        Instruction::DebugLine { index: 1, live: 3 },
         Instruction::NifStart,
         Instruction::OnLoad,
         Instruction::Move {

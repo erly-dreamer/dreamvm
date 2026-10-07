@@ -30,6 +30,7 @@ fn is_nif_intercept(
                 instruction,
                 dreamvm_ir::Instruction::Label { .. }
                     | dreamvm_ir::Instruction::Line { .. }
+                    | dreamvm_ir::Instruction::DebugLine { .. }
                     | dreamvm_ir::Instruction::FuncInfo { .. }
             )
         }),

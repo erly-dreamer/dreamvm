@@ -1462,6 +1462,7 @@ impl Instruction {
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::OnLoad
             | Instruction::Move { .. }
@@ -1606,6 +1607,7 @@ impl Instruction {
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::OnLoad
             | Instruction::Move { .. }
@@ -3467,6 +3469,7 @@ fn is_function_clause_prologue(module: &DreamModule, range: &Range<usize>, targe
                     instruction,
                     Instruction::Label { .. }
                         | Instruction::Line { .. }
+                        | Instruction::DebugLine { .. }
                         | Instruction::FuncInfo { .. }
                 )
             })
