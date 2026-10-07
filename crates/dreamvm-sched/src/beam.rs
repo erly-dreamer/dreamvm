@@ -7648,6 +7648,250 @@ mod tests {
         admission
             .retire()
             .expect("original code admission retires offloan");
+        // The same real Home also owns ordinary driver start before its
+        // callback prefix. A real loaded caller keeps its prepared result in
+        // the inventoried interpreter holder, not in this test observer.
+        {
+            use dreamvm_trace::registry::{
+                SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
+            };
+            use erly_symbols::Atom;
+            fn take_start(sched: &mut Scheduler, tracer: &DreamPid) -> Option<erly_etf::Term> {
+                for _ in 0..64 {
+                    match sched.test_take_mailbox_message(tracer) {
+                        Ok(value) => {
+                            return value.map(|value| dreamvm_etf::owned_to_etf(value).unwrap());
+                        }
+                        Err(
+                            crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
+                                    ..
+                                },
+                            ),
+                        ) => {}
+                        Err(error) => panic!("original start observation failed: {error:?}"),
+                    }
+                }
+                panic!("original start mailbox detach settles")
+            }
+            let wrappers =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                    .unwrap();
+            let fixture = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "trace_port_lifecycle",
+            ))
+            .unwrap();
+            let name = sched.atom_table().intern(fixture.name.as_str()).unwrap();
+            let owners = sched
+                .activate_preloaded_module_batch(vec![wrappers, fixture])
+                .unwrap();
+            let owner = Arc::clone(owners.get(&name).unwrap());
+            let registries = sched.vm_registries();
+            {
+                let mut sessions = registries.trace.write().unwrap();
+                let reservation = sessions
+                    .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 0)
+                    .unwrap();
+                let displaced = sessions
+                    .publish_selected_new_port_trace(
+                        &reservation,
+                        SelectedTraceePublication::Set {
+                            flags: dreamvm_trace::flags::TRACE_PORTS
+                                | dreamvm_trace::flags::TRACE_SCHED_PORTS,
+                            association: SelectedTraceeAssociation::Direct(
+                                SelectedTraceDestination::Process(tracer.clone()),
+                            ),
+                        },
+                    )
+                    .unwrap();
+                assert!(displaced.is_none());
+            }
+            for (executable, cancelled) in [
+                ("/bin/cat", false),
+                ("/dream-file02-missing-executable", false),
+                ("/bin/cat", true),
+            ] {
+                let mut args = Vec::new();
+                for observer in [true, false] {
+                    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                        let value = if observer {
+                            builder.pid(tracer.clone())?
+                        } else {
+                            let mut tail = builder.nil()?;
+                            for byte in executable.bytes().rev() {
+                                let head = builder.small(i64::from(byte))?;
+                                tail = builder.cons(head, tail)?;
+                            }
+                            tail
+                        };
+                        builder.select_result(value)
+                    })
+                    .unwrap();
+                    let (argument, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                        sched.kernel.state().term_domain_lease(),
+                        plan,
+                        |atom: Atom| sched.atom_table().intern(atom.as_str()),
+                    )
+                    .unwrap();
+                    assert!(!incident);
+                    args.push(argument);
+                }
+                let function = sched.atom_table().intern("start_probe").unwrap();
+                let caller = sched.spawn_activated_module(
+                    Arc::clone(&owner),
+                    EntryPoint { function, args },
+                    SpawnOpts::default(),
+                );
+                let mut reserved = None;
+                for _ in 0..1000 {
+                    let _ = sched.run_one();
+                    if let Some(port) = sched.kernel.test_pending_port_start_identity(&caller) {
+                        reserved = Some(port);
+                        break;
+                    }
+                }
+                let reserved =
+                    reserved.expect("real open reaches accepted Home before driver start");
+                assert!(!sched.io.port_table.is_port_open(&reserved).unwrap());
+                sched.kernel.test_collect_pending_port_start(&caller);
+                if cancelled {
+                    use crate::process_kernel::ResidentTerminalStart;
+                    match sched
+                        .kernel
+                        .select_resident_exit(&caller, ExitReason::Normal)
+                        .unwrap()
+                    {
+                        ResidentTerminalStart::Ready(selected) => {
+                            sched.kernel.park_selected_owner_exit_retry(selected, 0, 0);
+                        }
+                        ResidentTerminalStart::Prepared(prepared) => {
+                            sched
+                                .kernel
+                                .park_prepared_selected_owner_exit_retry(prepared, 0, 0);
+                        }
+                        _ => panic!("original caller selects its qualified terminal"),
+                    }
+                }
+                let mut events = Vec::new();
+                let mut result = None;
+                let mut closed = false;
+                for _ in 0..20_000 {
+                    let _ = sched.run_one();
+                    while let Some(message) = take_start(&mut sched, &tracer) {
+                        let erly_etf::Term::Tuple(fields) = &message else {
+                            panic!("actual start envelope")
+                        };
+                        if fields.first() == Some(&erly_etf::Term::Atom(Atom::known("trace"))) {
+                            assert_eq!(fields[1], erly_etf::Term::Port(reserved.to_erly()));
+                            let erly_etf::Term::Atom(operation) = &fields[2] else {
+                                panic!("actual trace operation")
+                            };
+                            closed |= operation.as_str() == "closed";
+                            events.push(operation.as_str().to_owned());
+                        } else {
+                            assert!(result.is_none(), "one original caller result");
+                            result = Some(fields.clone());
+                        }
+                    }
+                    if cancelled && closed && !sched.is_alive(&caller)
+                        || !cancelled && result.is_some()
+                    {
+                        break;
+                    }
+                    sched.park_for_pending_trap(1);
+                    tokio::task::yield_now().await;
+                }
+                if cancelled {
+                    assert!(
+                        result.is_none(),
+                        "caller death does not fabricate its result"
+                    );
+                    assert_eq!(events, ["open", "in", "out", "getting_linked", "closed"]);
+                    assert!(!sched.io.port_table.is_port_open(&reserved).unwrap());
+                    assert!(
+                        !sched.is_alive(&caller),
+                        "original terminal waits for exact start/Out/Exit receipt"
+                    );
+                } else if executable == "/bin/cat" {
+                    assert_eq!(events, ["open", "in", "out", "getting_linked"]);
+                    assert_eq!(
+                        result.unwrap(),
+                        vec![
+                            erly_etf::Term::Atom(Atom::known("start_done")),
+                            erly_etf::Term::Pid(caller.to_erly()),
+                            erly_etf::Term::Port(reserved.to_erly())
+                        ]
+                    );
+                    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                        let close = builder.atom(Atom::known("port_start_close"))?;
+                        builder.select_result(close)
+                    })
+                    .unwrap();
+                    sched
+                        .kernel
+                        .publish_selected_message_build_plan(&caller, plan, true)
+                        .unwrap();
+                    // This proof uses the current queued Home close. It does
+                    // not certify OTP's separate immediate-close admission.
+                    let mut close_events = Vec::new();
+                    for _ in 0..1000 {
+                        let _ = sched.run_one();
+                        if let Some(message) = take_start(&mut sched, &tracer) {
+                            let erly_etf::Term::Tuple(fields) = &message else {
+                                panic!("actual close trace")
+                            };
+                            assert_eq!(fields[0], erly_etf::Term::Atom(Atom::known("trace")));
+                            assert_eq!(fields[1], erly_etf::Term::Port(reserved.to_erly()));
+                            if fields[2] == erly_etf::Term::Atom(Atom::known("in")) {
+                                assert_eq!(fields[3], erly_etf::Term::SmallInteger(0));
+                            } else {
+                                assert_eq!(fields[2], erly_etf::Term::Atom(Atom::known("closed")));
+                                assert_eq!(fields[3], erly_etf::Term::Atom(Atom::known("normal")));
+                                closed = true;
+                            }
+                            close_events.push(fields[2].clone());
+                        }
+                        if closed && !sched.is_alive(&caller) {
+                            break;
+                        }
+                        sched.park_for_pending_trap(1);
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(closed && !sched.is_alive(&caller));
+                    assert_eq!(
+                        close_events,
+                        vec![
+                            erly_etf::Term::Atom(Atom::known("in")),
+                            erly_etf::Term::Atom(Atom::known("closed")),
+                        ]
+                    );
+                } else {
+                    assert_eq!(events, ["open", "in", "out"]);
+                    assert_eq!(
+                        result.unwrap(),
+                        vec![
+                            erly_etf::Term::Atom(Atom::known("start_failed")),
+                            erly_etf::Term::Pid(caller.to_erly()),
+                            erly_etf::Term::Atom(Atom::known("enoent"))
+                        ]
+                    );
+                    assert!(!sched.io.port_table.is_port_open(&reserved).unwrap());
+                }
+            }
+            let removed = {
+                let mut sessions = registries.trace.write().unwrap();
+                let reservation = sessions
+                    .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 0)
+                    .unwrap();
+                sessions
+                    .publish_selected_new_port_trace(
+                        &reservation,
+                        SelectedTraceePublication::Remove,
+                    )
+                    .unwrap()
+            };
+            drop(removed);
+        }
         // Reuse the actual Home mutation route for a genuine tcp_inet birth.
         // ETF alone cannot observe retained iov backing, so inspect the same
         // qualified binary ranges before projecting the envelope shape.

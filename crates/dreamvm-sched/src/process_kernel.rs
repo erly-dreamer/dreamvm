@@ -74142,6 +74142,72 @@ impl ProcessKernel {
         ));
     }
 
+    #[cfg(all(test, feature = "beam"))]
+    pub(crate) fn test_pending_port_start_identity(
+        &self,
+        caller: &DreamPid,
+    ) -> Option<dreamvm_term::Port> {
+        let source = self
+            .pending_selected_host_relationship
+            .as_ref()?
+            .2
+            .first()?;
+        if source.port_trace_phase != SelectedPortBirthTracePhase::StartPrefix {
+            return None;
+        }
+        let start = source.port_start.as_ref()?;
+        (start.caller == *caller).then(|| {
+            start
+                .identity
+                .as_ref()
+                .expect("original unexecuted start")
+                .port()
+                .clone()
+        })
+    }
+
+    // Use the actual owner lender and collector while the accepted Home still
+    // retains its prefix. This advances no bytecode and invokes no driver.
+    #[cfg(all(test, feature = "beam"))]
+    pub(crate) fn test_collect_pending_port_start(&mut self, caller: &DreamPid) {
+        use dreamvm_interp::{
+            InterpreterExecutionRootLifecycle as Lifecycle, InterpreterExecutionRootRole as Role,
+        };
+        assert!(self.test_pending_port_start_identity(caller).is_some());
+        self.nominate_pending_resident_service(caller, 0, 0)
+            .unwrap();
+        let limit = std::sync::atomic::AtomicU64::new(0);
+        let driven = self.drive_next_beam(&limit, |scope| {
+            let (task, mut heap, mut resident) = scope.into_parts();
+            assert_eq!(&resident.process().pid, caller);
+            let (x, y) = task.interp.suspended_execution_root_extents();
+            assert_eq!(task.interp.execution_root_counts(Lifecycle::Running { x_extent: x, y_extent: y }, false).get(Role::ResidentPortSource), 1);
+            let plan = RootCountPlan::running(resident.process(), &task.interp, x, y);
+            let minimum = resident.process().flags.min_heap_size;
+            let reserve = task.interp.stack_words.saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+            let lexical = task.interp.current_dispatch_literal_semantic_authority().expect("original activated caller");
+            let commit = lexical.consume(|capability| resident.with_running_root_inventory(task, x, y, plan, |lease, inventory| {
+                let mut zero = None;
+                let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics_lexical(
+                    lease, &capability, dreamvm_term::RegionSetCollectionKind::Full, minimum, reserve,
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, retained, post) = inventory.into_process_region_collection_parts();
+                        zero = Some(retained);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, None))
+                    },
+                ).expect("actual complete inventoried result collection");
+                drop(zero);
+                commit
+            })).expect("actual BEAM root lender");
+            assert!(!commit.retirement_incident);
+            task.interp.charge_reductions(u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX));
+            assert_eq!(task.interp.execution_root_counts(Lifecycle::Running { x_extent: x, y_extent: y }, false).get(Role::ResidentPortSource), 1);
+        }).unwrap().expect("original waiting owner has its nominated service turn");
+        assert!(driven.prepared_terminal.is_none());
+        assert!(self.test_pending_port_start_identity(caller).is_some());
+    }
+
     /// Drive the original accepted start prefix without borrowing caller roots.
     /// Callback failures belong to this head and do not cancel the owed start.
     #[cfg(feature = "beam")]
