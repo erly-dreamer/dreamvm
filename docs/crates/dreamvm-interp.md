@@ -2547,3 +2547,9 @@ uses the ordinary VM service; an absent name executes the loaded OTP child
 before `user_drv` initializes stderr options. Any admitted ignore request keeps
 its original compatibility receipt across destination retries, including
 uncompleted result preparation. Registration is probed only before admission.
+
+A restored selected ETS fold retains the original call-entry admission through
+its generation-qualified callback holder. Changing the active callback owner
+and IP can retire the generic completed-entry cache, but resuming that same
+fold does not admit another call event or increment call count again. The
+original MFA, caller owner, IP, and tail form remain qualified on re-entry.

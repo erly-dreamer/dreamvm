@@ -60174,6 +60174,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         tail_call: bool,
     ) -> Result<(), InterpError> {
+        if let Some(holder) = self.process.resident_ets.as_ref()
+            && matches!(
+                holder.operation,
+                ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
+            )
+            && module.as_str() == "ets"
+            && arity == 3
+            && function.as_str()
+                == match holder.operation {
+                    ResidentEtsOperation::FoldLeft => "foldl",
+                    ResidentEtsOperation::FoldRight => "foldr",
+                    _ => unreachable!("the retained fold operation was qualified"),
+                }
+        {
+            // This holder is created only after entry preflight. A callback
+            // temporarily changes owner/IP and clears the generic entry cache,
+            // but restoring the original fold is not a new invocation.
+            if holder.resume_ip != self.process.ip
+                || holder.tail_call != tail_call
+                || !holder
+                    .owner
+                    .same_dispatch_owner(&self.cur_module.owner().dispatch_borrow())
+            {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+            }
+            return Ok(());
+        }
         if self.selected_ets_predicate_entry_replay(
             module.as_str(),
             function.as_str(),
