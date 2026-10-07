@@ -73612,10 +73612,10 @@ impl ProcessKernel {
             }
         })??;
         let mut activation_incident = None;
-        if !matches!(pending.phase, Phase::Published { .. }) {
-            if let Some(trace) = pending.trace.take() {
-                retain_first_panic(trace.retire(), &mut activation_incident);
-            }
+        if !matches!(pending.phase, Phase::Published { .. })
+            && let Some(trace) = pending.trace.take()
+        {
+            retain_first_panic(trace.retire(), &mut activation_incident);
         }
         let phase = std::mem::replace(&mut pending.phase, Phase::Withdrawn);
         let nominate = match phase {
