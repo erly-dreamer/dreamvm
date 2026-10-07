@@ -121,3 +121,28 @@ longer construct temporary module and function strings on ordinary untraced
 local-call misses. Their affected resolver and trace checks pass. The original
 module-load deadline still fails, so these allocation removals do not establish
 a latency improvement or close the remaining evaluation cost.
+
+## Qualified annotation caller chain
+
+A subsequent natural-deadline capture uses the frozen executable built after
+both temporary lookup-key allocation removals. Its
+metadata (local artifact)
+records the compiled revision, executable digest, unchanged input and original
+deadline. Later future-process tracing changes are not part of this binary.
+The [bounded runner](../evidence/c1-inline-leaf-profile-2026-10-07/call-chain-run.py.gz)
+and [script](../evidence/c1-inline-leaf-profile-2026-10-07/call-chain-timeout.gdb.gz)
+make no inferior calls or graph projections.
+
+The [capture](../evidence/c1-inline-leaf-profile-2026-10-07/call-chain-gdb.log.gz)
+qualifies the retained current MFA as `erl_anno:set/3`, with its newest original
+return frames in `erl_parse:-map_anno/2-fun-0-/3` and recursive
+`erl_parse:modify_anno1/3`. This directly establishes the annotation traversal
+caller chain at the final evaluation timeout, with about 586 ms of the shared
+scan, parse and evaluation budget assigned to that request.
+
+The persistent scheduler is between interpreter slices, reading the heap
+observation used to arm allocation pressure. Its retained IP describes the
+slice tail, not a simultaneously executing opcode. Neither this snapshot nor
+debugger elapsed time establishes a dominant cost. The original deadline
+remains red; the next source review examines whether that allocation-pressure
+consumer needs the complete heap observation.
