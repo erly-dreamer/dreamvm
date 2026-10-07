@@ -5243,7 +5243,7 @@ without exposing a RECEIVE for a rejected target. Default clocks complete on
 the admitted route at emission. Deferred graph-event chronology and public
 Port masks remain open.
 
-Queued Port control, close and connect scheduling retain the original input
+Queued Port command, control, close and connect scheduling retain the original input
 and both admitted event tokens in the same cold Home header before the
 callback effect. The header emits `in` at its input phase, then RECEIVE after
 `in` settles when that input has a preeffect RECEIVE. Non-bang connect instead
@@ -5263,8 +5263,19 @@ These queued Home callbacks use OTP's integer-zero scheduling location.
 They do not activate `running_ports`. The original ConnectAwait header keeps
 its target grant and completed input until the actual outcome. A rejected
 grant retires its unexecuted lifecycle events while retaining the admitted
-Out and original badarg reply. Driver start, ready callbacks, actual flush
-callbacks and command vectors remain unjoined scheduling producers. The
+Out and original badarg reply. Flat OS/RAM/IP commands and classic TCP/UDP
+commands restore their exact prepared driver source to the Home head when
+RECEIVE or scheduling tracing is active. TCP retains its original outputv
+windows; UDP retains its original flat command. The same input descriptor
+emits In before RECEIVE, keeps Ready across preparation refusal, and moves
+to the accepted completion for reply-before-Out without repeating the driver.
+OTP immediate commands use `command` as their scheduling location; queued
+commands use integer zero. `running_ports` alone does not force the queued
+path: `erts_port_output` selects immediate execution from the actual task
+flags. This cut joins DREAM's existing queued Home producer, and does not
+yet prove the command location for the same input matches OTP's choice.
+Driver start, ready callbacks and actual flush callbacks remain unjoined
+scheduling producers. The
 stop callback itself has no scheduling wrapper in OTP's `terminate_port`,
 so this boundary does not fabricate stop events. Existing preadmitted Port
 lifecycle and response recipes also require actual-boundary timestamp

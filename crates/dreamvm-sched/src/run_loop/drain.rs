@@ -5996,7 +5996,7 @@ impl Scheduler {
                         // OTP io.c traces flat output before the driver decodes
                         // its caller envelope, including truncated commands.
                         // Restore this exact prepared source to the Home head
-                        // so its input callback completes before driver entry.
+                        // so queued In and input callbacks complete before driver entry.
                         let needs_input = (preparation.flat_receive_command_bytes().is_some()
                             || preparation.outputv_receive_command().is_some())
                             && {
@@ -6011,7 +6011,7 @@ impl Scheduler {
                                         self.io.port_table.identity_domain(),
                                     )
                                     .expect("the original classic table seat qualified this Port");
-                                sessions.has_selected_port_receive_trace(
+                                sessions.has_selected_port_control_trace(
                                     &identity,
                                     self.io.port_table.identity_domain(),
                                 )
@@ -6651,6 +6651,8 @@ impl Scheduler {
             } else if matches!(
                 request.call,
                 Call::Control { .. }
+                    | Call::FlatCommandPreparing { .. }
+                    | Call::DatagramPreparing { .. }
                     | Call::Call(ResidentPortCall::Close { .. } | ResidentPortCall::Exit { .. })
                     | Call::Bang {
                         operation: Bang::Close { .. },
@@ -6843,6 +6845,8 @@ impl Scheduler {
         let prepared = if matches!(
             request.call,
             Call::Control { .. }
+                | Call::FlatCommandPreparing { .. }
+                | Call::DatagramPreparing { .. }
                 | Call::Call(ResidentPortCall::Close { .. } | ResidentPortCall::Exit { .. })
                 | Call::Bang {
                     operation: Bang::Close { .. },
