@@ -469,3 +469,10 @@ uses the ordinary prepared trace write authority, and reservation refusal
 retains that same frame at the existing FIFO head. Independent source
 retirement happens after the Port table loan. No process identity substitutes
 for the Port subject, and trace writes do not generate command SEND events.
+
+Direct Port trace mutation travels as the original boxed trace-change request
+on the existing HostOp lane. Its original acknowledgement is the only result
+source. The exact caller PID remains scalar actor metadata, distinct from the
+Port subject. Accepted work does not recheck caller liveness. Probe, enabled
+callback and publication remain ordered behind the original Port Home head,
+including an outstanding owner grant.

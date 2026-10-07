@@ -14590,6 +14590,55 @@ impl Inbox {
         }
     }
 
+    /// Withdraw the exact original boxed trace request for final Port-home publication.
+    /// No replacement box or arrival seat is allocated. The original physical
+    /// slot is restored on ingress refusal or settled only after accepted transfer.
+    ///
+    /// # Panics
+    /// Panics if the qualified front arrival is no longer a signal.
+    #[doc(hidden)]
+    pub fn take_selected_trace_change_home_source(&mut self) -> Option<(usize, Box<Signal>)> {
+        if !self.next_signal_is_selected_trace_change() {
+            return None;
+        }
+        let index = (self.signal_floor..self.entries.len())
+            .find(|&index| matches!(self.entries[index], InboxEntry::Signal(_)))?;
+        self.signal_floor = index;
+        let InboxEntry::Signal(source) = self.entries.remove(index).expect("exact front arrival")
+        else {
+            unreachable!("qualified trace request is the original signal");
+        };
+        self.signal_count -= 1;
+        Some((index, source))
+    }
+
+    /// Restore the same boxed request to its unchanged original arrival slot.
+    ///
+    /// # Panics
+    /// Panics if the service releases the original slot's conserved capacity.
+    #[doc(hidden)]
+    pub fn restore_selected_trace_change_home_source(&mut self, index: usize, source: Box<Signal>) {
+        assert!(matches!(&*source, Signal::SelectedTraceChange { .. }));
+        assert!(
+            self.entries.len() < self.entries.capacity(),
+            "original arrival capacity remains admitted"
+        );
+        self.entries.insert(index, InboxEntry::Signal(source));
+        self.signal_count += 1;
+        self.signal_floor = self.signal_floor.min(index);
+    }
+
+    /// Settle the accepted original transfer with the normal receive generation law.
+    ///
+    /// # Panics
+    /// Panics if the canonical receive generation is exhausted.
+    #[doc(hidden)]
+    pub fn commit_selected_trace_change_home_slot(&mut self, index: usize) {
+        self.bump_receive_generation()
+            .expect("resident inbox receive generation exhausted");
+        self.discard_signal_slot(index);
+    }
+
     /// Withdraw only the front request's word-free probe for guard-free service.
     /// Its request, completion producer and arrival coordinate remain in place.
     #[doc(hidden)]

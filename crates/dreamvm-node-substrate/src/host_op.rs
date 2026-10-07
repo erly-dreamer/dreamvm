@@ -2139,6 +2139,11 @@ pub enum SelectedNativeTimerDestination {
     reason = "the original admitted Home source crosses the existing ingress without another allocation"
 )]
 pub enum HostOp {
+    /// Direct Port trace mutation, ordered at the original Home head.
+    #[doc(hidden)]
+    #[cfg(feature = "beam")]
+    SelectedPortTraceMutation(crate::selected_port_trace_mutation::SelectedPortTraceMutation),
+
     /// Original encoded builtin lifecycle trace at its tracer's Port home.
     /// This is driver trace output, never a port_command or SEND trace event.
     #[doc(hidden)]

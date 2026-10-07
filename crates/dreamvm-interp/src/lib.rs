@@ -49133,6 +49133,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// destination are retained. Collection visits these slots with every other
     /// yielding root; the completion holder retains only their qualified IDs.
     ///
+    /// The target PID owns the service arrival slot. A Port request retains its
+    /// separate exact Port subject and uses the original caller as service actor.
+    ///
     /// # Errors
     ///
     /// Returns an existing yielding admission failure before any target effect.

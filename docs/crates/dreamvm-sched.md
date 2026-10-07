@@ -5095,3 +5095,17 @@ Local Port lifecycle frames use that same postlease header too. Their contained
 write receipts and original event owners retire after the resident loan, with
 actual accepted delivery preserved across observer incidents. Ordinary process
 send trace retirement remains a separate join before complete acceptance.
+
+Direct Port trace probe, enabled callback and publication share the original
+Port Home FIFO head. This follows OTP start_trace's Port-lock exclusion, so a
+prior candidate query is never a publication fence. The head requalifies the
+exact VM, Live Port, session revision and original admission before mutation.
+Bounded callback work or capacity refusal retains the same request and probe;
+accepted publication is never invoked again after source or observer retirement
+incidents. The original acknowledgement completes after offloan retirement.
+Activation remains held until every Port withdrawal fence and accepted event
+producer is joined.
+
+The direct Port target remains absent from public trace argument parsing until
+its complete lifecycle producers join. The Home request machinery is an
+inactive precursor, with no runtime selector or alternate publication owner.

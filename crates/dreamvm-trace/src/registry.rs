@@ -2713,6 +2713,133 @@ impl SessionMap {
             .values()
             .any(|registry| registry.selected_port_tracees.contains_key(identity.port()))
     }
+    /// Pin the exact original Port row for a guard-free association probe.
+    ///
+    /// # Panics
+    /// Panics if the identity does not belong to the actual calling VM.
+    pub fn snapshot_selected_port_tracee(
+        &self,
+        reservation: SelectedTraceeReservation,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> SelectedTraceeSnapshot {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "Port trace snapshot requires its original VM"
+        );
+        let previous = self
+            .0
+            .get(&reservation.session_id)
+            .and_then(|row| row.selected_port_tracees.get(identity.port()))
+            .cloned();
+        SelectedTraceeSnapshot {
+            reservation,
+            previous,
+        }
+    }
+
+    /// Revalidate the original session and Port row publication revision.
+    #[must_use]
+    pub fn selected_port_tracee_snapshot_matches(
+        &self,
+        snapshot: &SelectedTraceeSnapshot,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> bool {
+        if !identity.belongs_to_vm(domain) {
+            return false;
+        }
+        let Some(row) = self.0.get(&snapshot.reservation.session_id) else {
+            return false;
+        };
+        selected_tracee_reservation_matches(row, &snapshot.reservation)
+            && row
+                .selected_port_tracees
+                .get(identity.port())
+                .map(|(_, _, registration)| *registration)
+                == snapshot
+                    .previous
+                    .as_ref()
+                    .map(|(_, _, registration)| *registration)
+    }
+
+    /// Prepare OTP's ordinary Port mutation from its exact retained row.
+    /// The owner supplies bounded State comparison and tracer-status probes.
+    ///
+    /// # Errors
+    /// Returns exact session, tracer conflict or semantic-probe refusal.
+    ///
+    /// # Panics
+    /// Panics if the qualified original identity belongs to a different VM.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original Port, mutation and source-free probes remain explicit"
+    )]
+    pub fn prepare_selected_port_tracee_change<ProbeFailure>(
+        &self,
+        session_id: u64,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+        enable: bool,
+        mask: u32,
+        proposed: Option<&SelectedTraceeAssociation>,
+        mut tracer_matches: impl FnMut(
+            &SelectedTraceeAssociation,
+            &SelectedTraceeAssociation,
+        ) -> Result<bool, ProbeFailure>,
+        mut old_tracer_enabled: impl FnMut(
+            &SelectedTraceeAssociation,
+            &dreamvm_term::Port,
+        ) -> Result<bool, ProbeFailure>,
+    ) -> Result<SelectedTraceePreparedChange, SelectedTraceePrepareRejection<ProbeFailure>> {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "Port trace preparation requires its original VM"
+        );
+        let row = self
+            .0
+            .get(&session_id)
+            .ok_or(SelectedTraceePrepareRejection::MissingSession)?;
+        let previous = row.selected_port_tracees.get(identity.port());
+        if enable {
+            let proposed = proposed.ok_or(SelectedTraceePrepareRejection::MissingTracer)?;
+            if let Some((flags, old, _)) = previous
+                && flags & crate::flags::TRACEE_FLAGS != 0
+                && !tracer_matches(old, proposed).map_err(SelectedTraceePrepareRejection::Probe)?
+                && old_tracer_enabled(old, identity.port())
+                    .map_err(SelectedTraceePrepareRejection::Probe)?
+            {
+                return Err(SelectedTraceePrepareRejection::AlreadyTraced);
+            }
+        }
+        let previous_flags = previous.map_or(0, |(flags, _, _)| *flags);
+        let effective_session_flags = if enable {
+            previous_flags | mask
+        } else {
+            previous_flags & !mask
+        };
+        let publication = if effective_session_flags == 0 {
+            SelectedTraceePublication::Remove
+        } else {
+            let association = if let Some(proposed) = proposed {
+                proposed
+            } else {
+                &previous
+                    .ok_or(SelectedTraceePrepareRejection::MissingTracer)?
+                    .1
+            };
+            SelectedTraceePublication::Set {
+                flags: effective_session_flags,
+                association: association.clone(),
+            }
+        };
+        Ok(SelectedTraceePreparedChange {
+            publication,
+            changed: false,
+            effective_session_flags,
+            aggregate_process_flags: 0,
+        })
+    }
     /// Reserve Port membership under the same guard used for publication.
     /// Errors preserve membership and the original request.
     ///

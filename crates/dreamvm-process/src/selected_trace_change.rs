@@ -42,6 +42,14 @@ impl SelectedTraceChangeRequest {
     ///
     /// Returns the first cleanup incident after retiring all retained sources.
     pub fn retire(self) -> std::thread::Result<()> {
+        self.finish(SelectedTraceChangeOutcome::Retired)
+    }
+
+    /// Retire every original source before completing its actual target outcome.
+    ///
+    /// # Errors
+    /// Returns the first cleanup or acknowledgement incident after all retirements.
+    pub fn finish(self, outcome: SelectedTraceChangeOutcome) -> std::thread::Result<()> {
         let Self {
             request,
             session,
@@ -56,7 +64,7 @@ impl SelectedTraceChangeRequest {
             probe.map_or(Ok(()), |probe| probe.retire()),
             admission.map_or(Ok(()), |admission| admission.retire()),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ack.complete(SelectedTraceChangeOutcome::Retired);
+                ack.complete(outcome);
             })),
         ] {
             if let Err(incident) = result {

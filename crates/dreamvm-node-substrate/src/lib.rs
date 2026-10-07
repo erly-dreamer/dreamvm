@@ -1591,3 +1591,7 @@ impl NodeSubstrate for DreamSubstrateTx {
 mod tests;
 
 pub use query::SchedulerBindingControlResult;
+
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub mod selected_port_trace_mutation;

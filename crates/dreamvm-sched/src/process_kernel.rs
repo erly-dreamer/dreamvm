@@ -52065,6 +52065,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     unreachable!("process-domain branch precedes target resolution")
                 }
                 dreamvm_error::YieldingTraceTarget::Process(pid) => pid.clone(),
+                dreamvm_error::YieldingTraceTarget::Port(port) => {
+                    if port
+                        .local_parts(self.resident.services.identity_domain())
+                        .is_none()
+                    {
+                        self.install_badarg()?;
+                        return Ok(YieldingTrace4Settlement::Raised);
+                    }
+                    self.resident.process().pid.clone()
+                }
                 dreamvm_error::YieldingTraceTarget::Registered(name) => {
                     let name = self
                         .resident
@@ -54587,6 +54597,12 @@ impl Drop for PendingSelectedHostRelationship {
             #[cfg(feature = "beam")]
             HostOp::SelectedPortHome(request) => {
                 if let Err(incident) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            #[cfg(feature = "beam")]
+            HostOp::SelectedPortTraceMutation(frame) => {
+                if let Err(incident) = frame.into_request().retire() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
             }
@@ -77377,13 +77393,36 @@ impl ProcessKernel {
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
+        let port_identity = match &request.target {
+            dreamvm_error::YieldingTraceTarget::Port(port) => Some(
+                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
+                    port,
+                    self.state.identity_domain(),
+                )
+                .ok_or(Outcome::Badarg)?,
+            ),
+            _ => None,
+        };
+        if let Some(identity) = &port_identity {
+            match vm.system_profile_port_is_alive(identity.port()) {
+                Some(true) => {}
+                Some(false) => return Err(Outcome::TargetGone),
+                None => return Err(Outcome::Retired),
+            }
+        }
+        let reserved = if port_identity.is_some() {
+            sessions.reserve_selected_port_tracee(request.session_id, 1)
+        } else {
+            sessions.reserve_selected_tracee(request.session_id, 1)
+        };
+        let reservation = match reserved {
             Ok(reservation) => reservation,
             Err(Rejection::Allocation) => return Ok(None),
             Err(Rejection::MissingSession) => return Err(Outcome::MissingSession),
             Err(Rejection::IdentityExhausted) => return Err(Outcome::Retired),
         };
         let proposed = if request.enable
+            || (port_identity.is_some() && request.destination.is_some())
             || matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. })
         {
             match &request.destination {
@@ -77412,7 +77451,14 @@ impl ProcessKernel {
         } else {
             None
         };
-        let snapshot = sessions.snapshot_selected_tracee(reservation, target);
+        let snapshot = match &port_identity {
+            Some(identity) => sessions.snapshot_selected_port_tracee(
+                reservation,
+                identity,
+                self.state.identity_domain(),
+            ),
+            None => sessions.snapshot_selected_tracee(reservation, target),
+        };
         drop(sessions);
         drop(session_pin);
         let mut comparison = None;
@@ -77496,15 +77542,45 @@ impl ProcessKernel {
         };
         use dreamvm_error::{SelectedTraceChangeOutcome as Outcome, YieldingTrace4Purpose};
         use dreamvm_trace::registry::SelectedTraceDestination as Destination;
-        let current = self.vm_registries.as_ref().is_some_and(|vm| {
-            let sessions = vm
-                .trace
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sessions.selected_tracee_snapshot_matches(&probe.snapshot, target)
-        });
-        if !current {
-            return Ok(Err(Outcome::Retired));
+        let current = self
+            .vm_registries
+            .as_ref()
+            .map_or(Err(Outcome::Retired), |vm| {
+                let sessions = vm
+                    .trace
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let matches = match &request.target {
+                    dreamvm_error::YieldingTraceTarget::Port(port) => {
+                        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
+                            port,
+                            self.state.identity_domain(),
+                        )
+                        .ok_or(Outcome::Badarg)?;
+                        match vm.system_profile_port_is_alive(port) {
+                            Some(true) => {}
+                            Some(false) => return Err(Outcome::TargetGone),
+                            None => return Err(Outcome::Retired),
+                        }
+                        if sessions.get(request.session_id).is_none() {
+                            return Err(Outcome::MissingSession);
+                        }
+                        sessions.selected_port_tracee_snapshot_matches(
+                            &probe.snapshot,
+                            &identity,
+                            self.state.identity_domain(),
+                        )
+                    }
+                    _ => sessions.selected_tracee_snapshot_matches(&probe.snapshot, target),
+                };
+                if matches {
+                    Ok(())
+                } else {
+                    Err(Outcome::Retired)
+                }
+            });
+        if let Err(outcome) = current {
+            return Ok(Err(outcome));
         }
         if probe.associations_match.is_none()
             && let Some(comparison) = probe.comparison.as_mut()
@@ -77610,7 +77686,12 @@ impl ProcessKernel {
                     callback.arguments = Some([
                         Arc::new(Document::Atom(tag)),
                         state,
-                        Arc::new(Document::Pid(target.clone())),
+                        Arc::new(match &request.target {
+                            dreamvm_error::YieldingTraceTarget::Port(port) => {
+                                Document::Port(port.clone())
+                            }
+                            _ => Document::Pid(target.clone()),
+                        }),
                     ]);
                 }
             }
@@ -77650,6 +77731,355 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_original_home_port_trace_change(
+        &mut self,
+        table: &dreamvm_port::PortTable,
+        actor: &DreamPid,
+        transfer: &mut dreamvm_process::SelectedTraceChangeRequest,
+    ) -> Option<(
+        dreamvm_error::SelectedTraceChangeOutcome,
+        Option<crate::host_attachment::HostPanic>,
+    )> {
+        use dreamvm_error::{SelectedTraceChangeOutcome as Outcome, YieldingTraceTarget};
+        let YieldingTraceTarget::Port(port) = &transfer.request.target else {
+            return Some((Outcome::Badarg, None));
+        };
+        match table.selected_port_home(port) {
+            Ok(Some(home)) if home == table.original_home() => {}
+            Ok(None) => return Some((Outcome::TargetGone, None)),
+            _ => return Some((Outcome::Badarg, None)),
+        }
+        if let Some(admission) = transfer.admission.as_ref() {
+            if transfer.probe.is_none() {
+                match self.prepare_selected_trace_change_probe(actor, &transfer.request) {
+                    Ok(probe) => transfer.probe = probe,
+                    Err(outcome) => return Some((outcome, None)),
+                }
+            }
+            let probe = transfer.probe.as_mut()?;
+            match self.advance_selected_trace_change_probe(
+                actor,
+                &transfer.request,
+                admission,
+                probe,
+            ) {
+                Ok(Ok(false)) => return None,
+                Ok(Ok(true)) => {}
+                Ok(Err(outcome)) => return Some((outcome, None)),
+                Err(incident) => return Some((Outcome::Retired, Some(incident))),
+            }
+        }
+        self.settle_selected_port_trace_change(
+            port,
+            &transfer.request,
+            transfer.admission.as_ref(),
+            transfer.probe.as_deref(),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    fn transfer_selected_port_trace_change_home(
+        &mut self,
+        actor: &DreamPid,
+        table: Option<&dreamvm_port::PortTable>,
+        request: &dreamvm_error::YieldingTrace4Request,
+    ) -> Result<bool, dreamvm_error::SelectedTraceChangeOutcome> {
+        use dreamvm_error::{SelectedTraceChangeOutcome as Outcome, YieldingTraceTarget};
+        let YieldingTraceTarget::Port(port) = &request.target else {
+            unreachable!("only Port subjects transfer to Home");
+        };
+        let table = table.ok_or(Outcome::Retired)?;
+        let home = table
+            .selected_port_home(port)
+            .map_err(|_| Outcome::Badarg)?
+            .ok_or(Outcome::TargetGone)?;
+        let sender = match self.host_op_router.as_ref() {
+            Some(router) => Some(router.senders.get(home).ok_or(Outcome::Retired)?.clone()),
+            None if home == table.original_home() => {
+                if self.pending_selected_host_relationship.is_some() {
+                    return Ok(false);
+                }
+                None
+            }
+            None => return Err(Outcome::Retired),
+        };
+        let domain = self.state.identity_domain().clone();
+        let (index, source) = self
+            .with_resident_mut(actor, |process| {
+                process.inbox.take_selected_trace_change_home_source()
+            })
+            .flatten()
+            .expect("the same actor retains its original front trace request");
+        let operation = HostOp::SelectedPortTraceMutation(
+            dreamvm_node_substrate::selected_port_trace_mutation::SelectedPortTraceMutation::new(
+                domain,
+                actor.clone(),
+                source,
+            ),
+        );
+        let accepted = if let Some(sender) = sender {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sender.send_recovering(operation)
+            })) {
+                Ok(Ok(())) => true,
+                Ok(Err(rejected)) => {
+                    let HostOp::SelectedPortTraceMutation(source) = rejected.into_op() else {
+                        unreachable!("exact original mutation source");
+                    };
+                    let original = source.into_source();
+                    self.with_resident_mut(actor, |process| {
+                        process
+                            .inbox
+                            .restore_selected_trace_change_home_source(index, original);
+                    })
+                    .expect("same synchronous actor retains its arrival seat");
+                    return Ok(false);
+                }
+                Err(incident) => {
+                    // HostOpSender notifies only after exact queue acceptance.
+                    // Never restore or replay the accepted original request.
+                    crate::host_attachment::retire_panic_contained(incident);
+                    true
+                }
+            }
+        } else {
+            self.pending_selected_host_relationship = Some(
+                PendingSelectedHostRelationship::from_operation(Some(operation)),
+            );
+            true
+        };
+        if accepted {
+            self.with_resident_mut(actor, |process| {
+                process.inbox.commit_selected_trace_change_home_slot(index)
+            })
+            .expect("same actor settles only its transferred arrival slot");
+        }
+        Ok(accepted)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_port_trace_mutation(
+        &mut self,
+        source: dreamvm_node_substrate::selected_port_trace_mutation::SelectedPortTraceMutation,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship::from_operation(Some(
+                HostOp::SelectedPortTraceMutation(source),
+            )));
+    }
+
+    #[cfg(feature = "beam")]
+    fn settle_selected_port_trace_change(
+        &mut self,
+        port: &dreamvm_term::Port,
+        request: &dreamvm_error::YieldingTrace4Request,
+        admission: Option<&Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
+        probe: Option<&dreamvm_process::SelectedTraceChangeProbe>,
+    ) -> Option<(
+        dreamvm_error::SelectedTraceChangeOutcome,
+        Option<crate::host_attachment::HostPanic>,
+    )> {
+        use dreamvm_error::{SelectedTraceChangeOutcome as Outcome, YieldingTrace4Purpose};
+        use dreamvm_trace::registry::{
+            SelectedTraceDestination as Destination, SelectedTraceeAssociation as Association,
+            SelectedTraceePrepareRejection as Prepare,
+            SelectedTraceePublicationRejection as Rejection,
+        };
+        if !matches!(request.purpose, YieldingTrace4Purpose::Ordinary) {
+            return Some((Outcome::Badarg, None));
+        }
+        let vm = self.vm_registries.as_ref().map(Arc::clone)?;
+        let domain = self.state.identity_domain().clone();
+        let Some(identity) =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
+        else {
+            return Some((Outcome::Badarg, None));
+        };
+        let mut reservation = None;
+        let mut proposed = None;
+        let mut session_pin = None;
+        let mut prepared = None;
+        let mut displaced = None;
+        let mut first = None;
+        let mut accepted = false;
+        let outcome = {
+            let mut sessions = vm
+                .trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut prepare = || {
+                // Activation requires every canonical withdrawal to hold this
+                // same guard. The Live observation cannot escape that fence.
+                match vm.system_profile_port_is_alive(port) {
+                    Some(true) => {}
+                    Some(false) => return Some(Outcome::TargetGone),
+                    None => return Some(Outcome::Retired),
+                }
+                if let Some(probe) = probe
+                    && !sessions.selected_port_tracee_snapshot_matches(
+                        &probe.snapshot,
+                        &identity,
+                        &domain,
+                    )
+                {
+                    return Some(Outcome::Retired);
+                }
+                reservation = Some(
+                    match sessions.reserve_selected_port_tracee(request.session_id, 1) {
+                        Ok(reservation) => reservation,
+                        Err(Rejection::Allocation) => return None,
+                        Err(Rejection::MissingSession) => return Some(Outcome::MissingSession),
+                        Err(Rejection::IdentityExhausted) => return Some(Outcome::Retired),
+                    },
+                );
+                if request.enable || request.destination.is_some() {
+                    proposed = match &request.destination {
+                        Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
+                            Some(Association::Direct(Destination::Process(pid.clone())))
+                        }
+                        Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
+                            Some(Association::Direct(Destination::Port(port.clone())))
+                        }
+                        Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
+                            Some(Association::Direct(Destination::Module {
+                                module: module.clone(),
+                                state: state.clone(),
+                            }))
+                        }
+                        None => {
+                            session_pin = sessions.selected_session_handle(request.session_id);
+                            session_pin
+                                .as_ref()
+                                .map(|handle| Association::Session(Arc::downgrade(handle)))
+                        }
+                    };
+                }
+                let change = self.with_resident_ops(|ops| {
+                    sessions.prepare_selected_port_tracee_change(
+                        request.session_id,
+                        &identity,
+                        &domain,
+                        request.enable,
+                        request.flags,
+                        proposed.as_ref(),
+                        |left, right| {
+                            probe
+                                .and_then(|probe| probe.associations_match)
+                                .map(Ok)
+                                .unwrap_or_else(|| selected_trace4_associations_match(left, right))
+                        },
+                        |old, _port| match old.destination() {
+                            None => Ok(false),
+                            Some(Destination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
+                            Some(Destination::Port(port)) => {
+                                vm.system_profile_port_is_alive(&port).ok_or(())
+                            }
+                            Some(Destination::Module { module, state }) => {
+                                if module.as_str() != "erl_tracer" {
+                                    return probe
+                                        .and_then(|probe| probe.callback.as_ref())
+                                        .and_then(|callback| callback.enabled)
+                                        .ok_or(());
+                                }
+                                let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
+                                match (pid, port) {
+                                    (Some(pid), None) => Ok(ops.is_alive_observed(&pid)),
+                                    (None, Some(port)) => {
+                                        vm.system_profile_port_is_alive(&port).ok_or(())
+                                    }
+                                    (None, None) => Ok(false),
+                                    (Some(_), Some(_)) => Err(()),
+                                }
+                            }
+                        },
+                    )
+                });
+                prepared = Some(match change {
+                    Ok(change) => change,
+                    Err(Prepare::MissingSession) => return Some(Outcome::MissingSession),
+                    Err(Prepare::AlreadyTraced) => return Some(Outcome::Badarg),
+                    Err(Prepare::MissingTracer | Prepare::Probe(())) => {
+                        return Some(Outcome::Retired);
+                    }
+                });
+                Some(Outcome::Applied { changed: false })
+            };
+            match prepare() {
+                Some(Outcome::Applied { .. }) => {
+                    let mut published = false;
+                    let mut commit = || {
+                        displaced = sessions
+                            .publish_selected_port_tracee(
+                                reservation.as_ref().expect("same admitted Port session"),
+                                &identity,
+                                &domain,
+                                prepared
+                                    .take()
+                                    .expect("one prepared Port publication")
+                                    .publication,
+                            )
+                            .expect("same registry guard retains the admitted session");
+                        published = true;
+                        accepted = true;
+                    };
+                    match admission {
+                        Some(admission) => {
+                            match admission.with_publication_permission(&domain, &mut commit) {
+                                Ok(Ok(())) => {
+                                    assert!(
+                                        published,
+                                        "Port publication consumes its admitted permission once"
+                                    );
+                                    Some(Outcome::Applied { changed: false })
+                                }
+                                Ok(Err(_)) => Some(Outcome::Retired),
+                                Err(incident) => {
+                                    first = Some(incident);
+                                    Some(if published {
+                                        Outcome::Applied { changed: false }
+                                    } else {
+                                        Outcome::Retired
+                                    })
+                                }
+                            }
+                        }
+                        None => Some(Outcome::Retired),
+                    }
+                }
+                outcome => outcome,
+            }
+        };
+        // The original actor and registry loans end before any source retires.
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(proposed))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(session_pin))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reservation))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+            &mut first,
+        );
+        if accepted {
+            Some((Outcome::Applied { changed: false }, first))
+        } else if first.is_some() {
+            Some((Outcome::Retired, first))
+        } else {
+            outcome.map(|outcome| (outcome, None))
+        }
+    }
     // Prepare and commit the exact target row while the request remains in its
     // arrival slot. Allocation refusal leaves that source available for retry.
     #[cfg(feature = "beam")]
@@ -77664,6 +78094,10 @@ impl ProcessKernel {
         dreamvm_error::SelectedTraceChangeOutcome,
         Option<crate::host_attachment::HostPanic>,
     )> {
+        assert!(
+            !matches!(request.target, dreamvm_error::YieldingTraceTarget::Port(_)),
+            "direct Port publication belongs to the original Home FIFO"
+        );
         use dreamvm_error::{SelectedTraceChangeOutcome as Outcome, YieldingTrace4Purpose};
         use dreamvm_trace::registry::{
             SelectedTraceDestination as Destination, SelectedTraceeAssociation as Association,
@@ -78275,7 +78709,46 @@ impl ProcessKernel {
             {
                 let mut first = None;
                 let mut preparation_failure = None;
-                if admission.is_some() && retained_probe.is_none() {
+                let port_subject =
+                    matches!(snapshot.target, dreamvm_error::YieldingTraceTarget::Port(_));
+                if port_subject {
+                    // OTP-29.0.5 start_trace probes enabled under the Port lock.
+                    // The same Home head therefore owns probe, callback and
+                    // final mutation, not merely a pre-callback observation.
+                    self.with_resident_mut(pid, |process| {
+                        process
+                            .inbox
+                            .restore_next_selected_trace_change_probe(retained_probe.take());
+                    })
+                    .expect("same actor retains the original front request");
+                    match self.transfer_selected_port_trace_change_home(
+                        &resident_pid,
+                        port_table.as_deref(),
+                        &snapshot,
+                    ) {
+                        Ok(accepted) => {
+                            if let Some(admission) = admission {
+                                retain_first_panic(admission.retire(), &mut first);
+                            }
+                            retain_first_panic(
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(snapshot)
+                                })),
+                                &mut first,
+                            );
+                            if let Some(incident) = first {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            progressed = true;
+                            if accepted {
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(outcome) => preparation_failure = Some(outcome),
+                    }
+                }
+                if !port_subject && admission.is_some() && retained_probe.is_none() {
                     match self.prepare_selected_trace_change_probe(&resident_pid, &snapshot) {
                         Ok(probe) => retained_probe = probe,
                         Err(outcome) => preparation_failure = Some(outcome),
@@ -78316,12 +78789,14 @@ impl ProcessKernel {
                         None,
                     )
                 };
-                self.with_resident_mut(pid, |process| {
-                    process
-                        .inbox
-                        .restore_next_selected_trace_change_probe(retained_probe.take());
-                })
-                .expect("the target service retains its resident owner");
+                if !port_subject {
+                    self.with_resident_mut(pid, |process| {
+                        process
+                            .inbox
+                            .restore_next_selected_trace_change_probe(retained_probe.take());
+                    })
+                    .expect("the target service retains its resident owner");
+                }
                 if let Some(admission) = admission {
                     retain_first_panic(admission.retire(), &mut first);
                 }

@@ -2940,6 +2940,20 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     }
+                    if matches!(target, dreamvm_error::YieldingTraceTarget::Port(_))
+                        && parsed.flags
+                            & (dreamvm_trace::flags::TRACE_SEND
+                                | dreamvm_trace::flags::TRACE_RECEIVE
+                                | dreamvm_trace::flags::TRACE_SCHED_PORTS)
+                            != 0
+                    {
+                        self.error = Some(SelectedTrace4Error::Badarg);
+                        return selected_trace4_raise(
+                            context,
+                            SelectedTrace4Error::Badarg,
+                            reductions,
+                        );
+                    }
                     // `cpu_timestamp` is legal only for VM-wide `all`, never
                     // for one exact process (`erl_bif_trace.c::trace`).
                     if parsed.cpu_timestamp {
@@ -2957,6 +2971,7 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                         || matches!(
                             target,
                             dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                                | dreamvm_error::YieldingTraceTarget::Port(_)
                         ) {
                         match parsed.explicit_tracer {
                             Some(SelectedTraceDestination::Process(pid)) => {

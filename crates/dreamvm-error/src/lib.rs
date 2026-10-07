@@ -2834,6 +2834,8 @@ pub enum YieldingTraceDestination {
 pub enum YieldingTraceTarget {
     /// An exact canonical process identifier.
     Process(dreamvm_term::Pid),
+    /// An exact canonical Port subject, separate from its service actor.
+    Port(dreamvm_term::Port),
     /// A registered process name resolved at the mutation boundary.
     Registered(erly_symbols::Atom),
     /// Future processes, optionally requested through the all-domain `new` atom.

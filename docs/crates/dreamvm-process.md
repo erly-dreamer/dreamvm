@@ -2320,3 +2320,10 @@ The Port close acknowledgement SEND recipe retains the original Port and
 receiver PID as scalar roles. Its exact send tuple and custom trace_send
 callback share the existing resident delivery and ETF frame authority; it
 introduces no process identity substitute or command recursion.
+
+A direct Port trace mutation keeps its original boxed trace request, callback
+probe, admitted return and acknowledgement. The same arrival source transfers
+to the original Port Home FIFO before probing its old association. Ingress
+refusal restores the original box and physical slot without allocating a
+replacement. Accepted transfer settles that slot with the existing receive
+generation and save-pointer laws.

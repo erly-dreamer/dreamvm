@@ -242,3 +242,15 @@ canonical session has an eligible process call row or a meta-pattern lookup.
 Meta routes remain independent of process call flags. The same registry loan
 and exact/wildcard pattern precedence qualify every route; profile admission
 remains independent of whether the resulting route cohort is empty.
+
+Direct Port trace preparation retains the exact VM-qualified Port separately
+from the process actor serving its original request. The original Port Home
+FIFO head retains the same probe, completed callback and publication source.
+Its session row and revision are sampled and revalidated under the canonical
+trace guard, while other Home operations cannot overtake that head. Ordinary Port masks are
+not filtered through the future-domain mask;
+OTP applies the parsed direct mask unchanged. Explicit disable tracers replace
+the remaining association, while absent disable tracers preserve it. The old
+custom tracer is probed through generic enabled(trace_status, State, Port).
+This prepared interface remains inactive until all canonical Live withdrawal
+paths share the trace guard and the accepted event producers are joined.

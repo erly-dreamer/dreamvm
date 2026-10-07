@@ -6053,6 +6053,31 @@ impl Scheduler {
         }
     }
 
+    fn apply_original_home_port_trace_mutation(
+        &mut self,
+        mut source: dreamvm_node_substrate::selected_port_trace_mutation::SelectedPortTraceMutation,
+    ) {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        let settlement = if source.domain.same_vm(self.io.port_table.identity_domain()) {
+            self.kernel.advance_original_home_port_trace_change(
+                &self.io.port_table,
+                &source.actor.clone(),
+                source.request_mut(),
+            )
+        } else {
+            Some((Outcome::Badarg, None))
+        };
+        let Some((outcome, incident)) = settlement else {
+            self.kernel.retain_pending_port_trace_mutation(source);
+            self.arm_selected_native_continuation_retry();
+            return;
+        };
+        let retirement = source.into_request().finish(outcome);
+        for incident in [incident, retirement.err()].into_iter().flatten() {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
     fn apply_original_home_port_request(
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
@@ -6633,6 +6658,9 @@ impl Scheduler {
         };
         match op {
             HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
+            HostOp::SelectedPortTraceMutation(source) => {
+                self.apply_original_home_port_trace_mutation(source)
+            }
             HostOp::SelectedPortTraceFrame(frame) => self.apply_original_home_port_trace(frame),
             HostOp::ClassicDriverFailed {
                 port,
