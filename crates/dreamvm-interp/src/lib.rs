@@ -81320,6 +81320,7 @@ mod tests {
         );
         assert_eq!(external_budget - external_process.fcalls, 2);
 
+        let dynamic_atoms = Arc::new(make_atom_table());
         let dynamic = activate_test_module(
             DreamModule::with_defaults(
                 atom_image,
@@ -81328,7 +81329,7 @@ mod tests {
                 vec![Instruction::Apply { arity: 1 }, Instruction::Return],
                 dreamvm_ir::LabelOffsets::new(),
             ),
-            &Arc::new(make_atom_table()),
+            &dynamic_atoms,
         );
         let proof = dreamvm_term::execution_word_proof();
         let mut dynamic_process = make_process();
@@ -81336,15 +81337,40 @@ mod tests {
         dynamic_process.x_regs[1] = proof.atom(dynamic.atom(erlang).unwrap().index()).unwrap();
         dynamic_process.x_regs[2] = proof.atom(dynamic.atom(get).unwrap().index()).unwrap();
         let dynamic_budget = dynamic_process.fcalls;
-        let dynamic_error = dispatch_pdict_with_retirement(&mut dynamic_process, &dynamic, &bifs)
+        let mut dynamic_table = ProcessTable::new(Arc::clone(&dynamic_atoms));
+        let mut dynamic_heap =
+            dreamvm_gc::ProcessHeap::new_in_term_domain(dynamic_table.term_domain_lease())
+                .expect("dynamic opcode proof heap shares its lexical term domain");
+        let dynamic_providers = ProcessBifTable::new();
+        let dynamic_vm = dreamvm_bif_erlang::current_vm().expect("proof installed its VM");
+        let mut dispatch_dynamic = |process: &mut Process| loop {
+            let result = dynamic_heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let mut ctx =
+                    ProcessBifCtx::for_test(&mut dynamic_table, &dynamic_providers, &dynamic_atoms);
+                ctx.term_context = Some(&terms);
+                ctx.vm_registries = Some(&dynamic_vm);
+                dispatch_loop::<LatencyPolicy>(process, &dynamic, &bifs, Some(&mut ctx), false)
+            });
+            let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = result else {
+                break result;
+            };
+            assert_eq!(resume_ip, process.ip);
+            process
+                .take_resident_code_mutation_retirement()
+                .expect("dynamic replay retains its original postlease receipt")
+                .retire()
+                .unwrap_or_else(|_| panic!("dynamic proof retirement must complete"));
+        };
+
+        let dynamic_error = dispatch_dynamic(&mut dynamic_process)
             .expect_err("fresh Apply pdict route must request settlement");
         let dynamic_request = resident_pdict_request(dynamic_error);
         assert_eq!(dynamic_request.site, ResidentStatelessBifSite::CallExt);
         assert_eq!(dynamic_process.fcalls, dynamic_budget);
         arm_test_pdict_return(&mut dynamic_process, key);
         assert_eq!(
-            dispatch_pdict_with_retirement(&mut dynamic_process, &dynamic, &bifs)
-                .expect("ready Apply pdict holder must replay"),
+            dispatch_dynamic(&mut dynamic_process).expect("ready Apply pdict holder must replay"),
             key
         );
         assert_eq!(dynamic_budget - dynamic_process.fcalls, 2);
