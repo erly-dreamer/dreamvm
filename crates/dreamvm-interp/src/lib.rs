@@ -56551,9 +56551,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let module = self.cur_module.activated_module();
                 let left = with_lexical_operand(left, self.process, module, terms, |term| {
                     term.exact_immediate()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
                 })?;
                 let right = with_lexical_operand(right, self.process, module, terms, |term| {
                     term.exact_immediate()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
                 })?;
                 if let (Some(left), Some(right)) = (left, right) {
                     charge_lexical_semantic_work(fcalls, 1);
@@ -78937,8 +78939,10 @@ enum LexicalExactImmediate {
 }
 
 impl LexicalOperandRef<'_> {
-    fn exact_immediate(&self) -> Result<Option<LexicalExactImmediate>, InterpError> {
-        let result = match self {
+    fn exact_immediate(
+        &self,
+    ) -> Result<Option<LexicalExactImmediate>, RegionSetTermProjectionRejection> {
+        match self {
             Self::Resident(term) => {
                 if let Some(value) = term.as_small() {
                     return Ok(Some(LexicalExactImmediate::Small(value)));
@@ -78962,8 +78966,7 @@ impl LexicalOperandRef<'_> {
                     Err(error) => Err(error),
                 }
             }
-        };
-        result.map_err(|_| InterpError::MalformedLexicalOperand)
+        }
     }
 
     fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
