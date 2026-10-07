@@ -9885,7 +9885,7 @@ mod tests {
         let atom_table = AtomTable::default();
         let (module, func_idx) = trivial_module(&atom_table, "thread_move", 42);
         let mut scheduler = make_scheduler_with_atom_table(atom_table);
-        spawn_portable_test_module(
+        let pid = spawn_portable_test_module(
             &mut scheduler,
             module,
             EntryPoint {
@@ -9896,9 +9896,10 @@ mod tests {
         );
 
         let scheduler = std::thread::spawn(move || {
+            assert!(matches!(scheduler.run_one(), RunResult::Yielded(ref ran) if ran == &pid));
             assert!(matches!(
                 scheduler.run_one(),
-                RunResult::Exited(_, SchedulerExitReason::Normal, ref value) if value.as_portable_small() == Some(42)
+                RunResult::Exited(ref ran, SchedulerExitReason::Normal, ref value) if ran == &pid && value.as_portable_small() == Some(42)
             ));
             scheduler
                 .kernel
