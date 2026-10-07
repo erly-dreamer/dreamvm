@@ -13762,7 +13762,7 @@ impl Scheduler {
                 let Some(front) = self.io.port_table.selected_port_delivery_front() else {
                     break;
                 };
-                let (port, owner, binary_mode, _owner_linked, message) = front.parts();
+                let (port, _owner, _binary_mode, _owner_linked, message) = front.parts();
                 if matches!(message, PortMessage::Exit) {
                     let port = port.clone();
                     if !self.settle_selected_natural_port_exit(&port) {
@@ -13770,6 +13770,31 @@ impl Scheduler {
                     }
                     continue;
                 }
+                match self
+                    .kernel
+                    .prepare_port_output_trace(&mut self.io.port_table, self.id.0)
+                {
+                    Ok(Some(trace)) => {
+                        self.kernel
+                            .retain_selected_driver_close_trace(trace, None, None);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(trace) => {
+                        if let Some(trace) = trace
+                            && let Err(incident) = trace.retire()
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        break;
+                    }
+                }
+                let (port, owner, binary_mode, _, message) = self
+                    .io
+                    .port_table
+                    .selected_port_delivery_front()
+                    .expect("original output front remains")
+                    .parts();
                 let plan = match dreamvm_port::prepare_selected_port_message_plan(
                     port,
                     message,

@@ -1,5 +1,17 @@
 # dreamvm-sched
 
+Natural Port output SEND admission retains the original delivery FIFO source
+and its prepared canonical recipient arrival in the existing cold Home event
+header. One canonical output graph supplies both notification and arrival.
+The FIFO withdraws only after both are admitted; callback refusal retains that
+same header behind the original Home cutoff. Arrival commits once after SEND,
+and source retirement occurs after the table and resident loans. Read-output
+families suppress SEND when their recipient is absent, while EOF and exit-status
+result families emit `send_to_non_existing_process`. Closed and Connected keep
+their existing accepted lifecycle notifications. Public SEND masks remain held
+until the remaining producer joins and differential evidence are complete.
+
+
 Selected future-process tracing prepares its scalar zero return before taking
 the canonical trace registry guard. Session capacity and the exact association
 are admitted before the original yielding publication permission installs the

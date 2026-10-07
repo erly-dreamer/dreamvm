@@ -3058,6 +3058,7 @@ enum SelectedPortLifecycleTrace<'a> {
     SendMessage {
         receiver: &'a DreamPid,
         message: &'a OwnedTerm,
+        recipient_exists: bool,
     },
     SendConnected {
         receiver: &'a DreamPid,
@@ -3125,14 +3126,17 @@ fn prepare_selected_port_lifecycle_trace(
                         timestamp,
                     )
                 }
-                SelectedPortLifecycleTrace::SendMessage { receiver, message } => {
-                    dreamvm_process::ResidentCallTraceRecipe::port_send_message(
-                        port.clone(),
-                        (*receiver).clone(),
-                        (*message).clone(),
-                        timestamp,
-                    )
-                }
+                SelectedPortLifecycleTrace::SendMessage {
+                    receiver,
+                    message,
+                    recipient_exists,
+                } => dreamvm_process::ResidentCallTraceRecipe::port_send_message_with_recipient(
+                    port.clone(),
+                    (*receiver).clone(),
+                    (*message).clone(),
+                    *recipient_exists,
+                    timestamp,
+                ),
                 SelectedPortLifecycleTrace::SendConnected { receiver } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_send_connected(
                         port.clone(),
@@ -54154,6 +54158,11 @@ struct SelectedPortCloseTraceState {
     connected_delivery: Option<dreamvm_port::PreparedPortConnectedDelivery>,
     control_send: Option<SelectedPortControlSend>,
     completion: Option<SelectedPortCloseTraceCompletion>,
+    // Original output FIFO source and its already-admitted canonical arrival.
+    output_delivery: Option<(
+        dreamvm_port::SelectedPortDelivery,
+        Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    )>,
     natural_sources: Option<(
         dreamvm_port::SelectedPortDelivery,
         dreamvm_port::SelectedPortRetirement,
@@ -54361,6 +54370,7 @@ impl PreparedSelectedPortCloseTrace {
             connected_delivery: None,
             control_send: None,
             completion: None,
+            output_delivery: None,
             natural_sources: None,
             connect: None,
             input: None,
@@ -54393,7 +54403,8 @@ impl PreparedSelectedPortCloseTrace {
                     dreamvm_trace::registry::SelectedPortTraceClass::Receive
                 }
                 SelectedPortLifecycleTrace::SendConnected { .. }
-                | SelectedPortLifecycleTrace::SendClosed { .. } => {
+                | SelectedPortLifecycleTrace::SendClosed { .. }
+                | SelectedPortLifecycleTrace::SendMessage { .. } => {
                     dreamvm_trace::registry::SelectedPortTraceClass::Send
                 }
                 _ => dreamvm_trace::registry::SelectedPortTraceClass::Ports,
@@ -54455,6 +54466,7 @@ impl PreparedSelectedPortCloseTrace {
             connected_delivery: None,
             control_send: None,
             completion: None,
+            output_delivery: None,
             natural_sources: None,
             connect: None,
             input: None,
@@ -54808,6 +54820,21 @@ impl PreparedSelectedPortCloseTrace {
     ) -> std::thread::Result<()> {
         let mut first = None;
         let source = &mut self.storage[0];
+        if let Some((output, arrival)) = source.output_delivery.take() {
+            if let Some(arrival) = arrival {
+                retain_first_panic(
+                    kernel
+                        .with_resident_owner(|owner| {
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                owner, arrival,
+                            )
+                        })
+                        .map(|_| ()),
+                    &mut first,
+                );
+            }
+            retain_first_panic(output.retire(), &mut first);
+        }
         for link in source.links.drain(..) {
             retain_first_panic(kernel.commit_selected_natural_port_exit(link), &mut first);
         }
@@ -54924,6 +54951,13 @@ impl PreparedSelectedPortCloseTrace {
         }
         if let Some(schedule) = source.control_schedule.take() {
             retain_first_panic(schedule.retire(), &mut first);
+        }
+        if let Some((delivery, arrival)) = source.output_delivery.take() {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(arrival))),
+                &mut first,
+            );
+            retain_first_panic(delivery.retire(), &mut first);
         }
         if let Some((delivery, sources)) = source.natural_sources.take() {
             retain_first_panic(sources.retire(), &mut first);
@@ -73613,6 +73647,7 @@ impl ProcessKernel {
                 connected_delivery: None,
                 control_send: None,
                 completion: None,
+                output_delivery: None,
                 natural_sources: None,
                 connect: None,
                 input: None,
@@ -73725,6 +73760,7 @@ impl ProcessKernel {
                 SelectedPortLifecycleTrace::SendMessage {
                     receiver: &control.receiver,
                     message,
+                    recipient_exists: true,
                 },
                 None,
                 self.host_op_router
@@ -73852,6 +73888,210 @@ impl ProcessKernel {
             Ok(()) => Ok(trace),
             Err(()) => Err(Some(trace)),
         }
+    }
+
+    /// Admit one natural output event and its original recipient arrival before FIFO withdrawal.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_output_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        scheduler_id: u32,
+    ) -> Result<Option<PreparedSelectedPortCloseTrace>, Option<PreparedSelectedPortCloseTrace>>
+    {
+        let Some(front) = table.selected_port_delivery_front() else {
+            return Ok(None);
+        };
+        let (port, receiver, binary_mode, _, message) = front.parts();
+        use dreamvm_port::PortMessage;
+        let read_output = match message {
+            PortMessage::Data(_) | PortMessage::LineData { .. } | PortMessage::RamReply { .. } => {
+                true
+            }
+            PortMessage::Eof | PortMessage::ExitStatus(_) => false,
+            // Accepted close/connect heads already authored their exact SEND event.
+            PortMessage::Closed | PortMessage::Connected | PortMessage::Exit => return Ok(None),
+        };
+        let port = port.clone();
+        let receiver = receiver.clone();
+        let Some(vm) = self.vm_registries.as_ref().map(Arc::clone) else {
+            return Ok(None);
+        };
+        let domain = table.identity_domain().clone();
+        let Some(identity) =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
+        else {
+            return Ok(None);
+        };
+        let routes = {
+            let sessions = vm
+                .trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .selected_port_trace_routes(
+                    &identity,
+                    &domain,
+                    dreamvm_trace::registry::SelectedPortTraceClass::Send,
+                )
+                .map_err(|_| None)?
+        };
+        if routes.routes().is_empty() {
+            if let Err(incident) = routes.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Ok(None);
+        }
+        let mut storage = Vec::new();
+        if storage.try_reserve_exact(1).is_err() {
+            if let Err(incident) = routes.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(None);
+        }
+        storage.push(SelectedPortCloseTraceState {
+            incident: None,
+            send_closed: None,
+            send_routes: None,
+            connect_receive: None,
+            connect_receive_routes: None,
+            event: None,
+            routes: Some(routes),
+            retirement: None,
+            unregister: None,
+            unregister_event: None,
+            closing_name_route: None,
+            links: Vec::new(),
+            downs: None,
+            closed_delivery: None,
+            connected_delivery: None,
+            control_send: None,
+            completion: None,
+            output_delivery: None,
+            natural_sources: None,
+            connect: None,
+            input: None,
+            control_schedule: None,
+        });
+        let mut trace = PreparedSelectedPortCloseTrace { storage };
+        let route = match self.state.prepare_resident_delivery_route(&receiver) {
+            Ok(route) => route,
+            Err(_) => return Err(Some(trace)),
+        };
+        let recipient_exists = route.is_some();
+        if read_output && !recipient_exists {
+            if let Err(incident) = trace.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Ok(None);
+        }
+        let (_, _, _, _, message) = table
+            .selected_port_delivery_front()
+            .expect("original output front is unchanged")
+            .parts();
+        let plan =
+            match dreamvm_port::prepare_selected_port_message_plan(&port, message, binary_mode) {
+                Ok(plan) => plan,
+                Err(_) => {
+                    if let Some(incident) = retire_selected_send_values(route) {
+                        retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                    }
+                    return Err(Some(trace));
+                }
+            };
+        let (payload, build_incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            self.state.term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+        ) {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(incident) = retire_selected_send_values(route) {
+                    retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                }
+                return Err(Some(trace));
+            }
+        };
+        if build_incident {
+            tracing::error!(target: "dreamvm_sched::port_send", "output build retirement contained an incident");
+        }
+        // Both the notification and the arrival borrow one canonical graph.
+        let arrival = if let Some(route) = route {
+            let staged =
+                match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+                    payload.clone(),
+                    dreamvm_resources::SelectedMessageFrom::Port(port.clone()),
+                ) {
+                    Ok(staged) => staged,
+                    Err(refused) => {
+                        for incident in [
+                            retire_selected_send_values(refused),
+                            retire_selected_send_values(route),
+                            retire_selected_send_values(payload),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                        }
+                        return Err(Some(trace));
+                    }
+                };
+            match route.prepare_user_message_recover(staged) {
+                Ok(arrival) => Some(arrival),
+                Err((route, staged)) => {
+                    for incident in [
+                        retire_selected_send_values(route),
+                        retire_selected_send_values(staged),
+                        retire_selected_send_values(payload),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                    }
+                    return Err(Some(trace));
+                }
+            }
+        } else {
+            None
+        };
+        let event = prepare_selected_port_lifecycle_trace(
+            &mut self.state,
+            table,
+            &port,
+            trace.storage[0]
+                .routes
+                .as_ref()
+                .expect("original output routes")
+                .routes(),
+            SelectedPortLifecycleTrace::SendMessage {
+                receiver: &receiver,
+                message: &payload,
+                recipient_exists,
+            },
+            Some(scheduler_id),
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        );
+        if let Some(incident) = retire_selected_send_values(payload) {
+            retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+        }
+        match event {
+            Ok(event) => trace.storage[0].event = Some(event),
+            Err(()) => {
+                if let Some(incident) = retire_selected_send_values(arrival) {
+                    retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                }
+                return Err(Some(trace));
+            }
+        }
+        // The durable header and admitted arrival now precede the irreversible pop.
+        let original = table
+            .take_selected_port_delivery_front()
+            .expect("the prepared original output FIFO front is unchanged");
+        trace.storage[0].output_delivery = Some((original, arrival));
+        Ok(Some(trace))
     }
 
     #[cfg(feature = "beam")]

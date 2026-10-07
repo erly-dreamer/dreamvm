@@ -401,9 +401,14 @@ impl SelectedTracerEventDocumentSession {
                 tracee,
                 receiver,
                 message,
+                recipient_exists,
                 ..
             } => (
-                "send",
+                if *recipient_exists {
+                    "send"
+                } else {
+                    "send_to_non_existing_process"
+                },
                 port(tracee)?,
                 Plan::owned(message),
                 Some(pid(receiver)),

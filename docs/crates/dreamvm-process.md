@@ -1,5 +1,11 @@
 # dreamvm-process
 
+Port SEND recipes retain the original recipient-liveness result alongside the
+exact message role. Built-in, IP and custom tracer encoders use that same result
+to choose `send` or `send_to_non_existing_process`; Control replies retain their
+existing live-recipient SEND operation.
+
+
 Debugger register, unregister and whereis select source-free PID/session
 operations in the existing process-BIF effect holder. Original call arguments
 remain on its canonical root inventory until the scheduler admits the exact

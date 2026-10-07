@@ -3382,8 +3382,20 @@ impl PendingSelectedPortTrace {
                 operation.as_str(),
             ),
             Parts::PortSendMessage {
-                tracee, timestamp, ..
-            } => (Event::Port(tracee.clone()), *timestamp, 5, "send"),
+                tracee,
+                timestamp,
+                recipient_exists,
+                ..
+            } => (
+                Event::Port(tracee.clone()),
+                *timestamp,
+                5,
+                if *recipient_exists {
+                    "send"
+                } else {
+                    "send_to_non_existing_process"
+                },
+            ),
             Parts::PortSendConnected {
                 tracee, timestamp, ..
             }
