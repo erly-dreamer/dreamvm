@@ -204,3 +204,9 @@ Call-pattern disable tombstones shadow broader patterns within their own
 local or global surface. Clearing local breakpoint tracing while enabling
 global export tracing does not suppress the global route. The selected call
 route snapshot preserves this distinction before handing routes to dispatch.
+
+Selected call-route snapshots construct their temporary MFA key only when a
+canonical session has an eligible process call row or a meta-pattern lookup.
+Meta routes remain independent of process call flags. The same registry loan
+and exact/wildcard pattern precedence qualify every route; profile admission
+remains independent of whether the resulting route cohort is empty.

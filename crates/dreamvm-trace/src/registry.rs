@@ -2232,15 +2232,26 @@ impl SessionMap {
         function: &str,
         arity: u32,
     ) -> Vec<SelectedCallTraceRoute> {
-        let key = MfaKey {
-            module: module.to_string(),
-            function: function.to_string(),
-            arity,
-        };
+        let mut key = None;
+
         let mut routes = Vec::new();
         for (session_id, registry) in &self.0 {
+            // Meta breakpoints do not require process call flags. Ordinary
+            // routes require the exact tracee row, while profiles are admitted
+            // separately by the caller after this route snapshot.
+            let tracee_row = registry.selected_tracees.get(tracee);
+            if registry.meta_patterns.is_empty()
+                && tracee_row.is_none_or(|(flags, _, _)| flags & crate::flags::TRACE_CALLS == 0)
+            {
+                continue;
+            }
+            let key = key.get_or_insert_with(|| MfaKey {
+                module: module.to_string(),
+                function: function.to_string(),
+                arity,
+            });
             let ordinary = || {
-                let (flags, destination) = match registry.selected_tracees.get(tracee) {
+                let (flags, destination) = match tracee_row {
                     Some((flags, association, _)) if flags & crate::flags::TRACE_CALLS != 0 => {
                         let destination = association.destination()?;
                         (*flags, destination)
@@ -2252,7 +2263,7 @@ impl SessionMap {
                 {
                     return None;
                 }
-                let (value, local) = selected_covering_call_pattern(registry, &key)?;
+                let (value, local) = selected_covering_call_pattern(registry, key)?;
                 let pattern = match value {
                     MatchSpecValue::Enable => SelectedCallTracePattern::Enable,
                     MatchSpecValue::MatchSpec(program) => {
@@ -2274,7 +2285,7 @@ impl SessionMap {
             if let Some(route) = ordinary() {
                 routes.push(route);
             }
-            if let Some(meta) = registry.meta_patterns.get(&key) {
+            if let Some(meta) = registry.meta_patterns.get(&*key) {
                 let destination = match &meta.tracer {
                     MetaTracer::Default | MetaTracer::Removed => None,
                     MetaTracer::Process(pid) => {
