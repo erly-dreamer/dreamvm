@@ -69,3 +69,13 @@ retain the exact binding. The executable predates the current source listing;
 the breakpoint uses its original DWARF location. No inferior function runs
 from the debugger. Interruption supplies neither a density estimate nor
 allocator usable sizes, and does not explain the residual historical gap.
+
+A [bounded extension](../evidence/c1-owner-exit-density-2026-10-07/park-heap-v2.gdb.gz)
+reads the same qualified worker's register capacities and original B5 header.
+Its [observation](../evidence/c1-owner-exit-density-2026-10-07/park-heap-v2.log.gz)
+shows sixteen X words, no Y backing or call-stack backing, and one logical
+saved-continuation stack word. The B5 allocation requests 168 bytes: two young
+words, no old words and one cold descriptor. Literal provenance storage is
+empty. The semantic young limit is 233 words; it is not the physical requested
+allocation. These current capacities rule out excess register or direct-heap
+backing on this worker, without asserting a historical allocation layout.

@@ -63,3 +63,22 @@ Intermediate frame comparisons use different feature compositions and do not
 isolate a timing benefit. Probing remains measurable but does not dominate
 this capture. Further changes require attribution of the copy source or a
 specific semantic boundary, rather than another speculative cold-arm cut.
+
+## One copy caller
+
+A separate one-hit debugger stop at the sampled `Result<(), InterpError>`
+error branch qualifies the executable's PIE mapping and persistent scheduler
+thread. The [script](../evidence/c1-inline-leaf-profile-2026-10-07/copy-capture.gdb.gz),
+[caller stack](../evidence/c1-inline-leaf-profile-2026-10-07/copy-gdb.log.gz),
+metadata (local artifact) and
+[bounded runner](../evidence/c1-inline-leaf-profile-2026-10-07/copy-run.py.gz)
+record an 888-byte copy from `op_make_fun3` preparation. This path normally
+returns the stateless-build request after installing its original holder.
+The captured generic Try branch makes three copies on its error path.
+The stop proves a reachable request-transport caller, not its dominance or
+association with the final evaluation phase. Debugger timing is excluded.
+
+Direct result matches now forward this preparation request and canonical
+dispatch error without the intermediate generic Try mapping. The interpreter
+oracle and clippy pass; the original module-loading timeout remains red.
+Emitted transport and the remaining cause still require verification.
