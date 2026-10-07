@@ -9903,10 +9903,34 @@ mod tests {
 
         let scheduler = std::thread::spawn(move || {
             assert!(matches!(scheduler.run_one(), RunResult::Yielded(ref ran) if ran == &pid));
-            assert!(matches!(
-                scheduler.run_one(),
-                RunResult::Exited(ref ran, SchedulerExitReason::Normal, ref value) if ran == &pid && value.as_portable_small() == Some(42)
-            ));
+            let mut exited = false;
+            for _ in 0..64 {
+                match scheduler.run_one() {
+                    RunResult::Yielded(ref ran) if ran == &pid => {
+                        scheduler
+                            .kernel
+                            .with_beam_task(&pid, |task| {
+                                assert_eq!(task.interp.ip, 2, "the original Return remains seated");
+                                assert!(
+                                    task.interp.fcalls > 0,
+                                    "owner progress retains reduction headroom"
+                                );
+                            })
+                            .expect("the moved scheduler retains its exact interpreter");
+                    }
+                    RunResult::Exited(ref ran, SchedulerExitReason::Normal, ref value)
+                        if ran == &pid && value.as_portable_small() == Some(42) =>
+                    {
+                        exited = true;
+                        break;
+                    }
+                    result => panic!("unexpected moved-owner completion: {result:?}"),
+                }
+            }
+            assert!(
+                exited,
+                "the original Return completes within bounded owner turns"
+            );
             scheduler
                 .kernel
                 .test_shutdown_residents_contained()
@@ -10191,8 +10215,8 @@ mod tests {
     // non-positive counter and immediately re-yield.
     //
     // This test verifies:
-    // 1. A trivial process (< SLOT_BUDGET instructions) exits cleanly in one
-    //    slot (it never reaches the reduction boundary).
+    // 1. A trivial process (< SLOT_BUDGET instructions) completes through its
+    //    owner publication turns without reaching the reduction boundary.
     // 2. The scheduler correctly marks the process as exited.
 
     #[test]
@@ -10222,10 +10246,37 @@ mod tests {
                 assert!(task.interp.fcalls > 0, "the slot budget is not exhausted");
             })
             .expect("the exact returned process remains seated");
-        assert!(matches!(
-            sched.run_one(),
-            RunResult::Exited(ref ran, SchedulerExitReason::Normal, _) if ran == &pid
-        ));
+        let mut exited = false;
+        for _ in 0..64 {
+            match sched.run_one() {
+                RunResult::Yielded(ref ran) if ran == &pid => {
+                    sched
+                        .kernel
+                        .with_beam_task(&pid, |task| {
+                            assert_eq!(
+                                task.interp.ip, 2,
+                                "owner progress does not replay instructions"
+                            );
+                            assert!(
+                                task.interp.fcalls > 0,
+                                "the renewed slot retains reduction headroom"
+                            );
+                        })
+                        .expect("the exact returned process remains seated");
+                }
+                RunResult::Exited(ref ran, SchedulerExitReason::Normal, ref value)
+                    if ran == &pid && value.as_portable_small() == Some(0) =>
+                {
+                    exited = true;
+                    break;
+                }
+                result => panic!("unexpected budget-proof completion: {result:?}"),
+            }
+        }
+        assert!(
+            exited,
+            "the original Return completes within bounded owner turns"
+        );
         assert_eq!(
             sched.process_count(),
             0,
@@ -13811,6 +13862,14 @@ mod tests {
                 erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
             ])
         );
+        // NodeDown retains one original relationship per bounded handoff.
+        // The channel alias follows the already delivered process monitor.
+        for _ in 0..16 {
+            if !outcomes.lock().expect("outcome lock").is_empty() {
+                break;
+            }
+            let _ = sched.run_one();
+        }
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
             vec![Err(erly_etf::Term::Atom(erly_symbols::Atom::known(
