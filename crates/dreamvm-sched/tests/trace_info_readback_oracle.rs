@@ -59,17 +59,23 @@ fn run_fixture() -> EtfTerm {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_info_readback");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
-    let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
-        .expect("parse public erlang wrappers");
-    let erlang = lower(&erlang, sched.arc_environment().bifs.bif_table.as_ref())
-        .expect("lower public erlang wrappers");
-    sched
-        .activate_portable_module(Arc::new(erlang))
-        .expect("activate public erlang wrappers");
+    // Public trace/3 delegates through the pinned internal wrapper. Load its
+    // real dependency so validation reaches the native boundary.
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual trace readback dependency");
+        let dependency = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual trace readback dependency");
+        sched
+            .activate_portable_module(Arc::new(dependency))
+            .expect("activate exact trace readback dependency");
+    }
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

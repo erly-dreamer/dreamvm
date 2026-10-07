@@ -234,10 +234,12 @@ fn selected_monitor_session_candidate(
     }
 }
 
+type SelectedResolvedMonitorSession = (u64, Option<Arc<SelectedTraceSessionHandle>>);
+
 fn selected_live_monitor_session(
     sessions: &SessionMap,
     specifier: SelectedMonitorSessionSpecifier,
-) -> Option<(u64, Option<Arc<SelectedTraceSessionHandle>>)> {
+) -> Option<SelectedResolvedMonitorSession> {
     let id = selected_monitor_session_candidate(sessions, &specifier)?;
     if matches!(specifier, SelectedMonitorSessionSpecifier::Legacy) {
         Some((id, None))
@@ -252,10 +254,8 @@ fn selected_retained_monitor_session(
     call: &mut NativeCall<'_>,
     sessions: &SessionMap,
     specifier: SelectedMonitorSessionSpecifier,
-) -> Result<
-    Option<(u64, Option<Arc<SelectedTraceSessionHandle>>)>,
-    dreamvm_bif_traits::NativeCallBackendRejection,
-> {
+) -> Result<Option<SelectedResolvedMonitorSession>, dreamvm_bif_traits::NativeCallBackendRejection>
+{
     let Some(id) = selected_monitor_session_candidate(sessions, &specifier) else {
         return Ok(None);
     };
