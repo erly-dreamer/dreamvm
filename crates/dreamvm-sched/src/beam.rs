@@ -7657,6 +7657,9 @@ mod tests {
                 Pin::new(&mut tcp_wait).poll(&mut context),
                 Poll::Ready(Outcome::Applied { changed: false })
             );
+            // The trace transaction ends before ordinary wrapper autoload.
+            // The installed association owns its routes independently.
+            tcp_admission.retire().unwrap();
             let go = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
                 let value = builder.atom(Atom::known("tcp_outputv_go"))?;
                 builder.select_result(value)
@@ -7671,13 +7674,10 @@ mod tests {
             for _ in 0..20_000 {
                 let _ = sched.run_one();
                 while let Some(message) = take(&mut sched, &tracer) {
-                    if message
-                        .as_portable_atom()
-                        .is_some_and(|atom| atom == &Atom::known("tcp_outputv_done"))
-                    {
+                    let envelope = dreamvm_etf::owned_to_etf(message.clone()).unwrap();
+                    if envelope == erly_etf::Term::Atom(Atom::known("tcp_outputv_done")) {
                         done = true;
                     } else {
-                        let envelope = dreamvm_etf::owned_to_etf(message.clone()).unwrap();
                         if let erly_etf::Term::Tuple(fields) = &envelope {
                             if fields.len() == 4 {
                                 if let erly_etf::Term::Tuple(input) = &fields[3] {
@@ -7773,7 +7773,6 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(!sched.test_contains_resident(&tcp_actor));
-            tcp_admission.retire().unwrap();
         }
     }
 
