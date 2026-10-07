@@ -17598,7 +17598,17 @@ mod selected_apply_route_fail_close_tests {
                 )),
             );
 
-            scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+            // An unavailable resolver is a routing failure. A successful
+            // resolver returning nil instead means no monitorable call target.
+            let key = scheduler
+                .apply_result_route_key(&transient)
+                .expect("the original resolver retains its exact route key");
+            let route = scheduler
+                .io
+                .apply_result_routes
+                .remove(&key)
+                .expect("the original resolver route remains installed");
+            scheduler.fail_selected_apply_result_route(route);
 
             scheduler
                 .test_with_resident(&fiber, |process| match process.fiber_park() {
@@ -17999,6 +18009,10 @@ mod resident_locality_tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("direct pending-child service runs on its final home thread");
         let module = scheduler.atom_table().intern("erlang").unwrap();
         let function = scheduler.atom_table().intern("node").unwrap();
 
@@ -18061,10 +18075,11 @@ mod resident_locality_tests {
             "Created/PendingSpawn introspection must wait for execution state"
         );
         assert!(
-            !scheduler
-                .test_with_resident(&child, |process| process.pending_introspect_is_empty())
-                .unwrap_or(true),
-            "the pending request remains owned by the child"
+            scheduler
+                .test_with_resident(&child, |process| process
+                    .has_pending_selected_introspect_signal())
+                .unwrap_or(false),
+            "the original introspection signal remains in the pending child inbox"
         );
         assert!(!scheduler.has_task(&child));
 
@@ -18113,6 +18128,10 @@ mod resident_locality_tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("direct failed-spawn preparation runs on its final home thread");
         scheduler.set_boot_mode(dreamvm_config::BootMode::Embedded);
         // Scheduler construction owns one taskless runtime helper. Leave one
         // additional slot and require every failed child to return that slot.
@@ -18154,6 +18173,28 @@ mod resident_locality_tests {
 
             scheduler.drain_spawn_intents();
             scheduler.drain_spawn_intents();
+
+            // Spawn failure selects the ordinary retained owner-exit purpose.
+            // Drive its exact due carrier before checking physical admission
+            // release, as the scheduler's owner-exit service does.
+            for _ in 0..64 {
+                if !scheduler.test_contains_resident(&child) {
+                    break;
+                }
+                let due = scheduler
+                    .kernel
+                    .pending_owner_exit_retry_deadline()
+                    .expect("the failed child retains its original terminal");
+                match scheduler.kernel.drive_due_pending_owner_exit(due) {
+                    Some(crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(
+                        terminal,
+                    )) => {
+                        let _ = scheduler.finish_prepared_selected_process_immediately(terminal);
+                    }
+                    Some(crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked) => {}
+                    _ => panic!("the failed child terminal remains driveable"),
+                }
+            }
 
             assert!(
                 !scheduler.test_contains_resident(&child),
