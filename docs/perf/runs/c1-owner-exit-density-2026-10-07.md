@@ -114,3 +114,14 @@ uses the same frozen density executable. Its `StartupCloseTicket` payload is
 192 nominal bytes. This excludes the Arc header, allocator rounding and any
 separate retained backing. It does not measure a particular parked ticket or
 explain the full campaign difference.
+
+Current source retains the released BEAM child's exact PID, generation, birth
+intent and startup ticket in `ExactChildCleanup`, with no native runtime slot.
+Gate release drops only its drive-gate binding. In the uncomplicated live
+path the ticket is still armed and incomplete, with no selected result or
+retained lifecycle reason. This is a source expectation, not an observation of
+a particular parked ticket or its Arc strong count. Generic claimed-close
+selection still qualifies the original ticket by pointer identity, and
+physical close completes it. Completing or deleting that ticket at gate
+release would alter those consumers; no complete authority handoff supporting
+such deletion is proved. This finding does not close the resource gate.

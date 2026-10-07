@@ -146,3 +146,28 @@ slice tail, not a simultaneously executing opcode. Neither this snapshot nor
 debugger elapsed time establishes a dominant cost. The original deadline
 remains red; the next source review examines whether that allocation-pressure
 consumer needs the complete heap observation.
+
+## Narrow slot-entry projection follow-up
+
+Slot admission now reads only the original heap's young limit and checked
+occupied direct-word extent. Collection decisions retain the complete heap
+observation, including occupied cold-record debt and binary policy. The
+existing combined-pressure test, selected heap authority tests and affected
+clippy pass. The original inline deadline still fails.
+
+A fresh small leaf capture retains its
+compiled provenance (local artifact),
+[runner](../evidence/c1-inline-leaf-profile-2026-10-07/young-pressure-run.py.gz),
+[raw samples](../evidence/c1-inline-leaf-profile-2026-10-07/young-pressure-perf.data.gz),
+[leaf addresses](../evidence/c1-inline-leaf-profile-2026-10-07/young-pressure-leaf-script.txt.gz),
+[report](../evidence/c1-inline-leaf-profile-2026-10-07/young-pressure-leaf-report.txt.gz),
+[test output](../evidence/c1-inline-leaf-profile-2026-10-07/young-pressure-test.log.gz)
+and summary (local artifact).
+There are 3,568 samples with no reported loss. The persistent scheduler has
+1,199 samples; its approximate final two-second window has 954. The slot
+closure at offset `0x22` receives 50 tail samples, and unresolved libc leaves
+receive 51. These remain a small portion of that shared scan, parse and
+evaluation window. There is no final-expression phase marker or caller stack
+in this capture, so it proves neither a dominant cost nor an isolated timing
+benefit. Further repair needs a specifically attributed semantic consumer;
+another speculative slot-arm cut does not follow from this capture.
