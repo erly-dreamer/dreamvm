@@ -720,3 +720,16 @@ current IP and count-qualified unpublished holder suffix, followed by ordinary
 same-IP replay. Single-result builders and consumers retain their existing law.
 This selected cohort uses existing source pins; fused imported sources decline
 before transit rather than dropping outputs. Match contexts remain immutable.
+
+The real inbox lifetime consumer also retains a nested map and its canonical
+Fragment binary manifest across a transient graph's ordinary full collection.
+After the transient frame is removed, another full collection must reduce live
+words without growing physical requested candidate backing while the receiver
+remains alive. Full retains its admitted young/cold reserve; this test records
+that floor rather than requiring hibernate compaction. The
+same retained graph then drains into a detached owner. Scope-born cumulative
+usable allocation balances only after that final owner dies. This is an exact
+lifetime and live-root decrease law, not a shrink ratio, population budget, RSS peak, or
+allocator-wide floor. The fixed phase observer records the last complete full
+collection before each real receive boundary, including allocation-pressure
+collections during construction.

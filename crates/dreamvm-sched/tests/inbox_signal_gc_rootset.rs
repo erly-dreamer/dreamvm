@@ -174,6 +174,9 @@ fn assert_pinned_fixture_semantics() {
          B={FIXTURE}:shared_binary(), [Self!B || _ <- lists:seq(1,16)], \
          {{{{msg_tag,[10,20,30]}},{{'DOWN',Ref,process,Pid,{{down_reason,[10,20,30]}}}},Bs}}={FIXTURE}:inbox_gc(), \
          true=Bs=:=lists:duplicate(16,B), \
+         K={FIXTURE}:nested_graph(), \
+         Q=spawn(fun()->Self!{{shrunk,{FIXTURE}:inbox_shrink()}} end), \
+         Q!K, Q!shrink, Q!release, receive {{shrunk,K}}->ok end, \
          T={FIXTURE}:arm(60000), true=is_reference(T), \
          R={FIXTURE}:read_timer(T), true=is_integer(R), true=R>0, \
          C={FIXTURE}:cancel_timer(T), true=is_integer(C), true=C>0, \
@@ -332,6 +335,126 @@ fn run_inbox_backlog_lifetime() -> OwnedTerm {
     result
 }
 
+// This case needs the last complete Full at each explicit receive boundary:
+// allocation pressure can also collect while constructing the transient graph.
+fn record_latest_collection(snapshot: CollectionAllocationSnapshot) {
+    if snapshot.kind == dreamvm_term::RegionSetCollectionKind::Full
+        && snapshot.phase == CollectionAllocationPhase::Begin
+    {
+        *PHASES.lock().unwrap() = [None; 5];
+    }
+    record_collection(snapshot);
+}
+
+fn run_assembled_shrink_lifetime() -> OwnedTerm {
+    let entry_alloc = AllocatorObservation::capture();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+        .expect("parse pinned self-GC wrapper");
+    let erlang = lower(&erlang, &bifs).expect("lower pinned self-GC wrapper");
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate self-GC");
+    let module = activate_fixture(&mut scheduler);
+    let keep = run_payload(&mut scheduler, &module, "nested_graph");
+    let expected = dreamvm_etf::owned_to_etf(keep.clone()).expect("nested map manifest");
+    let shrink = run_payload(&mut scheduler, &module, "shrink_signal");
+    let release = run_payload(&mut scheduler, &module, "release_signal");
+    let receiver = spawn_entry(&mut scheduler, &module, "inbox_shrink");
+    assert!(scheduler.test_deliver_owned_message(&receiver, keep));
+    let wait_for_collection = |scheduler: &mut Scheduler| {
+        for _ in 0..200 {
+            let outcome = scheduler.run_one();
+            assert!(
+                !matches!(
+                    outcome,
+                    RunResult::Exception(_, _) | RunResult::Exited(_, _, _)
+                ),
+                "receiver must stay alive at collection boundary: {outcome:?}"
+            );
+            let settled = PHASES.lock().unwrap()[4].is_some();
+            if settled
+                && scheduler.test_with_resident(&receiver, |process| {
+                    matches!(process.status, dreamvm_process::ProcessStatus::Waiting)
+                        && process.inbox.message_len() == 0
+                }) == Some(true)
+            {
+                return std::mem::take(&mut *PHASES.lock().unwrap())
+                    .map(|phase| phase.expect("complete ordinary Full"));
+            }
+        }
+        panic!("receiver did not reach its live full-GC boundary");
+    };
+    *PHASES.lock().unwrap() = [None; 5];
+    let peak = wait_for_collection(&mut scheduler);
+    let peak_heap = scheduler
+        .test_selected_process_heap_observation(&receiver)
+        .unwrap();
+    let peak_usable = AllocatorObservation::capture();
+    let gross_upper = peak_usable
+        .allocated_since(entry_alloc)
+        .checked_mul(2)
+        .unwrap();
+    assert!(
+        gross_upper >= (peak[1].0.source_bytes + peak[1].0.candidate_bytes) as u64,
+        "scope-born usable requests cover source/candidate coexistence"
+    );
+    assert!(scheduler.test_deliver_owned_message(&receiver, shrink));
+    let shrunk = wait_for_collection(&mut scheduler);
+    let shrunk_usable = AllocatorObservation::capture();
+    let shrunk_heap = scheduler
+        .test_selected_process_heap_observation(&receiver)
+        .unwrap();
+    eprintln!(
+        "alive Full observations: peak={peak_heap:?}; retained={shrunk_heap:?}; requested={} -> {}",
+        peak[4].0.candidate_bytes, shrunk[4].0.candidate_bytes
+    );
+    assert!(
+        shrunk_heap.live_words < peak_heap.live_words,
+        "ordinary Full removes the discarded graph while the receiver stays alive"
+    );
+    // Full retains admitted young/cold reserve. Record its physical floor
+    // rather than imposing hibernate compaction on ordinary collection.
+    assert!(
+        shrunk[4].0.candidate_bytes <= peak[4].0.candidate_bytes,
+        "shrinking live roots does not grow physical requested backing"
+    );
+    eprintln!(
+        "alive Full: live words {} -> {}; requested candidate {} -> {}",
+        peak_heap.live_words,
+        shrunk_heap.live_words,
+        peak[4].0.candidate_bytes,
+        shrunk[4].0.candidate_bytes
+    );
+    for phases in [&peak, &shrunk] {
+        assert_eq!(phases[1].0.source_bytes, phases[0].0.source_bytes);
+        assert_eq!(phases[3].0.source_bytes, 0);
+        assert_eq!(phases[4].0.candidate_bytes, phases[1].0.candidate_bytes);
+    }
+    assert!(
+        shrunk_usable.deallocated_since(peak_usable) > 0,
+        "alive shrinking retires scope-born usable allocation"
+    );
+    assert!(scheduler.test_deliver_owned_message(&receiver, release));
+    for _ in 0..200 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, reason, value) if pid == receiver => {
+                assert!(matches!(reason, SchedulerExitReason::Normal));
+                assert_eq!(dreamvm_etf::owned_to_etf(value.clone()).unwrap(), expected);
+                drop(scheduler);
+                return value;
+            }
+            RunResult::Exception(pid, error) if pid == receiver => {
+                panic!("shrinking receiver failed: {error:?}");
+            }
+            _ => {}
+        }
+    }
+    panic!("shrinking receiver did not drain its retained graph");
+}
+
 #[test]
 fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     assert_pinned_fixture_semantics();
@@ -392,4 +515,29 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
             sample.global_allocated, sample.global_active
         );
     }
+}
+
+#[test]
+fn nested_map_manifest_shrinks_while_alive_then_retires_after_owner_death() {
+    assert_pinned_fixture_semantics();
+    let _observer =
+        dreamvm_term::collection_allocation_observation::observe_collection_allocations(
+            record_latest_collection,
+        )
+        .unwrap_or_else(|_| panic!("isolated test owns its collection observer"));
+    drop(run_assembled_shrink_lifetime());
+    let baseline = AllocatorObservation::capture();
+    let output = run_assembled_shrink_lifetime();
+    let held = AllocatorObservation::capture();
+    assert!(
+        held.allocated_since(baseline) > held.deallocated_since(baseline),
+        "canonical Fragment and binary manifest survive scheduler death"
+    );
+    drop(output);
+    let retired = AllocatorObservation::capture();
+    assert_eq!(
+        retired.allocated_since(baseline),
+        retired.deallocated_since(baseline),
+        "final detached owner releases all scope-born usable allocation"
+    );
 }
