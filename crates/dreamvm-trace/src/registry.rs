@@ -543,6 +543,8 @@ pub struct TraceRegistry {
     /// keep that handle alive: OTP destroys a session when its last magic
     /// reference is collected.
     pub selected_session_handle: Option<Weak<SelectedTraceSessionHandle>>,
+    /// Immutable weak identity minted with this selected session.
+    pub selected_weak_id: Option<u64>,
     /// Per-MFA global call-trace patterns.
     ///
     /// OTP keeps global export tracing distinct from local call
@@ -865,7 +867,7 @@ pub struct SelectedTraceSessionHandle {
     reference: Ref,
     tracer: SelectedSessionTracer,
     armed: AtomicBool,
-    on_last_drop: Box<dyn Fn(u64) + Send + Sync>,
+    on_last_drop: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for SelectedTraceSessionHandle {
@@ -893,7 +895,7 @@ impl SelectedTraceSessionHandle {
             reference,
             tracer,
             armed: AtomicBool::new(false),
-            on_last_drop: Box::new(on_last_drop),
+            on_last_drop: Some(Box::new(on_last_drop)),
         })
     }
 
@@ -928,11 +930,80 @@ impl SelectedTraceSessionHandle {
     }
 }
 
+fn retain_selected_retirement_failure(
+    first: &mut Option<Box<dyn core::any::Any + Send>>,
+    result: std::thread::Result<()>,
+) {
+    if let Err(incident) = result {
+        if first.is_none() {
+            *first = Some(incident);
+        } else if let Err(secondary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            core::mem::forget(secondary);
+        }
+    }
+}
+
 impl Drop for SelectedTraceSessionHandle {
     fn drop(&mut self) {
-        if self.armed.load(Ordering::Acquire) {
-            (self.on_last_drop)(self.identity.id);
+        let callback = self.on_last_drop.take();
+        let tracer = core::mem::replace(&mut self.tracer, SelectedSessionTracer::Undefined);
+        let mut first = None;
+        if self.armed.load(Ordering::Acquire)
+            && let Some(callback) = callback.as_ref()
+        {
+            retain_selected_retirement_failure(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    callback(self.identity.id)
+                })),
+            );
         }
+        retain_selected_retirement_failure(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tracer))),
+        );
+        retain_selected_retirement_failure(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(callback))),
+        );
+        if let Some(incident) = first {
+            std::panic::resume_unwind(incident);
+        }
+    }
+}
+
+/// Original selected-session owners admitted into one call's cold cleanup source.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SelectedTraceSessionRetirementSource {
+    /// Exact upgraded handle, retained before any scalar liveness result escapes.
+    pub handle: Option<Arc<SelectedTraceSessionHandle>>,
+    /// Exact removed row, retained without allocating after removal.
+    pub registry: Option<TraceRegistry>,
+}
+
+impl SelectedTraceSessionRetirementSource {
+    /// Independently retire the original row and handle after all runtime loans.
+    ///
+    /// # Errors
+    /// Returns the first retirement panic after containing later incidents.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        if let Some(registry) = self.registry {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry.retire_selected_sources()
+            })) {
+                Ok(result) => retain_selected_retirement_failure(&mut first, result),
+                Err(incident) => retain_selected_retirement_failure(&mut first, Err(incident)),
+            }
+        }
+        retain_selected_retirement_failure(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.handle))),
+        );
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -2090,6 +2161,18 @@ impl SessionMap {
                 && identity.weak_id() == weak_id
                 && identity.name() == name)
                 .then_some(id)
+        })
+    }
+
+    /// Identify a weak-handle candidate without acquiring or retiring an owner.
+    /// The caller must upgrade and retain that exact handle to qualify liveness.
+    #[must_use]
+    pub fn selected_weak_session_candidate(&self, name: &Atom, weak_id: u64) -> Option<u64> {
+        self.0.iter().find_map(|(&id, row)| {
+            (id != SESSION_DEFAULT
+                && row.selected_weak_id == Some(weak_id)
+                && row.name.as_deref() == Some(name.as_str()))
+            .then_some(id)
         })
     }
 

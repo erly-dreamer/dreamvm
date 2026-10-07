@@ -136,8 +136,11 @@ Existing trace/code incidents remain in their original retirement role. The inli
 trace and direct process-BIF backends without an original stateless cohort return
 an exact typed unsupported refusal.
 
-Explicit session destroy reserves a typed original-row vector in its cold
-stateless cohort before removal. The backend borrows that vector and retains
+Explicit session destroy and readback reserve the canonical traversal extent
+of typed handle and optional original-row sources in their cold stateless cohort
+before weak upgrades or removal. Immutable minted weak IDs identify candidates
+without transiently upgrading unrelated sessions; actual liveness still uses
+an upgrade retained in the original source before returning its scalar result. The backend borrows that vector and retains
 the exact removed `TraceRegistry` without allocation. Cold withdrawal moves the
 same backing into `StatelessSources`, where registry owner retirement runs after
 all heap and resident loans, preserves the first incident, and independently

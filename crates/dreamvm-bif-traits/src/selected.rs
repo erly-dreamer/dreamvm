@@ -1884,6 +1884,30 @@ pub trait NativeCallBackend {
     /// Allocation refusal preserves the original cohort; an unsupported backend
     /// returns `Invariant`. Call this before removing the registry row.
     fn prepare_trace_session_retirement(&mut self) -> Result<(), NativeCallBackendRejection> {
+        self.prepare_trace_session_retirements(1)
+    }
+
+    /// Admit the original canonical traversal's handle custody before upgrades.
+    ///
+    /// # Errors
+    /// Returns allocation or unsupported-backend refusal before acquiring owners.
+    fn prepare_trace_session_retirements(
+        &mut self,
+        _count: usize,
+    ) -> Result<(), NativeCallBackendRejection> {
+        Err(NativeCallBackendRejection::Invariant)
+    }
+
+    /// Validate a prepared pin seat before invoking the upgrade callback.
+    ///
+    /// # Errors
+    /// Returns refusal before callback entry when no original free seat exists.
+    fn retain_trace_session_handle_with(
+        &mut self,
+        _resolve: &mut dyn FnMut() -> Option<
+            std::sync::Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>,
+        >,
+    ) -> Result<(), NativeCallBackendRejection> {
         Err(NativeCallBackendRejection::Invariant)
     }
 
@@ -2012,6 +2036,40 @@ impl<'call> NativeCall<'call> {
     #[doc(hidden)]
     pub fn prepare_trace_session_retirement(&mut self) -> Result<(), NativeCallBackendRejection> {
         self.backend.prepare_trace_session_retirement()
+    }
+
+    /// Admit custody for the original traversal before any handle upgrades.
+    ///
+    /// # Errors
+    /// Returns allocation or unsupported-backend refusal before acquiring owners.
+    #[doc(hidden)]
+    pub fn prepare_trace_session_retirements(
+        &mut self,
+        count: usize,
+    ) -> Result<(), NativeCallBackendRejection> {
+        self.backend.prepare_trace_session_retirements(count)
+    }
+
+    /// Retain an exact upgraded handle before returning its liveness observation.
+    ///
+    /// # Errors
+    /// Returns refusal before invoking `resolve` if no admitted pin seat exists.
+    ///
+    /// # Panics
+    /// Panics if the backend invokes the one-shot resolver more than once.
+    #[doc(hidden)]
+    pub fn retain_trace_session_handle_with(
+        &mut self,
+        resolve: impl FnOnce() -> Option<
+            std::sync::Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>,
+        >,
+    ) -> Result<(), NativeCallBackendRejection> {
+        let mut resolve = Some(resolve);
+        self.backend.retain_trace_session_handle_with(&mut || {
+            resolve
+                .take()
+                .expect("the backend invokes one original upgrade")()
+        })
     }
 
     /// Validate original-owner custody before invoking one destructive removal.

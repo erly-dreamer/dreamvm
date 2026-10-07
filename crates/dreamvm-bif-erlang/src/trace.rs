@@ -520,6 +520,7 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
             let mut registry = TraceRegistry {
                 name: self.name.take(),
                 selected_session_handle: Some(Arc::downgrade(handle)),
+                selected_weak_id: Some(self.identity.weak_id()),
                 ..TraceRegistry::default()
             };
             if let SelectedSessionTracer::Pid(pid) = handle.tracer() {
@@ -652,38 +653,51 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
     };
     let vm = trace_vm();
     let mut sessions = vm.trace.write().unwrap();
-    let id = match argument {
-        SelectedSessionArgument::Strong { id, name, weak_id } => {
-            if let Some(handle) = sessions.selected_session_handle(id)
-                && (handle.identity().name() != &name || handle.identity().weak_id() != weak_id)
-            {
-                drop(sessions);
-                return selected_monitor_raise(call, ExceptionSpec::BadOption);
-            }
-            id
-        }
+    let (id, name, weak_id, weak) = match argument {
+        SelectedSessionArgument::Strong { id, name, weak_id } => (id, name, weak_id, false),
         SelectedSessionArgument::Weak { name, weak_id } => {
-            let Some(id) = sessions.selected_weak_session_id(&name, weak_id) else {
+            let Some(id) = sessions.selected_weak_session_candidate(&name, weak_id) else {
                 drop(sessions);
                 return selected_monitor_raise(call, ExceptionSpec::BadOption);
             };
-            id
+            (id, name, weak_id, true)
         }
     };
-    let active = sessions.selected_session_handle(id).is_some();
-    if active && let Err(error) = call.prepare_trace_session_retirement() {
+    let has_candidate_owner = sessions
+        .0
+        .get(&id)
+        .is_some_and(|row| row.selected_session_handle.is_some());
+    let mut active = false;
+    let mut matching = true;
+    if has_candidate_owner {
+        if let Err(error) = call.prepare_trace_session_retirement() {
+            drop(sessions);
+            return selected_monitor_raise(
+                call,
+                match error {
+                    dreamvm_bif_traits::NativeCallBackendRejection::Allocation => {
+                        ExceptionSpec::SystemLimit
+                    }
+                    dreamvm_bif_traits::NativeCallBackendRejection::Invariant => {
+                        ExceptionSpec::RustPanic
+                    }
+                },
+            );
+        }
+        call.retain_trace_session_handle_with(|| {
+            let handle = sessions.selected_session_handle(id);
+            if let Some(handle) = handle.as_ref() {
+                active = true;
+                matching =
+                    handle.identity().name() == &name && handle.identity().weak_id() == weak_id;
+            }
+            handle
+        })
+        .expect("prepared trace handle source seat unavailable");
+    }
+    if !matching || (weak && !active) {
         drop(sessions);
-        return selected_monitor_raise(
-            call,
-            match error {
-                dreamvm_bif_traits::NativeCallBackendRejection::Allocation => {
-                    ExceptionSpec::SystemLimit
-                }
-                dreamvm_bif_traits::NativeCallBackendRejection::Invariant => {
-                    ExceptionSpec::RustPanic
-                }
-            },
-        );
+        return selected_monitor_raise(call, ExceptionSpec::BadOption);
     }
     let outcome = match call.return_bool(args, active) {
         Ok(outcome) => outcome,

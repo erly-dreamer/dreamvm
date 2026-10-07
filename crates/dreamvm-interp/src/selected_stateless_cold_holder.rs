@@ -152,7 +152,7 @@ impl core::ops::DerefMut for ResidentStatelessBifOwner {
 /// Preadmitted cleanup backing; no execution seat or resume operation.
 pub struct StatelessRetirement(Vec<StatelessSources>);
 struct StatelessSources {
-    trace_session_retirement: Vec<dreamvm_trace::registry::TraceRegistry>,
+    trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,
     owner: Option<ExecutionModuleDispatchBorrow>,
     init_get_argument: Option<InitGetArgumentAnswer>,
@@ -196,10 +196,8 @@ impl StatelessRetirement {
             if let Some(incident) = sources.retirement_incident {
                 keep!(Err::<(), _>(incident));
             }
-            for registry in sources.trace_session_retirement {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    registry.retire_selected_sources()
-                })) {
+            for source in sources.trace_session_retirement {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.retire())) {
                     Ok(result) => keep!(result),
                     Err(incident) => keep!(Err::<(), _>(incident)),
                 }

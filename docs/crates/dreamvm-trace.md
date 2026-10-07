@@ -47,6 +47,13 @@ paired callback producers consume both process and Port masks atomically.
 Session destroy and global disable withdraw the same Port associations and
 future default; neither introduces an inverse membership owner.
 
+Weak-session qualification first matches the original row's immutable name
+and minted weak ID, then upgrades only that candidate. Runtime callers admit
+original-handle custody before the upgrade. Session destruction retains the
+handle and removed registry in the same call's cold cleanup source until loans
+end. The handle independently contains its callback, tracer and callback
+captures before reporting the first retirement incident.
+
 ## What it owns
 
 Three modules, all pure (no per-VM container, no I/O):

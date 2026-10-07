@@ -125,8 +125,10 @@ allocation. Unsupported backends and already-retained refusals return the exact
 payload with distinct typed reasons. The producer independently retires every
 detached owner and contains later incidents.
 
-Trace-session removal preadmits one typed original-row seat through the same
-`NativeCall` backend before mutation. The allocation-free handoff retains the
+Trace-session traversal preadmits its canonical extent of typed handle and
+optional removed-row seats through the same `NativeCall` backend before any
+weak upgrade or mutation. The validated one-shot resolver retains the exact
+upgraded owner before a liveness result escapes. The allocation-free handoff retains the
 removed `TraceRegistry` until the original stateless owner releases its heap
 loan. This original-owner API uses the shared-layer `dreamvm-trace` vocabulary;
 that crate depends only on terms and canonical symbols, preserving the layer
