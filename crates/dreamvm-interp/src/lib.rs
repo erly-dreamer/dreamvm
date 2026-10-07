@@ -59762,16 +59762,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .into_iter()
             .filter(|route| include_global || route.local)
             .collect();
-            if module.as_str() == "erlang" && name.as_str() == "term_to_binary" && arity == 1 {
-                eprintln!(
-                    "NATIVE_TRACE_PROBE routes pid={:?} ip={} flags={} routes={} global={}",
-                    self.process.pid,
-                    self.process.ip,
-                    self.process.trace_flags,
-                    routes.len(),
-                    include_global
-                );
-            }
             if routes.is_empty() {
                 if !dreamvm_bif_erlang::trace::any_call_profile_active() {
                     return Ok(None);
@@ -60124,18 +60114,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 continue;
             }
-            if holder.module.as_str() == "erlang"
-                && holder.function.as_str() == "term_to_binary"
-                && holder.arity == 1
-            {
-                eprintln!(
-                    "NATIVE_TRACE_PROBE emission pid={:?} ip={} flags={} arity_only={}",
-                    holder.tracee,
-                    holder.resume_ip,
-                    flags,
-                    flags & dreamvm_trace::flags::TRACE_ARITY_ONLY != 0
-                );
-            }
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
                 meta_probe: false,
                 flags,
@@ -60228,26 +60206,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
-            if module.as_str() == "erlang" && function.as_str() == "term_to_binary" && arity == 1 {
-                eprintln!(
-                    "NATIVE_TRACE_PROBE completed pid={:?} ip={} flags={} generation={:?}",
-                    self.process.pid, self.process.ip, self.process.trace_flags, entry.generation
-                );
-            }
             return Ok(());
-        }
-        if module.as_str() == "erlang" && function.as_str() == "term_to_binary" && arity == 1 {
-            eprintln!(
-                "NATIVE_TRACE_PROBE named pid={:?} ip={} flags={} completed={} exported={}",
-                self.process.pid,
-                self.process.ip,
-                self.process.trace_flags,
-                self.process.selected_completed_call_trace_entry.is_some(),
-                self.proc_ctx
-                    .as_deref()
-                    .and_then(|ctx| ctx.resident_ops.export_lookup())
-                    .is_some_and(|exports| exports.is_exported(module, function, arity))
-            );
         }
         if self.process.selected_call_trace.is_none()
             && !self
