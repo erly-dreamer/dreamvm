@@ -274,6 +274,14 @@ p(Tag, F) ->
 %% explicit scheduler option below for the sibling. The differential executes
 %% these same committed bytes and compares only identity-free output.
 run_home() ->
+    %% The accepted hint belongs to the original Port, independently of the
+    %% caller Home or whether a synchronous callback can run immediately.
+    lists:foreach(fun(Hint) ->
+        HintPort = erlang:open_port({spawn, "ram_file_drv"},
+                                   [binary, {parallelism, Hint}]),
+        {parallelism, Hint} = erlang:port_info(HintPort, parallelism),
+        true = erlang:port_close(HintPort)
+    end, [false, true]),
     {true, 2244} = tcp_outputv_geometry(),
     {ok, Socket} = gen_udp:open(0, [binary, {active, false}]),
     {ok, Receiver} = gen_udp:open(0, [binary, {active, false}]),
