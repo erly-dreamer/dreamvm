@@ -10424,6 +10424,66 @@ impl ProcessState {
         crate::reserve_selected_channel_alias(&self.alias_table, alias)
     }
 
+    /// Reserve a channel reply and its possible remote demonitor seat.
+    ///
+    /// # Errors
+    /// Returns refusal before consuming the alias if cleanup capacity or the
+    /// original channel reservation is unavailable.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "selected reply refusal preserves the original inbound recipe"
+    )]
+    pub fn prepare_selected_channel_reply(
+        &mut self,
+        alias: &DreamRef,
+    ) -> Result<Option<crate::SelectedChannelAliasReservation>, ()> {
+        if alias.exact_local_identity_key().is_some_and(|key| {
+            self.established_off_vm_remote_channel_monitors
+                .contains_key(&key)
+        }) {
+            self.pending_off_vm_remote_channel_demonitors
+                .try_reserve(1)
+                .map_err(|_| ())?;
+        }
+        self.reserve_selected_channel_alias(alias)
+    }
+
+    /// Commit a reserved reply and withdraw its original remote request.
+    ///
+    /// # Panics
+    /// Panics if the original preadmitted demonitor seat was consumed before
+    /// the same synchronous reply transaction commits.
+    ///
+    /// Cleanup storage is admitted by `prepare_selected_channel_reply` before
+    /// the reply builds. The returned request retires outside resident loans.
+    #[doc(hidden)]
+    pub fn commit_selected_channel_reply(
+        &mut self,
+        reservation: crate::SelectedChannelAliasReservation,
+    ) -> (Option<CompletionSender>, Option<PendingOwnedDistSend>) {
+        let alias = reservation.alias().clone();
+        let sender = reservation.commit();
+        if sender.is_none() {
+            return (None, None);
+        }
+        self.cancel_pending_off_vm_remote_channel_monitor(&alias);
+        let request = self.cancel_pending_owned_dist_off_vm_call(&alias);
+        if let Some(established) = alias
+            .exact_local_identity_key()
+            .and_then(|key| self.established_off_vm_remote_channel_monitors.remove(&key))
+        {
+            assert!(
+                self.pending_off_vm_remote_channel_demonitors.len()
+                    < self.pending_off_vm_remote_channel_demonitors.capacity(),
+                "selected reply preadmits its demonitor seat"
+            );
+            self.pending_off_vm_remote_channel_demonitors
+                .push(established.into_demonitor());
+        }
+        (sender, request)
+    }
+
     /// Reserve one fresh process alias without making it visible to sends.
     #[doc(hidden)]
     pub fn reserve_selected_process_alias(

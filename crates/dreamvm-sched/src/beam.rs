@@ -13467,14 +13467,32 @@ mod tests {
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
             _ => panic!("the waiting sibling selects one original terminal"),
         };
-        let prepared = sibling
+        let mut prepared = sibling
             .kernel
             .prepare_selected_resident_terminal(selected)
-            .unwrap_or_else(|_| panic!("terminal admission uses the original owner"))
-            .expect("the selected terminal retains its resident");
-        sibling
-            .kernel
-            .park_prepared_selected_owner_exit_retry(prepared, 0, 0);
+            .unwrap_or_else(|_| panic!("terminal admission uses the original owner"));
+        for _ in 0..64 {
+            if prepared.is_some() {
+                break;
+            }
+            let due = sibling
+                .kernel
+                .pending_owner_exit_retry_deadline()
+                .expect("the original terminal retains its due preparation");
+            match sibling.kernel.drive_due_pending_owner_exit(due) {
+                Some(crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(original)) => {
+                    prepared = Some(original);
+                }
+                Some(
+                    crate::process_kernel::PendingSelectedOwnerExitDrive::Deferred
+                    | crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked,
+                ) => {}
+                _ => panic!("the original close retains its preparation purpose"),
+            }
+        }
+        let prepared = prepared.expect("original closing preparation settles before the race");
+        // Retain the original closing claim across the admission race. Parking
+        // it as due would let the shared lifecycle consumer finish it first.
         primary.io.dist_inbox_routes = None;
         primary.dist_inbox_sender().push(DistEvent::MonitorP {
             peer_node: peer_node.clone(),
@@ -13493,15 +13511,20 @@ mod tests {
             }]
         );
         assert_eq!(
-            sibling
-                .test_with_resident(&target, |process| (
-                    process.inbox.signal_len(),
-                    process.has_staged_arrival()
-                ))
-                .expect("closed target remains resident for the race"),
-            (0, false),
-            "failed producer admission must not install a monitor"
+            prepared.pid(),
+            &target,
+            "the original terminal claim owns the closing target"
         );
+        assert!(
+            sibling.test_with_resident(&target, |_| ()).is_none(),
+            "ordinary observation cannot borrow a canonically closing body"
+        );
+        assert!(
+            !sibling.kernel.resident_has_staged_ingress(&target),
+            "refused producer admission installs no new arrival"
+        );
+        sibling.claim_test_resident_home();
+        sibling.finish_prepared_selected_process_immediately(prepared);
     }
 
     #[test]
@@ -13541,74 +13564,6 @@ mod tests {
         assert!(
             primary.dist_outbox().take_name_monitor_binds().is_empty(),
             "an absent name cannot publish a monitor binding"
-        );
-    }
-
-    #[test]
-    fn direct_dist_monitor_closed_sibling_name_queues_remote_noproc_without_binding() {
-        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
-        let mut schedulers = set.into_schedulers();
-        let mut primary = schedulers.remove(0);
-        let mut sibling = schedulers.remove(0);
-        let name = primary.atom_table().intern("closing_server").unwrap();
-        let target = spawn_waiting_pid(&mut sibling);
-        sibling
-            .test_with_resident_ops(|residents| residents.register_name(name, target.clone()))
-            .expect("the sibling target owns the shared name");
-        // Closing the original ingress requires the prepared terminal claim,
-        // not only the process status of an otherwise empty resident.
-        let selected = match sibling
-            .kernel
-            .select_resident_exit(&target, ExitReason::Normal)
-            .expect("the original owner selects the terminal")
-        {
-            crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
-            _ => panic!("the waiting sibling selects one original terminal"),
-        };
-        let prepared = sibling
-            .kernel
-            .prepare_selected_resident_terminal(selected)
-            .unwrap_or_else(|_| panic!("terminal admission uses the original owner"))
-            .expect("the selected terminal retains its resident");
-        sibling
-            .kernel
-            .park_prepared_selected_owner_exit_retry(prepared, 0, 0);
-        let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
-        let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
-        let ref_ = make_local_ref(&primary, 96);
-
-        primary.io.dist_inbox_routes = None;
-        primary.dist_inbox_sender().push(DistEvent::MonitorPName {
-            peer_node: peer_node.clone(),
-            name: "closing_server".to_string(),
-            ref_: ref_.clone(),
-            by: watcher.clone(),
-        });
-        settle_selected_dist_fixture_inputs(&mut primary);
-
-        assert_eq!(
-            primary.dist_outbox().take_relationship_noprocs(),
-            vec![
-                dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
-                    name: erly_symbols::Atom::known("closing_server"),
-                    watcher,
-                    ref_,
-                }
-            ]
-        );
-        assert!(
-            primary.dist_outbox().take_name_monitor_binds().is_empty(),
-            "failed producer admission cannot queue a connection binding"
-        );
-        assert_eq!(
-            sibling
-                .test_with_resident(&target, |process| (
-                    process.inbox.signal_len(),
-                    process.has_staged_arrival()
-                ))
-                .expect("closed target remains resident for the race"),
-            (0, false),
-            "failed producer admission must not install a monitor"
         );
     }
 

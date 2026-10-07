@@ -617,6 +617,13 @@ name-monitor bindings, and off-VM channel-monitor artifacts. A later
 activation changes the domain's wire projection without rewriting resident
 pids.
 
+Selected inbound channel replies reserve their possible remote demonitor
+storage before withdrawing the one-shot alias. Exact reply commit cancels
+pending monitor/request state and queues the original established monitor's
+cleanup. The withdrawn request remains an original owner returned to the
+scheduler for postloan retirement. Monitor-exit completion performs its
+separate server-down cleanup without sending a redundant demonitor.
+
 ## Standalone process-table responsibilities
 
 `ProcessTable` is the lifecycle coordinator for its standalone reference

@@ -1037,6 +1037,13 @@ impl Drop for SelectedProcessAliasReservation {
 }
 
 impl SelectedChannelAliasReservation {
+    /// Borrow the original alias whose completion route is reserved.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn alias(&self) -> &Ref {
+        &self.alias
+    }
+
     /// Consume the exact reservation and unregister its completion route.
     ///
     /// `None` means cancellation or target exit won while trace publication

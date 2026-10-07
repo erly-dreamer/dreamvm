@@ -61287,7 +61287,7 @@ impl ProcessKernel {
             TermBuildPlanPreparationRejection,
         };
 
-        let reservation = match self.state.reserve_selected_channel_alias(alias) {
+        let reservation = match self.state.prepare_selected_channel_reply(alias) {
             Ok(Some(reservation)) => reservation,
             Ok(None) => return SelectedInboundChannelAliasPublication::Missing,
             Err(()) => return SelectedInboundChannelAliasPublication::Retry,
@@ -61347,31 +61347,64 @@ impl ProcessKernel {
             }
             Err(failure) => {
                 let postcommit = failure.is_postcommit();
-                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(payload);
-                    drop(token);
-                    if postcommit && let Some(sender) = reservation.commit() {
-                        drop(sender);
-                    }
-                }))
-                .err();
+                let mut first = None;
+                retain_first_panic(
+                    retire_selected_send_values(payload).map_or(Ok(()), Err),
+                    &mut first,
+                );
+                retain_first_panic(
+                    retire_selected_send_values(token).map_or(Ok(()), Err),
+                    &mut first,
+                );
+                if postcommit {
+                    let (sender, request) = self.state.commit_selected_channel_reply(reservation);
+                    retain_first_panic(
+                        retire_selected_send_values(sender).map_or(Ok(()), Err),
+                        &mut first,
+                    );
+                    retain_first_panic(
+                        retire_selected_send_values(request).map_or(Ok(()), Err),
+                        &mut first,
+                    );
+                } else {
+                    retain_first_panic(
+                        retire_selected_send_values(reservation).map_or(Ok(()), Err),
+                        &mut first,
+                    );
+                }
                 return SelectedInboundChannelAliasPublication::Fatal {
-                    retirement_incident: incident.is_some(),
-                    incident,
+                    retirement_incident: first.is_some(),
+                    incident: first,
                 };
             }
         };
 
-        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(payload);
-            drop(token);
-            if let Some(sender) = reservation.commit() {
-                sender.send_owned(owned);
-            } else {
-                drop(owned);
-            }
-        }))
-        .err();
+        let mut incident = None;
+        retain_first_panic(
+            retire_selected_send_values(payload).map_or(Ok(()), Err),
+            &mut incident,
+        );
+        retain_first_panic(
+            retire_selected_send_values(token).map_or(Ok(()), Err),
+            &mut incident,
+        );
+        let (sender, request) = self.state.commit_selected_channel_reply(reservation);
+        // An accepted reply remains terminal after an earlier source-retirement
+        // incident. Invoke its callback and retire its request independently.
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(sender) = sender {
+                    sender.send_owned(owned);
+                } else {
+                    drop(owned);
+                }
+            })),
+            &mut incident,
+        );
+        retain_first_panic(
+            retire_selected_send_values(request).map_or(Ok(()), Err),
+            &mut incident,
+        );
         match incident {
             Some(incident) => SelectedInboundChannelAliasPublication::Fatal {
                 retirement_incident,

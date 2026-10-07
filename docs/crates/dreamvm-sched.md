@@ -3263,7 +3263,13 @@ then publishes one allocation-complete `DOWN` recipe. The ordinary signal
 drain remains the deactivation point, so a preceding demonitor suppresses the
 queued `DOWN` without replay. An off-VM observer instead reserves its one-shot
 channel alias across the same bounded reason build; commit retires pending or
-established remote-monitor bookkeeping before invoking the owned callback.
+established remote-monitor bookkeeping before invoking the owned callback. A
+successful inbound channel reply also preadmits its remote demonitor seat
+before reserving the alias. Exact reply commit withdraws the established
+monitor and any unpublished request, queues the original connection cleanup,
+and invokes the one-shot callback before independently retiring the withdrawn
+request outside resident loans. A later monitor exit finds the spent alias
+and cannot replace the first reply.
 Destination capacity restores the unchanged distribution FIFO head, while a
 callback panic is contained only after the monitor terminal has committed.
 
