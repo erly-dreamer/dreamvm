@@ -3,8 +3,9 @@
 //! # Coverage
 //!
 //! `same/2` compares exact tagged-word identity under the process's lexical
-//! resident authority. Other debug operations remain unsupported and raise
-//! `error:undef`.
+//! resident authority. Internal-state queries expose the supported emulator
+//! test capabilities; unavailable keys raise `badarg` with the diagnostic
+//! gate permanently available. Other debug operations raise `error:undef`.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
@@ -33,5 +34,98 @@ pub fn bif_erts_debug_same_2_selected<'call>(
         .unwrap_or_else(|_| {
             call.raise(ExceptionSpec::SystemLimit)
                 .expect("a rejected boolean return leaves an exception terminal")
+        })
+}
+
+/// Read an emulator test capability.
+///
+/// `available_internal_state` returns `true`. Other keys raise `badarg`;
+/// unsupported keys cannot promise an emulator barrier or process observation.
+#[dreamvm_bif_macro::bif(
+    module = "erts_debug",
+    name = "get_internal_state",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_debug_get_internal_state_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let available = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(atom)) => atom.is_some_and(|atom| atom.as_str() == "available_internal_state"),
+        Ok(Err(error)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(error))
+                .expect("internal-state projection retains its exception terminal");
+        }
+        Err(error) => {
+            return call
+                .raise(crate::arith::selected_access_exception(error))
+                .expect("internal-state access retains its exception terminal");
+        }
+    };
+    if !available {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("unsupported internal state retains its exception terminal");
+    }
+    call.return_atom(args, Atom::known("true"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("internal-state return refusal retains its exception terminal")
+        })
+}
+
+/// Set a supported emulator test capability.
+///
+/// Boolean `available_internal_state` requests return `true`, the previous
+/// permanently available state. They do not disable diagnostic access.
+/// `ets_force_trap` returns `notsup`, as an OTP build without force-trap
+/// instrumentation does. Other keys raise `badarg` rather than claim an
+/// unsupported synchronization effect.
+#[dreamvm_bif_macro::bif(
+    module = "erts_debug",
+    name = "set_internal_state",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_debug_set_internal_state_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let result = match args.with_term_ref_pair(0, 1, |key, value| {
+        let key = key.as_atom()?;
+        match key.as_ref().map(Atom::as_str) {
+            Some("ets_force_trap") => Ok(Some("notsup")),
+            Some("available_internal_state") => {
+                let value = value.as_atom()?;
+                Ok(value
+                    .filter(|value| matches!(value.as_str(), "true" | "false"))
+                    .map(|_| "true"))
+            }
+            _ => Ok(None),
+        }
+    }) {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(error))
+                .expect("internal-state projection retains its exception terminal");
+        }
+        Err(error) => {
+            return call
+                .raise(crate::arith::selected_access_exception(error))
+                .expect("internal-state access retains its exception terminal");
+        }
+    };
+    let Some(result) = result else {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("unsupported internal state retains its exception terminal");
+    };
+    call.return_atom(args, Atom::known(result))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("internal-state return refusal retains its exception terminal")
         })
 }
