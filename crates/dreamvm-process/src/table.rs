@@ -4360,6 +4360,10 @@ impl PreparedResidentDeliveryRoute {
     reason = "origin-gone delivery is prepared before owner-exit lifecycle mutation and needs no later allocation"
 )]
 enum SelectedOwnerExitSuspendRelease {
+    OwnerLocal {
+        target: Pid,
+        generation: DirectoryGeneration,
+    },
     OriginGone(PreparedResidentSignalDelivery),
     Local {
         target: Pid,
@@ -7261,6 +7265,15 @@ impl ProcessState {
     ) -> Result<Option<SelectedOwnerExitSuspendRelease>, SelectedOwnerExitRoutePrepareError> {
         let route = match self.pid_directory.resolve_route(target) {
             Ok(route) => route,
+            Err(crate::PidMigrationError::RoutesDisabled) => {
+                return Ok(self
+                    .pid_directory
+                    .directory_generation(target)
+                    .map(|generation| SelectedOwnerExitSuspendRelease::OwnerLocal {
+                        target: target.clone(),
+                        generation,
+                    }));
+            }
             Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
                 return Ok(None);
             }
@@ -8276,6 +8289,36 @@ fn commit_selected_owner_exit_suspend_release(
     release: SelectedOwnerExitSuspendRelease,
 ) -> std::thread::Result<bool> {
     match release {
+        SelectedOwnerExitSuspendRelease::OwnerLocal { target, generation } => {
+            if owner.state().pid_directory.directory_generation(&target) != Some(generation) {
+                return Ok(false);
+            }
+            // The routes-disabled runtime has one canonical resident owner.
+            // Its status visitor commits membership with the hold withdrawal.
+            let pending_trap = owner
+                .with_resident(&target, |process| process.pending_trap.is_some())
+                .unwrap_or(false);
+            // Reserve and publish the existing candidate before hold mutation.
+            // The trap drain revalidates remaining holds; no callback intervenes.
+            if pending_trap && !owner.publish_pending_trap(&target) {
+                return Ok(false);
+            }
+            owner.with_resident_mut(&target, |process| {
+                if process
+                    .rare_opt_mut()
+                    .is_some_and(|rare| rare.suspenders.remove(suspender).is_some())
+                    && !process.has_suspend_hold()
+                    && process.status == ProcessStatus::Suspended
+                {
+                    process.status = if process.pending_trap.is_some() {
+                        ProcessStatus::TrapWaiting
+                    } else {
+                        ProcessStatus::Runnable
+                    };
+                }
+            });
+            Ok(true)
+        }
         SelectedOwnerExitSuspendRelease::OriginGone(delivery) => {
             commit_prepared_resident_signal_delivery(owner, delivery)
         }

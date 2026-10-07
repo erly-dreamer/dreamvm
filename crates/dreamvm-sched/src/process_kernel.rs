@@ -92455,6 +92455,28 @@ mod tests {
             !kernel.resident_is_alive(&target) || kernel.pending_owner_exit_retry_len() == 1,
             "the fatal signal owns retirement before a retained task can reply true"
         );
+        // Fatal selection removes Service eligibility immediately, but the
+        // original owner-exit purpose still drives its sealed prefix and
+        // admits the boxed request's false reply before physical retirement.
+        for _ in 0..64 {
+            if !kernel.contains_resident(&target) {
+                break;
+            }
+            let due = kernel
+                .pending_owner_exit_retry_deadline()
+                .expect("the selected fatal exit retains its original retry");
+            match kernel.drive_due_pending_owner_exit(due) {
+                Some(PendingSelectedOwnerExitDrive::Prepared(terminal)) => {
+                    kernel.finish_prepared_selected_resident_terminal(terminal);
+                }
+                Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                _ => panic!("the original fatal terminal remains driveable"),
+            }
+        }
+        assert!(
+            !kernel.contains_resident(&target),
+            "the original fatal terminal settles"
+        );
         assert!(
             !kernel
                 .with_resident(&target, dreamvm_process::Process::has_pending_system_gc)
@@ -92462,6 +92484,31 @@ mod tests {
             "owner exit consumes the accepted request into its false-reply batch"
         );
         assert!(kernel.resident_has_staged_ingress(&requester));
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&requester, None),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        let reply = kernel
+            .test_take_mailbox_message(&requester)
+            .unwrap()
+            .expect("the cancelled collection publishes its original false reply");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reply).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("garbage_collect")),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("gc_request")),
+                    erly_etf::Term::SmallInteger(72),
+                ]),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("false")),
+            ])
+        );
+        assert!(
+            kernel
+                .test_take_mailbox_message(&requester)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(feature = "beam")]

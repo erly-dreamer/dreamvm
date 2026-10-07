@@ -1,5 +1,11 @@
 # dreamvm-process
 
+Selected owner-exit suspension release admits a live co-resident target through
+the canonical owner-local lane when shared routes are disabled. Its original
+prepared release uses the resident status visitor to withdraw the hold and
+commit membership and republish a pending trap when the final hold clears. Shared
+route preparation and remote release remain unchanged.
+
 Ordinary remote native-fiber sends retain their non-reusable canonical Ref in
 the original fiber park and distribution outbox purpose. The node head carries
 that same receipt and original directory generation; no completion registry or
