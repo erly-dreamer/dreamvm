@@ -157,6 +157,9 @@ use thiserror::Error;
 #[doc(hidden)]
 pub type ProcessWord = ExecutionWord;
 
+// The original operand walk borrows a pure resolver for literal immediates.
+type LiteralImmediateResolver<'resolver> = dyn Fn(&ModuleValue) -> Option<ProcessWord> + 'resolver;
+
 #[cfg(feature = "test-observability")]
 fn enter_interpreter_external_callsite(
     module: &ExecutionModuleDispatchBorrow,
@@ -30247,7 +30250,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: ExecutionModuleDispatchBorrow,
         operands: I,
-        immediate: Option<&dyn Fn(&ModuleValue) -> Option<ProcessWord>>,
+        immediate: Option<&LiteralImmediateResolver<'_>>,
     ) -> Result<(), InterpError>
     where
         I: ExactSizeIterator<Item = &'operand Operand> + Clone,
@@ -30488,7 +30491,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: ExecutionModuleDispatchBorrow,
         operands: I,
         answer: ResidentDataConstructionAnswer,
-        immediate: Option<&dyn Fn(&ModuleValue) -> Option<ProcessWord>>,
+        immediate: Option<&LiteralImmediateResolver<'_>>,
     ) -> Result<(), InterpError>
     where
         I: ExactSizeIterator<Item = &'operand Operand> + Clone,
