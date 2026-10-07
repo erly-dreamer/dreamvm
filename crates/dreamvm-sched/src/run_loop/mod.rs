@@ -9925,7 +9925,15 @@ impl Scheduler {
             if let Some(callback) = selected_classic_birth_callback.borrow_mut().take() {
                 let (pid, progress) = match callback {
                     SelectedClassicPostlease::PortHome(pid) => {
-                        let progress = self.kernel.advance_selected_port_home(&pid);
+                        let progress = if let Some(source) = self
+                            .kernel
+                            .take_immediate_selected_port_command(&pid, &self.io.port_table)
+                        {
+                            self.apply_original_home_port_request(source);
+                            Some(Ok(false))
+                        } else {
+                            self.kernel.advance_selected_port_home(&pid)
+                        };
                         (pid, progress)
                     }
                     SelectedClassicPostlease::Primitive(pid) => {

@@ -3137,6 +3137,7 @@ fn encode_port_trace_clock(
 enum SelectedPortLifecycleTrace<'a> {
     Schedule {
         entering: bool,
+        location: dreamvm_process::inbox::ResidentPortScheduleWhere,
     },
     SendMessage {
         receiver: &'a DreamPid,
@@ -3192,11 +3193,11 @@ fn prepare_selected_port_lifecycle_trace(
         |_, route| {
             let timestamp = admitted_port_trace_clock(dreamvm_trace::flags::ts_type(route.flags));
             match &event {
-                SelectedPortLifecycleTrace::Schedule { entering } => {
+                SelectedPortLifecycleTrace::Schedule { entering, location } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_schedule(
                         port.clone(),
                         erly_symbols::Atom::known(if *entering { "in" } else { "out" }),
-                        dreamvm_process::inbox::ResidentPortScheduleWhere::Queued,
+                        location.clone(),
                         timestamp,
                     )
                 }
@@ -11821,6 +11822,7 @@ impl PreparedPortOwnerExitPending {
             SelectedPortHomeCall, SelectedPortHomeDestination,
         };
         let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            command_execution: _,
             port,
             resume_ip,
             call,
@@ -11865,6 +11867,8 @@ impl PreparedPortOwnerExitPending {
             receipt,
         } = self;
         SelectedPortHomeRequest {
+            command_execution:
+                dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
             port,
             resume_ip: 0,
             call: match call {
@@ -12277,6 +12281,7 @@ impl PreparedSelectedResidentTerminal {
                         .1 = Some(receipt.clone());
                 }
                 let request = SelectedPortHomeRequest {
+            command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     port: port.clone(),
                     resume_ip: 0,
                     call: match monitor_ref {
@@ -24066,6 +24071,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let resume_ip = task.interp.ip;
             let source = SelectedPortHomeRequest {
+                command_execution:
+                    dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                 port: port.clone(),
                 resume_ip,
                 call,
@@ -44901,6 +44908,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             let request = pending_request.take();
             let source = SelectedPortHomeRequest {
+                command_execution:
+                    dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                 port: port.clone(),
                 resume_ip: request.resume_ip(),
                 call,
@@ -45851,6 +45860,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                     let request = pending_request.take();
                     let source = dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     port: port.clone(), resume_ip: request.resume_ip(),
                     call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::Control { operation, data }, completion: completion.into(),
                 };
@@ -54471,6 +54481,7 @@ struct SelectedPortCloseTraceState {
 // or result channel; each phase refers to the same admitted callback/result.
 #[cfg(feature = "beam")]
 struct SelectedPortControlSchedule {
+    execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution,
     port: dreamvm_term::Port,
     message: Option<OwnedTerm>,
     routes: dreamvm_trace::registry::SelectedPortTraceRouteSnapshot,
@@ -73887,7 +73898,11 @@ impl ProcessKernel {
                     Ok((_work, incident)) => retain_first_panic(incident, &mut first),
                 }
             }
-            if source.control_schedule.is_some() {
+            // OTP queued callbacks reply before finalize_exec's Out. A
+            // synchronous command instead finalizes Out before its BIF reply.
+            if source.control_schedule.as_ref().is_some_and(|schedule|
+                schedule.execution == dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued)
+            {
                 let completion = source
                     .completion
                     .take()
@@ -74778,6 +74793,24 @@ impl ProcessKernel {
         message: Option<&OwnedTerm>,
         scheduler_id: u32,
     ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        self.prepare_port_command_input(
+            table,
+            port,
+            message,
+            scheduler_id,
+            dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_command_input(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        port: &dreamvm_term::Port,
+        message: Option<&OwnedTerm>,
+        scheduler_id: u32,
+        execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
         let vm = self.vm_registries.as_ref().map(Arc::clone).ok_or(None)?;
         let sessions = vm
             .trace
@@ -74806,6 +74839,7 @@ impl ProcessKernel {
             SelectedPortControlSchedulePhase::In
         };
         prepared.storage[0].control_schedule = Some(SelectedPortControlSchedule {
+            execution,
             port: port.clone(),
             message: message.cloned(),
             routes,
@@ -74827,7 +74861,15 @@ impl ProcessKernel {
                     table,
                     port,
                     schedule.routes.routes(),
-                    SelectedPortLifecycleTrace::Schedule { entering },
+                    SelectedPortLifecycleTrace::Schedule {
+                        entering,
+                        location: match execution {
+                            dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Immediate =>
+                                dreamvm_process::inbox::ResidentPortScheduleWhere::Operation(erly_symbols::Atom::known("command")),
+                            dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued =>
+                                dreamvm_process::inbox::ResidentPortScheduleWhere::Queued,
+                        },
+                    },
                     Some(scheduler_id),
                     self.host_op_router
                         .as_ref()
@@ -76055,7 +76097,18 @@ impl ProcessKernel {
         if self.selected_host_op_cutoff_active() {
             return None;
         }
-        self.host_op_rx.try_recv().ok()
+        self.host_op_rx.try_recv().ok().map(|operation| {
+            #[cfg(feature = "beam")]
+            let mut operation = operation;
+            // Channel acceptance establishes queued execution. Same-head retries
+            // bypass this boundary and preserve genuine immediate admission.
+            #[cfg(feature = "beam")]
+            if let HostOp::SelectedPortHome(request) = &mut operation {
+                request.command_execution =
+                    dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
+            }
+            operation
+        })
     }
 
     /// Take at most one bounded HostOp without crossing the selected cutoff.
@@ -76065,7 +76118,18 @@ impl ProcessKernel {
         {
             return None;
         }
-        self.bounded_rx.try_recv().ok()
+        self.bounded_rx.try_recv().ok().map(|operation| {
+            #[cfg(feature = "beam")]
+            let mut operation = operation;
+            // Channel acceptance establishes queued execution. Same-head retries
+            // bypass this boundary and preserve genuine immediate admission.
+            #[cfg(feature = "beam")]
+            if let HostOp::SelectedPortHome(request) = &mut operation {
+                request.command_execution =
+                    dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
+            }
+            operation
+        })
     }
 
     /// Accept a quiescence marker and fan its first round across the scheduler set.
@@ -76796,6 +76860,97 @@ impl ProcessKernel {
             }
             .map(|()| true),
         )
+    }
+
+    /// Serve an original same-Home command before ordered ingress, if the
+    /// actual command seat and every earlier arrival permit that episode.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_immediate_selected_port_command(
+        &mut self,
+        pid: &DreamPid,
+        table: &dreamvm_port::PortTable,
+    ) -> Option<dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest> {
+        use crate::port_home_operation::PortHomePhase as Phase;
+        use crate::task::PendingResidentMaterialization as Purpose;
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortCommandExecution, SelectedPortHomeCall as Call,
+        };
+        if self.resident_has_pending_owner_exit(pid) || self.selected_host_op_cutoff_active() {
+            return None;
+        }
+        let eligible = self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::PortHome(pending)) = task.pending_resident_materialization.as_ref()
+            else {
+                return false;
+            };
+            if pending.home != table.original_home() || !pending.validates(&task.interp) {
+                return false;
+            }
+            let Phase::Admission(source) = &pending.phase else {
+                return false;
+            };
+            // Current command producers reject force as notsup before input
+            // admission. This exclusion preserves that refusal; FORCE itself
+            // does not require queued execution in OTP.
+            let asynchronous = match &source.call {
+                Call::CommandSource { policy, .. } if !policy.force => false,
+                Call::BangCommandSource { policy, .. } if !policy.force => true,
+                Call::Bang {
+                    operation: dreamvm_port::ResidentPortBang::Command { .. },
+                    policy,
+                    ..
+                } if !policy.force => true,
+                _ => return false,
+            };
+            table.permits_immediate_command(&source.port, asynchronous)
+        })?;
+        if !eligible {
+            return None;
+        }
+        let gate = self.selected_ingress_gate.clone();
+        let source = gate.with_open(|| {
+            // An accepted earlier arrival becomes the SAME existing head.
+            // No source is dropped and no callback executes under this guard.
+            if let Some(earlier) = self
+                .take_one_trusted_host_op()
+                .or_else(|| self.take_one_bounded_host_op())
+            {
+                self.pending_selected_host_relationship = Some(
+                    PendingSelectedHostRelationship::from_operation(Some(earlier)),
+                );
+                return None;
+            }
+            self.with_beam_task_mut(pid, |task| {
+                let Some(Purpose::PortHome(pending)) =
+                    task.pending_resident_materialization.as_mut()
+                else {
+                    return None;
+                };
+                let Phase::Admission(mut source) =
+                    std::mem::replace(&mut pending.phase, Phase::Running)
+                else {
+                    unreachable!("qualified original command admission");
+                };
+                source = match source.qualify() {
+                    Ok(source) => source,
+                    Err(source) => {
+                        pending.phase = Phase::Admission(source);
+                        return None;
+                    }
+                };
+                source.command_execution = SelectedPortCommandExecution::Immediate;
+                Some(source)
+            })
+            .flatten()
+        })??;
+        let mut lease = self
+            .residents
+            .lease_pid(pid)
+            .expect("qualified immediate command keeps its original resident seat")
+            .expect("qualified immediate command keeps its original caller");
+        lease.process_mut().status = ProcessStatus::TrapWaiting;
+        lease.finish_parked();
+        Some(source)
     }
 
     /// Advance the original primitive caller only after its previous lease ends.

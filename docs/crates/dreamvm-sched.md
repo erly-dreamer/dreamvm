@@ -5269,11 +5269,27 @@ RECEIVE or scheduling tracing is active. TCP retains its original outputv
 windows; UDP retains its original flat command. The same input descriptor
 emits In before RECEIVE, keeps Ready across preparation refusal, and moves
 to the accepted completion for reply-before-Out without repeating the driver.
-OTP immediate commands use `command` as their scheduling location; queued
-commands use integer zero. `running_ports` alone does not force the queued
-path: `erts_port_output` selects immediate execution from the actual task
-flags. This cut joins DREAM's existing queued Home producer, and does not
-yet prove the command location for the same input matches OTP's choice.
+The original caller can now attempt a synchronous command before Home
+ingress. This uses its existing postlease PortHome purpose, exact original
+table seat and canonical Live row. An asynchronous bang with parallelism
+enabled, an actually busy OS Port, a foreign Home, an older retained cutoff
+or an earlier trusted/bounded arrival keeps the queued path. The existing
+ingress gate serializes that last arrival check and source withdrawal;
+any older arrival becomes the same original Home head. No callback executes
+under that gate or a resident/table loan. The original caller purpose enters
+Running and TrapWaiting before handing its sole input to the same Home
+consumer. It never creates a second driver, completion or notification owner.
+
+The original request retains a typed command execution disposition through
+flat/vector preparation refusal and Ready replay. Its same preadmitted
+descriptor emits `command` for an actual synchronous episode and zero for
+a queued episode. Immediate Out precedes the BIF result, matching
+`finalize_imm_drv_call`; queued reply still precedes `finalize_exec` Out.
+The accepted parallelism hint alone does not determine this disposition:
+OTP `erts_port_output` checks actual busy/task/EXEC flags and attempts the
+Port callback lock. The same-Home admission here borrows DREAM's original
+owner and ordered ingress; exact immediate/queued trace behavior still
+requires the affected real-BEAM proof before public mask acceptance.
 Driver start, ready callbacks and actual flush callbacks remain unjoined
 scheduling producers. The
 stop callback itself has no scheduling wrapper in OTP's `terminate_port`,

@@ -6538,7 +6538,7 @@ impl Scheduler {
         }
     }
 
-    fn apply_original_home_port_request(
+    pub(super) fn apply_original_home_port_request(
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) {
@@ -6854,12 +6854,25 @@ impl Scheduler {
                 }
                 | Call::BangConnect { .. }
         ) {
-            self.kernel.prepare_port_control_input(
-                &mut self.io.port_table,
-                &request.port,
-                &message,
-                self.id.0,
-            )
+            if matches!(
+                request.call,
+                Call::FlatCommandPreparing { .. } | Call::DatagramPreparing { .. }
+            ) {
+                self.kernel.prepare_port_command_input(
+                    &mut self.io.port_table,
+                    &request.port,
+                    Some(&message),
+                    self.id.0,
+                    request.command_execution,
+                )
+            } else {
+                self.kernel.prepare_port_control_input(
+                    &mut self.io.port_table,
+                    &request.port,
+                    &message,
+                    self.id.0,
+                )
+            }
         } else {
             self.kernel.prepare_port_receive_input(
                 &mut self.io.port_table,
@@ -6960,6 +6973,7 @@ impl Scheduler {
             }
         }
         let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            command_execution,
             port,
             resume_ip,
             call,
@@ -6976,6 +6990,7 @@ impl Scheduler {
                         Err(_) => {
                             self.kernel.retain_pending_port_home(
                                 dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            command_execution,
                                     port, resume_ip, call, completion,
                                 });
                             self.arm_selected_native_continuation_retry();
@@ -6989,6 +7004,7 @@ impl Scheduler {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                command_execution,
                                 port,
                                 resume_ip,
                                 call,
@@ -7046,6 +7062,7 @@ impl Scheduler {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                command_execution,
                                 port,
                                 resume_ip,
                                 call,
@@ -7094,6 +7111,7 @@ impl Scheduler {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                command_execution,
                                 port,
                                 resume_ip,
                                 call,
@@ -7135,6 +7153,7 @@ impl Scheduler {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                command_execution,
                                 port,
                                 resume_ip,
                                 call,
@@ -7170,6 +7189,7 @@ impl Scheduler {
                         Err(data) => {
                             self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            command_execution,
                                 port, resume_ip,
                                 call: SelectedPortHomeCall::Control { operation, data },
                                 completion,
@@ -7198,6 +7218,7 @@ impl Scheduler {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                command_execution,
                                 port,
                                 resume_ip,
                                 call,
@@ -7239,6 +7260,7 @@ impl Scheduler {
             call => {
                 self.kernel.retain_pending_port_home(
                     dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                        command_execution,
                         port,
                         resume_ip,
                         call,
@@ -7267,6 +7289,7 @@ impl Scheduler {
             Err(call) => {
                 self.kernel.retain_pending_port_home(
                     dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                        command_execution,
                         port,
                         resume_ip,
                         call: SelectedPortHomeCall::Call(call),

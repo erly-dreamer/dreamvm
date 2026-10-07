@@ -7468,6 +7468,7 @@ mod tests {
         sched.raw_host_op_sender().send_recovering(
             dreamvm_node_substrate::HostOp::SelectedPortHome(
                 dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     port: port.clone(), resume_ip: 17,
                     call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::CommandSource {
                         data: source,
@@ -7581,6 +7582,7 @@ mod tests {
         sched.raw_host_op_sender().send_recovering(
             dreamvm_node_substrate::HostOp::SelectedPortHome(
                 dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     port: port.clone(),
                     resume_ip: 0,
                     call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::Call(

@@ -540,11 +540,22 @@ impl SelectedPortHomeDestination {
     }
 }
 
+/// Actual command callback admission, retained with the original request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedPortCommandExecution {
+    /// The original caller serves its own Home before ordered ingress.
+    Immediate,
+    /// The original operation entered its Home's ordered task ingress.
+    Queued,
+}
+
 /// Move-only message for one original caller and one original Port-table home.
 /// The existing resident completion capability supplies exact caller generation.
 #[doc(hidden)]
 #[must_use = "a prepared home request must transfer or retire its sole source"]
 pub struct SelectedPortHomeRequest {
+    pub command_execution: SelectedPortCommandExecution,
     pub port: Port,
     pub resume_ip: usize,
     pub call: SelectedPortHomeCall,
@@ -557,6 +568,7 @@ impl std::fmt::Debug for SelectedPortHomeRequest {
             .debug_struct("SelectedPortHomeRequest")
             .field("port", &self.port)
             .field("resume_ip", &self.resume_ip)
+            .field("command_execution", &self.command_execution)
             .finish_non_exhaustive()
     }
 }
@@ -576,6 +588,18 @@ impl SelectedPortHomeRequest {
             .local_parts(self.completion.identity_domain())
             .is_some()
             && self.call.matches_port(&self.port)
+            && (self.command_execution == SelectedPortCommandExecution::Queued
+                || matches!(
+                    self.call,
+                    SelectedPortHomeCall::CommandSource { .. }
+                        | SelectedPortHomeCall::BangCommandSource { .. }
+                        | SelectedPortHomeCall::FlatCommandPreparing { .. }
+                        | SelectedPortHomeCall::DatagramPreparing { .. }
+                        | SelectedPortHomeCall::Bang {
+                            operation: dreamvm_port::ResidentPortBang::Command { .. },
+                            ..
+                        }
+                ))
             && match &self.completion {
                 SelectedPortHomeDestination::Caller(_) => true,
                 SelectedPortHomeDestination::OwnerExit {
@@ -605,6 +629,7 @@ impl SelectedPortHomeRequest {
     /// Returns the first contained incident in retirement order.
     pub fn retire(self) -> std::thread::Result<()> {
         let Self {
+            command_execution: _,
             port,
             call,
             completion,

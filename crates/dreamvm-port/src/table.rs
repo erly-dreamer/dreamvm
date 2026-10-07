@@ -4331,6 +4331,32 @@ impl PortTable {
         Ok(self.id_gen.selected_port_home(port, &self.identity_domain))
     }
 
+    /// Qualify a synchronous command attempt at this exact original Home.
+    /// The canonical hint only blocks asynchronous callers. Busy OS commands
+    /// remain on their existing queued path.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn permits_immediate_command(&self, port: &DreamPort, asynchronous: bool) -> bool {
+        let Ok(id) = self.require_local_port(port) else {
+            return false;
+        };
+        if !self.port_exists(id)
+            || self.id_gen.selected_port_home(port, &self.identity_domain) != Some(self.home)
+        {
+            return false;
+        }
+        let Some(parallelism) = self.id_gen.selected_port_parallelism(id) else {
+            return false;
+        };
+        if asynchronous && parallelism {
+            return false;
+        }
+        !self
+            .ports
+            .get(&id)
+            .is_some_and(|port| port.selected_busy_snapshot())
+    }
+
     /// Route only an exact name transaction through the retained original
     /// Closing row. Other Port operations must use the Live-only locator.
     ///
