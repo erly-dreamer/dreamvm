@@ -135,6 +135,8 @@ pub use async_adapter::{AsyncAdapter, EnqueueError, LocalAsyncAdapter};
 pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats, SeenBitset};
 pub use connection::{Adapter, AdapterWaker, Connection, DistEvent, FRAGMENT_SIZE, NodeDownReason};
 pub use dflags::{DFlag, DFlags};
+#[doc(hidden)]
+pub use erly_etf::EncodedEtfChunk;
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
 pub use handshake::{
     DFLAG_DIST_MANDATORY, Framing, Handshake, HandshakeEvent, HandshakeState,
@@ -148,12 +150,12 @@ pub use message::{
 pub use observer::TrafficObserver;
 #[doc(hidden)]
 pub use prepared::{
-    PreencodedEtfTerm, PreencodedEtfTermRejection, PreencodedEtfTermRejectionKind,
-    PreparedDistFrame, PreparedDistFrameChunks, PreparedDistSend, PreparedDistSendFailure,
-    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnReply,
-    PreparedDistSpawnReplyFailure, PreparedDistSpawnReplyFailureKind, PreparedDistSpawnRequest,
-    PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
+    PreencodedEtfSegmentsRejection, PreencodedEtfTerm, PreencodedEtfTermRejection,
+    PreencodedEtfTermRejectionKind, PreparedDistFrame, PreparedDistFrameChunks, PreparedDistSend,
+    PreparedDistSendFailure, PreparedDistSendFailureKind, PreparedDistSendTarget,
+    PreparedDistSpawnReply, PreparedDistSpawnReplyFailure, PreparedDistSpawnReplyFailureKind,
+    PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
     PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
-    WrappedPreencodedEtfTermRejection, prepared_dist_send_term_budget,
-    prepared_dist_spawn_request_term_budget,
+    WrappedPreencodedEtfSegmentsRejection, WrappedPreencodedEtfTermRejection,
+    prepared_dist_send_term_budget, prepared_dist_spawn_request_term_budget,
 };

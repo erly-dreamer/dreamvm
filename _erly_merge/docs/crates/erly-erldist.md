@@ -62,7 +62,15 @@ public surface and the OTP-source-cited subset each item maps to.
 - Pass-through (`'p'`) and atom-cache (`'D'`) distribution-header
   paths.
 - Prepared framing for runtimes that already own bounded ETF output.
-  `PreencodedEtfTerm` retains version-free chunks. `PreparedDistSend`
+  `PreencodedEtfTerm` retains version-free chunks.
+  Its selected immutable-segment constructor can retain a caller-owned byte
+  window through a protocol-local erased source, without a term dependency or
+  byte copy. Source-seat admission is fallible before ownership transfer;
+  failed term validation returns the same segment vector. Wrapped segments
+  retain and return their exact prefix and suffix alongside that vector. Existing copied
+  and wrapped constructors keep their exact original refusal storage.
+  The source must expose a stable immutable window. The existing frame cursor
+  alone advances these segments, and the frame owns them until retirement. `PreparedDistSend`
   restricts ordinary delivery to process, registered-name, and alias targets,
   while
   `PreparedDistSpawnRequest` retains the variable options and arguments of

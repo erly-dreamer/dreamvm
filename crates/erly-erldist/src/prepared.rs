@@ -9,6 +9,7 @@
 use core::fmt;
 use std::sync::Arc;
 
+use erly_etf::EncodedEtfChunk;
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::{DFlag, DFlags, SpawnReplyFlags, SpawnResult};
@@ -25,6 +26,42 @@ const TAG_SMALL_BIG_EXT: u8 = 110;
 const TAG_ATOM_UTF8_EXT: u8 = 118;
 const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 
+enum PreencodedEtfChunks {
+    Copied(Vec<Box<[u8]>>),
+    Retained(Vec<EncodedEtfChunk>),
+}
+
+impl PreencodedEtfChunks {
+    fn len(&self) -> usize {
+        match self {
+            Self::Copied(chunks) => chunks.len(),
+            Self::Retained(chunks) => chunks.len(),
+        }
+    }
+
+    fn segment(&self, index: usize) -> &[u8] {
+        match self {
+            Self::Copied(chunks) => &chunks[index],
+            Self::Retained(chunks) => chunks[index].as_ref(),
+        }
+    }
+}
+
+/// A rejected retained segment sequence with every original source returned.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreencodedEtfSegmentsRejection {
+    kind: PreencodedEtfTermRejectionKind,
+    segments: Vec<EncodedEtfChunk>,
+}
+
+impl PreencodedEtfSegmentsRejection {
+    /// Return the rejection reason and exact unchanged segment sequence.
+    pub fn into_parts(self) -> (PreencodedEtfTermRejectionKind, Vec<EncodedEtfChunk>) {
+        (self.kind, self.segments)
+    }
+}
+
 /// A version-free ETF term body retained as independently owned chunks.
 ///
 /// The constructor validates the storage envelope, not ETF syntax. This type
@@ -35,7 +72,7 @@ const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 #[doc(hidden)]
 pub struct PreencodedEtfTerm {
     prefix: Option<Box<[u8]>>,
-    chunks: Vec<Box<[u8]>>,
+    chunks: PreencodedEtfChunks,
     suffix: Option<Box<[u8]>>,
     len: u32,
 }
@@ -98,7 +135,7 @@ impl PreencodedEtfTerm {
         };
         Ok(Self {
             prefix: None,
-            chunks,
+            chunks: PreencodedEtfChunks::Copied(chunks),
             suffix: None,
             len,
         })
@@ -139,7 +176,82 @@ impl PreencodedEtfTerm {
         };
         Ok(Self {
             prefix: Some(prefix),
-            chunks,
+            chunks: PreencodedEtfChunks::Copied(chunks),
+            suffix: Some(suffix),
+            len,
+        })
+    }
+
+    /// Retain non-empty immutable segments emitted by a validated ETF encoder.
+    ///
+    /// Copied headers can use `EncodedEtfChunk::from(Box<[u8]>)` alongside borrowed
+    /// immutable payload owners. Rejection returns the original segment vector.
+    pub fn try_from_segments(
+        segments: Vec<EncodedEtfChunk>,
+    ) -> Result<Self, PreencodedEtfSegmentsRejection> {
+        if segments.is_empty() || segments.iter().any(|segment| segment.as_ref().is_empty()) {
+            return Err(PreencodedEtfSegmentsRejection {
+                kind: PreencodedEtfTermRejectionKind::Empty,
+                segments,
+            });
+        }
+        let Some(len) = segments
+            .iter()
+            .try_fold(0usize, |sum, segment| {
+                sum.checked_add(segment.as_ref().len())
+            })
+            .and_then(|len| u32::try_from(len).ok())
+        else {
+            return Err(PreencodedEtfSegmentsRejection {
+                kind: PreencodedEtfTermRejectionKind::LengthOverflow,
+                segments,
+            });
+        };
+        Ok(Self {
+            prefix: None,
+            chunks: PreencodedEtfChunks::Retained(segments),
+            suffix: None,
+            len,
+        })
+    }
+
+    /// Retain constant segments around an immutable encoded segment batch.
+    ///
+    /// Rejection returns the exact prefix, segment vector, and suffix. No
+    /// source is flattened, copied, or moved into a replacement vector.
+    pub fn try_from_wrapped_segments(
+        prefix: Box<[u8]>,
+        segments: Vec<EncodedEtfChunk>,
+        suffix: Box<[u8]>,
+    ) -> Result<Self, WrappedPreencodedEtfSegmentsRejection> {
+        if prefix.is_empty()
+            || suffix.is_empty()
+            || segments.is_empty()
+            || segments.iter().any(EncodedEtfChunk::is_empty)
+        {
+            return Err(WrappedPreencodedEtfSegmentsRejection {
+                kind: PreencodedEtfTermRejectionKind::Empty,
+                prefix,
+                segments,
+                suffix,
+            });
+        }
+        let Some(len) = segments
+            .iter()
+            .try_fold(prefix.len(), |sum, segment| sum.checked_add(segment.len()))
+            .and_then(|len| len.checked_add(suffix.len()))
+            .and_then(|len| u32::try_from(len).ok())
+        else {
+            return Err(WrappedPreencodedEtfSegmentsRejection {
+                kind: PreencodedEtfTermRejectionKind::LengthOverflow,
+                prefix,
+                segments,
+                suffix,
+            });
+        };
+        Ok(Self {
+            prefix: Some(prefix),
+            chunks: PreencodedEtfChunks::Retained(segments),
             suffix: Some(suffix),
             len,
         })
@@ -162,7 +274,7 @@ impl PreencodedEtfTerm {
             index -= 1;
         }
         if index < self.chunks.len() {
-            return &self.chunks[index];
+            return self.chunks.segment(index);
         }
         index -= self.chunks.len();
         if index == 0
@@ -196,6 +308,31 @@ impl WrappedPreencodedEtfTermRejection {
         Box<[u8]>,
     ) {
         (self.kind, self.prefix, self.chunks, self.suffix)
+    }
+}
+
+/// A rejected wrapped segment term retaining every original source.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WrappedPreencodedEtfSegmentsRejection {
+    kind: PreencodedEtfTermRejectionKind,
+    prefix: Box<[u8]>,
+    segments: Vec<EncodedEtfChunk>,
+    suffix: Box<[u8]>,
+}
+
+impl WrappedPreencodedEtfSegmentsRejection {
+    /// Return the reason and exact unchanged prefix, middle, and suffix.
+    #[allow(clippy::type_complexity)] // Exact storage return avoids a second allocation.
+    pub fn into_parts(
+        self,
+    ) -> (
+        PreencodedEtfTermRejectionKind,
+        Box<[u8]>,
+        Vec<EncodedEtfChunk>,
+        Box<[u8]>,
+    ) {
+        (self.kind, self.prefix, self.segments, self.suffix)
     }
 }
 
@@ -1354,5 +1491,58 @@ fn write_u64(value: u64, out: &mut Vec<u8>) {
             .map_or(1, |index| index + 1);
         out.extend_from_slice(&[TAG_SMALL_BIG_EXT, digits as u8, 0]);
         out.extend_from_slice(&bytes[..digits]);
+    }
+}
+
+#[cfg(test)]
+mod retained_segment_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Source {
+        bytes: Box<[u8]>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl AsRef<[u8]> for Source {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn retained_segment_preserves_window_and_rejected_term_returns_source() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let source = Source {
+            bytes: vec![1, 2, 3].into_boxed_slice(),
+            drops: drops.clone(),
+        };
+        let original = source.bytes.as_ptr();
+        let segment = EncodedEtfChunk::try_from_owner(source)
+            .unwrap_or_else(|_| panic!("source seat admission"));
+        let term = PreencodedEtfTerm::try_from_segments(vec![segment]).unwrap();
+        assert_eq!(term.segment(0), &[1, 2, 3]);
+        assert_eq!(term.segment(0).as_ptr(), original);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(term);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let source = Source {
+            bytes: Box::default(),
+            drops: drops.clone(),
+        };
+        let segment = EncodedEtfChunk::try_from_owner(source)
+            .unwrap_or_else(|_| panic!("empty source seat admission"));
+        let (kind, segments) = PreencodedEtfTerm::try_from_segments(vec![segment])
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(kind, PreencodedEtfTermRejectionKind::Empty);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        drop(segments);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

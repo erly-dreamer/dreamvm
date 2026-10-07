@@ -166,6 +166,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod chunk;
+#[doc(hidden)]
+pub use chunk::EncodedEtfChunk;
+
 mod decode;
 mod encode;
 mod error;

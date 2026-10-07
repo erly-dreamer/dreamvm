@@ -19,6 +19,16 @@ it. Per ADR 0001 it sits at layer 2 and depends only on
 `erly-symbols`, the zero-dependency `erly-term-hash` algorithm
 core, plus `flate2` for compressed-term decoding.
 
+## Retained encoded bytes
+
+`EncodedEtfChunk` retains a copied byte segment or an opaque caller-owned
+immutable byte window from a validated encoder. The source exposes a stable
+`AsRef<[u8]>` window and remains owned until the downstream frame retires.
+A fallibly admitted exact single-element seat erases the owner without a byte
+copy or a term/runtime dependency. Admission refusal returns the original
+source before moving it. Copied header bytes alone permit mutable access.
+This storage seam validates no ETF syntax and supplies no encoding selector.
+
 ## Scope
 
 A `Term` enum and the `decode` / `encode` operations across it,
