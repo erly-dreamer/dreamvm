@@ -25,6 +25,7 @@ pub struct Compiled {
 /// binding supplied by the caller.
 pub(crate) enum SourceArg {
     Portable(EtfTerm),
+    Owned(OwnedTerm),
     Bindings(Vec<(String, OwnedTerm)>),
 }
 
@@ -32,6 +33,7 @@ impl SourceArg {
     pub(crate) fn into_etf(self) -> Result<EtfTerm, TestVmError> {
         match self {
             Self::Portable(value) => Ok(value),
+            Self::Owned(value) => owned_to_etf(value).map_err(TestVmError::Etf),
             Self::Bindings(bindings) => {
                 let mut elements = Vec::with_capacity(bindings.len());
                 for (name, value) in bindings {
@@ -53,6 +55,7 @@ impl Encode for SourceEncode {
     fn selected_owned_role_count(&self) -> usize {
         match &self.0 {
             SourceArg::Portable(_) => 0,
+            SourceArg::Owned(value) => value.selected_owned_role_count(),
             SourceArg::Bindings(bindings) => bindings.iter().fold(0usize, |total, (_, value)| {
                 total.saturating_add(value.selected_owned_role_count())
             }),
@@ -65,6 +68,7 @@ impl Encode for SourceEncode {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match &self.0 {
             SourceArg::Portable(value) => encode_portable(value, context),
+            SourceArg::Owned(value) => value.encode_selected(context),
             SourceArg::Bindings(bindings) => {
                 let mut result = context.nil()?;
                 for (name, value) in bindings.iter().rev() {
@@ -398,20 +402,58 @@ pub(crate) fn load_module(
     }
 }
 
+fn syntax_result_value(
+    call: &mut impl TermCall,
+    source: OwnedTerm,
+    operation: &str,
+) -> Result<OwnedTerm, TestVmError> {
+    let tag_path = OwnedTermRolePath::root()
+        .tuple_field(0)
+        .map_err(|error| TestVmError::ErlEval(format!("tuple tag path: {error:?}")))?;
+    let tag = source
+        .clone()
+        .select_same_backing_roles(vec![tag_path].into_boxed_slice());
+    let ok = match tag {
+        Ok(selection) => selection
+            .into_roles()
+            .into_iter()
+            .next()
+            .expect("one tag role was selected")
+            .as_portable_atom()
+            .is_some_and(|atom| atom.as_str() == "ok"),
+        Err(failure)
+            if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath =>
+        {
+            false
+        }
+        Err(failure) => {
+            return Err(TestVmError::ErlEval(format!(
+                "tuple result: {:?}",
+                failure.rejection
+            )));
+        }
+    };
+    if ok {
+        return tuple_field(source, "ok", 1);
+    }
+    let result = project(&source)?;
+    if let Some(error) = tagged(&result, "error") {
+        return Err(TestVmError::ErlSyntax(render_error_info(call, &error[1])));
+    }
+    Err(TestVmError::ErlSyntax(format!(
+        "{operation} returned {result:?}"
+    )))
+}
+
 pub(crate) fn eval_erl(
     call: &mut impl TermCall,
     source: &str,
     bindings: &[(&str, OwnedTerm)],
 ) -> Result<OwnedTerm, TestVmError> {
-    let tokens = scan(call, source)?;
-    let parsed =
-        project(&call.call_terms("erl_parse", "parse_exprs", portable(vec![list(tokens)]))?)?;
-    if let Some(error) = tagged(&parsed, "error") {
-        return Err(TestVmError::ErlSyntax(render_error_info(call, &error[1])));
-    }
-    let ok = tagged(&parsed, "ok").ok_or_else(|| {
-        TestVmError::ErlSyntax(format!("erl_parse:parse_exprs/1 returned {parsed:?}"))
-    })?;
+    let scanned = call.call_terms("erl_scan", "string", portable(vec![erl_string(source)]))?;
+    let tokens = syntax_result_value(call, scanned, "erl_scan:string/1")?;
+    let parsed = call.call_terms("erl_parse", "parse_exprs", vec![SourceArg::Owned(tokens)])?;
+    let expressions = syntax_result_value(call, parsed, "erl_parse:parse_exprs/1")?;
     let mut sorted = bindings.to_vec();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
     let binding = SourceArg::Bindings(
@@ -424,7 +466,7 @@ pub(crate) fn eval_erl(
         call.call_terms(
             "erl_eval",
             "exprs",
-            vec![SourceArg::Portable(ok[1].clone()), binding],
+            vec![SourceArg::Owned(expressions), binding],
         )?,
         "value",
         1,

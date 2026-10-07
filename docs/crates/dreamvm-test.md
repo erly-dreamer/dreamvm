@@ -312,3 +312,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p dreamvm-test --no-deps
 cargo test -p dreamvm-test --doc
 cargo test -p dreamvm-test
 ```
+
+Successful inline Erlang evaluation retains scanner tokens and parsed
+expressions as same-backed owned roles across the live call boundary. The
+existing selected encoder admits those roles directly; stateless calls keep
+their existing ETF conversion. Syntax failure diagnostics retain their original
+projection and formatting, and compilation still uses its original portable
+form-splitting path. All stages share the original caller deadline.
