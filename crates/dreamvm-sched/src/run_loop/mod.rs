@@ -6966,32 +6966,29 @@ impl Scheduler {
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
-                                match active_kernel.settle_running_resident_nif_init(
-                            task,
-                            &mut heap_scope,
-                            &slot.env.code_server,
-                            request,
-                        ) {
-                            crate::process_kernel::RunningResidentNifInitSettlement::ResultReady(request) => {
-                                let materialization = {
-                                    let _attribution = ProcessSlotAttributionGuard::install(
-                                        slot.async_bif_vm_state,
-                                        erl_pid.clone(),
-                                    );
-                                    active_kernel.install_running_resident_stateless_bif(
+                                let attempt = settle_running_pending_nif_init(
+                                    &mut active_kernel,
+                                    task,
+                                    &mut heap_scope,
+                                    slot,
+                                    request,
+                                );
+                                let attempt = match attempt {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::StatelessBif(request),
+                                    ) => settle_running_pending_stateless_bif(
+                                        &mut active_kernel,
                                         task,
                                         &mut heap_scope,
-                                        slot.env.as_ref(),
-                                        &slot.env.bifs.bif_table,
+                                        slot,
                                         request,
-                                    )
+                                    ),
+                                    attempt => attempt,
                                 };
-                                match materialization {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::StatelessBif(request),
-                                        ));
+                                match attempt {
+                                    PendingResidentMaterializationAttempt::Installed => continue,
+                                    PendingResidentMaterializationAttempt::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(request));
                                         break (
                                             Err(InterpError::Yielded {
                                                 resume_ip: task.interp.ip,
@@ -6999,66 +6996,48 @@ impl Scheduler {
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
                                             std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
                                         );
                                     }
-                                    RunningResidentMaterialization::Fatal(failure) => {
+                                    PendingResidentMaterializationAttempt::NifInitRetry {
+                                        request,
+                                        allocation_retry,
+                                    } => {
+                                        task.pending_resident_materialization.set(Some(
+                                            PendingResidentMaterialization::NifInit(request),
+                                        ));
+                                        if allocation_retry {
+                                            active_kernel.process_mut().status =
+                                                ProcessStatus::Waiting;
+                                            selected_nif_init_retry.replace(Some(erl_pid.clone()));
+                                            finish_slot!(RunResult::Waiting(erl_pid));
+                                        }
                                         break (
-                                            Err(InterpError::StatelessBifDispatchFailed(failure)),
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
                                             slot.take_default_message_wakes(),
                                             slot.take_default_signal_wakes(),
                                             std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
                                         );
                                     }
+                                    PendingResidentMaterializationAttempt::Fatal(error) => {
+                                        break (
+                                            Err(error),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    _ => unreachable!(
+                                        "fresh NIF init retains its original settlement purposes"
+                                    ),
                                 }
-                            }
-                            crate::process_kernel::RunningResidentNifInitSettlement::Retry {
-                                request,
-                                allocation_retry,
-                            } => {
-                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NifInit(request)));
-                                if allocation_retry {
-                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                    selected_nif_init_retry.replace(Some(erl_pid.clone()));
-                                    finish_slot!(RunResult::Waiting(erl_pid));
-                                }
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            crate::process_kernel::RunningResidentNifInitSettlement::Send(
-                                pending,
-                            ) => {
-                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Send(pending)));
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            crate::process_kernel::RunningResidentNifInitSettlement::Fatal(
-                                failure,
-                            ) => {
-                                break (
-                                    Err(InterpError::ResidentNifInitSettlementFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                        }
                             }
                             Err(InterpError::SelectValMaterializationRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
