@@ -61053,6 +61053,7 @@ impl ProcessKernel {
         watcher: &DreamPid,
         ref_: &DreamRef,
     ) -> SelectedInboundRelationshipPublication {
+        let registered_name = AtomIndex::pack(name.clone(), 0, 0);
         let pending = dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
             name,
             watcher: watcher.clone(),
@@ -61080,7 +61081,11 @@ impl ProcessKernel {
             }
         };
         let delivery = match self.state.prepare_resident_delivery_route(&target) {
-            Ok(Some(route)) => match route.prepare_process_monitor(ref_.clone(), watcher.clone()) {
+            Ok(Some(route)) => match route.prepare_process_monitor_with_name(
+                ref_.clone(),
+                watcher.clone(),
+                Some(registered_name),
+            ) {
                 Ok(delivery) => Some(delivery),
                 Err(()) => return SelectedInboundRelationshipPublication::Retry,
             },

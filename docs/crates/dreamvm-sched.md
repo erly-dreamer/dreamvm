@@ -3226,8 +3226,10 @@ Inbound pid and registered-name monitors share that one-front transaction.
 The scheduler reserves the exact `noproc` outcome before preparing the target's
 monitor signal. Name routing performs one authoritative lookup, then retains an
 exact ref-to-pid binding so a later demonitor cannot follow a re-registered
-name. Capacity or route rejection restores the unchanged distribution event;
-commit publishes either the ordered monitor signal plus binding or the queued
+name. The same admitted signal retains the original registered-name identity
+on the target's incoming monitor half; it does not become an anonymous pid
+monitor after resolution. Capacity or route rejection restores the unchanged
+distribution event; commit publishes either the ordered monitor signal plus binding or the queued
 wire response. Demonitor prepares the original target's signal route before it
 retires the binding, and a repeated or unknown ref settles without an effect.
 
