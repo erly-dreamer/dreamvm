@@ -16,10 +16,9 @@ public runtime handle; their Tokio context remains available during construction
 Thread creation failure
 is typed, and construction panics retain their original panic payload.
 
-Its default feature selects the production process heap, execution words, and
-root inventory through the same runtime composition as `dreamvm`. It forwards
-that feature to its runtime and test dependencies so the facade does not
-silently select a different term authority.
+The facade uses the production process heap, execution words, and root
+inventory through the same runtime composition as `dreamvm`, including its
+runtime and test dependencies.
 
 For a self-contained module, the smallest test loads committed bytecode and
 calls one exported function:
@@ -222,7 +221,7 @@ small state between calls and must be `Send + 'static`.
 only for the no-OTP stateless case. Tests that need another constructor use a
 normal `#[test]`.
 
-The crate's default feature selects the runtime term authority. OTP and Elixir
+All constructors use the production term authority. OTP and Elixir
 installations are runtime inputs selected by the constructor.
 
 ## Differential replay
