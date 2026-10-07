@@ -1,0 +1,44 @@
+# Inline module-loading leaf profile (2026-10-07)
+
+Machine-readable measurement artifacts stay outside Git. The observations
+and replay instructions are recorded here.
+
+## Diagnostic scope
+
+The original `erlang_load_module_returns_the_module_tuple` test retains its
+input and shared two-second scan, parse and evaluation deadline. The frozen
+executable fails in 6.89 seconds overall, including its separate compiler
+work. This is diagnostic attribution, not accepted latency evidence.
+
+The capture uses `perf record -e cpu-clock:u -F 499` without a call graph.
+The execution metadata (local artifact)
+binds the exact executable digest and compilation interval. The compact
+[raw capture](../evidence/c1-inline-leaf-profile-2026-10-07/perf.data.gz),
+[leaf addresses](../evidence/c1-inline-leaf-profile-2026-10-07/leaf-script.txt.gz),
+[test output](../evidence/c1-inline-leaf-profile-2026-10-07/test.log.gz) and
+[diagnostic runner](../evidence/c1-inline-leaf-profile-2026-10-07/run.py.gz)
+retain the evidence. The campaign records 3,466 samples with no reported loss.
+
+## Attribution
+
+The persistent scheduler has 1,193 samples. Its approximate final two-second
+window has 957 samples; no marker identifies the final evaluation phase.
+Compiler entry runs on a distinct thread.
+
+Only one sample hits the dispatcher stack-probe loop, despite its 39-page
+frame. This capture does not support changing the dispatcher for probe cost.
+
+The scheduler slot closure has 66 samples at offset `0x22`, exactly inside
+its probe loop `[0x13, 0x27)`. It reserves 591 pages plus a remainder for a
+`0x24fad0`-byte frame, about 2.42 MiB. All these samples occur in the approximate
+tail window. The next source review targets this existing lexical slot
+boundary and its cold settlement arms, preserving original roots, reduction
+accounting, effect ordering and postlease retirement.
+
+Most unresolved libc addresses map to shared vector-copy code. Leaf samples
+cannot identify the copied source or caller, so they do not prove error
+carrier copying on ordinary instructions.
+
+The local perf report rejects `tid` as a sort key despite returning zero.
+Rendering is corrected to `comm,pid,dso,symbol` without rerunning the workload;
+the original metadata preserves that limitation.
