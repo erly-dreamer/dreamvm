@@ -273,6 +273,11 @@ fiber.send(worker_pid, notification)?;
 let reply = fiber.call(worker_pid, request, Duration::from_millis(2_000))?;
 ```
 
+A resident fiber sending to a remote process resumes after the distribution
+frame is accepted. If that peer's output queue is busy, the fiber remains
+parked until the queue resumes. This acknowledgment does not confirm that the
+remote application received or handled the message.
+
 `Fiber::call` monitors the target while it waits. It returns `ServerDown` when
 the target fails and `Timeout` when its timeout expires. Finite fiber waits
 accept `Duration` directly. Use `FiberTimeout::infinity()` only when an operation

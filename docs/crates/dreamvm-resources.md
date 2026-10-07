@@ -1,5 +1,10 @@
 # dreamvm-resources
 
+The distribution inbox also carries the original native-fiber send receipt.
+Its canonical VM Ref qualifies the exact pending operation without importing a
+process-layer generation type. Fallible single-event admission returns the same
+event; producer retry cannot replay the already admitted frame.
+
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-resources` is the sans-I/O home for native resource lifecycles and

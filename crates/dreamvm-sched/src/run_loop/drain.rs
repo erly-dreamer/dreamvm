@@ -11664,6 +11664,37 @@ impl Scheduler {
                     Err(_) => Err(event),
                 }
             }
+            DistEvent::NativeFiberSendComplete { sender, receipt, admitted } => {
+                if self.local_pid_key(sender).is_none()
+                    || receipt.local_parts(self.kernel.state().identity_domain()).is_none()
+                {
+                    return Ok(());
+                }
+                if self.forward_dist_event_to_owner(&event, sender) {
+                    return Ok(());
+                }
+                if !self.kernel.resident_is_alive(sender) {
+                    return Ok(());
+                }
+                let matched = self.kernel.with_resident_mut(sender, |process| {
+                    if !process.flags.is_fiber || !matches!(
+                        process.fiber_park(),
+                        Some(FiberPark::DistSendPending { receipt: actual }) if actual == receipt
+                    ) {
+                        return false;
+                    }
+                    process.set_fiber_park(FiberPark::Deliver(if *admitted {
+                        FiberDeliver::EffectDone
+                    } else {
+                        FiberDeliver::EffectUnroutable
+                    }));
+                    true
+                }).unwrap_or(false);
+                if matched {
+                    assert!(self.kernel.publish_pending_trap(sender), "an admitted send retains its original trap notification");
+                }
+                Ok(())
+            }
             DistEvent::SuspendDistSender { sus_pid, dist_port } => {
                 if self.local_pid_key(sus_pid).is_none() || !self.is_local_port(dist_port) {
                     return Ok(());
@@ -14741,6 +14772,12 @@ impl Scheduler {
         };
         let now = dreamvm_timer::now_ms();
         match park {
+            FiberPark::DistSendPending { receipt } => {
+                self.kernel.with_resident_mut(pid, |process| {
+                    process.set_fiber_park(FiberPark::DistSendPending { receipt });
+                })?;
+                None
+            }
             FiberPark::StartupWaiting => {
                 self.kernel.with_resident_mut(pid, |proc| {
                     proc.set_fiber_park(FiberPark::StartupWaiting);

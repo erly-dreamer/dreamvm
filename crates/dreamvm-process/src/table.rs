@@ -546,8 +546,16 @@ pub enum SelectedMonitoredChannelAliasAdmissionFailure {
 
 #[derive(Debug)]
 enum PendingOwnedDistSendPurpose {
-    FiberGenCall { reply_ref: DreamRef },
-    OffVmCall { reply_ref: DreamRef },
+    NativeFiberSend {
+        receipt: DreamRef,
+        generation: crate::DirectoryGeneration,
+    },
+    FiberGenCall {
+        reply_ref: DreamRef,
+    },
+    OffVmCall {
+        reply_ref: DreamRef,
+    },
 }
 
 impl PendingOwnedDistSend {
@@ -562,7 +570,23 @@ impl PendingOwnedDistSend {
     pub fn off_vm_call_ref(&self) -> Option<&DreamRef> {
         match &self.purpose {
             Some(PendingOwnedDistSendPurpose::OffVmCall { reply_ref }) => Some(reply_ref),
-            Some(PendingOwnedDistSendPurpose::FiberGenCall { .. }) | None => None,
+            Some(
+                PendingOwnedDistSendPurpose::FiberGenCall { .. }
+                | PendingOwnedDistSendPurpose::NativeFiberSend { .. },
+            )
+            | None => None,
+        }
+    }
+
+    /// Borrow the original ordinary native-fiber send completion receipt.
+    #[doc(hidden)]
+    pub fn native_fiber_send_receipt(&self) -> Option<(&DreamRef, crate::DirectoryGeneration)> {
+        match &self.purpose {
+            Some(PendingOwnedDistSendPurpose::NativeFiberSend {
+                receipt,
+                generation,
+            }) => Some((receipt, *generation)),
+            _ => None,
         }
     }
 
@@ -587,6 +611,25 @@ pub struct PreparedOwnedDistSendAdmission {
     target: DistSendTarget,
     from: Pid,
     purpose: Option<PendingOwnedDistSendPurpose>,
+}
+
+impl PreparedOwnedDistSendAdmission {
+    /// Retain the original ordinary native-fiber acknowledgment until wire admission.
+    #[doc(hidden)]
+    pub fn retain_native_fiber_send_receipt(
+        &mut self,
+        receipt: DreamRef,
+        generation: crate::DirectoryGeneration,
+    ) {
+        assert!(
+            self.purpose.is_none(),
+            "an ordinary send has no prior call purpose"
+        );
+        self.purpose = Some(PendingOwnedDistSendPurpose::NativeFiberSend {
+            receipt,
+            generation,
+        });
+    }
 }
 
 /// One allocation-admitted, rootless remote group-leader control operation.

@@ -1,5 +1,10 @@
 # dreamvm-process
 
+Ordinary remote native-fiber sends retain their non-reusable canonical Ref in
+the original fiber park and distribution outbox purpose. The node head carries
+that same receipt and original directory generation; no completion registry or
+result channel is added. Local send completion remains unchanged.
+
 Port SEND recipes retain the original recipient-liveness result alongside the
 exact message role. Built-in, IP and custom tracer encoders use that same result
 to choose `send` or `send_to_non_existing_process`; Control replies retain their

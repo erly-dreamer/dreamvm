@@ -92,6 +92,7 @@ pub(crate) struct DetachedOwnedDistSend {
     from: DreamPid,
     payload: dreamvm_process::ResidentOwnedSendPayload,
     off_vm_call_ref: Option<DreamRef>,
+    native_fiber_receipt: Option<(DreamRef, dreamvm_process::DirectoryGeneration)>,
 }
 
 struct SelectedEncodedOwnedSource {
@@ -164,6 +165,9 @@ enum SelectedDistSendStage {
         frame: PreparedDistFrame,
         retained: SelectedDistRetainedSources,
     },
+    TerminalReceipt {
+        admitted: bool,
+    },
     Installed {
         peer: NodeName,
     },
@@ -175,6 +179,7 @@ pub(crate) struct SelectedDistSendHead {
     from: DreamPid,
     target: dreamvm_process::DistSendTarget,
     off_vm_call_ref: Option<DreamRef>,
+    native_fiber_receipt: Option<(DreamRef, dreamvm_process::DirectoryGeneration)>,
     stage: Option<SelectedDistSendStage>,
 }
 
@@ -323,6 +328,7 @@ impl SelectedDistSendHead {
             from,
             payload,
             off_vm_call_ref,
+            native_fiber_receipt,
         } = send;
         let (message, token) = payload.into_owned_parts();
         let token_generation = token.as_ref().and_then(|token| token.event_generation());
@@ -340,12 +346,29 @@ impl SelectedDistSendHead {
             from,
             target,
             off_vm_call_ref,
+            native_fiber_receipt,
             token_generation,
             stage: Some(SelectedDistSendStage::Initial { message, token }),
         }
     }
 
     fn drive(mut self, node: &mut DreamNode, scheduler: &mut Scheduler) -> SelectedDistHeadDrive {
+        if !matches!(
+            self.stage,
+            Some(
+                SelectedDistSendStage::Installed { .. }
+                    | SelectedDistSendStage::TerminalReceipt { .. }
+            )
+        ) && self
+            .native_fiber_receipt
+            .as_ref()
+            .is_some_and(|(receipt, generation)| {
+                !scheduler.selected_dist_fiber_receipt_matches(&self.from, *generation, receipt)
+            })
+        {
+            self.retire_uninstalled();
+            return SelectedDistHeadDrive::Complete;
+        }
         if let Some(alias) = self.off_vm_call_ref.as_ref()
             && !matches!(self.stage, Some(SelectedDistSendStage::Installed { .. }))
             && !scheduler.has_channel_alias(alias)
@@ -361,8 +384,7 @@ impl SelectedDistSendHead {
             SelectedDistSendStage::Initial { message, token } => {
                 let Some((peer, wire_target)) = selected_dist_wire_target(&self.target) else {
                     retire_selected_dist_initial(message, token);
-                    self.complete_off_vm_failure(scheduler, "noconnection");
-                    return SelectedDistHeadDrive::Complete;
+                    return self.complete_off_vm_failure(scheduler, "noconnection");
                 };
                 let from = self.from.to_erly();
                 let traced = token.is_some();
@@ -370,8 +392,7 @@ impl SelectedDistSendHead {
                     node.selected_dist_send_term_budget(&peer, &from, &wire_target, traced)
                 else {
                     retire_selected_dist_initial(message, token);
-                    self.complete_off_vm_failure(scheduler, "noconnection");
-                    return SelectedDistHeadDrive::Complete;
+                    return self.complete_off_vm_failure(scheduler, "noconnection");
                 };
                 let token = match token {
                     Some(token) => match selected_dist_token_envelope(token) {
@@ -382,8 +403,7 @@ impl SelectedDistSendHead {
                                 "selected distribution token envelope allocation rejected",
                             );
                             retire_selected_dist_initial(message, Some(token));
-                            self.complete_off_vm_failure(scheduler, "system_limit");
-                            return SelectedDistHeadDrive::Complete;
+                            return self.complete_off_vm_failure(scheduler, "system_limit");
                         }
                     },
                     None => None,
@@ -394,8 +414,7 @@ impl SelectedDistSendHead {
                     .unwrap_or(0);
                 let Some(message_budget) = term_budget.checked_sub(fixed_token_bytes) else {
                     retire_selected_dist_envelope(message, token);
-                    self.complete_off_vm_failure(scheduler, "system_limit");
-                    return SelectedDistHeadDrive::Complete;
+                    return self.complete_off_vm_failure(scheduler, "system_limit");
                 };
                 SelectedDistSendStage::EncodingMessage {
                     peer,
@@ -440,8 +459,7 @@ impl SelectedDistSendHead {
                         if let Some(token) = token {
                             retire_selected_owned(token.label);
                         }
-                        self.complete_off_vm_failure(scheduler, "system_limit");
-                        return SelectedDistHeadDrive::Complete;
+                        return self.complete_off_vm_failure(scheduler, "system_limit");
                     }
                     SelectedDistSendStage::EncodingMessage {
                         peer,
@@ -472,8 +490,7 @@ impl SelectedDistSendHead {
                             else {
                                 retire_selected_dist_encoded(message);
                                 retire_selected_owned(token.label);
-                                self.complete_off_vm_failure(scheduler, "system_limit");
-                                return SelectedDistHeadDrive::Complete;
+                                return self.complete_off_vm_failure(scheduler, "system_limit");
                             };
                             SelectedDistSendStage::EncodingTokenLabel {
                                 peer,
@@ -510,8 +527,7 @@ impl SelectedDistSendHead {
                     if let Some(token) = token {
                         retire_selected_owned(token.label);
                     }
-                    self.complete_off_vm_failure(scheduler, "system_limit");
-                    return SelectedDistHeadDrive::Complete;
+                    return self.complete_off_vm_failure(scheduler, "system_limit");
                 }
             },
             SelectedDistSendStage::EncodingTokenLabel {
@@ -545,8 +561,7 @@ impl SelectedDistSendHead {
                     if session.reserve_work_capacity(required).is_err() {
                         retire_selected_dist_encoded(message);
                         retire_selected_owned(session.into_source());
-                        self.complete_off_vm_failure(scheduler, "system_limit");
-                        return SelectedDistHeadDrive::Complete;
+                        return self.complete_off_vm_failure(scheduler, "system_limit");
                     }
                     SelectedDistSendStage::EncodingTokenLabel {
                         peer,
@@ -591,8 +606,7 @@ impl SelectedDistSendHead {
                     );
                     retire_selected_dist_encoded(message);
                     retire_selected_owned(source);
-                    self.complete_off_vm_failure(scheduler, "system_limit");
-                    return SelectedDistHeadDrive::Complete;
+                    return self.complete_off_vm_failure(scheduler, "system_limit");
                 }
             },
             SelectedDistSendStage::Encoded {
@@ -615,8 +629,7 @@ impl SelectedDistSendHead {
                         if let Some(token) = token {
                             retire_selected_dist_encoded(token.label);
                         }
-                        self.complete_off_vm_failure(scheduler, "system_limit");
-                        return SelectedDistHeadDrive::Complete;
+                        return self.complete_off_vm_failure(scheduler, "system_limit");
                     }
                 };
                 let (trace_token, token_label, token_saves) = match token {
@@ -637,8 +650,7 @@ impl SelectedDistSendHead {
                                 drop((message, prefix, chunks, suffix));
                                 retire_selected_owned(message_source);
                                 retire_selected_owned(source);
-                                self.complete_off_vm_failure(scheduler, "system_limit");
-                                return SelectedDistHeadDrive::Complete;
+                                return self.complete_off_vm_failure(scheduler, "system_limit");
                             }
                         }
                     }
@@ -673,8 +685,7 @@ impl SelectedDistSendHead {
                 }) => {
                     drop(send);
                     retained.retire();
-                    self.complete_off_vm_failure(scheduler, "noconnection");
-                    return SelectedDistHeadDrive::Complete;
+                    return self.complete_off_vm_failure(scheduler, "noconnection");
                 }
                 Err(crate::node::SelectedNodePreparedSendFailure::Frame(error)) => {
                     let (kind, send) = error.into_parts();
@@ -687,8 +698,7 @@ impl SelectedDistSendHead {
                     } else {
                         drop(send);
                         retained.retire();
-                        self.complete_off_vm_failure(scheduler, "system_limit");
-                        return SelectedDistHeadDrive::Complete;
+                        return self.complete_off_vm_failure(scheduler, "system_limit");
                     }
                 }
             },
@@ -726,8 +736,7 @@ impl SelectedDistSendHead {
                     }) => {
                         drop(frame);
                         retained.retire();
-                        self.complete_off_vm_failure(scheduler, "noconnection");
-                        return SelectedDistHeadDrive::Complete;
+                        return self.complete_off_vm_failure(scheduler, "noconnection");
                     }
                     Err(crate::node::SelectedNodePreparedCommitFailure::Peer(failure)) => {
                         use dreamvm_distribution::SelectedPreparedSendCommitFailure as Failure;
@@ -735,8 +744,7 @@ impl SelectedDistSendHead {
                             Failure::Routability { frame, .. } => {
                                 drop(frame);
                                 retained.retire();
-                                self.complete_off_vm_failure(scheduler, "noconnection");
-                                return SelectedDistHeadDrive::Complete;
+                                return self.complete_off_vm_failure(scheduler, "noconnection");
                             }
                             Failure::BackpressureStorage { frame } => {
                                 SelectedDistSendStage::Prepared {
@@ -759,8 +767,7 @@ impl SelectedDistSendHead {
                                 } else {
                                     drop(frame);
                                     retained.retire();
-                                    self.complete_off_vm_failure(scheduler, "system_limit");
-                                    return SelectedDistHeadDrive::Complete;
+                                    return self.complete_off_vm_failure(scheduler, "system_limit");
                                 }
                             }
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
@@ -793,8 +800,7 @@ impl SelectedDistSendHead {
                                 drop(frame);
                                 retained.retirement_incident |= incident;
                                 retained.retire();
-                                self.complete_off_vm_failure(scheduler, "system_limit");
-                                return SelectedDistHeadDrive::Complete;
+                                return self.complete_off_vm_failure(scheduler, "system_limit");
                             }
                             Failure::Installed(error) => {
                                 let inbox = scheduler.dist_inbox_sender();
@@ -805,14 +811,27 @@ impl SelectedDistSendHead {
                                     "selected distribution frame installed before transport failure; peer retired",
                                 );
                                 retained.retire();
-                                self.complete_off_vm_failure(scheduler, "noconnection");
-                                return SelectedDistHeadDrive::Complete;
+                                return self.complete_terminal_receipt(
+                                    scheduler,
+                                    "noconnection",
+                                    true,
+                                );
                             }
                         }
                     }
                 }
             }
+            SelectedDistSendStage::TerminalReceipt { admitted } => {
+                if self.publish_native_fiber_receipt(node, scheduler, admitted) {
+                    return SelectedDistHeadDrive::Complete;
+                }
+                SelectedDistSendStage::TerminalReceipt { admitted }
+            }
             SelectedDistSendStage::Installed { peer } => {
+                if !self.publish_native_fiber_receipt(node, scheduler, true) {
+                    self.stage = Some(SelectedDistSendStage::Installed { peer });
+                    return SelectedDistHeadDrive::Pending(self);
+                }
                 if node.selected_dist_send_installed_pending(&peer) {
                     SelectedDistSendStage::Installed { peer }
                 } else {
@@ -824,16 +843,64 @@ impl SelectedDistSendHead {
         SelectedDistHeadDrive::Pending(self)
     }
 
-    fn complete_off_vm_failure(&self, scheduler: &mut Scheduler, reason: &'static str) {
-        let Some(alias) = self.off_vm_call_ref.as_ref() else {
-            return;
+    fn complete_off_vm_failure(
+        self,
+        scheduler: &mut Scheduler,
+        reason: &'static str,
+    ) -> SelectedDistHeadDrive {
+        self.complete_terminal_receipt(scheduler, reason, false)
+    }
+
+    fn complete_terminal_receipt(
+        mut self,
+        scheduler: &mut Scheduler,
+        reason: &'static str,
+        admitted: bool,
+    ) -> SelectedDistHeadDrive {
+        if let Some(alias) = self.off_vm_call_ref.as_ref() {
+            scheduler
+                .dist_outbox()
+                .complete_channel_alias_server_down_owned(
+                    alias,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)),
+                );
+        }
+        if self.native_fiber_receipt.is_some() {
+            self.stage = Some(SelectedDistSendStage::TerminalReceipt { admitted });
+            SelectedDistHeadDrive::Pending(self)
+        } else {
+            SelectedDistHeadDrive::Complete
+        }
+    }
+
+    fn publish_native_fiber_receipt(
+        &mut self,
+        node: &mut DreamNode,
+        scheduler: &Scheduler,
+        admitted: bool,
+    ) -> bool {
+        let Some((receipt, generation)) = self.native_fiber_receipt.as_ref() else {
+            return true;
         };
-        scheduler
-            .dist_outbox()
-            .complete_channel_alias_server_down_owned(
-                alias,
-                OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)),
-            );
+        if !scheduler.selected_dist_fiber_receipt_matches(&self.from, *generation, receipt) {
+            self.native_fiber_receipt = None;
+            return true;
+        }
+        let inbox = scheduler.dist_inbox_sender();
+        // The original controller events precede the ACK in this same FIFO.
+        node.drain_busy_dist_suspends(&inbox);
+        if inbox
+            .try_push_one(DistEvent::NativeFiberSendComplete {
+                sender: self.from.clone(),
+                receipt: receipt.clone(),
+                admitted,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.native_fiber_receipt = None;
+        true
     }
 
     fn retire_uninstalled(mut self) {
@@ -872,6 +939,7 @@ impl SelectedDistSendHead {
                 drop(frame);
                 retained.retire();
             }
+            SelectedDistSendStage::TerminalReceipt { .. } => {}
             SelectedDistSendStage::Installed { .. } => {
                 unreachable!("an installed distribution head cannot retire as unpublished")
             }
@@ -1940,12 +2008,16 @@ pub(crate) fn detach_owned_dist_sends(
         .into_iter()
         .map(|send| {
             let off_vm_call_ref = send.off_vm_call_ref().cloned();
+            let native_fiber_receipt = send
+                .native_fiber_send_receipt()
+                .map(|(receipt, generation)| (receipt.clone(), generation));
             let (target, from, payload) = send.into_parts();
             DetachedOwnedDistSend {
                 target,
                 from,
                 payload,
                 off_vm_call_ref,
+                native_fiber_receipt,
             }
         })
         .collect()
@@ -3707,6 +3779,146 @@ mod selected_tests {
             .vm_identity_domain()
             .activate_distribution(&token, &mut reservation)
             .expect("activate selected test distribution identity");
+    }
+
+    #[tokio::test]
+    async fn selected_native_fiber_send_failure_and_cancellation_conserve_original_ack() {
+        use dreamvm_fiber::{
+            DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion,
+        };
+        use dreamvm_sched::fiber::spawn_fiber;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn sender(
+            scheduler: &mut Scheduler,
+            target: DreamPid,
+            completed: Arc<AtomicUsize>,
+        ) -> DreamPid {
+            let fiber = FiberFuture::from_body(
+                FiberBuild {
+                    label: "selected-dist-ack".to_owned(),
+                    stack_bytes: DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                move |fiber| {
+                    assert!(
+                        fiber.send(target, 17u64).is_err(),
+                        "a disconnected original send must reject"
+                    );
+                    completed.fetch_add(1, Ordering::Relaxed);
+                    let _ = fiber.recv::<u64>();
+                    selected_normal_completion()
+                },
+            )
+            .expect("the original fiber allocates");
+            spawn_fiber(scheduler, fiber)
+        }
+
+        fn take_original_send(scheduler: &mut Scheduler) -> PendingDistSendBatch {
+            for _ in 0..200 {
+                let batch = PendingDistSendBatch::take_from(scheduler);
+                if !batch.is_empty() {
+                    return batch;
+                }
+                let _ = scheduler.run_one();
+            }
+            panic!("the real fiber must publish its original send");
+        }
+
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        activate_selected_test_identity(&scheduler, "selected-dist-ack@identity.test");
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("selected-dist-ack@identity.test").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+            "127.0.0.1:9".parse().unwrap(),
+            scheduler.vm_identity_domain().clone(),
+        )
+        .expect("construct the disconnected exact-VM node");
+        let target = DreamPid::external(erly_symbols::Pid::new(
+            "missing-ack-peer@identity.test".parse().unwrap(),
+            7,
+            0,
+            1,
+        ));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let first = sender(&mut scheduler, target.clone(), completed.clone());
+        let batch = take_original_send(&mut scheduler);
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            0,
+            "outbox insertion cannot acknowledge the send"
+        );
+        node.flush_dist_send_batch(batch).await;
+        node.drive_selected_dist_send_once(&mut scheduler);
+        assert!(matches!(
+            node.selected_dist_send_head
+                .as_ref()
+                .and_then(|head| head.stage.as_ref()),
+            Some(SelectedDistSendStage::TerminalReceipt { admitted: false })
+        ));
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            0,
+            "failure retains the original ACK until publication"
+        );
+        node.drive_selected_dist_send_once(&mut scheduler);
+        assert!(node.selected_dist_send_head.is_none());
+        for _ in 0..100 {
+            let _ = scheduler.run_one();
+        }
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            1,
+            "the original failure resumes once"
+        );
+        assert!(
+            scheduler
+                .test_with_resident(&first, |process| matches!(
+                    process.fiber_park(),
+                    Some(dreamvm_process::FiberPark::RecvAny { .. })
+                ))
+                .unwrap()
+        );
+
+        let cancelled_count = Arc::new(AtomicUsize::new(0));
+        let cancelled = sender(&mut scheduler, target, cancelled_count.clone());
+        let batch = take_original_send(&mut scheduler);
+        node.flush_dist_send_batch(batch).await;
+        scheduler.terminate_process(&cancelled, dreamvm_process::ExitReason::Kill);
+        for _ in 0..100 {
+            let _ = scheduler.run_one();
+            if scheduler.test_resident_generation(&cancelled).is_none() {
+                break;
+            }
+        }
+        assert!(
+            scheduler.test_resident_generation(&cancelled).is_none(),
+            "actual terminal cleanup removes the original caller"
+        );
+        node.drive_selected_dist_send_once(&mut scheduler);
+        assert!(
+            node.selected_dist_send_head.is_none(),
+            "cancelled source and receipt retire without admission"
+        );
+        for _ in 0..100 {
+            let _ = scheduler.run_one();
+        }
+        assert_eq!(
+            cancelled_count.load(Ordering::Relaxed),
+            0,
+            "a cancelled original continuation cannot consume an ACK"
+        );
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            1,
+            "later cancellation leaves the earlier resident unchanged"
+        );
     }
 
     #[test]

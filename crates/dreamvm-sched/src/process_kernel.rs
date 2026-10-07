@@ -25327,6 +25327,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
             return RunningResidentSendSettlement::Fatal(failure);
         }
+        let mut remote_fiber_receipt = None;
         match payload {
             PendingResidentSendPayload::Ready(delivery) => {
                 let committed = dreamvm_process::commit_prepared_resident_signal_delivery(
@@ -25353,7 +25354,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     sender.send_owned(message);
                 }
             }
-            PendingResidentSendPayload::Remote { admission, payload } => {
+            PendingResidentSendPayload::Remote {
+                mut admission,
+                payload,
+            } => {
+                if matches!(
+                    &completion,
+                    crate::task::PendingResidentSendCompletion::NativeFiber(
+                        crate::task::PendingNativeFiberSendContinuation::EffectDone
+                    )
+                ) {
+                    let receipt = self.context.state.mint_ref();
+                    admission.retain_native_fiber_send_receipt(
+                        receipt.clone(),
+                        self.schedule_directory_generation(),
+                    );
+                    remote_fiber_receipt = Some(receipt);
+                }
                 self.context
                     .state
                     .commit_owned_dist_send(admission, payload);
@@ -25450,6 +25467,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
                 drop(postpublication_containment);
+                if let Some(receipt) = remote_fiber_receipt {
+                    return RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::NativeFiber(
+                            crate::task::PendingNativeFiberSendSuccess::DistPending { receipt },
+                        ),
+                    );
+                }
                 match finish_selected_native_fiber_send(completion) {
                     Ok(outcome) => RunningResidentSendSettlement::Installed(
                         crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
@@ -87254,6 +87278,27 @@ impl ProcessKernel {
         &self,
     ) -> dreamvm_process::message_observation::MessageSnapshot {
         self.state.message_observation()
+    }
+
+    pub(crate) fn selected_dist_fiber_receipt_matches(
+        &self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        receipt: &DreamRef,
+    ) -> bool {
+        self.state.pid_directory_handle().directory_generation(pid) == Some(generation)
+            && receipt.local_parts(self.state.identity_domain()).is_some()
+            && if self.home_is_local(pid) {
+                self.resident_is_alive(pid)
+                    && self.with_resident(pid, |process| matches!(
+                        process.fiber_park(),
+                        Some(dreamvm_process::FiberPark::DistSendPending { receipt: actual }) if actual == receipt
+                    )) == Some(true)
+            } else {
+                // The original receipt crosses to its actual Home. Only that
+                // owner may inspect the park; its consumer validates the Ref.
+                self.state.live_set_handle().contains(pid)
+            }
     }
 
     /// Whether this owner holds a live resident for `pid`.

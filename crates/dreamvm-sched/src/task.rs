@@ -2536,6 +2536,7 @@ pub(crate) struct PendingResidentInetControlForward {
 // retaining its refusal must not add a new allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingNativeFiberSendSuccess {
+    DistPending { receipt: dreamvm_term::Ref },
     EffectDone,
     Deliver(dreamvm_process::FiberDeliver),
     ContinueMultiCall(PendingResidentFiberMultiCall),

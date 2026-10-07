@@ -1,5 +1,12 @@
 # dreamvm-sched
 
+Ordinary remote native-fiber sends acknowledge actual distribution frame
+admission, rather than merely scheduler outbox insertion. The original receipt
+stays in the fiber park until its same-VM completion follows the busy-controller
+notifications in the distribution FIFO. A canonical busy hold gates that ready
+continuation until resume. Prepublication failure releases the same operation
+with its original unroutable result; cancellation makes the receipt inert.
+
 The original cold Port-start source can retain exact-table reservation,
 armed continuation and accepted callback sources independently of the caller.
 The caller's source-free wait keeps its result in the interpreter inventory.

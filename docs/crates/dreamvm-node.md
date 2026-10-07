@@ -1,5 +1,15 @@
 # dreamvm-node
 
+The selected ordinary native-fiber send head retains the original send Ref and
+resident generation until frame admission and acknowledgment publication. Busy
+notifications enter the same scheduler inbox before that acknowledgment. Queue
+refusal retains the installed head without replaying frame admission. Failure
+retains a source-free completion phase after retiring wire sources. An enqueue
+accepted before transport failure acknowledges admission; a preenqueue rejection
+reports the original unroutable result. Cancelled or replaced callers cannot
+consume an old operation receipt. The same terminal receipt remains retained
+until queue admission succeeds.
+
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-node` coordinates Erlang distribution for one DREAM VM. It owns the

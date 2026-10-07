@@ -295,6 +295,16 @@ impl DistInboxNodeDownCause {
 /// any dependency on that higher crate.
 #[derive(Debug, Clone)]
 pub enum DistEvent {
+    /// Completion of the original ordinary native-fiber distribution send.
+    /// The producer publishes this after the frame's busy notifications.
+    NativeFiberSendComplete {
+        /// Exact original VM-owned sender.
+        sender: Pid,
+        /// Non-reusable original send operation reference.
+        receipt: Ref,
+        /// Whether the frame was admitted, rather than rejected before enqueue.
+        admitted: bool,
+    },
     /// An auto-connect failed before the peer ever joined the node pool.
     ///
     /// Only `monitor_node` watches receive a DOWN. Global node subscriptions,
@@ -913,6 +923,7 @@ impl DistEvent {
                 recipient: DistMonitorRecipient::Process(to),
                 ..
             } => Some(to),
+            Self::NativeFiberSendComplete { sender, .. } => Some(sender),
             Self::BusyDistPort { sus_pid, .. } | Self::SuspendDistSender { sus_pid, .. } => {
                 Some(sus_pid)
             }
@@ -1046,6 +1057,33 @@ impl DistInboxSender {
         self.inner
             .soft_cap_hits
             .fetch_add(overflow as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Publish one original event after fallible queue admission.
+    ///
+    /// Refusal returns that exact event without making it visible.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn try_push_one(&self, event: DistEvent) -> Result<(), DistEvent> {
+        let depth = {
+            let mut queue = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queue.try_reserve(1).is_err() {
+                return Err(event);
+            }
+            queue.push_back(event);
+            let depth = queue.len();
+            self.inner.queued.store(depth, Ordering::Release);
+            depth
+        };
+        self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
+        if depth >= DIST_INBOX_SOFT_CAP {
+            self.inner.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 

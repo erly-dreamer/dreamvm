@@ -4838,6 +4838,17 @@ impl Scheduler {
         self.kernel.test_resolve_resident_route(pid)
     }
 
+    /// Qualify the original native-fiber send receipt before wire admission.
+    #[doc(hidden)]
+    pub fn selected_dist_fiber_receipt_matches(
+        &self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        receipt: &dreamvm_term::Ref,
+    ) -> bool {
+        self.kernel.selected_dist_fiber_receipt_matches(pid, generation, receipt)
+    }
+
     /// Copy the directory generation of one currently published resident.
     ///
     /// This scalar test observation remains available in a single-scheduler

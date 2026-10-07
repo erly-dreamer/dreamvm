@@ -5715,6 +5715,11 @@ impl Scheduler {
                                 }
                                 PendingResidentMaterializationAttempt::NativeFiber(outcome) => {
                                     match outcome {
+                                crate::task::PendingNativeFiberSendSuccess::DistPending { receipt } => {
+                                    active_kernel.process_mut().set_fiber_park(
+                                        dreamvm_process::FiberPark::DistSendPending { receipt },
+                                    );
+                                }
                                 crate::task::PendingNativeFiberSendSuccess::EffectDone => {
                                     active_kernel.process_mut().set_fiber_park(
                                         dreamvm_process::FiberPark::Deliver(

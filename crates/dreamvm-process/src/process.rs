@@ -576,6 +576,13 @@ impl FiberCallTarget {
 /// time.
 #[derive(Debug)]
 pub enum FiberPark {
+    /// An ordinary remote send awaits actual distribution frame admission.
+    /// The exact canonical reference releases this original send once; a busy
+    /// port hold still gates its ready continuation until the peer resumes.
+    DistSendPending {
+        /// Non-reusable reference of this original send operation.
+        receipt: DreamRef,
+    },
     /// The child body yielded behind its exact startup transaction. Only the
     /// owner-side generation-qualified Ready terminal may release this park.
     StartupWaiting,
@@ -743,6 +750,9 @@ impl FiberPark {
     fn assert_gc_field_contract(&self) {
         match self {
             Self::StartupWaiting | Self::StartupReleased => {}
+            Self::DistSendPending { receipt } => {
+                let _: &DreamRef = receipt;
+            }
             Self::Sleep { deadline_ms } => {
                 let _: &u64 = deadline_ms;
             }
