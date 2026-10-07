@@ -21,8 +21,18 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use dreamvm_test::{OwnedTerm, Vm};
+use dreamvm_test::{OwnedTerm, TestVmError, Vm, VmError};
 use erly_etf::Term as EtfTerm;
+
+fn uncaught(error: &TestVmError) -> &dreamvm_interp::OwnedUncaughtException {
+    let TestVmError::Vm(VmError::CallError(error)) = error else {
+        panic!("expected an uncaught BEAM exception: {error:?}")
+    };
+    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error.as_ref() else {
+        panic!("expected a detached BEAM exception: {error:?}")
+    };
+    exception
+}
 
 fn small(value: i64) -> OwnedTerm {
     OwnedTerm::portable_small(value).expect("test integer is portable")
@@ -213,10 +223,17 @@ fn dream_get_parameter_matches_otp_29() {
     let err = vm
         .call("zstd_probe", "get_bad_param", &[])
         .expect_err("unknown param must raise");
-    let shown = format!("{err:?}");
-    assert!(
-        shown.contains("invalid_key"),
-        "expected invalid_key, got {shown}"
+    let exception = uncaught(&err);
+    assert_eq!(exception.class(), dreamvm_error::Class::Error);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(exception.reason().clone()).expect("decode original reason"),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(erly_symbols::Atom::known("badarg")),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(erly_symbols::Atom::known("invalid_key")),
+                EtfTerm::Atom(erly_symbols::Atom::known("no_such_param")),
+            ]),
+        ]),
     );
 }
 
@@ -237,7 +254,15 @@ fn dream_frame_header_and_dict_id() {
             "frame_content_size",
             &[EtfTerm::Binary(frame.clone())],
         )
-        .expect("frame_content_size");
+        .unwrap_or_else(|error| {
+            let exception = uncaught(&error);
+            panic!(
+                "frame_content_size raised: class={:?} reason={:?} stacktrace={:?}",
+                exception.class(),
+                dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+            );
+        });
     assert_eq!(
         content_size.as_portable_small(),
         Some(data.len() as i64),
