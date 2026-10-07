@@ -855,3 +855,9 @@ default tracer ignores port-command failure and returns `ok`
 (`erl_tracer_nif.c`, `trace`, the `enif_port_command` branch). The accepted
 traced operation and its original completion remain accepted; this failure
 does not retry the driver or pad the observable ETF frame.
+
+The original selected open reservation can leave its table loan while a
+callback parks. Its exact table identity and target-slot capacity credit stay
+with that reservation through host preparation, publication, or rollback.
+Later admissions reserve against those outstanding credits; Home equality does
+not authorize a different table to consume the reservation.

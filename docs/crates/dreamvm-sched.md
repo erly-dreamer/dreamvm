@@ -5290,6 +5290,11 @@ OTP `erts_port_output` checks actual busy/task/EXEC flags and attempts the
 Port callback lock. The same-Home admission here borrows DREAM's original
 owner and ordered ingress; exact immediate/queued trace behavior still
 requires the affected real-BEAM proof before public mask acceptance.
+Current command producers reject force as `notsup` before input admission,
+so they do not enter the synchronous episode. This preserves the current
+capability refusal rather than treating FORCE as an OTP queueing flag.
+OTP inet advertises soft busy support; its valid FORCE command behavior
+remains a separate unjoined capability and execution boundary.
 Driver start, ready callbacks and actual flush callbacks remain unjoined
 scheduling producers. The
 stop callback itself has no scheduling wrapper in OTP's `terminate_port`,

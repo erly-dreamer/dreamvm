@@ -2674,3 +2674,9 @@ postlease retirement slot before upgrading a weak session or removing a row.
 Inline BIF sites borrow their original cold cohort instead. Allocation refusal
 precedes owner acquisition, and a body unwind leaves every acquired owner in
 that original retirement carrier rather than a stack-local callback backend.
+
+An admitted direct Port-open result may occupy the existing selected Port
+source holder while its start callback parks. The same root category visits
+and rewrites that result before the original armed continuation publishes it.
+The callback carrier retains no resident result word; cancellation retires
+the original source holder through its existing terminal path.

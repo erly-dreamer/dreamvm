@@ -161,6 +161,7 @@ pub struct PreparedPortOpenIdentity<'table> {
     owner: DreamPid,
     target: crate::ResidentPortOpen,
     live_reservation: SelectedPortLiveReservation,
+    slot_credit: Option<SelectedPortOpenSlotCredit>,
 }
 
 /// Host-complete but unpublished selected port open.
@@ -176,6 +177,7 @@ pub struct PreparedPortOpenCommit<'table> {
     owner: DreamPid,
     slot: PreparedPortOpenSlot,
     live_reservation: SelectedPortLiveReservation,
+    slot_credit: Option<SelectedPortOpenSlotCredit>,
 }
 
 /// Reserved storage for a classic socket before its host effect.
@@ -2072,7 +2074,134 @@ impl PreparedPortDemonitor<'_> {
     }
 }
 
+struct SelectedPortOpenSlotCredit {
+    counts: Arc<[AtomicUsize; 4]>,
+    kind: SelectedPortSlotKind,
+}
+impl Drop for SelectedPortOpenSlotCredit {
+    fn drop(&mut self) {
+        let old = self.counts[self.kind as usize].fetch_sub(1, Ordering::AcqRel);
+        assert!(old > 0, "an original open slot credit retires once");
+    }
+}
+
+/// The original unpublished open reservation without a table loan.
+#[doc(hidden)]
+#[must_use = "the original open reservation must prepare or retire"]
+pub struct DetachedPreparedPortOpenIdentity {
+    table_identity: Arc<Notify>,
+    port: DreamPort,
+    owner: DreamPid,
+    target: crate::ResidentPortOpen,
+    live_reservation: SelectedPortLiveReservation,
+    slot_credit: SelectedPortOpenSlotCredit,
+}
+
+/// The original host-complete unpublished open, retained across callbacks.
+#[doc(hidden)]
+#[must_use = "the original completed open must publish or retire offloan"]
+pub struct DetachedPreparedPortOpenCommit {
+    table_identity: Arc<Notify>,
+    port: DreamPort,
+    owner: DreamPid,
+    slot: PreparedPortOpenSlot,
+    live_reservation: SelectedPortLiveReservation,
+    slot_credit: SelectedPortOpenSlotCredit,
+}
+
+impl DetachedPreparedPortOpenIdentity {
+    /// Borrow the original reserved Port identity.
+    #[must_use]
+    pub fn port(&self) -> &DreamPort {
+        &self.port
+    }
+
+    /// Rejoin the exact original table before the once-only host effect.
+    /// # Errors
+    /// Returns this unchanged reservation when the supplied table is foreign.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original reservation"
+    )]
+    pub fn attach(self, table: &mut PortTable) -> Result<PreparedPortOpenIdentity<'_>, Self> {
+        if !Arc::ptr_eq(&self.table_identity, &table.data_notify)
+            || !Arc::ptr_eq(&self.slot_credit.counts, &table.open_slot_credits)
+            || self.port.local_parts(&table.identity_domain).is_none()
+        {
+            return Err(self);
+        }
+        Ok(PreparedPortOpenIdentity {
+            table,
+            port: self.port,
+            owner: self.owner,
+            target: self.target,
+            live_reservation: self.live_reservation,
+            slot_credit: Some(self.slot_credit),
+        })
+    }
+}
+
+impl DetachedPreparedPortOpenCommit {
+    /// Rejoin the exact original table for allocation-free publication.
+    /// # Errors
+    /// Returns this unchanged completed source when the table is foreign.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original completed source"
+    )]
+    pub fn attach(self, table: &mut PortTable) -> Result<PreparedPortOpenCommit<'_>, Self> {
+        if !Arc::ptr_eq(&self.table_identity, &table.data_notify)
+            || !Arc::ptr_eq(&self.slot_credit.counts, &table.open_slot_credits)
+            || self.port.local_parts(&table.identity_domain).is_none()
+        {
+            return Err(self);
+        }
+        Ok(PreparedPortOpenCommit {
+            table,
+            port: self.port,
+            owner: self.owner,
+            slot: self.slot,
+            live_reservation: self.live_reservation,
+            slot_credit: Some(self.slot_credit),
+        })
+    }
+}
+
 impl<'table> PreparedPortOpenIdentity<'table> {
+    /// Move the same reservation out of its table loan for callback parking.
+    pub fn detach(self) -> DetachedPreparedPortOpenIdentity {
+        let Self {
+            table,
+            port,
+            owner,
+            target,
+            live_reservation,
+            slot_credit,
+        } = self;
+        let slot_credit = slot_credit.unwrap_or_else(|| {
+            let kind = match &target {
+                crate::ResidentPortOpen::Spawn(_)
+                | crate::ResidentPortOpen::FileDescriptor { .. } => SelectedPortSlotKind::Os,
+                crate::ResidentPortOpen::RamFile { .. } => SelectedPortSlotKind::Ram,
+                crate::ResidentPortOpen::InetDriver { .. } => SelectedPortSlotKind::Inet,
+                crate::ResidentPortOpen::IpTracer { .. } => SelectedPortSlotKind::Tracer,
+            };
+            table.open_slot_credits[kind as usize].fetch_add(1, Ordering::AcqRel);
+            SelectedPortOpenSlotCredit {
+                counts: Arc::clone(&table.open_slot_credits),
+                kind,
+            }
+        });
+        DetachedPreparedPortOpenIdentity {
+            table_identity: Arc::clone(&table.data_notify),
+            port,
+            owner,
+            target,
+            live_reservation,
+            slot_credit,
+        }
+    }
+
     /// Borrow the same original table for prepublication trace admission.
     /// The original unpublished Port must remain unpublished through this loan.
     #[doc(hidden)]
@@ -2120,6 +2249,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
             owner,
             target,
             live_reservation,
+            slot_credit,
         } = self;
         let slot = match target {
             Spawn(config) => {
@@ -2195,6 +2325,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
             owner,
             slot,
             live_reservation,
+            slot_credit,
         })
     }
 
@@ -2210,6 +2341,39 @@ impl<'table> PreparedPortOpenIdentity<'table> {
 }
 
 impl PreparedPortOpenCommit<'_> {
+    /// Move the same reservation out of its table loan for callback parking.
+    pub fn detach(self) -> DetachedPreparedPortOpenCommit {
+        let Self {
+            table,
+            port,
+            owner,
+            slot,
+            live_reservation,
+            slot_credit,
+        } = self;
+        let slot_credit = slot_credit.unwrap_or_else(|| {
+            let kind = match &slot {
+                PreparedPortOpenSlot::Os(_) => SelectedPortSlotKind::Os,
+                PreparedPortOpenSlot::Ram(_) => SelectedPortSlotKind::Ram,
+                PreparedPortOpenSlot::Inet(_) => SelectedPortSlotKind::Inet,
+                PreparedPortOpenSlot::Tracer { .. } => SelectedPortSlotKind::Tracer,
+            };
+            table.open_slot_credits[kind as usize].fetch_add(1, Ordering::AcqRel);
+            SelectedPortOpenSlotCredit {
+                counts: Arc::clone(&table.open_slot_credits),
+                kind,
+            }
+        });
+        DetachedPreparedPortOpenCommit {
+            table_identity: Arc::clone(&table.data_notify),
+            port,
+            owner,
+            slot,
+            live_reservation,
+            slot_credit,
+        }
+    }
+
     /// Publish the pre-reserved table slot without allocation.
     ///
     /// # Panics
@@ -2239,6 +2403,7 @@ impl PreparedPortOpenCommit<'_> {
             owner,
             slot,
             live_reservation,
+            slot_credit,
         } = self;
         let key = port
             .local_parts(&table.identity_domain)
@@ -2268,6 +2433,7 @@ impl PreparedPortOpenCommit<'_> {
         }
         inherit();
         live_reservation.commit(key, &port, &original_owner);
+        drop(slot_credit);
         port
     }
 }
@@ -2921,6 +3087,8 @@ pub struct PortTable {
     /// VM-owned aggregate used by `statistics(io)`.
     io_accounting: Arc<IoAccounting>,
     ports: HashMap<u64, Port>,
+    // Capacity credits belong to the original detached reservations.
+    open_slot_credits: Arc<[AtomicUsize; 4]>,
     /// IP-tracer ports keyed by numeric port ID.
     ///
     /// These are `dbg:trace_port(ip, ...)` tracer ports: a process traced with
@@ -3736,6 +3904,7 @@ impl PortTable {
             environment,
             io_accounting,
             ports: HashMap::new(),
+            open_slot_credits: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
 
@@ -4023,11 +4192,15 @@ impl PortTable {
         if std::mem::take(&mut self.fail_next_port_slot_reservation) {
             return Err(PortIdentityError::Storage);
         }
+        let additional = self.open_slot_credits[kind as usize]
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or(PortIdentityError::Storage)?;
         let reserved = match kind {
-            SelectedPortSlotKind::Os => self.ports.try_reserve(1),
-            SelectedPortSlotKind::Ram => self.ram_files.try_reserve(1),
-            SelectedPortSlotKind::Inet => self.inet_drivers.try_reserve(1),
-            SelectedPortSlotKind::Tracer => self.ip_tracers.try_reserve(1),
+            SelectedPortSlotKind::Os => self.ports.try_reserve(additional),
+            SelectedPortSlotKind::Ram => self.ram_files.try_reserve(additional),
+            SelectedPortSlotKind::Inet => self.inet_drivers.try_reserve(additional),
+            SelectedPortSlotKind::Tracer => self.ip_tracers.try_reserve(additional),
         };
         reserved.map_err(|_| PortIdentityError::Storage)
     }
@@ -4490,6 +4663,7 @@ impl PortTable {
             owner,
             target,
             live_reservation,
+            slot_credit: None,
         })
     }
 
@@ -9433,7 +9607,28 @@ mod tests {
             live_on_sibling.reserve_selected_port_live(0),
             Err(crate::ResidentPortOpenError::SystemLimit)
         ));
-        drop(identity);
+        let detached = identity.detach();
+        let mut same_home_sibling = PortTable::with_vm_resources_and_id_generator_on_home(
+            Arc::new(IoAccounting::new()),
+            Arc::new(EnvStore::from_host()),
+            table.id_generator(),
+            identity_domain.clone(),
+            1,
+        );
+        let detached = detached
+            .attach(&mut same_home_sibling)
+            .err()
+            .expect("Home equality cannot consume another table's reservation");
+        assert_eq!(
+            table.open_slot_credits[SelectedPortSlotKind::Ram as usize].load(Ordering::Acquire),
+            1
+        );
+        assert!(table.at_port_limit());
+        drop(detached);
+        assert_eq!(
+            table.open_slot_credits[SelectedPortSlotKind::Ram as usize].load(Ordering::Acquire),
+            0
+        );
         assert_eq!(table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
@@ -9462,7 +9657,19 @@ mod tests {
             None
         );
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        let completed = prepared.detach();
+        let completed = completed
+            .attach(&mut same_home_sibling)
+            .err()
+            .expect("the completed host remains attached to its exact table");
+        let prepared = completed
+            .attach(&mut table)
+            .unwrap_or_else(|_| panic!("the original table rejoins its completed host"));
         assert_eq!(prepared.commit(), port);
+        assert_eq!(
+            table.open_slot_credits[SelectedPortSlotKind::Ram as usize].load(Ordering::Acquire),
+            0
+        );
         assert_eq!(table.is_port_open(&port), Ok(true));
         assert!(live_on_sibling.selected_port_is_live(key));
         assert_eq!(

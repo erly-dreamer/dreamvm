@@ -8651,10 +8651,39 @@ impl ResidentPortCallRecipe {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "reuse the existing inventoried detach storage without another allocation"
+)]
+enum ResidentPortSourceStage {
+    Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
+    PreparedOpenResult(ProcessWord),
+}
+impl ResidentPortSourceStage {
+    fn root_count(&self) -> usize {
+        match self {
+            Self::Detaching(detach) => detach.root_count(),
+            Self::PreparedOpenResult(_) => 1,
+        }
+    }
+    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
+        match self {
+            Self::Detaching(detach) => detach.visit_roots_mut(visit),
+            Self::PreparedOpenResult(root) => visit(root),
+        }
+    }
+    fn as_detach_mut(&mut self) -> Option<&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession> {
+        match self {
+            Self::Detaching(detach) => Some(detach),
+            Self::PreparedOpenResult(_) => None,
+        }
+    }
+}
+
 struct ResidentPortSourceHolder {
     resume_ip: usize,
     argument: usize,
-    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    detach: Option<ResidentPortSourceStage>,
     source: Option<dreamvm_term::OwnedTerm>,
 }
 
@@ -44225,7 +44254,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_port_source = Some(ResidentPortSourceHolder {
             resume_ip: request.resume_ip,
             argument,
-            detach: Some(detach),
+            detach: Some(ResidentPortSourceStage::Detaching(detach)),
             source: None,
         });
         Ok(Ok(()))
@@ -44242,6 +44271,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_port_source
             .as_mut()
             .and_then(|holder| holder.detach.as_mut())
+            .and_then(ResidentPortSourceStage::as_detach_mut)
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         Ok(use_detach(detach))
     }
@@ -44252,10 +44282,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentPortSettlementRequest,
     ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        self.resident_port_source
+        let holder = self
+            .resident_port_source
             .as_mut()
-            .and_then(|holder| holder.detach.take())
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if !matches!(holder.detach, Some(ResidentPortSourceStage::Detaching(_))) {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let Some(ResidentPortSourceStage::Detaching(detach)) = holder.detach.take() else {
+            unreachable!("the original qualified stage remains installed");
+        };
+        Ok(detach)
     }
 
     #[doc(hidden)]
@@ -44293,6 +44330,82 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.resident_port_source = None;
         }
         Ok(source)
+    }
+
+    /// Retain the admitted open result in the original inventoried Port source.
+    /// The destination and continuation remain unchanged while callbacks park.
+    /// # Errors
+    /// Returns the original unconsumed build if the request or source is stale.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original admitted result"
+    )]
+    pub fn retain_direct_port_open_result(
+        &mut self,
+        request: &ResidentPortSettlementRequest,
+        result: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), (ResidentStatelessBifFailure, dreamvm_gc::ProcessBuiltTerm)> {
+        if let Err(failure) = self.validate_direct_port_call(request) {
+            return Err((failure, result));
+        }
+        if self.resident_port_source.is_some() {
+            return Err((ResidentStatelessBifFailure::StaleRequest, result));
+        }
+        let mut root = self.nil_word;
+        result.publish_into(&mut root);
+        self.resident_port_source = Some(ResidentPortSourceHolder {
+            resume_ip: request.resume_ip,
+            argument: usize::MAX,
+            detach: Some(ResidentPortSourceStage::PreparedOpenResult(root)),
+            source: None,
+        });
+        Ok(())
+    }
+
+    /// Publish the same admitted result after the original start callbacks.
+    /// # Errors
+    /// Returns the original armed continuation if its retained source is stale.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original armed continuation"
+    )]
+    pub fn finish_direct_port_open_result(
+        &mut self,
+        armed: ArmedResidentPortSettlementRequest,
+    ) -> Result<
+        (),
+        (
+            ResidentStatelessBifFailure,
+            ArmedResidentPortSettlementRequest,
+        ),
+    > {
+        if let Err(failure) = self.validate_direct_port_call(&armed.request) {
+            return Err((failure, armed));
+        }
+        let Some(holder) = self.resident_port_source.as_ref() else {
+            return Err((ResidentStatelessBifFailure::StaleRequest, armed));
+        };
+        if holder.resume_ip != armed.request.resume_ip
+            || holder.argument != usize::MAX
+            || holder.source.is_some()
+            || !matches!(
+                holder.detach,
+                Some(ResidentPortSourceStage::PreparedOpenResult(_))
+            )
+        {
+            return Err((ResidentStatelessBifFailure::StaleRequest, armed));
+        }
+        let mut holder = self
+            .resident_port_source
+            .take()
+            .expect("qualified original source");
+        let Some(ResidentPortSourceStage::PreparedOpenResult(result)) = holder.detach.take() else {
+            unreachable!("qualified original result stage");
+        };
+        self.commit_direct_port_word(armed, result);
+        Ok(())
     }
 
     /// Qualify the original callee and X prefix before building its exception.
@@ -52947,10 +53060,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .resident_port_source
                         .as_ref()
                         .and_then(|holder| holder.detach.as_ref())
-                        .map_or(
-                            0,
-                            dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count,
-                        );
+                        .map_or(0, ResidentPortSourceStage::root_count);
                     counts[InterpreterExecutionRootRole::ResidentEts as usize] = self
                         .resident_ets
                         .iter()
