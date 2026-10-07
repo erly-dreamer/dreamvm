@@ -73296,6 +73296,14 @@ impl ProcessKernel {
             Err(_) => return Err(input),
         };
         if routes.routes().is_empty() {
+            let mut input = input;
+            if let Err(incident) = routes.retire() {
+                if let Some(input) = input.as_mut() {
+                    retain_first_panic(Err(incident), &mut input.storage[0].incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
             return Ok(input);
         }
         let mut trace = if let Some(input) = input {
@@ -73303,6 +73311,9 @@ impl ProcessKernel {
         } else {
             let mut storage = Vec::new();
             if storage.try_reserve_exact(1).is_err() {
+                if let Err(incident) = routes.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
                 return Err(None);
             }
             storage.push(SelectedPortCloseTraceState {
