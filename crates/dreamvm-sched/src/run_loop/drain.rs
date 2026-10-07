@@ -18074,12 +18074,16 @@ mod resident_locality_tests {
             matches!(Pin::new(&mut wait).poll(&mut context), Poll::Pending),
             "Created/PendingSpawn introspection must wait for execution state"
         );
-        assert!(
-            scheduler
-                .test_with_resident(&child, |process| process
-                    .has_pending_selected_introspect_signal())
-                .unwrap_or(false),
-            "the original introspection signal remains in the pending child inbox"
+        assert_eq!(
+            scheduler.test_with_resident(&child, |process| {
+                (
+                    process.has_staged_arrival(),
+                    process.pending_signal_len(),
+                    process.inbox.pending_signal_len(),
+                )
+            }),
+            Some((true, 1, 0)),
+            "the sole accepted request remains in original arrival staging before task installation"
         );
         assert!(!scheduler.has_task(&child));
 
@@ -18092,10 +18096,34 @@ mod resident_locality_tests {
             Some(true)
         );
         assert!(scheduler.has_task(&child));
-        let result = scheduler.run_one();
+        let mut completed = false;
+        for _ in 0..64 {
+            match scheduler.run_one() {
+                crate::RunResult::Exited(ref pid, crate::SchedulerExitReason::Normal, _)
+                    if pid == &child =>
+                {
+                    completed = true;
+                    break;
+                }
+                crate::RunResult::Yielded(ref pid) if pid == &child => {
+                    assert!(
+                        scheduler.has_task(&child),
+                        "the yielded continuation retains the original child task"
+                    );
+                }
+                crate::RunResult::Waiting(ref pid) if pid == &child => {
+                    assert!(
+                        scheduler.kernel.resident_has_pending_owner_exit(&child)
+                            || scheduler.kernel.resident_has_pending_service(&child),
+                        "the child wait retains its original terminal or service purpose"
+                    );
+                }
+                other => panic!("only the original child may progress to Normal: {other:?}"),
+            }
+        }
         assert!(
-            matches!(result, crate::RunResult::Exited(ref pid, crate::SchedulerExitReason::Normal, _) if pid == &child),
-            "the installed child must run normally; got {result:?}"
+            completed,
+            "the original child must complete normally within its stage bound"
         );
         scheduler.drain_resident_signal_wakeups();
         let Poll::Ready(ResidentIntrospectResult::Term(result)) =
