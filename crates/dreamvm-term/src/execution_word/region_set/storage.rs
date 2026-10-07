@@ -25862,7 +25862,9 @@ impl RegionSetOwner {
         &mut self,
         writer: ExecutionWord,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
-        let source = LiveB5Source::open(self)
+        // Publication already validates the dense directory. Like tail filling,
+        // finalization joins only the exact current window and lease descriptor.
+        let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetWritableTailFinishRejection::OwnerStorageInvariant)?;
         let DecodedExecutionWord::Direct(reference) = writer
             .decode()
