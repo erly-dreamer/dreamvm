@@ -60645,13 +60645,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_ip: usize,
     ) -> Option<Result<DispatchStep, InterpError>> {
         let owner = self.cur_module.owner().dispatch_borrow();
+        if arity != 3 || owner.module().module_name().as_str() != "erts_internal" {
+            return None;
+        }
         let function = owner.function_at_ip(target_ip)?;
         if function.entry != label
             || function.arity != arity
             || resolve_label(&self.cur_module, label).ok()? != target_ip
-            || owner.module().module_name().as_str() != "erts_internal"
             || owner.atom(function.name).atom().as_str() != "notify_breakpoint_hit"
-            || arity != 3
         {
             return None;
         }

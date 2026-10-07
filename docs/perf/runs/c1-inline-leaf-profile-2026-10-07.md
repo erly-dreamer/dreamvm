@@ -81,4 +81,28 @@ association with the final evaluation phase. Debugger timing is excluded.
 Direct result matches now forward this preparation request and canonical
 dispatch error without the intermediate generic Try mapping. The interpreter
 oracle and clippy pass; the original module-loading timeout remains red.
-Emitted transport and the remaining cause still require verification.
+The emitted comparison (local artifact)
+verifies direct tag handling after preparation and after canonical state
+reload. The bounded [make-fun assembly](../evidence/c1-inline-leaf-profile-2026-10-07/direct-make-fun.asm.gz)
+and [canonical assembly](../evidence/c1-inline-leaf-profile-2026-10-07/direct-canonical.asm.gz)
+retain those exact seams. Ordinary error transport still makes two explicit
+888-byte copies in make-fun preparation. No isolated timing benefit follows.
+
+## Natural completion deadline
+
+A later [bounded debugger run](../evidence/c1-inline-leaf-profile-2026-10-07/completion-run.py.gz)
+stops at the original final evaluation completion timeout. Its
+metadata (local artifact)
+qualifies the unchanged executable used for the emitted comparison. The
+[script](../evidence/c1-inline-leaf-profile-2026-10-07/completion-timeout.gdb.gz)
+reads the original dispatch owner, function metadata and lexical IP without
+inferior calls. The [observation](../evidence/c1-inline-leaf-profile-2026-10-07/completion-gdb.log.gz)
+identifies `erl_anno:set_anno/3` at IP 556, inside its original function range,
+through local tail-call dispatch and public BIF lookup. The request is
+`erl_eval:exprs/2`, with about 560 ms remaining after scan and parse.
+
+This identifies one live evaluation site, not its dominant cost or proof that
+module loading has begun. Debugger timing remains excluded. The unrelated
+runtime-debugger local interception now rejects module and arity before pure
+function metadata probes; matching interception retains the same checks.
+The original timeout and its remaining cause are still open.
