@@ -7782,7 +7782,8 @@ mod tests {
                     session_id: dreamvm_trace::registry::SESSION_DEFAULT,
                     target: YieldingTraceTarget::Port(tcp_port.clone()),
                     enable: true,
-                    flags: dreamvm_trace::flags::TRACE_RECEIVE,
+                    flags: dreamvm_trace::flags::TRACE_RECEIVE
+                        | dreamvm_trace::flags::TRACE_SCHED_PORTS,
                     destination: Some(YieldingTraceDestination::Process(tracer.clone())),
                 },
                 session: None,
@@ -7823,6 +7824,7 @@ mod tests {
                 .publish_selected_message_build_plan(&tcp_actor, go, true)
                 .unwrap();
             let mut commands = Vec::new();
+            let mut command_schedule = Vec::new();
             let mut done = false;
             for _ in 0..20_000 {
                 let _ = sched.run_one();
@@ -7833,6 +7835,14 @@ mod tests {
                     } else {
                         if let erly_etf::Term::Tuple(fields) = &envelope {
                             if fields.len() == 4 {
+                                if fields[3] == erly_etf::Term::Atom(Atom::known("command"))
+                                    && matches!(&fields[2], erly_etf::Term::Atom(operation)
+                                        if operation.as_str() == "in" || operation.as_str() == "out")
+                                {
+                                    assert_eq!(fields[0], erly_etf::Term::Atom(Atom::known("trace")));
+                                    assert_eq!(fields[1], erly_etf::Term::Port(tcp_port.to_erly()));
+                                    command_schedule.push(fields[2].clone());
+                                }
                                 if let erly_etf::Term::Tuple(input) = &fields[3] {
                                     if input.len() == 2 {
                                         if let erly_etf::Term::Tuple(command) = &input[1] {
@@ -7865,6 +7875,16 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(done, "both actual TCP callbacks and peer payload settle");
+            assert_eq!(
+                command_schedule,
+                vec![
+                    erly_etf::Term::Atom(Atom::known("in")),
+                    erly_etf::Term::Atom(Atom::known("out")),
+                    erly_etf::Term::Atom(Atom::known("in")),
+                    erly_etf::Term::Atom(Atom::known("out")),
+                ],
+                "both original same-Home BIF commands execute immediate callbacks once"
+            );
             // RECEIVE also observes wrapper control callbacks. Command events
             // are exactly the messages with retained binary-vector leaves.
             assert_eq!(
