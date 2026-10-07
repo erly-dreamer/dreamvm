@@ -8,19 +8,19 @@
 %% executable line does in OTP: the emulator's i_enabled_line_breakpoint calls
 %% erts_internal:breakpoint(M, F, A, Line) with the current function's MFA
 %% (beam_bp.c erts_line_breakpoint_hit__prepare_call). DREAM has no per-line
-%% instruction flag; its `line`-marker hook checks the debugger's
+%% instruction flag; its instrumented body-marker hook checks the debugger's
 %% line-breakpoint registry and fires the identical notify + suspend path.
 %%
 %% Line 26 is target/1's body -- the breakpoint line (keep it in sync with the
 %% erl_debugger:breakpoint/3 call below if the layout changes).
 %%
-%% Differential oracle (OTP 29.0.1, `erlc +beam_debug_info` + `erl +D`):
+%% Differential oracle (OTP 29.0.5, `erlc +beam_debug_info` + `erl +D`):
 %%   erl_debugger_autohit_test:run/0 ->
 %%     {true, {erl_debugger_autohit_test, target, 1}, 26, suspended, 43}
 %%
 %% Compiled with +beam_debug_info via fixtures/autohit_gen/gen.escript.
 -module(erl_debugger_autohit_test).
--export([run/0, target/1, badkey/0]).
+-export([run/0, target/1, badkey/0, live_roots/0, live_target/3]).
 
 target(X) ->
     X * 2 + 1.
@@ -63,3 +63,36 @@ debugger_loop(Parent) ->
 %% (the module-code check precedes it).
 badkey() ->
     erl_debugger:breakpoint(no_such_module_xyzzy, 5, true).
+
+%% All arguments remain live at this body's debug_line. Collection while the
+%% wrapper waits for Resume must move their roots before restoring X registers.
+live_target(A, B, C) ->
+    {A, B, C}.
+
+live_roots() ->
+    Parent = self(),
+    Dbg = spawn(fun() -> debugger_loop(Parent) end),
+    receive {registered, Dbg, _Session} -> ok end,
+    ok = erl_debugger:breakpoint(?MODULE, 70, true),
+    Worker = spawn(fun() ->
+                           A = lists:seq(1, 64),
+                           B = #{payload => list_to_binary(A)},
+                           C = {A, B, 1 bsl 80},
+                           Result = ?MODULE:live_target(A, B, C),
+                           Parent ! {worker_done, self(), Result}
+                   end),
+    {HitPid, HitMFA, HitLine} =
+        receive {breakpoint_hit, P, MFA, L} -> {P, MFA, L} end,
+    Suspended = receive {worker_done, _, _} -> false after 200 -> true end,
+    Collected = erlang:garbage_collect(Worker),
+    Dbg ! do_resume,
+    Completed = receive {worker_done, Worker, R} -> R after 2000 -> timed_out end,
+    receive resumed -> ok after 2000 -> ok end,
+    ExpectedA = lists:seq(1, 64),
+    ExpectedB = #{payload => list_to_binary(ExpectedA)},
+    ExpectedC = {ExpectedA, ExpectedB, 1 bsl 80},
+    {HitPid =:= Worker,
+     HitMFA =:= {?MODULE, live_target, 3},
+     HitLine =:= 70,
+     Suspended, Collected,
+     Completed =:= {ExpectedA, ExpectedB, ExpectedC}}.

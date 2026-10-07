@@ -68,6 +68,27 @@ fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
     );
 }
 
+#[test]
+fn debugger_autohit_restores_live_heap_roots_after_collection() {
+    // Pinned OTP 29.0.5 +D returns six true values. Its disassembly retains
+    // debug_line Live=3 before live_target/3 constructs the result tuple.
+    let mut harness = Harness::new();
+    harness.configure_debugger(true);
+    harness
+        .load_fixture(FIXTURE)
+        .expect("auto-hit fixture loads");
+    let result = harness
+        .run_scheduled_etf(FIXTURE, "live_roots", &[])
+        .result
+        .map(portable)
+        .unwrap_or_else(|e| panic!("live_roots/0 raised: {e}"));
+    assert_eq!(
+        result,
+        Term::Tuple(vec![atom("true"); 6]),
+        "auto-hit preserves live X arguments across debugger suspension and GC"
+    );
+}
+
 /// `erl_debugger:breakpoint/3` on a NOT-LOADED module returns
 /// `{error, {badkey, Module}}` (the OTP taxonomy verdict supplied by the
 /// interpreter's `try_intercept_erl_debugger_breakpoint_badkey`).
