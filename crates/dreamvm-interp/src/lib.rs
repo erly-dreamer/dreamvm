@@ -59127,10 +59127,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .last()
             .and_then(|frame| frame.debugger_saved_x)
         {
-            self.process
+            if self
+                .process
                 .x_regs
                 .try_reserve(bank.live.saturating_sub(self.process.x_regs.len()))
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                .is_err()
+            {
+                return Ok(DispatchStep::Yield {
+                    resume_ip: self.process.ip,
+                });
+            }
         }
         self.selected_return_trace_preflight()?;
         match self.process.call_stack.pop() {
@@ -70667,18 +70673,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 resume_ip: self.process.ip,
             });
         }
-        self.process
+        if self
+            .process
             .x_regs
             .try_reserve(extent.saturating_sub(self.process.x_regs.len()))
-            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        self.process
-            .y_stack
-            .try_reserve(live)
-            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        self.process
-            .call_stack
-            .try_reserve(1)
-            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            .is_err()
+            || self.process.y_stack.try_reserve(live).is_err()
+            || self.process.call_stack.try_reserve(1).is_err()
+        {
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
+        }
         let caller_y_top = self.process.y_top;
         let caller_stack_words = self.process.stack_words;
         let nil = self.process.nil_value();
