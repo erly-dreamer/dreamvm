@@ -199,3 +199,8 @@ Prepared target inheritance can withdraw its immutable route cohort before a
 lexical lifecycle publication loan. The scheduler retains that same cohort
 until the loan and registry guard end, including terminal refusal, so target
 publication retires no route owner while the lifecycle coordinator is locked.
+
+Call-pattern disable tombstones shadow broader patterns within their own
+local or global surface. Clearing local breakpoint tracing while enabling
+global export tracing does not suppress the global route. The selected call
+route snapshot preserves this distinction before handing routes to dispatch.

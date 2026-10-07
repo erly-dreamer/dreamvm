@@ -2400,9 +2400,12 @@ fn selected_covering_call_pattern<'registry>(
             },
         ] {
             if let Some(value) = surface.get(&candidate) {
-                // An exact disable tombstone shadows every broader wildcard.
-                // The caller distinguishes it from absence and suppresses the
-                // route without continuing the coverage walk.
+                // A disable shadows broader wildcards on this surface only.
+                // Global publication clears the local breakpoint surface, and
+                // that tombstone must not suppress its global export route.
+                if matches!(value, MatchSpecValue::Disable) {
+                    break;
+                }
                 return Some((value, local));
             }
         }
