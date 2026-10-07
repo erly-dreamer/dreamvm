@@ -67449,6 +67449,51 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     resume_ip: self.process.ip,
                 }));
             }
+            // Temporary failure-only attribution for the embedded env seed.
+            if operation == ResidentEtsOperation::Insert
+                && self
+                    .process
+                    .resident_ets
+                    .as_ref()
+                    .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::Badarg))
+                && let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
+                && matches!(with_selected_resident_term(terms, self.process.x_regs[0], |value| value.as_atom().map_err(|_| ())), Ok(Some(name)) if name.as_str() == "ac_tab")
+            {
+                let table = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    resolve_resident_ets_locator(&registry, value)
+                });
+                let table = match table {
+                    Ok(ResidentEtsTableLookup::Live(table)) => format!(
+                        "live access={:?} owner={} keypos={}",
+                        table.access(),
+                        table.owner() == self.process.pid,
+                        table.keypos()
+                    ),
+                    Ok(table) => format!("lookup={:?}", core::mem::discriminant(&table)),
+                    Err(()) => "lookup=projection".to_owned(),
+                };
+                let object = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                    value.tuple_arity().map_err(|_| ())
+                });
+                let batch = self
+                    .process
+                    .resident_ets
+                    .as_ref()
+                    .and_then(|holder| holder.insert_batch.as_ref())
+                    .map(|batch| {
+                        (
+                            batch.next,
+                            batch.roots.len(),
+                            batch.cursor.is_some(),
+                            batch.list_tail,
+                            batch.inserting,
+                        )
+                    });
+                eprintln!(
+                    "AC_TAB_INSERT_BADARG pid={:?} ip={} {} tuple_arity={:?} batch={:?}",
+                    self.process.pid, self.process.ip, table, object, batch
+                );
+            }
             match self.process.consume_ets_terminal(&owner, operation) {
                 Ok(Some(ResidentEtsTerminal::Ready)) => {
                     if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
