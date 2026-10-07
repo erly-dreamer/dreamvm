@@ -81233,6 +81233,15 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn selected_pdict_external_and_dynamic_replay_charge_each_opcode_once() {
+        // Direct dispatcher tests install the VM context supplied by a real slot.
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        dreamvm_bif_erlang::set_current_vm(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
         let bifs = BifTable::new();
         let (atom_image, [module_name, erlang, get]) = portable_test_atoms([
             erly_symbols::Atom::known("pdict_reduction_test"),
@@ -81309,6 +81318,15 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn selected_pdict_tail_replay_restores_the_exact_caller_owner() {
+        // Direct dispatcher tests install the VM context supplied by a real slot.
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        dreamvm_bif_erlang::set_current_vm(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
         let bifs = BifTable::new();
         let caller = activated_portable_test_module(
             [
