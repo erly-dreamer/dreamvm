@@ -60,3 +60,24 @@ fn debugger_attach_hit_suspend_resume() {
          (differential vs OTP 29.0.5 +D)"
     );
 }
+
+#[test]
+fn debugger_registration_session_and_stale_target_match_otp() {
+    let mut harness = Harness::new();
+    harness.configure_debugger(true);
+    harness
+        .load_fixture(FIXTURE)
+        .expect("erl_debugger_attach_test fixture must load");
+    let result = harness
+        .run_scheduled_etf(FIXTURE, "registration_probe", &[])
+        .result
+        .map(portable)
+        .unwrap_or_else(|error| panic!("registration_probe/0 raised: {error}"));
+    // Captured from these committed bytes on OTP 29.0.5 with +D:
+    // erl_debugger_attach_test:registration_probe() returns eight true values.
+    let expected = Term::Tuple(vec![atom("true"); 8]);
+    assert_eq!(
+        result, expected,
+        "debugger registration must match OTP 29.0.5 +D"
+    );
+}

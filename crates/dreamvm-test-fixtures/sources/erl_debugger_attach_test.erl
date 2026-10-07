@@ -19,7 +19,7 @@
 %% Differential oracle: run this module on OTP 29 started with `erl +D`
 %% (debugger support), which is required for erl_debugger:register/1 to work.
 -module(erl_debugger_attach_test).
--export([run/0]).
+-export([run/0, registration_probe/0]).
 
 run() ->
     Parent = self(),
@@ -54,4 +54,35 @@ debugger_loop(Parent) ->
             receive do_resume -> ok end,
             Resume(),
             Parent ! resumed
+    end.
+
+%% Normalize random session values while preserving each registration verdict.
+%% OTP erl_debugger.c accepts a dead local target, then permits replacement.
+registration_probe() ->
+    {ok, Session} = erl_debugger:register(self()),
+    SmallSession = is_integer(Session),
+    Already = erl_debugger:register(self()) =:= {error, already_exists},
+    Wrong = registration_badarg(fun() ->
+        erl_debugger:unregister(self(), Session bxor 1)
+    end) andalso erl_debugger:whereis() =:= self(),
+    {Other, Ref} = spawn_monitor(fun() -> receive stop -> ok end end),
+    Noop = erl_debugger:unregister(Other, Session bxor 1) =:= ok
+        andalso erl_debugger:whereis() =:= self(),
+    ok = erl_debugger:unregister(self(), Session),
+    Cleared = erl_debugger:whereis() =:= undefined,
+    {ok, Again} = erl_debugger:register(self()),
+    Fresh = is_integer(Again),
+    ok = erl_debugger:unregister(self(), Again),
+    Other ! stop,
+    receive {'DOWN', Ref, process, Other, normal} -> ok end,
+    {ok, DeadSession} = erl_debugger:register(Other),
+    Dead = is_integer(DeadSession) andalso erl_debugger:whereis() =:= undefined,
+    {ok, Replacement} = erl_debugger:register(self()),
+    Replaced = is_integer(Replacement) andalso erl_debugger:whereis() =:= self(),
+    ok = erl_debugger:unregister(self(), Replacement),
+    {SmallSession, Already, Wrong, Noop, Cleared, Fresh, Dead, Replaced}.
+
+registration_badarg(Fun) ->
+    try Fun() of _ -> false
+    catch error:badarg -> true
     end.

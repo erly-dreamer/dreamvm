@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-07T04:54:54Z"
-git_commit       = "5b64ae5b88604170dcbbcec3107865e75ddfa89e"
+generated_at     = "2026-10-07T06:51:47Z"
+git_commit       = "9fd63ef1d3b6aa69093e4ce3a281acb131675722"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -102,7 +102,7 @@ dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cf
 eep76_priority_msg_test = "3ffae50d359fcd0a69bdb467f421513f2cf9a0b873a2ae705f8c000fc9bf8d81"
 embedded_shutdown_hook = "52c8041efc4ed199b62c54f68ccf4693586c80e12244baae836555760c289cc2"
 eprof_driver = "3ac54b311d65440551eea4a5e98649900d8baa222edd8da02a371bfceeb35e0e"
-erl_debugger_attach_test = "8b43d18f000146009386ea7d39c82fb8b5d2ecac6fc112892f7cd74dcaa5ce50"
+erl_debugger_attach_test = "5ef1aa498e3b7fed07681bd7b1b5c92a0cc651ea72799556ef88927d00fefb0f"
 erl_debugger_autohit_test = "d959a3f091fdeaa3ab3f269e46f06bb1ca9e2bd064cdd1157c7aa52f01956635"
 erl_debugger_breakpoints_test = "d959a3f091fdeaa3ab3f269e46f06bb1ca9e2bd064cdd1157c7aa52f01956635"
 error_handler_flag = "227db90a67a6945796f537182b812f4f50bb363cdb356081014f0512e813ff3e"
