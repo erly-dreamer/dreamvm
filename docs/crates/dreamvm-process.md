@@ -2315,3 +2315,8 @@ only those original extents; an existing claim leaves the unused storage with
 the caller. Every rejected delivery returns its original entry and batch to
 the sender's retained relationship. Its immutable source is retired after the
 registry, arrival, heap and lifecycle loans end.
+
+The Port close acknowledgement SEND recipe retains the original Port and
+receiver PID as scalar roles. Its exact send tuple and custom trace_send
+callback share the existing resident delivery and ETF frame authority; it
+introduces no process identity substitute or command recursion.

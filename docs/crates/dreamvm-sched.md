@@ -5060,3 +5060,11 @@ retry. Callback, service-registration, opaque data and association owners
 retire independently after the guard, including homes without residents and
 OS ports without an entered runtime. Whole-VM halt enters this fence before
 ordinary owner cleanup can remove its original table seats.
+
+A traced bang close preadmits its close-acknowledgement SEND routes and event
+before destructive close. The same original cold Home header sequences Closed
+then SEND callbacks before releasing the original acknowledgement credit.
+Refusal leaves the Port and command source unchanged; accepted callback
+continuation retains the same completed close and never invokes the driver
+again. Other Port SEND, RECEIVE and scheduling producers remain unjoined, so
+this acknowledgement leaf does not admit those masks globally.

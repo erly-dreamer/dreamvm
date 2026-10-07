@@ -3076,6 +3076,7 @@ impl PendingSelectedPortTrace {
                 | dreamvm_process::inbox::ResidentTracePortParts::GarbageCollection { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortProcessEvent { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortNameEvent { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortSendClosed { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortClosed { .. }
         ));
@@ -3286,6 +3287,9 @@ impl PendingSelectedPortTrace {
                 4,
                 operation.as_str(),
             ),
+            Parts::PortSendClosed {
+                tracee, timestamp, ..
+            } => (Event::Port(tracee.clone()), *timestamp, 5, "send"),
             Parts::PortOpen {
                 tracee, timestamp, ..
             } => (Event::Port(tracee.clone()), *timestamp, 5, "open"),
@@ -3492,6 +3496,7 @@ impl PendingSelectedPortTrace {
             }
             Parts::PortProcessEvent { .. }
             | Parts::PortNameEvent { .. }
+            | Parts::PortSendClosed { .. }
             | Parts::PortOpen { .. }
             | Parts::PortClosed { .. }
             | Parts::Spawn { .. }
@@ -3507,6 +3512,13 @@ impl PendingSelectedPortTrace {
             }
             Parts::PortNameEvent { name, .. } => {
                 push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?
+            }
+            Parts::PortSendClosed { receiver, .. } => {
+                push_port_trace_scalar(
+                    &mut segments,
+                    Event::Atom(erly_symbols::Atom::known("closed")),
+                )?;
+                push_port_trace_scalar(&mut segments, Event::Pid(receiver.clone()))?;
             }
             Parts::PortOpen {
                 owner, driver_name, ..

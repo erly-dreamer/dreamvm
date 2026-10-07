@@ -5358,6 +5358,41 @@ impl Scheduler {
                     } else {
                         None
                     };
+                let send_refused = trace.as_mut().is_some_and(|trace| {
+                    trace
+                        .prepare_closed_send(
+                            self.kernel.state_mut(),
+                            prepared.table_for_traces(),
+                            &sessions,
+                            port,
+                            &connected,
+                            self.id.0,
+                        )
+                        .is_err()
+                });
+                if send_refused {
+                    drop(sessions);
+                    drop(prepared);
+                    if let Some(source) = trace.take()
+                        && let Err(incident) = source.retire()
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    for delivery in deliveries {
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(delivery)
+                            }))
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    return Err(Call::Bang {
+                        operation: Bang::Close { connected },
+                        data,
+                        policy,
+                    });
+                }
                 if let Some(trace) = &mut trace {
                     trace.retain_closed_delivery(prepared.defer_closed_delivery());
                 }

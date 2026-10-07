@@ -3035,6 +3035,9 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRo
 
 #[cfg(feature = "beam")]
 enum SelectedPortLifecycleTrace<'a> {
+    SendClosed {
+        receiver: &'a DreamPid,
+    },
     Process {
         operation: &'a erly_symbols::Atom,
         peer: &'a DreamPid,
@@ -3068,6 +3071,13 @@ fn prepare_selected_port_lifecycle_trace(
                 dreamvm_trace::flags::ts_type(route.flags),
             );
             match &event {
+                SelectedPortLifecycleTrace::SendClosed { receiver } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_send_closed(
+                        port.clone(),
+                        (*receiver).clone(),
+                        timestamp,
+                    )
+                }
                 SelectedPortLifecycleTrace::Process { operation, peer } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_process_event(
                         port.clone(),
@@ -53882,6 +53892,9 @@ pub(crate) struct PreparedSelectedPortCloseTrace {
 
 #[cfg(feature = "beam")]
 struct SelectedPortCloseTraceState {
+    incident: Option<Box<dyn std::any::Any + Send>>,
+    send_closed: Option<PreparedSelectedRelationshipTrace>,
+    send_routes: Option<dreamvm_trace::registry::SelectedPortTraceRouteSnapshot>,
     event: Option<PreparedSelectedRelationshipTrace>,
     routes: Option<dreamvm_trace::registry::SelectedPortTraceRouteSnapshot>,
     retirement: Option<dreamvm_trace::registry::PreparedSelectedPortTraceRetirement>,
@@ -53944,6 +53957,9 @@ impl PreparedSelectedPortCloseTrace {
         let mut storage = Vec::new();
         storage.try_reserve_exact(1).map_err(|_| None)?;
         storage.push(SelectedPortCloseTraceState {
+            incident: None,
+            send_closed: None,
+            send_routes: None,
             event: None,
             routes: None,
             retirement: None,
@@ -54000,6 +54016,9 @@ impl PreparedSelectedPortCloseTrace {
             .prepare_selected_port_trace_retirement(identity.clone(), &domain)
             .map_err(|_| None)?;
         storage.push(SelectedPortCloseTraceState {
+            incident: None,
+            send_closed: None,
+            send_routes: None,
             event: None,
             routes: None,
             retirement: Some(retirement),
@@ -54058,6 +54077,44 @@ impl PreparedSelectedPortCloseTrace {
         );
     }
 
+    /// Admit the exact ACK SEND before the same accepted close executes.
+    pub(crate) fn prepare_closed_send(
+        &mut self,
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        receiver: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<(), ()> {
+        let domain = table.identity_domain().clone();
+        let identity =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain).ok_or(())?;
+        let routes = sessions
+            .selected_port_trace_routes(
+                &identity,
+                &domain,
+                dreamvm_trace::registry::SelectedPortTraceClass::Send,
+            )
+            .map_err(|_| ())?;
+        self.storage[0].send_routes = Some(routes);
+        let routes = self.storage[0]
+            .send_routes
+            .as_ref()
+            .expect("original SEND route snapshot");
+        if !routes.routes().is_empty() {
+            self.storage[0].send_closed = Some(prepare_selected_port_lifecycle_trace(
+                state,
+                table,
+                port,
+                routes.routes(),
+                SelectedPortLifecycleTrace::SendClosed { receiver },
+                Some(scheduler_id),
+            )?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn retain_closed_delivery(
         &mut self,
         delivery: dreamvm_port::PreparedPortClosedDelivery,
@@ -54109,6 +54166,10 @@ impl PreparedSelectedPortCloseTrace {
             .event
             .as_ref()
             .is_none_or(|event| !event.has_module())
+            && self.storage[0]
+                .send_closed
+                .as_ref()
+                .is_none_or(|event| !event.has_module())
     }
 
     pub(crate) fn publish_builtin(
@@ -54120,12 +54181,22 @@ impl PreparedSelectedPortCloseTrace {
             self.is_builtin(),
             "custom callbacks retain their original Home head"
         );
-        match self.storage[0].event.take() {
-            Some(event) => kernel.with_resident_owner(|owner| {
-                publish_selected_relationship_trace(owner, Some(table), event)
-            }),
-            None => Ok(()),
+        let mut first = None;
+        for event in [
+            self.storage[0].event.take(),
+            self.storage[0].send_closed.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            retain_first_panic(
+                kernel.with_resident_owner(|owner| {
+                    publish_selected_relationship_trace(owner, Some(table), event)
+                }),
+                &mut first,
+            );
         }
+        first.map_or(Ok(()), Err)
     }
 
     pub(crate) fn commit_retirement(
@@ -54143,10 +54214,28 @@ impl PreparedSelectedPortCloseTrace {
     }
 
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
-        let mut first = None;
+        let mut first;
         let mut source = self.storage.pop().expect("one original close trace header");
+        first = source
+            .completion
+            .as_mut()
+            .and_then(|completion| match completion {
+                SelectedPortCloseTraceCompletion::Caller(_, completion) => {
+                    completion.incident.take()
+                }
+                SelectedPortCloseTraceCompletion::Driver { incident, .. } => incident.take(),
+            });
+        if let Some(incident) = source.incident.take() {
+            retain_first_panic(Err(incident), &mut first);
+        }
         if let Some(event) = source.event.take() {
             retain_first_panic(event.retire(), &mut first);
+        }
+        if let Some(event) = source.send_closed.take() {
+            retain_first_panic(event.retire(), &mut first);
+        }
+        if let Some(routes) = source.send_routes.take() {
+            retain_first_panic(routes.retire(), &mut first);
         }
         if let Some(routes) = source.routes.take() {
             retain_first_panic(routes.retire(), &mut first);
@@ -72075,10 +72164,33 @@ impl ProcessKernel {
             .expect("original close head");
         let mut trace = head.1.take().expect("one accepted close trace source");
         let source = &mut trace.storage[0];
-        let mut first = None;
+        let mut first = source
+            .completion
+            .as_mut()
+            .and_then(|completion| match completion {
+                SelectedPortCloseTraceCompletion::Caller(_, completion) => {
+                    completion.incident.take()
+                }
+                SelectedPortCloseTraceCompletion::Driver { incident, .. } => incident.take(),
+            });
+        if let Some(incident) = source.incident.take() {
+            retain_first_panic(Err(incident), &mut first);
+        }
         if let Some(event) = source.event.as_mut() {
             match self.advance_rootless_trace_postlease(table, event) {
                 Err(()) => {
+                    source.incident = first;
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return true;
+                }
+                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+            }
+        }
+        if let Some(event) = source.send_closed.as_mut() {
+            match self.advance_rootless_trace_postlease(table, event) {
+                Err(()) => {
+                    source.incident = first;
                     head.1 = Some(trace);
                     self.pending_selected_host_relationship = Some(head);
                     return true;
