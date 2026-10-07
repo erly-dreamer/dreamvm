@@ -132,7 +132,19 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
            receive exactly_once -> ok end.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    // spawn/1 is an OTP erlang module wrapper over the process spawn provider.
+    let erlang_bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("committed pinned erlang wrapper");
+    let erlang = dreamvm_loader::parse_beam(erlang_bytes).expect("parse pinned erlang");
+    let erlang = dreamvm_ir::lower(&erlang, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower pinned erlang wrapper");
+    sched
+        .activate_portable_module(std::sync::Arc::new(erlang))
+        .expect("publish pinned erlang wrapper");
     sched.code_path_mut().add_pathz(dir.clone());
     // This proof invokes the pinned public init notification wrapper, not a
     // hand-constructed substitute for the producer's message protocol.
@@ -148,7 +160,9 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
         .join("ebin/init.beam");
     let init_bytes = std::fs::read(init_path).expect("pinned init module");
     let init_repr = dreamvm_loader::parse_beam(&init_bytes).expect("parse pinned init");
-    let init_module = dreamvm_ir::lower(&init_repr, &BifTable::new()).expect("lower pinned init");
+    let init_module =
+        dreamvm_ir::lower(&init_repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned init");
     sched
         .activate_portable_module(std::sync::Arc::new(init_module))
         .expect("publish pinned init");
