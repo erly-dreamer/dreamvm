@@ -1041,6 +1041,7 @@ mod tests {
             primary.arc_atom_table(),
             std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
             primary.vm_identity_domain().clone(),
+            primary.port_id_generator(),
         )
         .unwrap();
         node.complete_transport_activation_for_test()

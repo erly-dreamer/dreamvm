@@ -923,3 +923,8 @@ engine. It checks each SEND immediately before its actual owner arrival, with
 both framed outputs inside admitted In/Out intervals. A same-owner builtin
 tracer observation on pinned OTP 29.0.5 establishes the same ordering. The
 proof does not fix a scheduling-pair total or activate held public masks.
+
+Distribution node admission can consume a nonwrapping numeric ID from the
+original shared PortIdGenerator without fabricating a driver or Live row.
+Consumed IDs are never recycled. This supplies identity uniqueness only, not
+a physical controller resource or committed Port membership.

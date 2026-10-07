@@ -469,6 +469,15 @@ not invent an old generation or increment `minor_gcs`. The prospective young
 heap block also participates in `max_heap_size` enforcement before construction;
 a large reservation cannot defer the limit check until after it has allocated.
 
+Parked BEAM system collections use the same max-heap accounting as running
+collections. The scheduler admits the original executed-GC replies before
+collection, preserves their request roots on admission refusal, and applies the
+limit to the stopped inventory. A limit kill marks the target exiting before
+publishing the executed collection's `true` reply, then drives the common
+`killed` exit after restoring the resident lease. Minor accounting retains the
+existing running-path root surcharge; reproducing the complete OTP prospective
+old-generation geometry remains separate unfinished work.
+
 ### Collection cost is a resilience property
 
 A collection is a plain Rust loop. It charges no reductions, contains no yield

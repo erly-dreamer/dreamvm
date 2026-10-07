@@ -224,6 +224,7 @@ async fn registered_local_pid_resolves_on_wire() {
         atom_table,
         daemon.addr(),
         identity_domain.clone(),
+        scheduler.port_id_generator(),
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -317,6 +318,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
         Arc::clone(&atom_table),
         daemon.addr(),
         identity_domain.clone(),
+        scheduler.port_id_generator(),
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -463,6 +465,7 @@ async fn pre_registration_local_pid_stays_nonode() {
         atom_table,
         daemon.addr(),
         identity_domain.clone(),
+        scheduler.port_id_generator(),
     )
     .expect("valid node name");
     assert_eq!(

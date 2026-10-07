@@ -56,6 +56,7 @@ async fn accept_one_initiator(
     epmd_addr: SocketAddr,
     atom_table: Arc<AtomTable>,
     identity_domain: VmIdentityDomain,
+    controller_port_ids: dreamvm_port::PortIdGenerator,
 ) -> (DreamNode, DistConnection) {
     let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name).unwrap(),
@@ -63,6 +64,7 @@ async fn accept_one_initiator(
         atom_table,
         epmd_addr,
         identity_domain,
+        controller_port_ids,
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -173,6 +175,7 @@ async fn fast_peer_never_parks_and_stays_fast() {
         daemon.addr(),
         scheduler.arc_atom_table(),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .await;
 
@@ -285,6 +288,7 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
         daemon.addr(),
         scheduler.arc_atom_table(),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .await;
 

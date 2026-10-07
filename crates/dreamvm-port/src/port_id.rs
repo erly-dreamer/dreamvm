@@ -118,8 +118,24 @@ impl PortIdGenerator {
     ///
     /// Uses `Ordering::Relaxed` because uniqueness depends only on the atomic
     /// modification order; allocating an ID does not publish other state.
+    ///
+    /// # Panics
+    ///
+    /// Panics after the canonical 60-bit Port identity sequence is exhausted.
     pub fn next(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
+        self.try_next()
+            .expect("canonical Port identity sequence exhausted")
+    }
+
+    /// Consume one nonwrapping numeric ID from the canonical sequence.
+    /// Exhaustion leaves the sequence terminal; consumed IDs are not reused.
+    #[doc(hidden)]
+    pub fn try_next(&self) -> Option<u64> {
+        self.next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                (id < (1_u64 << 60)).then(|| id + 1)
+            })
+            .ok()
     }
 
     /// Borrow the scheduler hint from the same canonical committed seat.
@@ -608,7 +624,13 @@ mod tests {
         let first = PortIdGenerator::new();
         let second = first.clone();
         assert_eq!(first.next(), 1);
-        assert_eq!(second.next(), 2);
+        assert_eq!(second.try_next(), Some(2));
         assert_eq!(first.next(), 3);
+        first.next_id.store((1_u64 << 60) - 1, Ordering::Relaxed);
+        assert_eq!(second.try_next(), Some((1_u64 << 60) - 1));
+        assert_eq!(first.try_next(), None);
+        assert_eq!(second.try_next(), None);
+        assert!(std::panic::catch_unwind(|| first.next()).is_err());
+        assert_eq!(second.try_next(), None);
     }
 }

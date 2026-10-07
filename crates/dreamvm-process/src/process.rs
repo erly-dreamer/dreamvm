@@ -8780,6 +8780,45 @@ impl Process {
         Ok(prepared)
     }
 
+    /// Refresh a preadmitted collection cohort after its resident roots move.
+    ///
+    /// The caller retains the same exclusive resident lease from preparation
+    /// through collection. Count, order, requester and collection mode must
+    /// remain unchanged; only the collector-rewritten root words are refreshed.
+    /// This borrows the original cohort and allocates no storage.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prepared cohort differs in count, order, requester, or
+    /// collection mode from the original requests held by the same lease.
+    #[doc(hidden)]
+    pub fn refresh_selected_pending_system_gc_after_collection(
+        &self,
+        prepared: &mut [SelectedPendingSystemTask],
+    ) {
+        let pending = self
+            .rare_opt()
+            .map_or(&[][..], |rare| rare.pending_system_gc.as_slice());
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|request| !request.deferred_collection)
+                .count(),
+            prepared.len()
+        );
+        for (request, snapshot) in pending
+            .iter()
+            .filter(|request| !request.deferred_collection)
+            .zip(prepared)
+        {
+            assert_eq!(request.requester, snapshot.requester);
+            assert!(
+                matches!(snapshot.kind, crate::SystemTaskKind::GarbageCollect { mode } if mode == request.mode)
+            );
+            snapshot.request_id = request.request_id.word();
+        }
+    }
+
     /// Remove the exact selected collection replies after every publication
     /// carrier has been prepared.
     #[doc(hidden)]
@@ -8905,6 +8944,31 @@ impl Process {
             },
         }));
         Ok(prepared)
+    }
+
+    /// Refresh preadmitted code-check IDs after the same exclusive collection.
+    /// Count, order, requester and module remain exact; only moved roots change.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prepared cohort differs in count, order, requester, or
+    /// module from the original requests held by the same lease.
+    #[doc(hidden)]
+    pub fn refresh_selected_pending_system_code_checks_after_collection(
+        &self,
+        prepared: &mut [SelectedPendingSystemTask],
+    ) {
+        let pending = self
+            .rare_opt()
+            .map_or(&[][..], |rare| rare.pending_system_code_checks.as_slice());
+        assert_eq!(pending.len(), prepared.len());
+        for (request, snapshot) in pending.iter().zip(prepared) {
+            assert_eq!(request.requester, snapshot.requester);
+            assert!(
+                matches!(&snapshot.kind, crate::SystemTaskKind::CheckProcessCode { module } if module == &request.module)
+            );
+            snapshot.request_id = request.request_id.word();
+        }
     }
 
     /// Remove the exact selected code checks after every publication carrier

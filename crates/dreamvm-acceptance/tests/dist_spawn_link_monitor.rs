@@ -153,6 +153,7 @@ impl TargetNode {
             Arc::clone(&atoms),
             epmd_addr,
             scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
         )
         .expect("valid node name")
         .with_visibility(true);

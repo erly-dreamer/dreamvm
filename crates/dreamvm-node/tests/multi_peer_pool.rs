@@ -118,6 +118,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         Arc::clone(&atom_table),
         epmd_addr,
         identity_domain.clone(),
+        scheduler.port_id_generator(),
     )
     .expect("valid node name")
     .with_visibility(true);

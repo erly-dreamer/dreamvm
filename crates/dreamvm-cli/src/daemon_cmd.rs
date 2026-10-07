@@ -3921,6 +3921,7 @@ async fn start_static_configured_distribution(
         scheduler.arc_atom_table(),
         epmd_addr,
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?
     .with_io_accounting(scheduler.io_accounting())
@@ -4001,6 +4002,7 @@ async fn start_dynamic_remsh_distribution(
         scheduler.arc_atom_table(),
         configured_epmd_addr,
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .map_err(|error| DaemonError::usage(format!("invalid dynamic node configuration: {error}")))?
     .with_io_accounting(scheduler.io_accounting())
@@ -12469,6 +12471,7 @@ async fn bring_up_on_demand_dist(
         scheduler.arc_atom_table(),
         epmd_addr,
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .map_err(|e| format!("invalid node configuration: {e}"))?
     .with_io_accounting(scheduler.io_accounting())

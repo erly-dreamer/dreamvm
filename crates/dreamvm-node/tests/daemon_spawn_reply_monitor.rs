@@ -64,6 +64,7 @@ async fn accept_one_initiator(
     epmd_addr: SocketAddr,
     atom_table: Arc<AtomTable>,
     identity_domain: VmIdentityDomain,
+    controller_port_ids: dreamvm_port::PortIdGenerator,
 ) -> (DreamNode, DistConnection) {
     let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name).unwrap(),
@@ -71,6 +72,7 @@ async fn accept_one_initiator(
         atom_table,
         epmd_addr,
         identity_domain,
+        controller_port_ids,
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -213,6 +215,7 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
         daemon.addr(),
         Arc::clone(&atom_table),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .await;
 
@@ -276,6 +279,7 @@ async fn daemon_spawn_reply_link_and_monitor_sets_both_flags() {
         daemon.addr(),
         Arc::clone(&atom_table),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .await;
 

@@ -29,6 +29,7 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
         Arc::clone(&atom_table),
         epmd.addr(),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .expect("construct node");
     node.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))

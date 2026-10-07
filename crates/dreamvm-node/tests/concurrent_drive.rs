@@ -68,6 +68,7 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
         Arc::clone(&atom_table),
         epmd_addr,
         identity_domain.clone(),
+        dreamvm_port::PortIdGenerator::new(),
     )
     .expect("valid node name");
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())

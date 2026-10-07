@@ -112,6 +112,7 @@ impl MeshNode {
             Arc::clone(&atoms),
             epmd_addr,
             identity_domain.clone(),
+            scheduler.port_id_generator(),
         )
         .expect("valid node name")
         .with_visibility(true)

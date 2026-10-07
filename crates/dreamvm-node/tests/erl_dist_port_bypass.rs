@@ -268,6 +268,7 @@ async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
         Arc::clone(&atom_table),
         "127.0.0.1:4369".parse().unwrap(),
         identity_domain.clone(),
+        dreamvm_port::PortIdGenerator::new(),
     )
     .expect("valid node name")
     .with_visibility(true)

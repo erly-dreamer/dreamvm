@@ -144,6 +144,7 @@ async fn accept_one_initiator(
     epmd_addr: SocketAddr,
     atom_table: Arc<AtomTable>,
     identity_domain: VmIdentityDomain,
+    controller_port_ids: dreamvm_port::PortIdGenerator,
     busy_limit: Option<u64>,
 ) -> (DreamNode, DistConnection) {
     let mut node = DreamNode::with_epmd_in_domain(
@@ -152,6 +153,7 @@ async fn accept_one_initiator(
         atom_table,
         epmd_addr,
         identity_domain,
+        controller_port_ids,
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -297,6 +299,7 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
         daemon.addr(),
         Arc::clone(&atom_table),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
         None,
     )
     .await;
@@ -371,6 +374,7 @@ async fn sub_limit_dist_send_drains_no_event() {
         daemon.addr(),
         Arc::clone(&atom_table),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
         None,
     )
     .await;
@@ -426,6 +430,7 @@ async fn configured_zdbbl_lowers_the_per_peer_busy_watermark() {
         daemon.addr(),
         Arc::clone(&atom_table),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
         Some(busy_limit),
     )
     .await;

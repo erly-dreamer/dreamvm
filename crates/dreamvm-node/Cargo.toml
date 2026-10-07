@@ -10,6 +10,7 @@ description = "Runtime coordination and process routing for Erlang distribution"
 test-observability = ["dreamvm-process/test-observability"]
 
 [dependencies]
+dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }

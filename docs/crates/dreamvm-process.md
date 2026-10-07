@@ -234,6 +234,10 @@ written once, and the standalone table's inherent methods forward to them rather
 than keeping a second copy. Each needed a narrow addition to the state half and
 no more: a port-keyed reverse park index, one payload-free resident deadline,
 and moving the spawn-option grammar to the half whose fields it already read.
+Busy-port resume uses the exact owner-local resident visitor when sibling inbox
+routes are disabled. It removes the forward and reverse hold through that same
+owner and republishes the retained fiber trap; an absent route facade cannot
+leave a standalone sender permanently suspended.
 In every case the reason is the same, that the sender's hold set, the retained
 timer ref and the child's relationships are resident state written through a
 visit while the index, the wheel and the option defaults are not.

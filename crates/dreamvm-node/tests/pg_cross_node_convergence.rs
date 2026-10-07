@@ -84,6 +84,7 @@ struct SchedulerHandles {
     wiring: PgSchedulerWiring,
     identity_domain: VmIdentityDomain,
     atom_table: Arc<AtomTable>,
+    port_ids: dreamvm_port::PortIdGenerator,
 }
 
 /// A real [`Scheduler`] and its resident Store, constructed, driven, observed,
@@ -108,6 +109,7 @@ struct PumpedScheduler {
     wiring: PgSchedulerWiring,
     identity_domain: VmIdentityDomain,
     atom_table: Arc<AtomTable>,
+    port_ids: dreamvm_port::PortIdGenerator,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -124,6 +126,7 @@ impl PumpedScheduler {
                         wiring: PgSchedulerWiring::from_scheduler(&scheduler),
                         identity_domain: scheduler.vm_identity_domain().clone(),
                         atom_table: scheduler.arc_atom_table(),
+                        port_ids: scheduler.port_id_generator(),
                     })
                     .expect("send pg scheduler handles");
                 loop {
@@ -166,6 +169,7 @@ impl PumpedScheduler {
             wiring: handles.wiring,
             identity_domain: handles.identity_domain,
             atom_table: handles.atom_table,
+            port_ids: handles.port_ids,
             thread: Some(thread),
         }
     }
@@ -283,6 +287,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         Arc::clone(&atom_table),
         epmd_addr,
         identity_domain.clone(),
+        sched.port_ids.clone(),
     )
     .expect("valid node name")
     .with_visibility(true);

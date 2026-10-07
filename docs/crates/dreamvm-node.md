@@ -2,7 +2,9 @@
 
 The selected ordinary native-fiber send head retains the original send Ref and
 resident generation until frame admission and acknowledgment publication. Busy
-notifications enter the same scheduler inbox before that acknowledgment. Queue
+notifications enter the same scheduler inbox before that acknowledgment. Its
+first publication attempt occurs in the actual frame-admission turn, without
+requiring a later transport flush or coordinator drive. Queue
 refusal retains the installed head without replaying frame admission. Failure
 retains a source-free completion phase after retiring wire sources. An enqueue
 accepted before transport failure acknowledges admission; a preenqueue rejection
@@ -808,3 +810,14 @@ charges semantic traversal rather than constructing a separate copied segment
 for every scalar binary chunk. The original message, token, and deferred
 publications remain with their existing send head until frame admission and
 retirement. Unaligned and partial-byte binaries keep bounded scalar encoding.
+
+Distribution controller identities consume unique numeric IDs from the same
+PortIdGenerator as the scheduler Port tables. Runtime assemblies bind that
+generator before connection admission; standalone nodes own one generator.
+Each connection retains its admitted ID through dynamic identity activation,
+and reconnects consume fresh IDs. Peer creation never supplies a local ID.
+This closes busy-controller identity aliasing. The transport remains outside
+the physical PortTable: controller ports()/port_info and +Q participation
+require an actual driver lifecycle join, not a fabricated classic-driver row.
+OTP dist.c accepts Port or PID controllers; Port-backed controllers are real
+driver Ports. This numeric identity cut does not claim that resource parity.

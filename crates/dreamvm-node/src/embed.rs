@@ -243,6 +243,7 @@ fn build_named_node(
             scheduler.arc_atom_table(),
             epmd_address,
             scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
         ) {
             Ok(node) => node
                 .with_io_accounting(scheduler.io_accounting())

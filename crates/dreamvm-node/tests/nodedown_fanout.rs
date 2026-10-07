@@ -75,6 +75,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
         Arc::clone(&atom_table),
         epmd_addr,
         identity_domain.clone(),
+        dreamvm_port::PortIdGenerator::new(),
     )
     .expect("valid node name")
     .with_visibility(true);

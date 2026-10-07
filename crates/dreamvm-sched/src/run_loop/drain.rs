@@ -1683,19 +1683,23 @@ impl Scheduler {
                 .with_resident(pid, |process| process.flags.gc_request)
                 .flatten();
             if let Some(mode) = requested {
-                let Ok(Some((stats, gc_reductions))) =
-                    self.kernel.collect_parked_beam_process(pid, mode)
-                else {
+                let Ok(Some((stats, gc_reductions, kill, incident))) = self.kernel.collect_parked_beam_process(pid, mode) else {
                     return false;
                 };
                 self.env.vm_registries.gc_accounting.record(&stats);
                 self.charge_parked_system_reductions(pid, gc_reductions);
-            }
-            if !matches!(
-                self.kernel.complete_parked_selected_system_gc(pid),
-                Ok(true)
-            ) {
-                return false;
+                if kill {
+                    if let Some(incident) = incident {
+                        self.terminate_process_immediately_with_incident(pid, ExitReason::Killed, incident);
+                    } else {
+                        self.terminate_process_immediately(pid, ExitReason::Killed);
+                    }
+                    return true;
+                }
+                if let Some(incident) = incident {
+                    self.terminate_process_immediately_with_incident(pid, ExitReason::SystemLimit, incident);
+                    return true;
+                }
             }
         }
 

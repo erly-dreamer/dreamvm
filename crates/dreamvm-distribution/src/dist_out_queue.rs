@@ -232,18 +232,25 @@ impl DistOutQueue {
     pub(crate) fn bind_controller_domain(
         &mut self,
         domain: &dreamvm_term::VmIdentityDomain,
+        controller_id: Option<u64>,
     ) -> Result<(), crate::DistError> {
-        let Some(original) = self.dist_port.as_ref() else {
+        let Some(id) = controller_id else {
             return Ok(());
         };
-        if original.local_parts(domain).is_some() {
-            return Ok(());
+        if let Some(original) = self.dist_port.as_ref() {
+            if original.local_parts(domain).is_some() {
+                return Ok(());
+            }
+            if original.is_internal() {
+                return Err(crate::DistError::InboundDestinationChanged);
+            }
         }
-        if original.is_internal() {
-            return Err(crate::DistError::InboundDestinationChanged);
-        }
-        let id = original.with_erly_parts(|_, id, _| id);
         let controller = domain.mint_port(id)?;
+        self.retain_controller_port(controller);
+        Ok(())
+    }
+
+    pub(crate) fn retain_controller_port(&mut self, controller: DreamPort) {
         for (_, port) in &mut self.suspends {
             *port = controller.clone();
         }
@@ -254,7 +261,6 @@ impl DistOutQueue {
             *port = controller.clone();
         }
         self.dist_port = Some(controller);
-        Ok(())
     }
 
     /// A queue with the given `+zdbbl` limit and distribution-port identity.

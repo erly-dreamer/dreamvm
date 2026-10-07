@@ -222,6 +222,7 @@ pub struct PeerConnection {
     pending_local_activation: Option<NodeIdentityReservation>,
     teardown_pending: bool,
     inbound_domain: Option<VmIdentityDomain>,
+    controller_id: Option<u64>,
     retained_decoded: Option<std::vec::IntoIter<DistEvent>>,
     retained_destination: Option<VmIdentityDomain>,
     retained_head: Option<DistEvent>,
@@ -540,7 +541,7 @@ impl PeerConnection {
     ///
     /// Mints the distribution controller port (OTP `dep->cid`, reported as the
     /// `Port` element of the `busy_dist_port` monitor message) from the local
-    /// node identity + the peer creation and builds the [`DistOutQueue`]. Both
+    /// node admission identity and builds the [`DistOutQueue`]. Both
     /// transports drive that watermark through the accumulating producer (the
     /// send path's `note_frame_queued` / `reconcile_flushed`), so no per-frame
     /// traffic observer is attached here; see the body.
@@ -553,19 +554,10 @@ impl PeerConnection {
         busy_limit: u64,
     ) -> Self {
         let peer_identity_lease = ExternalNodeLease::acquire(conn.peer_name(), peer_creation);
-        // OTP's `cid` is the local distribution controller port. Before a VM
-        // binds this connection, retain its wire identity with the peer creation
-        // as a stable opaque controller id. The canonical VM binding mints the
-        // same id with internal provenance before scheduler notification use.
-        // A bare pre-registration client has no controller or busy notification.
-        let dist_port = local_node.as_ref().map(|node| {
-            dreamvm_term::Port::external(erly_symbols::Port::new(
-                node.clone(),
-                peer_creation as u64,
-                local_creation,
-            ))
-        });
-        let out_queue = DistOutQueue::new(busy_limit, dist_port);
+        // Node admission supplies the canonical local controller ID. A
+        // handshaked but unadmitted transport has no controller notification.
+        let _ = (local_node, local_creation);
+        let out_queue = DistOutQueue::new(busy_limit, None);
         // BOTH transports now use the accumulating producer (plaintext via erly's
         // non-blocking `try_flush`, TLS via the rustls non-blocking flush), so
         // neither attaches the watermark-driving traffic observer. Selected
@@ -589,6 +581,7 @@ impl PeerConnection {
             pending_local_activation: None,
             teardown_pending: false,
             inbound_domain: None,
+            controller_id: None,
             retained_decoded: None,
             retained_destination: None,
             retained_head: None,
@@ -674,11 +667,12 @@ impl PeerConnection {
         // that same process-wide pair and displace the reservation before this
         // commit. Activation is the first point where the domain can mint the
         // controller port with exact local provenance.
-        let busy_limit = self.out_queue.shared().limit();
-        let dist_port = domain
-            .mint_port(self.peer_creation as u64)
-            .expect("an activated VM domain mints an in-range distribution port");
-        self.out_queue = DistOutQueue::new(busy_limit, Some(dist_port));
+        if let Some(id) = self.controller_id {
+            let port = domain
+                .mint_port(id)
+                .expect("activated domain mints the admitted in-range controller ID");
+            self.out_queue.retain_controller_port(port);
+        }
         self.pending_local_activation = None;
         Ok(Some(identity))
     }
@@ -941,9 +935,30 @@ impl PeerConnection {
         {
             return Err(DistError::InboundDestinationChanged);
         }
-        self.out_queue.bind_controller_domain(domain)?;
+        self.out_queue
+            .bind_controller_domain(domain, self.controller_id)?;
         self.inbound_domain = Some(domain.clone());
         Ok(())
+    }
+
+    /// Whether node admission already supplied the original controller ID.
+    #[doc(hidden)]
+    pub fn has_controller_id(&self) -> bool {
+        self.controller_id.is_some()
+    }
+
+    /// Retain one ID consumed from the VM's canonical Port allocator.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this connection already owns an admitted controller ID.
+    #[doc(hidden)]
+    pub fn retain_controller_id(&mut self, id: u64) {
+        assert!(
+            self.controller_id.is_none(),
+            "controller admission occurs once"
+        );
+        self.controller_id = Some(id);
     }
 
     fn validate_inbound_domain(&self, domain: &VmIdentityDomain) -> Result<(), DistError> {

@@ -3555,6 +3555,13 @@ impl Scheduler {
         })
     }
 
+    /// Clone the original VM-wide numeric Port allocator.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn port_id_generator(&self) -> dreamvm_port::PortIdGenerator {
+        self.io.port_table.id_generator()
+    }
+
     /// Access the port table for opening ports.
     ///
     /// Callers that open ports (e.g. `erlang:open_port/2` BIF) receive a

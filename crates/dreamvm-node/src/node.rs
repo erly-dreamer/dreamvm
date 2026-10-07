@@ -466,6 +466,7 @@ pub struct DreamNode {
     /// VM identity shared with the scheduler, resident Store, and native
     /// boundaries for this node.
     identity_domain: VmIdentityDomain,
+    controller_port_ids: dreamvm_port::PortIdGenerator,
     /// Whether the first outbound peer assigns this node's identity.
     ///
     /// Dynamic nodes are hidden, do not listen, and do not register with EPMD.
@@ -1024,6 +1025,7 @@ impl DreamNode {
             epmd_addr,
             identity_domain,
             Some(identity_runtime_owner),
+            dreamvm_port::PortIdGenerator::new(),
         )
     }
 
@@ -1038,6 +1040,7 @@ impl DreamNode {
         atom_table: Arc<AtomTable>,
         epmd_addr: SocketAddr,
         identity_domain: VmIdentityDomain,
+        controller_port_ids: dreamvm_port::PortIdGenerator,
     ) -> Result<Self, NodeCoordError> {
         Self::with_epmd_and_identity(
             local_name,
@@ -1046,6 +1049,7 @@ impl DreamNode {
             epmd_addr,
             identity_domain,
             None,
+            controller_port_ids,
         )
     }
 
@@ -1056,6 +1060,7 @@ impl DreamNode {
         epmd_addr: SocketAddr,
         identity_domain: VmIdentityDomain,
         identity_runtime_owner: Option<VmIdentityRuntimeOwner>,
+        controller_port_ids: dreamvm_port::PortIdGenerator,
     ) -> Result<Self, NodeCoordError> {
         // The dialer carries the local identity for outbound `connect`; building
         // it also validates the cookie/name (a syntactically bad name is caught
@@ -1076,6 +1081,7 @@ impl DreamNode {
         Ok(Self {
             local_name,
             identity_domain,
+            controller_port_ids,
             dynamic_name: false,
             cookie: cookie.to_owned(),
             cookie_resolver: None,
@@ -1184,6 +1190,7 @@ impl DreamNode {
         atom_table: Arc<AtomTable>,
         epmd_addr: SocketAddr,
         identity_domain: VmIdentityDomain,
+        controller_port_ids: dreamvm_port::PortIdGenerator,
     ) -> Result<Self, NodeCoordError> {
         let local_name = format!("undefined@{host}");
         let canonical_name = parse_node_name(&local_name)?;
@@ -1193,6 +1200,7 @@ impl DreamNode {
             Arc::clone(&atom_table),
             epmd_addr,
             identity_domain,
+            controller_port_ids,
         )?;
         node.dialer = DistClient::dynamic_with_epmd(host, cookie, atom_table, epmd_addr)
             .map_err(|e| NodeCoordError::InvalidNodeName {
@@ -1211,6 +1219,19 @@ impl DreamNode {
     #[must_use]
     pub fn identity_domain(&self) -> &VmIdentityDomain {
         &self.identity_domain
+    }
+
+    fn reserve_controller_id(&self, conn: &mut PeerConnection) -> Result<(), NodeCoordError> {
+        if !conn.has_controller_id() {
+            let id = self.controller_port_ids.try_next().ok_or_else(|| {
+                NodeCoordError::ConnectFailed {
+                    peer: conn.peer_name(),
+                    reason: "local controller Port identity exhausted".to_owned(),
+                }
+            })?;
+            conn.retain_controller_id(id);
+        }
+        Ok(())
     }
 
     /// Attach the VM-owned socket-wire accounting used by distribution.
@@ -2604,6 +2625,7 @@ impl DreamNode {
         mut conn: PeerConnection,
         incoming: PeerDirection,
     ) -> Result<bool, NodeCoordError> {
+        self.reserve_controller_id(&mut conn)?;
         conn.bind_inbound_domain(&self.identity_domain)?;
         if self
             .pool
@@ -2956,6 +2978,7 @@ impl DreamNode {
         // The admission callback reserved this exact immutable wire result
         // before the challenge reply. Commit it before the connection enters
         // the pool, can route, or becomes visible to BEAM-side observers.
+        self.reserve_controller_id(conn)?;
         let activated = conn
             .activate_pending_local_identity(&self.identity_domain, &incarnation)?
             .expect("the pending identity inspected above remains attached until activation");
@@ -4750,6 +4773,7 @@ mod tests {
             atoms,
             SocketAddr::from(([127, 0, 0, 1], 4369)),
             node_domain,
+            dreamvm_port::PortIdGenerator::new(),
         )
         .unwrap();
         node.identity_incarnation = Some(node_token);
@@ -4787,6 +4811,7 @@ mod tests {
             atoms,
             SocketAddr::from(([127, 0, 0, 1], 4369)),
             domain.clone(),
+            dreamvm_port::PortIdGenerator::new(),
         )
         .unwrap();
         node.identity_incarnation = Some(first);

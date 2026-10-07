@@ -182,6 +182,7 @@ impl MonitorNode {
             scheduler.arc_atom_table(),
             epmd,
             scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
         )
         .expect("node identity")
         .with_visibility(true)

@@ -48,6 +48,7 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
         Arc::clone(&atom_table),
         daemon.addr(),
         identity_domain.clone(),
+        scheduler.port_id_generator(),
     )
     .expect("construct DREAM node")
     .with_visibility(true);

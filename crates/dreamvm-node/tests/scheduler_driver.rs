@@ -24,6 +24,7 @@ async fn scheduler_drive_resolves_a_beam_connect_request() {
         scheduler.arc_atom_table(),
         epmd.address(),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .expect("construct node");
 
@@ -63,6 +64,7 @@ async fn scheduler_drive_treats_the_local_node_as_connected_without_a_peer() {
         scheduler.arc_atom_table(),
         epmd.address(),
         scheduler.vm_identity_domain().clone(),
+        scheduler.port_id_generator(),
     )
     .expect("construct node");
     let listen_port = node

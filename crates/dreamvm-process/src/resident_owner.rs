@@ -353,7 +353,7 @@ pub trait ResidentOwner {
     ) -> Result<(), ()> {
         let directory = self.state().pid_directory_handle();
         let route = match directory.resolve_route(sender) {
-            Ok(route) => route,
+            Ok(route) => Some(route),
             Err(PidMigrationError::NotLive | PidMigrationError::StaleGeneration) => {
                 self.state_mut()
                     .commit_selected_dist_port_resume(sender, dist_port);
@@ -362,9 +362,27 @@ pub trait ResidentOwner {
             Err(PidMigrationError::ForeignPid) => {
                 panic!("a selected busy-dist snapshot retained a foreign sender")
             }
+            Err(PidMigrationError::RoutesDisabled) => {
+                // Without sibling routes, the exact resident visitor is the
+                // owner-local authority. Its scheduling write derives the new
+                // membership before the reverse hold is withdrawn.
+                self.with_resident_mut(sender, |process| {
+                    let removed = process
+                        .rare_opt_mut()
+                        .is_some_and(|rare| rare.dist_busy_ports.remove(dist_port));
+                    if removed
+                        && !process.has_suspend_hold()
+                        && process.status == ProcessStatus::Suspended
+                    {
+                        process.status = ProcessStatus::Runnable;
+                    }
+                });
+                self.state_mut()
+                    .commit_selected_dist_port_resume(sender, dist_port);
+                None
+            }
             Err(
-                PidMigrationError::RoutesDisabled
-                | PidMigrationError::MissingRoute
+                PidMigrationError::MissingRoute
                 | PidMigrationError::NotActive
                 | PidMigrationError::StaleEpoch
                 | PidMigrationError::StaleSource
@@ -376,31 +394,35 @@ pub trait ResidentOwner {
             ) => return Err(()),
             Err(PidMigrationError::ArrivalIngressInstalled) => return Err(()),
         };
-        if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
-            return Err(());
+        if let Some(route) = route {
+            if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
+                return Err(());
+            }
+            let request = PreparedResidentPostleaseReconcile::release_dist_busy_hold(
+                route,
+                dist_port.clone(),
+            );
+            let prepared = match self.prepare_postlease_reconcile(request) {
+                Ok(prepared) => prepared,
+                Err(request) => match directory.re_resolve_route(request.route()) {
+                    PidRouteRelation::NotLive
+                    | PidRouteRelation::StaleGeneration
+                    | PidRouteRelation::StaleProducer => {
+                        self.state_mut()
+                            .commit_selected_dist_port_resume(sender, dist_port);
+                        return Ok(());
+                    }
+                    PidRouteRelation::Superseded { .. } | PidRouteRelation::UnexpectedMoving => {
+                        return Err(());
+                    }
+                    PidRouteRelation::Current => return Err(()),
+                    PidRouteRelation::FutureEpoch | PidRouteRelation::CorruptTransition => {
+                        panic!("a selected busy-dist snapshot observed a corrupt sender route")
+                    }
+                },
+            };
+            self.commit_postlease_reconcile(prepared);
         }
-        let request =
-            PreparedResidentPostleaseReconcile::release_dist_busy_hold(route, dist_port.clone());
-        let prepared = match self.prepare_postlease_reconcile(request) {
-            Ok(prepared) => prepared,
-            Err(request) => match directory.re_resolve_route(request.route()) {
-                PidRouteRelation::NotLive
-                | PidRouteRelation::StaleGeneration
-                | PidRouteRelation::StaleProducer => {
-                    self.state_mut()
-                        .commit_selected_dist_port_resume(sender, dist_port);
-                    return Ok(());
-                }
-                PidRouteRelation::Superseded { .. } | PidRouteRelation::UnexpectedMoving => {
-                    return Err(());
-                }
-                PidRouteRelation::Current => return Err(()),
-                PidRouteRelation::FutureEpoch | PidRouteRelation::CorruptTransition => {
-                    panic!("a selected busy-dist snapshot observed a corrupt sender route")
-                }
-            },
-        };
-        self.commit_postlease_reconcile(prepared);
         let resume_fiber = self
             .with_resident_mut(sender, |process| {
                 if process.status != ProcessStatus::Runnable

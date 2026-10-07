@@ -727,6 +727,10 @@ impl SelectedDistSendHead {
                 });
                 match commit {
                     Ok(()) => {
+                        // Queue admission owns the original ACK boundary. A
+                        // refused inbox admission keeps the exact receipt in
+                        // the installed head for its existing retry branch.
+                        let _ = self.publish_native_fiber_receipt(node, scheduler, true);
                         retained.retire();
                         SelectedDistSendStage::Installed { peer }
                     }
@@ -803,6 +807,9 @@ impl SelectedDistSendHead {
                                 return self.complete_off_vm_failure(scheduler, "system_limit");
                             }
                             Failure::Installed(error) => {
+                                // Transport failure follows accepted enqueue;
+                                // the ordinary sender still receives admission.
+                                let _ = self.publish_native_fiber_receipt(node, scheduler, true);
                                 let inbox = scheduler.dist_inbox_sender();
                                 quarantine_uncertain_connection(node, &peer, &inbox);
                                 tracing::trace!(
@@ -3838,6 +3845,7 @@ mod selected_tests {
             scheduler.arc_atom_table(),
             "127.0.0.1:9".parse().unwrap(),
             scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
         )
         .expect("construct the disconnected exact-VM node");
         let target = DreamPid::external(erly_symbols::Pid::new(
