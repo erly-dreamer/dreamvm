@@ -1635,6 +1635,7 @@ fn validate_fragment_binary_window(
         .checked_add(bit_len)
         .ok_or(FragmentBuildRejection::BinaryManifestWindow)?;
     let small_is_exact_forced = bit_len > 512
+        || owner.is_iovec_copied()
         || (owner.is_forced_retained() && bit_start == 0 && bit_len == accessible_bits);
     if end > accessible_bits
         || !small_is_exact_forced
@@ -9652,6 +9653,45 @@ mod tests {
                     .unwrap_err(),
                 FragmentBuildRejection::BinaryManifestWindow
             );
+        }
+    }
+
+    #[test]
+    fn copied_iovec_manifest_preserves_small_windows_and_checks_extent() {
+        for (bytes, bit_start, bit_len, accepted) in
+            [(332, 0, 31 * 8, true), (3, 8, 16, true), (3, 8, 24, false)]
+        {
+            let vm = VmIdentityDomain::new();
+            let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+            let owner = BinaryOwnerLease::try_from_iovec_copied_bytes(vec![0x5a; bytes])
+                .expect("the actual copied arena admits one retained owner");
+            assert_eq!(owner.retained_byte_charge(), bytes);
+            let source = FragmentBinarySourceGroup {
+                owner: ContainedFragmentLeaseOwner::binary(owner),
+                owner_generation: vm.mint_fragment_external_owner_generation().unwrap(),
+                domain: Arc::downgrade(&domain.0),
+            };
+            let mut manifest = domain.begin_manifest().unwrap();
+            manifest
+                .acquire(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(4).unwrap(),
+                )
+                .unwrap();
+            drop(source);
+            let result = domain.begin_local(
+                leased_binary_window_structural_proof(1, bit_len, bit_start),
+                manifest.seal(),
+            );
+            if accepted {
+                result.unwrap().retire();
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    FragmentBuildRejection::BinaryManifestWindow
+                );
+            }
         }
     }
 

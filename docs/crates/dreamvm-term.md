@@ -884,3 +884,7 @@ extent is small. Checked driver subranges narrow that same lease; they do not
 reclassify a copied unaligned source as an original aligned window or change
 ordinary binary-build thresholds. Port RECEIVE uses this source contract for
 OTP's reference-counted outputv trace binaries.
+Fragment detachment preserves these copied-arena subwindows under the same
+owner-kind rule as resident validation, including small visible windows.
+Both boundaries check the actual owner extent and binary alignment; native
+resource small values retain their separate whole-value requirement.
