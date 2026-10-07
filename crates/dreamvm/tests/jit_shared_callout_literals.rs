@@ -30,7 +30,7 @@ fn check(len: i64) {
         assert_eq!(
             selected_value::atom(&result),
             Some("ok"),
-            "both recursive callers must preserve every exact {tag, marker, leaf, done} tuple"
+            "both recursive callers must preserve every exact {{tag, marker, leaf, done}} tuple"
         );
     }
 }

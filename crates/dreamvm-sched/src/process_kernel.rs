@@ -14711,6 +14711,14 @@ impl<'owner> TaskNativeOwnerAuthority<'owner> {
 }
 
 #[cfg(feature = "beam")]
+type ParkedBeamGcOutcome = (
+    dreamvm_gc::GcStats,
+    u32,
+    bool,
+    Option<crate::host_attachment::HostPanic>,
+);
+
+#[cfg(feature = "beam")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TasklessGcBlock {
     RustHost,
@@ -84942,15 +84950,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         mode: dreamvm_process::GcRequest,
-    ) -> Result<
-        Option<(
-            dreamvm_gc::GcStats,
-            u32,
-            bool,
-            Option<crate::host_attachment::HostPanic>,
-        )>,
-        TasklessGcBlock,
-    > {
+    ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
         let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
         let Some(mut lease) = residents
             .lease_pid(pid)
@@ -85179,15 +85179,15 @@ impl ProcessKernel {
                 let kill = flags
                     .max_heap_size
                     .is_some_and(|limit| total > limit && flags.max_heap_size_kill);
-                if let Some(limit) = flags.max_heap_size.filter(|limit| total > *limit) {
-                    if flags.max_heap_size_error_logger {
-                        tracing::error!(
-                            total_heap_words = total,
-                            limit_words = limit,
-                            kill,
-                            "max_heap_size limit reached"
-                        );
-                    }
+                if let Some(limit) = flags.max_heap_size.filter(|limit| total > *limit)
+                    && flags.max_heap_size_error_logger
+                {
+                    tracing::error!(
+                        total_heap_words = total,
+                        limit_words = limit,
+                        kill,
+                        "max_heap_size limit reached"
+                    );
                 }
                 if kill {
                     // OTP erl_process.c executes GC, marks the target exiting,
