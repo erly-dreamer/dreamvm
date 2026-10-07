@@ -3,10 +3,9 @@
 //! Running, hibernate/0, hibernate/3, and taskless collection select typed
 //! lifecycle scopes and then walk this one schema. An immutable plan declares
 //! exact category dispositions before one mutable enumeration fills a
-//! representation-neutral seal. The default collector consumes verified
-//! `Term` slots through [`dreamvm_gc::Rootset`]. The selected migration admits
-//! every `ExecutionWord` through the process RegionSet before exposing that
-//! same collector surface. The poison diagnostic reuses the provider schema.
+//! placement seal. Every `ExecutionWord` is admitted through the process
+//! RegionSet before verified slots reach [`dreamvm_gc::Rootset`]. The poison
+//! diagnostic reuses the provider schema.
 //! No caller maintains a parallel field list.
 
 use dreamvm_gc::Rootset;
@@ -304,8 +303,7 @@ trait RootSink<'roots, Word> {
 /// The seal reserves one flat slot allocation from immutable declarations,
 /// routes an interleaved provider enumeration into category-major ranges, and
 /// refuses to expose the allocation until every slot and zero disposition is
-/// verified. The current instantiation uses [`Term`]. Slice 5b can instantiate
-/// the same seal with `ExecutionWord` without changing the provider contract.
+/// verified. The process inventory instantiates this seal with `ExecutionWord`.
 struct RootCategorySeal<'roots, Word> {
     plan: RootCountPlan,
     slots: Vec<Option<&'roots mut Word>>,
@@ -324,9 +322,9 @@ struct VerifiedRootCategorySeal<'roots, Word> {
 
 /// Adapter from the verified semantic seal to the collector rootset.
 ///
-/// Both word representations consume the same verified category seal. No
-/// scheduler caller can bypass category verification by constructing a
-/// rootset directly.
+/// The collector consumes the verified execution-word category seal. No
+/// scheduler caller can bypass category verification by constructing a rootset
+/// directly.
 pub(crate) struct CollectorRootsetAdapter<'roots> {
     roots: Rootset<'roots>,
 }
