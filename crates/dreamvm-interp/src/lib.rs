@@ -78958,11 +78958,11 @@ impl LexicalOperandRef<'_> {
                     return Ok(Some(LexicalExactImmediate::Atom(atom.clone())));
                 }
                 match term.class() {
-                    Ok(LexicalTermClass::Nil) => return Ok(Some(LexicalExactImmediate::Nil)),
+                    Ok(LexicalTermClass::Nil) => Ok(Some(LexicalExactImmediate::Nil)),
                     Ok(LexicalTermClass::Integer) => term
                         .as_small()
                         .map(|value| value.map(LexicalExactImmediate::Small)),
-                    Ok(_) => return Ok(None),
+                    Ok(_) => Ok(None),
                     Err(error) => Err(error),
                 }
             }
