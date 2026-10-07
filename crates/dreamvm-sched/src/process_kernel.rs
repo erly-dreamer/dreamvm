@@ -2357,6 +2357,54 @@ pub(crate) struct PendingSelectedRootlessTrace {
     port_birth: Option<dreamvm_trace::registry::PreparedSelectedPortTraceBirth>,
     port_call: Option<dreamvm_interp::ResidentPortSettlementRequest>,
     port_trace_phase: SelectedPortBirthTracePhase,
+    port_start: Option<PendingSelectedPortStart>,
+}
+
+#[cfg(feature = "beam")]
+struct PendingSelectedPortStart {
+    identity: Option<dreamvm_port::DetachedPreparedPortOpenIdentity>,
+    handle: Option<tokio::runtime::Handle>,
+    armed: Option<dreamvm_interp::ArmedResidentPortSettlementRequest>,
+    caller: DreamPid,
+    resume_ip: usize,
+    out: Option<PreparedSelectedRelationshipTrace>,
+    linked: Option<PreparedSelectedRelationshipTrace>,
+    routes: Vec<dreamvm_trace::registry::SelectedPortTraceRoute>,
+    error: Option<dreamvm_port::ResidentPortOpenError>,
+    host_panicked: bool,
+    incident: Option<crate::host_attachment::HostPanic>,
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedPortStart {
+    fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = self.incident.take();
+        if let Some(armed) = self.armed.take() {
+            retain_first_panic(armed.retire(), &mut first);
+        }
+        for event in [self.out.take(), self.linked.take()].into_iter().flatten() {
+            retain_first_panic(event.retire(), &mut first);
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.identity.take()))),
+            &mut first,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.handle.take()))),
+            &mut first,
+        );
+        for route in std::mem::take(&mut self.routes) {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route.destination))),
+                &mut first,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route.program))),
+                &mut first,
+            );
+        }
+        first.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -2365,6 +2413,11 @@ enum SelectedPortBirthTracePhase {
     None,
     Unpublished,
     Published,
+    StartPrefix,
+    StartOut,
+    AwaitStartOut { resume_ip: usize },
+    StartComplete,
+    StartFinalizing,
 }
 
 #[cfg(feature = "beam")]
@@ -2390,6 +2443,28 @@ impl PendingSelectedRootlessTrace {
             port_birth: Some(birth),
             port_call: call,
             port_trace_phase: SelectedPortBirthTracePhase::Unpublished,
+            port_start: None,
+        }
+    }
+
+    fn start_waiter(resume_ip: usize) -> Self {
+        Self {
+            lifecycle: None,
+            cohorts: [None, None, None],
+            next: 0,
+            complete: false,
+            relationship: None,
+            relationship_call: None,
+            relationship_result: None,
+            relationship_settled: false,
+            relationship_revoked: false,
+            route_sources: Vec::new(),
+            retired: false,
+            terminal_incident: None,
+            port_birth: None,
+            port_call: None,
+            port_trace_phase: SelectedPortBirthTracePhase::AwaitStartOut { resume_ip },
+            port_start: None,
         }
     }
 
@@ -2404,6 +2479,9 @@ impl PendingSelectedRootlessTrace {
 
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
         let mut first = self.terminal_incident.take();
+        if let Some(start) = self.port_start.take() {
+            retain_first_panic(start.retire(), &mut first);
+        }
         if let Some(birth) = self.port_birth.take() {
             retain_first_panic(birth.retire(), &mut first);
         }
@@ -37799,6 +37877,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 port_birth: None,
                                 port_call: None,
                                 port_trace_phase: SelectedPortBirthTracePhase::None,
+                                port_start: None,
                             },
                             trace_arguments,
                             reply_tag,
@@ -37842,6 +37921,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port_birth: None,
                         port_call: None,
                         port_trace_phase: SelectedPortBirthTracePhase::None,
+                        port_start: None,
                     },
                 ),
             ));
@@ -38293,6 +38373,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port_birth: None,
                         port_call: None,
                         port_trace_phase: SelectedPortBirthTracePhase::None,
+                        port_start: None,
                     },
                 ),
             ));
@@ -38356,6 +38437,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port_birth: None,
                         port_call: None,
                         port_trace_phase: SelectedPortBirthTracePhase::None,
+                        port_start: None,
                     },
                 ),
             ));
@@ -38410,6 +38492,57 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         PendingSelectedRootlessTrace,
         dreamvm_interp::ResidentStatelessBifFailure,
     > {
+        if matches!(
+            pending.port_trace_phase,
+            SelectedPortBirthTracePhase::AwaitStartOut { .. }
+        ) {
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        if pending.port_trace_phase == SelectedPortBirthTracePhase::StartComplete {
+            let start = pending
+                .port_start
+                .as_mut()
+                .expect("original completed start");
+            if start.host_panicked {
+                // Terminal task withdrawal retires the same original source,
+                // including its earlier callback/host incident, offloan.
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::RootlessTrace(pending),
+                ));
+                return RunningResidentMaterialization::Fatal(
+                    dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+                );
+            }
+            let atom = if let Some(error) = start.error {
+                let reason = error.atom();
+                match self.context.state.arc_atom_table().intern(reason.as_str()) {
+                    Ok(atom) => Some(atom),
+                    Err(_) => return RunningResidentMaterialization::Retry(pending),
+                }
+            } else {
+                None
+            };
+            let armed = start.armed.take().expect("one original armed start");
+            let finished = match atom {
+                Some(atom) => task
+                    .interp
+                    .finish_direct_port_open_error(armed, heap_scope, &atom),
+                None => task.interp.finish_direct_port_open_result(armed),
+            };
+            if let Err((failure, armed)) = finished {
+                start.armed = Some(armed);
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::RootlessTrace(pending),
+                ));
+                return RunningResidentMaterialization::Fatal(failure);
+            }
+            pending.port_trace_phase = SelectedPortBirthTracePhase::StartFinalizing;
+            pending.complete = true;
+            pending.retired = false;
+            // Publication consumed only the original continuation. Remaining
+            // source owners stay here until existing postlease retirement.
+            return RunningResidentMaterialization::Retry(pending);
+        }
         if !pending.complete {
             return RunningResidentMaterialization::Retry(pending);
         }
@@ -61348,6 +61481,47 @@ impl ProcessKernel {
                 _ => unreachable!("one task retains its exact rootless purpose"),
             }
         })??;
+        if matches!(
+            pending.port_trace_phase,
+            SelectedPortBirthTracePhase::AwaitStartOut { .. }
+        ) || pending.port_trace_phase == SelectedPortBirthTracePhase::StartComplete
+        {
+            let complete = pending.port_trace_phase == SelectedPortBirthTracePhase::StartComplete;
+            self.with_beam_task_mut(pid, |task| {
+                assert!(task.pending_resident_materialization.is_none());
+                task.pending_resident_materialization
+                    .set(Some(Materialization::RootlessTrace(pending)));
+            })
+            .expect("original rootless owner remains installed");
+            return Some(Ok(complete));
+        }
+        if pending.port_trace_phase == SelectedPortBirthTracePhase::StartFinalizing {
+            let mut first = pending.terminal_incident.take();
+            if let Some(start) = pending.port_start.take() {
+                retain_first_panic(start.retire(), &mut first);
+            }
+            if let Some(birth) = pending.port_birth.take() {
+                retain_first_panic(birth.retire(), &mut first);
+            }
+            for cohort in &mut pending.cohorts {
+                if let Some(cohort) = cohort.take() {
+                    retain_first_panic(cohort.retire(), &mut first);
+                }
+            }
+            pending.retired = true;
+            self.with_beam_task_mut(pid, |task| {
+                assert!(task.pending_resident_materialization.is_none());
+                task.pending_resident_materialization
+                    .set(Some(Materialization::RootlessTrace(pending)));
+            })
+            .expect("original completed start owner remains installed");
+            if let Some(incident) = first {
+                // The original accepted reply is already published. Preserve
+                // existing birth-head containment without replacing it.
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Some(Ok(true));
+        }
         let mut first = pending.terminal_incident.take();
         if pending.port_trace_phase == SelectedPortBirthTracePhase::Unpublished {
             for cohort in &mut pending.cohorts {
@@ -61420,6 +61594,9 @@ impl ProcessKernel {
             );
         }
         if pending.complete && pending.relationship.is_none() && !pending.retired {
+            if let Some(start) = pending.port_start.take() {
+                retain_first_panic(start.retire(), &mut first);
+            }
             if let Some(birth) = pending.port_birth.take() {
                 retain_first_panic(birth.retire(), &mut first);
             }

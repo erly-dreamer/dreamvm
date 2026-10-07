@@ -1,5 +1,13 @@
 # dreamvm-sched
 
+The original cold Port-start source can retain exact-table reservation,
+armed continuation and accepted callback sources independently of the caller.
+The caller's source-free wait keeps its result in the interpreter inventory.
+Post-Out success or error completion consumes that same inventoried seat;
+remaining owners retire after the active loan. Initial open admission and the
+Home driver still need to construct and advance these stages before this
+start-callback boundary is complete. Public trace masks remain held.
+
 Fresh small writable-construction completion installs canonical inline output
 under the complete original running-root inventory. Refusal retains the same
 completed source on its original holder and request. The scheduler restores
