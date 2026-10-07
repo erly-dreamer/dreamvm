@@ -610,7 +610,7 @@ impl Scheduler {
     /// Apply scheduler-owned cleanup and close one already prepared selected
     /// owner exit. Active BEAM preparation reaches this tail only after its
     /// current-slot prefix was folded under the withdrawn running inventory.
-    pub(super) fn finish_prepared_selected_process_immediately(
+    pub(crate) fn finish_prepared_selected_process_immediately(
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {

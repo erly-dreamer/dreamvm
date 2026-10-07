@@ -8742,6 +8742,10 @@ mod tests {
         use std::task::{Context, Poll, Waker};
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        sched
+            .kernel
+            .claim_resident_home()
+            .expect("the direct arrival publisher runs on its final Store home");
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
             .expect("real factorial fixture");
         let module_ir =
@@ -8823,13 +8827,14 @@ mod tests {
         impl OwnedTermBoundedVisitor for Frame {
             type Error = core::convert::Infallible;
             fn visit(&mut self, event: Event) -> Result<(), Self::Error> {
-                let correct = match (self.0, event) {
+                let correct = match (self.0, &event) {
                     (0, Event::BeginTuple { arity: 2 }) => true,
                     (1, Event::Atom(atom)) => atom.as_str() == "current_function",
                     (2, Event::BeginTuple { arity: 3 }) => true,
                     (3, Event::Atom(atom)) => atom.as_str() == "factorial",
                     (4, Event::Atom(atom)) => atom.as_str() == "fact",
                     (5, Event::Small(1)) => true,
+                    (6 | 7, Event::End) => true,
                     _ => false,
                 };
                 assert!(
@@ -8856,7 +8861,7 @@ mod tests {
                 OwnedTermVisitCursorProgress::Ready { .. } => break,
             }
         }
-        assert_eq!(frame.0, 6);
+        assert_eq!(frame.0, 8);
     }
 
     #[test]
@@ -8897,7 +8902,34 @@ mod tests {
             .monitor_process(&target)
             .expect("the sibling process is live");
 
+        sibling.claim_test_resident_home();
         sibling.terminate_process(&target, dreamvm_process::ExitReason::Normal);
+        for _ in 0..64 {
+            if !sibling.test_contains_resident(&target) {
+                break;
+            }
+            // Advance only this original terminal. An ordinary run_one also
+            // drains the shared resource queue, whose cross-owner consumption
+            // this proof deliberately leaves to the primary scheduler.
+            let due = sibling
+                .kernel
+                .pending_owner_exit_retry_deadline()
+                .expect("the original close retains its due carrier");
+            match sibling.kernel.drive_due_pending_owner_exit(due) {
+                Some(crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(prepared)) => {
+                    sibling.finish_prepared_selected_process_immediately(prepared);
+                }
+                Some(
+                    crate::process_kernel::PendingSelectedOwnerExitDrive::Deferred
+                    | crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked,
+                ) => {}
+                _ => panic!("the original normal close retains its purpose"),
+            }
+        }
+        assert!(
+            !sibling.test_contains_resident(&target),
+            "the original owner exit physically closes before resource DOWN observation"
+        );
         assert!(domain.has_pending_finalizers());
         let _ = primary.run_one();
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -9009,12 +9041,11 @@ mod tests {
         };
 
         assert!(accepted, "mailbox publication precedes the wake incident");
-        assert!(matches!(
-            receiver
-                .kernel
-                .drain_selected_resident_staging(&target, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
-        ));
+        settle_selected_dist_fixture_inputs(&mut receiver);
+        assert!(
+            !receiver.kernel.resident_has_staged_ingress(&target),
+            "the original accepted arrival settles before mailbox observation"
+        );
         assert_eq!(
             receiver
                 .test_with_resident(&target, |process| process.inbox.message_len())
@@ -12194,6 +12225,7 @@ mod tests {
                     .pending_len(PendingResidentKind::Service)
                     == 0
                 && scheduler.kernel.pending_owner_exit_retry_len() == 0
+                && !scheduler.kernel.selected_host_op_cutoff_active()
             {
                 return;
             }
@@ -13420,7 +13452,7 @@ mod tests {
             ref_: ref_.clone(),
             by: watcher.clone(),
         });
-        let _ = primary.run_one();
+        settle_selected_dist_fixture_inputs(&mut primary);
 
         assert_eq!(
             primary.dist_outbox().take_relationship_noprocs(),
@@ -13510,7 +13542,7 @@ mod tests {
             ref_: ref_.clone(),
             by: watcher.clone(),
         });
-        let _ = primary.run_one();
+        settle_selected_dist_fixture_inputs(&mut primary);
 
         assert_eq!(
             primary.dist_outbox().take_relationship_noprocs(),
@@ -13802,7 +13834,7 @@ mod tests {
                 selected_test_off_vm_call_source(90),
             )
             .expect("off-VM call enters the scheduler");
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         assert!(
             sched.has_channel_alias(&ref_),
@@ -13817,7 +13849,7 @@ mod tests {
             link_pairs: vec![],
             local_monitors: vec![],
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         let noconnection = erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"));
         assert_eq!(
@@ -14222,12 +14254,11 @@ mod tests {
         // Both messages commit before their routed wake callbacks report the
         // injected incidents. A later drive must not replay either event.
         drain_os_signal_queue(&mut sender);
-        assert!(matches!(
-            receiver
-                .kernel
-                .drain_selected_resident_staging(&subscriber, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
-        ));
+        settle_selected_dist_fixture_inputs(&mut receiver);
+        assert!(
+            !receiver.kernel.resident_has_staged_ingress(&subscriber),
+            "the original accepted arrival settles before mailbox observation"
+        );
         for signal in ["sigterm", "sigcont"] {
             let message = receiver
                 .test_take_mailbox_message(&subscriber)
@@ -14904,7 +14935,7 @@ mod tests {
             link_pairs: vec![],
             local_monitors: vec![],
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
         for (node, reason) in [
@@ -17064,12 +17095,12 @@ mod tests {
                 .kernel
                 .claim_resident_home()
                 .expect("the I/O worker claims the moved scheduler before delivery");
-            // One park is enough: the echo reader fires immediately.
-            // Give it a 50 ms cap in case the system is slow.
+            // Preserve the original bounded I/O parks and source turns.
             for _ in 0..10 {
                 sched.park_for_io(10);
                 for _ in 0..64 {
-                    sched.deliver_async_io_messages();
+                    // Drive the real read episode through its ordinary Home consumer.
+                    sched.run_one();
                     // Port output first enters the original staged arrival.
                     // Install that Action before the taskless mailbox fold.
                     if sched.kernel.resident_has_staged_ingress(&owner) {
@@ -17199,6 +17230,70 @@ mod tests {
         );
     }
 
+    // Observe dispatch order separately from postlease return settlement.
+    // A new PID outside the current stage fails immediately, even if a later
+    // turn would eventually run the expected child. Repeated original owners
+    // may settle their retained materialization or return between dispatches.
+    fn next_spawn_order_dispatch(
+        sched: &mut Scheduler,
+        allowed_new: &[DreamPid],
+        seen: &mut Vec<DreamPid>,
+        completed: &mut Vec<DreamPid>,
+    ) -> DreamPid {
+        for _ in 0..64 {
+            let result = sched.run_one();
+            let pid = match result {
+                RunResult::Yielded(pid) | RunResult::Waiting(pid) => pid,
+                RunResult::Exited(pid, SchedulerExitReason::Normal, _) => {
+                    assert!(
+                        !completed.contains(&pid),
+                        "one original terminal settles once"
+                    );
+                    completed.push(pid.clone());
+                    pid
+                }
+                RunResult::Drained | RunResult::ResidentActionWait(_) => continue,
+                other => panic!("unexpected spawn-order turn: {other:?}"),
+            };
+            if !seen.contains(&pid) {
+                assert!(
+                    allowed_new.contains(&pid),
+                    "unexpected first dispatch {pid:?}; expected {allowed_new:?}"
+                );
+                seen.push(pid.clone());
+                return pid;
+            }
+        }
+        panic!("the next permitted PID must dispatch within bounded source turns");
+    }
+
+    fn finish_spawn_order_terminals(
+        sched: &mut Scheduler,
+        seen: &[DreamPid],
+        completed: &mut Vec<DreamPid>,
+    ) {
+        for _ in 0..64 * seen.len() {
+            if completed.len() == seen.len() {
+                break;
+            }
+            match sched.run_one() {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, _) => {
+                    assert!(seen.contains(&pid));
+                    assert!(!completed.contains(&pid));
+                    completed.push(pid);
+                }
+                RunResult::Yielded(pid) | RunResult::Waiting(pid) => assert!(seen.contains(&pid)),
+                RunResult::Drained | RunResult::ResidentActionWait(_) => {}
+                other => panic!("unexpected spawn terminal: {other:?}"),
+            }
+        }
+        assert_eq!(
+            completed.len(),
+            seen.len(),
+            "every dispatched fixture retains its normal terminal"
+        );
+    }
+
     /// A spawn-intent drain that activates the only resident makes the current
     /// scheduler turn non-empty. The same `run_one` must dispatch that child
     /// instead of returning a stale `Drained` snapshot to its runtime owner.
@@ -17231,53 +17326,20 @@ mod tests {
 
         let first = sched.run_one();
         assert!(
-            matches!(first, RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) if pid == &child),
+            matches!(first, RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) | RunResult::Yielded(ref pid) | RunResult::Waiting(ref pid) if pid == &child),
             "spawn-intent activation must make the empty scheduler turn dispatchable; got {first:?}"
         );
+        let mut completed = if matches!(first, RunResult::Exited(..)) {
+            vec![child.clone()]
+        } else {
+            Vec::new()
+        };
+        finish_spawn_order_terminals(&mut sched, &[child], &mut completed);
     }
 
-    // -----------------------------------------------------------------------
-    // Regression: spawn_intent child precedes already-runnable process
-    //
-    // OTP contract (gen_server:init_it/6 + proc_lib:init_ack): the child calls
-    // `gen:register_name` BEFORE `proc_lib:init_ack`.  Therefore any process
-    // that observes the init_ack reply (i.e. the parent's start_link return)
-    // is guaranteed to see the child's name registration.  On C BEAM this is
-    // enforced structurally: the child executes on a scheduler thread
-    // concurrently and registers its name before the parent unblocks.
-    //
-    // On DREAM's single-threaded scheduler, a process already in the run queue
-    // (an "observer") can dequeue and call `whereis(shard_name)` before the
-    // child's first slot, because `drain_spawn_intents` (invoked at slot-end)
-    // appended the child to the BACK of the run queue.  The observer would then
-    // see nil -- a noproc on the subsequent gen_server:call.
-    //
-    // `drain_spawn_intents` queues the child at the front so its
-    // first slot runs before any process that was already runnable when the
-    // spawn intent was drained.
-    //
-    // OTP source: gen_server.erl `init_it/6`, proc_lib.erl `init_ack/2`.
-    // Phoenix.Tracker.Shard noproc race.
-    // -----------------------------------------------------------------------
-
-    /// Verify that when `drain_spawn_intents` fires at the end of a slot, the
-    /// newly created child task is placed at the FRONT of the run queue so it
-    /// runs before any process that was already runnable.
-    ///
-    /// Setup:
-    ///   - `observer_a` and `observer_b` are already in the run queue (they
-    ///     model Bandit or any other process that was runnable before the spawn).
-    ///   - `child` has a `spawn_intent` but is not yet in the run queue.
-    ///
-    /// Slot 1: `observer_a` runs its slot and exits. `drain_spawn_intents` fires
-    ///   at slot-end and enqueues `child` at the FRONT of the run queue ahead of
-    ///   `observer_b`.
-    ///
-    /// Slot 2: the fix guarantees `child` dequeues before `observer_b`.
-    ///
-    /// Without the fix (`enqueue` at back), slot 2 would run `observer_b` first,
-    /// and `child` would only run in slot 3 -- which is after a hypothetical
-    /// `whereis` call inside `observer_b`'s slot.
+    /// A child activated after the first observer's slot dispatches before
+    /// the already-runnable second observer. Return-source settlement may
+    /// require further turns; those turns cannot conceal a new out-of-order PID.
     #[test]
     fn spawn_intent_child_precedes_existing_runnable_process() {
         let atom_table = AtomTable::default();
@@ -17334,32 +17396,21 @@ mod tests {
             )
             .expect("pending BEAM child admission");
 
-        // Slot 1: observer_a runs and exits.  At slot-end, drain_spawn_intents
-        // fires: it finds `child` with a pending intent and enqueues it.
-        // With the fix, `child` is enqueued at the FRONT (before observer_b).
-        let slot1 = sched.run_one();
-        assert!(
-            matches!(slot1, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &observer_a),
-            "slot 1 must be observer_a exiting normally; got {slot1:?}"
+        let mut seen = Vec::new();
+        let mut completed = Vec::new();
+        assert_eq!(
+            next_spawn_order_dispatch(&mut sched, &[observer_a.clone()], &mut seen, &mut completed),
+            observer_a
         );
-
-        // Slot 2: child must dequeue BEFORE observer_b.  Before the fix,
-        // observer_b would run here (back-enqueue) and a whereis call inside
-        // observer_b's slot would not yet see any name registered by child.
-        let slot2 = sched.run_one();
-        assert!(
-            matches!(slot2, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &child_pid),
-            "slot 2 must be child (front-enqueued by drain_spawn_intents); \
-             got {slot2:?} -- without the fix observer_b would run here, \
-             allowing it to call whereis before child registers its name"
+        assert_eq!(
+            next_spawn_order_dispatch(&mut sched, &[child_pid.clone()], &mut seen, &mut completed),
+            child_pid
         );
-
-        // Slot 3: now observer_b runs.
-        let slot3 = sched.run_one();
-        assert!(
-            matches!(slot3, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &observer_b),
-            "slot 3 must be observer_b; got {slot3:?}"
+        assert_eq!(
+            next_spawn_order_dispatch(&mut sched, &[observer_b.clone()], &mut seen, &mut completed),
+            observer_b
         );
+        finish_spawn_order_terminals(&mut sched, &seen, &mut completed);
     }
 
     #[test]
@@ -17396,63 +17447,44 @@ mod tests {
 
         let result = sched.run_one();
         assert!(
-            matches!(result, RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) if pid == &resident),
-            "the resident task must run first; got {result:?}"
+            matches!(result, RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) | RunResult::Yielded(ref pid) | RunResult::Waiting(ref pid) if pid == &resident),
+            "the unrelated resident must dispatch first; got {result:?}"
+        );
+        let mut resident_completed = matches!(result, RunResult::Exited(..));
+        for _ in 0..64 {
+            if resident_completed && !sched.test_contains_resident(&child) {
+                break;
+            }
+            match sched.run_one() {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, _) => {
+                    assert_eq!(
+                        pid, resident,
+                        "the missing child cannot execute unrelated code"
+                    );
+                    assert!(!resident_completed);
+                    resident_completed = true;
+                }
+                RunResult::Exception(pid, _) => assert_eq!(pid, child),
+                RunResult::Yielded(pid) | RunResult::Waiting(pid) => {
+                    assert!(pid == child || pid == resident)
+                }
+                RunResult::Drained | RunResult::ResidentActionWait(_) => {}
+                other => panic!("unexpected unavailable-spawn turn: {other:?}"),
+            }
+        }
+        assert!(
+            resident_completed,
+            "the original unrelated resident returns normally"
         );
         assert!(
             !sched.test_contains_resident(&child),
-            "an unavailable spawn target must exit undef instead of running a matching function from another module"
+            "an unavailable spawn target must exit undef instead of borrowing unrelated code"
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Regression (fresh-eyes-v2 F3): enqueue_front batch priority-inversion
-    //
-    // When `drain_spawn_intents` fires and there are N pending intents, each
-    // child is pushed to the FRONT of the run queue via `push_front`.  With
-    // N=10 the final queue shape is:
-    //
-    //   [C_last_iterated, ..., C_first_iterated, B]
-    //
-    // where B was already runnable before the drain.  The invariant under
-    // test: B is NOT permanently starved -- it runs after the entire batch
-    // (bounded by N slots) and before any subsequent batch from a different
-    // parent (which can only front-insert relative to whatever is in the
-    // queue AFTER B, since B itself has already run).
-    //
-    // Note: `iter_pids` iterates a HashMap, so the order among C1..C10 is
-    // non-deterministic.  The test therefore asserts set-membership (all 10
-    // children run before B) rather than a specific ordering within the batch.
-    //
-    // Fresh-eyes-v2 F3 observation: "the test pins only one-child /
-    // one-observer; a 10-child batch would push B back 10 slots, and a
-    // second batch from a different parent could compound that."  This test
-    // documents the per-batch bound: B waits at most N slots per batch, never
-    // accumulates across rounds.
-    // -----------------------------------------------------------------------
-
-    /// Verify that a 10-child `enqueue_front` batch does not permanently starve
-    /// a process B that was already in the run queue when the drain fired.
-    ///
-    /// Setup:
-    ///   - `driver` is in the run queue; B is behind it.
-    ///   - C1..C10 each have a `spawn_intent` (not yet active in Store lanes).
-    ///
-    /// Round 1:
-    ///   - Slot 1: driver runs and exits; `drain_spawn_intents` fires and
-    ///     front-inserts all 10 children ahead of B.
-    ///   - Slots 2-11: all 10 children run (order within the batch is
-    ///     non-deterministic because `iter_pids` walks a HashMap).
-    ///   - Slot 12: B runs -- confirming it is not starved.
-    ///
-    /// Round 2 (cross-batch bound):
-    ///   - D1..D10 are pre-loaded with spawn_intents before B's slot.
-    ///   - `driver2` is enqueued after B.
-    ///   - When B runs (slot 12) and exits, `drain_spawn_intents` fires again
-    ///     and front-inserts D1..D10 ahead of `driver2`.
-    ///   - Slots 13-22: all 10 D children run.
-    ///   - Slot 23: `driver2` runs -- confirming cross-batch starvation also
-    ///     does not occur; each batch is independently bounded.
+    /// Each finite front-inserted batch dispatches all its children before
+    /// the previously queued observer. Repeated retained-source turns remain
+    /// bounded, and both observers dispatch before the next stage completes.
     #[test]
     fn enqueue_front_batch_does_not_starve_pre_queued_process() {
         let atom_table = AtomTable::default();
@@ -17514,43 +17546,18 @@ mod tests {
             child_pids.push(pid);
         }
 
-        // ---- Round 1 -------------------------------------------------------
-
-        // Slot 1: driver exits; drain fires; C1..C10 are front-inserted ahead
-        // of B.  Queue after drain: [C_?, ..., C_?, B] (order within the
-        // batch is non-deterministic).
-        let slot1 = sched.run_one();
-        assert!(
-            matches!(slot1, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &driver),
-            "slot 1 must be driver; got {slot1:?}"
-        );
-
-        // Slots 2-11: all 10 children must run before B.
-        let mut seen_children: std::collections::HashSet<(u32, u32)> =
-            std::collections::HashSet::new();
-        for slot_n in 2..=11 {
-            let result = sched.run_one();
-            let ran_pid = match &result {
-                RunResult::Exited(p, SchedulerExitReason::Normal, _) => p.clone(),
-                other => panic!("slot {slot_n} expected a normal exit; got {other:?}"),
-            };
-            assert!(
-                child_pids.contains(&ran_pid),
-                "slot {slot_n}: expected one of the 10 children to run, \
-                 but got {ran_pid:?} -- if B ran here the batch is not fully \
-                 draining before B, which would indicate a starvation risk"
-            );
-            seen_children.insert(
-                ran_pid
-                    .local_parts(sched.vm_identity_domain())
-                    .expect("a completed child belongs to this VM"),
-            );
-        }
+        let mut seen = Vec::new();
+        let mut completed = Vec::new();
         assert_eq!(
-            seen_children.len(),
-            10,
-            "all 10 children must have run exactly once before B"
+            next_spawn_order_dispatch(&mut sched, &[driver.clone()], &mut seen, &mut completed),
+            driver
         );
+        let mut seen_children = std::collections::HashSet::new();
+        for _ in 0..child_pids.len() {
+            let pid = next_spawn_order_dispatch(&mut sched, &child_pids, &mut seen, &mut completed);
+            assert!(seen_children.insert(pid.local_parts(sched.vm_identity_domain()).unwrap()));
+        }
+        assert_eq!(seen_children.len(), child_pids.len());
 
         // Pre-load D1..D10 spawn intents BEFORE B's slot.  When B exits,
         // drain fires and these are front-inserted ahead of driver2.
@@ -17587,47 +17594,22 @@ mod tests {
             SpawnOpts::default(),
         );
 
-        // Slot 12: B runs and exits.  drain fires; D1..D10 are front-inserted
-        // ahead of driver2.
-        let slot12 = sched.run_one();
-        assert!(
-            matches!(slot12, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &b),
-            "slot 12 must be B (not starved by the 10-child batch); got {slot12:?}"
-        );
-
-        // ---- Round 2 -------------------------------------------------------
-
-        // Slots 13-22: all 10 D children must run before driver2.
-        let mut seen_d: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-        for slot_n in 13..=22 {
-            let result = sched.run_one();
-            let ran_pid = match &result {
-                RunResult::Exited(p, SchedulerExitReason::Normal, _) => p.clone(),
-                other => panic!("slot {slot_n} expected a normal exit; got {other:?}"),
-            };
-            assert!(
-                d_child_pids.contains(&ran_pid),
-                "slot {slot_n}: expected one of the 10 D children to run before driver2, \
-                 but got {ran_pid:?}"
-            );
-            seen_d.insert(
-                ran_pid
-                    .local_parts(sched.vm_identity_domain())
-                    .expect("a completed child belongs to this VM"),
-            );
-        }
         assert_eq!(
-            seen_d.len(),
-            10,
-            "all 10 D children must have run before driver2"
+            next_spawn_order_dispatch(&mut sched, &[b.clone()], &mut seen, &mut completed),
+            b
         );
-
-        // Slot 23: driver2 runs -- not permanently starved by the second batch.
-        let slot23 = sched.run_one();
-        assert!(
-            matches!(slot23, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &driver2),
-            "slot 23 must be driver2 (cross-batch starvation must not occur); got {slot23:?}"
+        let mut seen_d = std::collections::HashSet::new();
+        for _ in 0..d_child_pids.len() {
+            let pid =
+                next_spawn_order_dispatch(&mut sched, &d_child_pids, &mut seen, &mut completed);
+            assert!(seen_d.insert(pid.local_parts(sched.vm_identity_domain()).unwrap()));
+        }
+        assert_eq!(seen_d.len(), d_child_pids.len());
+        assert_eq!(
+            next_spawn_order_dispatch(&mut sched, &[driver2.clone()], &mut seen, &mut completed),
+            driver2
         );
+        finish_spawn_order_terminals(&mut sched, &seen, &mut completed);
     }
 
     // -----------------------------------------------------------------------

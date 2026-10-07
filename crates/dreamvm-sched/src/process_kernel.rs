@@ -60223,6 +60223,26 @@ impl ProcessKernel {
         let route = match self.state.prepare_resident_delivery_route(target) {
             Ok(Some(route)) => route,
             Ok(None) => {
+                if watcher.local_parts(self.state.identity_domain()).is_none() {
+                    let pending = match registered_name {
+                        Some(name) => dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
+                            name: name.atom().clone(),
+                            watcher: watcher.clone(),
+                            ref_: ref_.clone(),
+                        },
+                        None => dreamvm_process::PendingDistRelationshipNoproc::Monitor {
+                            local: target.clone(),
+                            watcher: watcher.clone(),
+                            ref_: ref_.clone(),
+                        },
+                    };
+                    let pending = match self.state.prepare_dist_relationship_noproc(pending) {
+                        Ok(pending) => pending,
+                        Err(_) => return Ok(SelectedInboundRelationshipPublication::Retry),
+                    };
+                    self.state.commit_dist_relationship_noproc(pending);
+                    return Ok(SelectedInboundRelationshipPublication::Settled { incident: None });
+                }
                 let object = match registered_name {
                     Some(name) => dreamvm_resources::CrossSchedMonitorObject::Name {
                         name,

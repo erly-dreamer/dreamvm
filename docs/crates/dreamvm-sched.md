@@ -1,5 +1,10 @@
 # dreamvm-sched
 
+A cross-scheduler monitor of a missing local target publishes remote-watcher
+`noproc` through the original prepared distribution relationship outbox. Local
+watchers retain the canonical monitor-DOWN arrival path. Refusal occurs before
+response publication and retains the original monitor request.
+
 Exact routed suspension-release preparation admits and publishes the original
 trap candidate before withdrawing a hold. Both installed and extracted Store
 loans preserve the request on admission refusal. Clearing the final hold can
