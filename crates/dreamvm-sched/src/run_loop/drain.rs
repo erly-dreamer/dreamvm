@@ -4444,15 +4444,48 @@ impl Scheduler {
         clippy::result_large_err,
         reason = "refusal retains the original Home FIFO head"
     )]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the original event and independent incident retire separately"
+    )]
+    fn finish_original_home_port_connect_trace(
+        &mut self,
+        mut trace: Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
+        linked: bool,
+        mut incident: Option<Box<dyn std::any::Any + Send>>,
+    ) -> (
+        Option<Box<dyn std::any::Any + Send>>,
+        Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
+    ) {
+        use crate::process_kernel::retain_first_panic;
+        if !linked {
+            if let Some(trace) = trace.take() {
+                retain_first_panic(trace.retire(), &mut incident);
+            }
+        } else if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
+            let mut trace = trace.take().expect("original builtin getting_linked event");
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
+                }))
+                .and_then(|result| result),
+                &mut incident,
+            );
+            retain_first_panic(trace.retire(), &mut incident);
+        }
+        (incident, trace)
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original Home FIFO head"
+    )]
     fn settle_original_home_port_connect(
         &mut self,
         port: &DreamPort,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
-        (
-            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-            Option<Box<dyn std::any::Any + Send>>,
-        ),
+        SelectedPortHomeExitSettlement,
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     > {
         use dreamvm_node_substrate::selected_port_home::{
@@ -4488,22 +4521,73 @@ impl Scheduler {
                 {
                     Ok(Some(prepared)) => prepared,
                     Ok(None) => {
-                        return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None));
+                        return Ok((
+                            ResultCall::Call(Err(ResidentPortCallError::Badarg)),
+                            None,
+                            None,
+                        ));
                     }
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
                     Err(_) => {
-                        return Ok((ResultCall::Call(Err(ResidentPortCallError::Badarg)), None));
+                        return Ok((
+                            ResultCall::Call(Err(ResidentPortCallError::Badarg)),
+                            None,
+                            None,
+                        ));
                     }
                 };
-                if !prepared.requires_target_service() {
-                    match prepared.commit(&mut self.io.port_table) {
-                        Ok(_) => return Ok((terminal(), None)),
-                        Err(prepared) => {
+                let vm = Arc::clone(&self.env.vm_registries);
+                let sessions = vm
+                    .trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let domain = self.io.port_table.identity_domain().clone();
+                let identity =
+                    dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&original, &domain)
+                        .expect("prepared original connect qualifies its Port");
+                let trace = if sessions.has_selected_port_trace(&identity, &domain) {
+                    match crate::process_kernel::PreparedSelectedPortCloseTrace::prepare_process_event(
+                        self.kernel.state_mut(), &mut self.io.port_table, &sessions,
+                        &original, &Atom::known("getting_linked"), &new_owner, self.id.0,
+                    ) {
+                        Ok(trace) => Some(trace),
+                        Err(source) => {
+                            drop(sessions);
                             drop(prepared);
+                            if let Some(source) = source && let Err(incident) = source.retire() {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            return Err(restore());
+                        }
+                    }
+                } else {
+                    None
+                };
+                if !prepared.requires_target_service() {
+                    match prepared.commit_canonical(&mut self.io.port_table) {
+                        Ok(committed) => {
+                            drop(sessions);
+                            let outcome = committed.finish_callbacks();
+                            let (incident, trace) = self.finish_original_home_port_connect_trace(
+                                trace,
+                                outcome.linked,
+                                outcome.incident,
+                            );
+                            return Ok((terminal(), incident, trace));
+                        }
+                        Err(prepared) => {
+                            drop(sessions);
+                            drop(prepared);
+                            if let Some(trace) = trace
+                                && let Err(incident) = trace.retire()
+                            {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
                             return Err(restore());
                         }
                     }
                 }
+                drop(sessions);
                 let (ack, wait) = Ack::channel();
                 let grant = match prepared.prepare_target_grant(ack) {
                     Ok(grant) => grant,
@@ -4511,9 +4595,21 @@ impl Scheduler {
                         drop(ack);
                         drop(wait);
                         drop(prepared);
+                        if let Some(trace) = trace
+                            && let Err(incident) = trace.retire()
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
                         return Err(restore());
                     }
                 };
+                if let Some(trace) = trace {
+                    self.kernel.retain_selected_port_connect_trace(
+                        trace,
+                        original.clone(),
+                        new_owner.clone(),
+                    );
+                }
                 Call::ConnectAwait {
                     prepared,
                     grant: Some(grant),
@@ -4532,8 +4628,8 @@ impl Scheduler {
                 };
                 let owner = match self.io.port_table.owner_snapshot(port) {
                     Ok(Some(owner)) => owner,
-                    Ok(None) => return Ok((terminal(), None)),
-                    Err(_) => return Ok((terminal(), None)),
+                    Ok(None) => return Ok((terminal(), None, None)),
+                    Err(_) => return Ok((terminal(), None, None)),
                 };
                 if owner != connected {
                     let reason = OwnedTerm::portable_atom(Atom::known("badsig"));
@@ -4554,7 +4650,7 @@ impl Scheduler {
                             .commit_selected_natural_port_exit(delivery)
                             .err()
                     });
-                    return Ok((terminal(), incident));
+                    return Ok((terminal(), incident, None));
                 }
                 let mut prepared = match self.io.port_table.prepare_port_bang_connect(
                     port,
@@ -4562,9 +4658,9 @@ impl Scheduler {
                     new_owner.clone(),
                 ) {
                     Ok(Some(prepared)) => prepared,
-                    Ok(None) => return Ok((terminal(), None)),
+                    Ok(None) => return Ok((terminal(), None, None)),
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
-                    Err(_) => return Ok((terminal(), None)),
+                    Err(_) => return Ok((terminal(), None, None)),
                 };
                 let outcome = prepared.commit_bang_at_home(&mut self.io.port_table);
                 if outcome.accepted {
@@ -4580,7 +4676,7 @@ impl Scheduler {
                         crate::host_attachment::retire_panic_contained(later);
                     }
                 }
-                return Ok((terminal(), incident));
+                return Ok((terminal(), incident, None));
             }
             call => call,
         };
@@ -4671,6 +4767,10 @@ impl Scheduler {
         }
         let result = outcome.as_ref().expect("same wait produced an outcome");
         let accepted = result.accepted;
+        let linked = accepted && result.linked;
+        let trace = self
+            .kernel
+            .take_selected_port_connect_trace(prepared.port(), prepared.target());
         if accepted {
             prepared.finish_target_outcome(result);
             prepared.finish_target_publication(&mut self.io.port_table);
@@ -4689,6 +4789,8 @@ impl Scheduler {
                 crate::host_attachment::retire_panic_contained(later);
             }
         }
+        let (incident, trace) =
+            self.finish_original_home_port_connect_trace(trace, linked, incident);
         Ok((
             if accepted {
                 terminal()
@@ -4696,6 +4798,7 @@ impl Scheduler {
                 ResultCall::Call(Err(ResidentPortCallError::Badarg))
             },
             incident,
+            trace,
         ))
     }
 
@@ -5139,13 +5242,14 @@ impl Scheduler {
                         new_owner,
                     },
                 );
-                if let Ok((_, incident)) = &mut executed {
+                if let Ok((_, incident, trace)) = &mut executed {
+                    assert!(trace.is_none(), "bang connect inserts no link endpoint");
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
                         incident,
                     );
                 }
-                executed.map(|(result, incident)| (result, incident, None))
+                executed
             }
             Bang::Close { connected } => {
                 let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -6143,13 +6247,19 @@ impl Scheduler {
                         );
                         self.arm_selected_native_continuation_retry();
                     }
-                    Ok((result, incident)) => {
+                    Ok((result, incident, trace)) => {
                         let result = SelectedPortHomeCompletion {
                             port,
                             resume_ip,
                             result,
                             incident,
                         };
+                        if let Some(trace) = trace {
+                            self.kernel
+                                .retain_selected_port_close_trace(trace, completion, result);
+                            self.arm_selected_native_continuation_retry();
+                            return;
+                        }
                         if let Err(rejected) = completion.send_recovering(
                             dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
                         ) {

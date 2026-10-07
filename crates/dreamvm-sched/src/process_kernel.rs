@@ -53890,6 +53890,7 @@ struct SelectedPortCloseTraceState {
     downs: Option<dreamvm_port::PreparedPortTraceMonitorDownRetention>,
     closed_delivery: Option<dreamvm_port::PreparedPortClosedDelivery>,
     completion: Option<SelectedPortCloseTraceCompletion>,
+    connect: Option<(dreamvm_term::Port, DreamPid)>,
 }
 
 #[cfg(feature = "beam")]
@@ -53951,6 +53952,7 @@ impl PreparedSelectedPortCloseTrace {
             downs: None,
             closed_delivery: None,
             completion: None,
+            connect: None,
         });
         let mut prepared = Self { storage };
         match sessions.selected_port_trace_routes(
@@ -54006,6 +54008,7 @@ impl PreparedSelectedPortCloseTrace {
             downs: None,
             closed_delivery: None,
             completion: None,
+            connect: None,
         });
         let mut prepared = Self { storage };
         match table.prepare_trace_monitor_down_retention(port) {
@@ -54169,6 +54172,10 @@ impl PreparedSelectedPortCloseTrace {
         if let Some(delivery) = source.closed_delivery {
             retain_first_panic(delivery.retire(), &mut first);
         }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source.connect))),
+            &mut first,
+        );
         if let Some(completion) = source.completion {
             match completion {
                 SelectedPortCloseTraceCompletion::Caller(destination, completion) => {
@@ -71927,6 +71934,49 @@ impl ProcessKernel {
             }
     }
 
+    /// Preserve the original event source before publishing its target grant.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_selected_port_connect_trace(
+        &mut self,
+        mut trace: PreparedSelectedPortCloseTrace,
+        port: dreamvm_term::Port,
+        target: DreamPid,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        trace.storage[0].connect = Some((port, target));
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
+            None,
+            Some(trace),
+            Vec::new(),
+        ));
+    }
+
+    /// Withdraw only the source paired with this exact original target grant.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_selected_port_connect_trace(
+        &mut self,
+        port: &dreamvm_term::Port,
+        target: &DreamPid,
+    ) -> Option<PreparedSelectedPortCloseTrace> {
+        let head = self.pending_selected_host_relationship.as_ref()?;
+        let trace = head.1.as_ref()?;
+        assert!(head.0.is_none() && head.2.is_empty());
+        assert!(trace.storage[0].completion.is_none());
+        assert!(
+            trace.storage[0]
+                .connect
+                .as_ref()
+                .is_some_and(|(original, owner)| original == port && owner == target)
+        );
+        let mut head = self
+            .pending_selected_host_relationship
+            .take()
+            .expect("same original connect head");
+        let mut trace = head.1.take().expect("same original connect event");
+        trace.storage[0].connect = None;
+        Some(trace)
+    }
+
     /// Retain an executed close and its trace on the original Home FIFO head.
     #[cfg(feature = "beam")]
     pub(crate) fn retain_selected_port_close_trace(
@@ -72011,7 +72061,11 @@ impl ProcessKernel {
         if self
             .pending_selected_host_relationship
             .as_ref()
-            .is_none_or(|head| head.1.is_none())
+            .is_none_or(|head| {
+                head.1
+                    .as_ref()
+                    .is_none_or(|trace| trace.storage[0].completion.is_none())
+            })
         {
             return false;
         }
@@ -72080,6 +72134,26 @@ impl ProcessKernel {
     /// Withdraw the retained relationship at the current HostOp FIFO head.
     #[cfg(feature = "beam")]
     pub(crate) fn take_pending_host_relationship(&mut self) -> Option<HostOp> {
+        if let Some(head) = self.pending_selected_host_relationship.as_mut()
+            && let Some(trace) = head.1.as_ref()
+            && trace.storage[0].completion.is_none()
+            && let Some((port, target)) = trace.storage[0].connect.as_ref()
+        {
+            assert!(head.2.is_empty());
+            let Some(HostOp::SelectedPortHome(request)) = head.0.as_ref() else {
+                return None;
+            };
+            assert!(&request.port == port);
+            let dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::ConnectAwait {
+                prepared,
+                ..
+            } = &request.call
+            else {
+                unreachable!("the original connect head retains only its own grant");
+            };
+            assert!(prepared.port() == port && prepared.target() == target);
+            return head.0.take();
+        }
         if self
             .pending_selected_host_relationship
             .as_ref()
@@ -72107,6 +72181,30 @@ impl ProcessKernel {
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) {
+        if let Some(head) = self.pending_selected_host_relationship.as_mut() {
+            assert!(head.0.is_none() && head.2.is_empty());
+            let trace = head
+                .1
+                .as_ref()
+                .expect("same original unexecuted connect event");
+            assert!(trace.storage[0].completion.is_none());
+            let (port, target) = trace.storage[0]
+                .connect
+                .as_ref()
+                .expect("original grant qualifiers");
+            let dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::ConnectAwait {
+                prepared,
+                ..
+            } = &request.call
+            else {
+                unreachable!("only the original grant can rejoin its event head");
+            };
+            assert!(
+                &request.port == port && prepared.port() == port && prepared.target() == target
+            );
+            head.0 = Some(HostOp::SelectedPortHome(request));
+            return;
+        }
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship =
             Some(PendingSelectedHostRelationship::from_operation(Some(

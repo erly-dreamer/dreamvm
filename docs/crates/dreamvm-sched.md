@@ -5041,6 +5041,17 @@ unlink does not emit an invented event. Pinned OTP io.c port_unlink supplies
 this event law; connected acknowledgements belong to SEND tracing and are not
 fabricated PORTS events.
 
+Original-Home BIF connect preadmits getting_linked before its target grant.
+The exact original Port and target qualify the source on the same Home head;
+only that ConnectAwait request can rejoin the unexecuted source while later
+HostOps remain blocked. The actual graph receipt decides whether a new link
+exists, so an existing endpoint or refused grant retires the event without
+calling its tracer. Accepted custom events retain the original caller
+completion after the grant and cannot replay owner or graph mutation.
+Bang connect adds no endpoint and emits no getting_linked event. Direct Port
+trace mutation still requires final original-Home publication after its
+callback, because an earlier Home query does not fence a running target grant.
+
 Physical halt and owner shutdown fallback preadmit each actual Port's trace
 association retirement before destructive withdrawal. The trace guard spans
 canonical table and Live removal, then allocation-free association transfer.
