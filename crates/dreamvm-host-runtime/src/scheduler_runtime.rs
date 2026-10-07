@@ -715,6 +715,14 @@ impl SchedulerRuntime {
                         if park_for_resident_action_if_needed(&result, &mut sibling) {
                             continue;
                         }
+                        // Retained HostOp build and callback holders own another turn
+                        // even when no resident is on a compute lane.
+                        if matches!(result, RunResult::Drained)
+                            && scheduler_has_retained_work(&sibling)
+                        {
+                            sibling.park_for_io_public(1);
+                            continue;
+                        }
                         if matches!(result, RunResult::Drained)
                             && !scheduler_has_pollable_traps(&sibling)
                         {
@@ -909,6 +917,14 @@ impl SchedulerRuntime {
                         continue;
                     }
                     if park_for_resident_action_if_needed(&result, &mut scheduler) {
+                        continue;
+                    }
+                    // Retained HostOp build and callback holders own another turn
+                    // even when no resident is on a compute lane.
+                    if matches!(result, RunResult::Drained)
+                        && scheduler_has_retained_work(&scheduler)
+                    {
+                        scheduler.park_for_io_public(1);
                         continue;
                     }
                     if matches!(result, RunResult::Drained)
@@ -1449,6 +1465,16 @@ fn park_for_resident_action_if_needed(result: &RunResult, scheduler: &mut Schedu
 
 #[cfg(not(feature = "beam"))]
 fn park_for_resident_action_if_needed(_result: &RunResult, _scheduler: &mut Scheduler) -> bool {
+    false
+}
+
+#[cfg(feature = "beam")]
+fn scheduler_has_retained_work(scheduler: &Scheduler) -> bool {
+    scheduler.has_runnable_work()
+}
+
+#[cfg(not(feature = "beam"))]
+fn scheduler_has_retained_work(_scheduler: &Scheduler) -> bool {
     false
 }
 

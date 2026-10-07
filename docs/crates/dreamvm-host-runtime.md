@@ -1269,3 +1269,9 @@ Ordinary BEAM turns reuse that exact VM installation; native-only runtime
 composition keeps its native process-kernel drive path. The context is created
 on the physical driver thread and restores previous thread-local state when
 that driver returns or unwinds.
+
+A dedicated driver's empty compute lane does not settle a retained off-VM call,
+send or callback. It observes the scheduler's existing runnable-work predicate
+and uses a bounded retry before the ordinary idle backstop. The original
+semantic source, build and publication holders remain the only authority;
+no independent wake flag or request copy participates.

@@ -190,7 +190,13 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
     BootExecutor::new(&mut sched)
         .with_init_status_lifecycle()
         .run(&script)
-        .expect("prim_load must make the later apply callable");
+        .unwrap_or_else(|error| match error {
+            BootExecError::ApplyFailed { reason, .. } => panic!(
+                "prim_load must make the later apply callable: {:?}",
+                dreamvm_etf::owned_to_etf(reason).expect("project boot apply failure"),
+            ),
+            error => panic!("prim_load must make the later apply callable: {error:?}"),
+        });
 
     // An auxiliary executor does not replace the completed system lifecycle,
     // even if its script carries a private progress annotation.
