@@ -55,9 +55,22 @@ continuation_case(Type) ->
     RawRepaired = ets:repair_continuation(Transported, MatchSpec),
     CompiledRepaired = ets:repair_continuation(Transported, Compiled),
     Expected = lists:sort(Objects),
-    Summary = {is_tuple(Continuation),
+    SavedTable = term_to_binary(Table),
+    RestoredTable = binary_to_term(SavedTable),
+    LiveHandle = ets:lookup(RestoredTable, 1) =:= [{1, 1}],
+    ContinuationSummary = {is_tuple(Continuation),
                lists:sort(First ++ drain(RawRepaired, [])) =:= Expected,
                lists:sort(First ++ drain(CompiledRepaired, [])) =:= Expected},
+    true = ets:delete(Table),
+    %% Neither an already recovered marker nor saved bytes retain the table.
+    ExistingRejected = try ets:lookup(RestoredTable, 1) of
+        _ -> false
+    catch error:badarg -> true end,
+    DecodedRejected = try ets:lookup(binary_to_term(SavedTable), 1) of
+        _ -> false
+    catch error:badarg -> true end,
+    Summary = {ContinuationSummary, LiveHandle,
+               ExistingRejected, DecodedRejected},
     io:format("continuation_~s|~0p~n", [Type, Summary]).
 
 main(_) ->
@@ -85,8 +98,8 @@ fn ets_slot_and_serialized_continuation_contracts_match_otp() {
             "slot_delete_bag|{true,true,true,true}",
             "slot_delete_duplicate_bag|{true,true,true,true}",
             "slot_delete_set_read_concurrency|{true,true,true,true}",
-            "continuation_set|{true,true,true}",
-            "continuation_ordered_set|{true,true,true}",
+            "continuation_set|{{true,true,true},true,true,true}",
+            "continuation_ordered_set|{{true,true,true},true,true,true}",
         ],
         "sanity: pinned OTP ETS traversal baseline changed:\n{otp:#?}\nfull output:\n{otp_out}",
     );

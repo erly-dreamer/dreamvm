@@ -2441,13 +2441,21 @@ impl ResidentEtsRegistry {
         }
     }
 
+    /// Bind this canonical directory as its VM's weak reference recovery service.
+    /// Anonymous table handles recover only while the original table is indexed;
+    /// compiled programs retain their independent weak payload lifetime.
+    #[doc(hidden)]
+    pub fn bind_reference_recovery(self: &Arc<Self>) {
+        let recovery: Arc<dyn dreamvm_term::MagicReferenceRecovery> = self.clone();
+        self.vm
+            .bind_magic_reference_recovery(Arc::downgrade(&recovery));
+    }
+
     pub(crate) fn publish_compiled_match_spec(
         self: &Arc<Self>,
         owner: &Arc<crate::SelectedEtsCompiledMatchSpec>,
     ) -> Result<(), std::collections::TryReserveError> {
-        let recovery: Arc<dyn dreamvm_term::MagicReferenceRecovery> = self.clone();
-        self.vm
-            .bind_magic_reference_recovery(Arc::downgrade(&recovery));
+        self.bind_reference_recovery();
         let mut entries = self
             .compiled_specs
             .write()
@@ -4430,6 +4438,20 @@ impl ResidentEtsRegistry {
 impl dreamvm_term::MagicReferenceRecovery for ResidentEtsRegistry {
     fn recover_magic_reference(&self, identity: &Ref) -> Option<MagicPayload> {
         identity.local_parts(&self.vm)?;
+        // Match directory publication/removal lock order. Clone only the
+        // canonical marker, without retaining or reconstructing a table.
+        {
+            let tables = self.tables();
+            let references = self
+                .references
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(table) = references.get(identity).and_then(|id| tables.get(id)) {
+                if table.tid.identity() == identity {
+                    return Some(table.tid.payload());
+                }
+            }
+        }
         let owner = {
             let entries = self
                 .compiled_specs

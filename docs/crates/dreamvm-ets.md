@@ -18,7 +18,12 @@ The ordinary registry has no migration selector.
 magic references to `ResidentEtsTable`. `TableId` is internal and is never a
 BEAM table handle. A table retains its owner, access policy, optional heir,
 creation options, and independently owned object roots. The registry checks
-publication generations and removes all directory indexes together.
+publication generations and removes all directory indexes together. Same-VM ETF
+recovery clones an anonymous table's original marker only while its exact
+reference and table remain in those canonical indexes. The environment binds
+this weak recovery service at construction, independently of compiled match
+specifications. Serialized bytes retain no table or program owner; removed
+and foreign table references cannot recover a live marker.
 
 Hash tables use the selected term-owned persistent hash store. Ordered sets use
 immutable ordered versions. Mutations prepare an unpublished version; the
