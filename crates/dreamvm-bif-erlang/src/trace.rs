@@ -210,28 +210,74 @@ fn selected_monitor_session_specifier(
         .map(SelectedMonitorSessionSpecifier::Custom))
 }
 
-fn selected_live_monitor_session(
+fn selected_monitor_session_candidate(
     sessions: &SessionMap,
-    specifier: SelectedMonitorSessionSpecifier,
-) -> Option<(u64, Option<Arc<SelectedTraceSessionHandle>>)> {
+    specifier: &SelectedMonitorSessionSpecifier,
+) -> Option<u64> {
     match specifier {
-        SelectedMonitorSessionSpecifier::Legacy => Some((SESSION_DEFAULT, None)),
+        SelectedMonitorSessionSpecifier::Legacy => Some(SESSION_DEFAULT),
         SelectedMonitorSessionSpecifier::Custom(SelectedSessionArgument::Strong {
             id,
             name,
             weak_id,
         }) => {
-            let handle = sessions.selected_session_handle(id)?;
-            (handle.identity().name() == &name && handle.identity().weak_id() == weak_id)
-                .then_some((id, Some(handle)))
+            let row = sessions.get(*id)?;
+            (row.selected_weak_id == Some(*weak_id)
+                && row.name.as_deref() == Some(name.as_str())
+                && row.selected_session_handle.is_some())
+            .then_some(*id)
         }
         SelectedMonitorSessionSpecifier::Custom(SelectedSessionArgument::Weak {
             name,
             weak_id,
-        }) => {
-            let id = sessions.selected_weak_session_id(&name, weak_id)?;
-            Some((id, Some(sessions.selected_session_handle(id)?)))
-        }
+        }) => sessions.selected_weak_session_candidate(name, *weak_id),
+    }
+}
+
+fn selected_live_monitor_session(
+    sessions: &SessionMap,
+    specifier: SelectedMonitorSessionSpecifier,
+) -> Option<(u64, Option<Arc<SelectedTraceSessionHandle>>)> {
+    let id = selected_monitor_session_candidate(sessions, &specifier)?;
+    if matches!(specifier, SelectedMonitorSessionSpecifier::Legacy) {
+        Some((id, None))
+    } else {
+        // Identity rejection is scalar and precedes acquisition. A successful
+        // upgrade transfers the exact owner to the caller without a local drop.
+        Some((id, Some(sessions.selected_session_handle(id)?)))
+    }
+}
+
+fn selected_retained_monitor_session(
+    call: &mut NativeCall<'_>,
+    sessions: &SessionMap,
+    specifier: SelectedMonitorSessionSpecifier,
+) -> Result<
+    Option<(u64, Option<Arc<SelectedTraceSessionHandle>>)>,
+    dreamvm_bif_traits::NativeCallBackendRejection,
+> {
+    let Some(id) = selected_monitor_session_candidate(sessions, &specifier) else {
+        return Ok(None);
+    };
+    if matches!(specifier, SelectedMonitorSessionSpecifier::Legacy) {
+        return Ok(Some((id, None)));
+    }
+    call.prepare_trace_session_retirement()?;
+    let mut resolved = None;
+    call.retain_trace_session_handle_with(|| {
+        let handle = sessions.selected_session_handle(id)?;
+        resolved = Some((id, Some(Arc::clone(&handle))));
+        Some(handle)
+    })?;
+    Ok(resolved)
+}
+
+fn selected_monitor_custody_error(
+    error: dreamvm_bif_traits::NativeCallBackendRejection,
+) -> ExceptionSpec {
+    match error {
+        dreamvm_bif_traits::NativeCallBackendRejection::Allocation => ExceptionSpec::SystemLimit,
+        dreamvm_bif_traits::NativeCallBackendRejection::Invariant => ExceptionSpec::RustPanic,
     }
 }
 
@@ -3607,6 +3653,70 @@ fn selected_trace_info_destination(
     }
 }
 
+fn selected_trace_info_pin_sessions(
+    call: &mut NativeCall<'_>,
+    map: &SessionMap,
+) -> Result<(), ExceptionSpec> {
+    call.prepare_trace_session_retirements(map.0.len())
+        .map_err(|error| match error {
+            dreamvm_bif_traits::NativeCallBackendRejection::Allocation => {
+                ExceptionSpec::SystemLimit
+            }
+            dreamvm_bif_traits::NativeCallBackendRejection::Invariant => ExceptionSpec::RustPanic,
+        })?;
+    for &id in map.0.keys() {
+        if id != SESSION_DEFAULT {
+            call.retain_trace_session_handle_with(|| map.selected_session_handle(id))
+                .map_err(|_| ExceptionSpec::RustPanic)?;
+        }
+    }
+    Ok(())
+}
+
+fn selected_trace_info_valid_item(
+    target: &SelectedTraceInfoTarget,
+    item: &str,
+    session: bool,
+) -> bool {
+    match target {
+        SelectedTraceInfoTarget::Pid(_) | SelectedTraceInfoTarget::Port(_) => {
+            if session {
+                matches!(item, "flags" | "tracer")
+            } else {
+                item == "session"
+            }
+        }
+        SelectedTraceInfoTarget::Mfa { .. } => {
+            if session {
+                MFA_TRACE_INFO_ITEMS.contains(&item)
+            } else {
+                item == "session"
+            }
+        }
+        SelectedTraceInfoTarget::Atom(atom) => match atom.as_str() {
+            "new" | "new_processes" | "new_ports" => {
+                if session {
+                    matches!(item, "flags" | "tracer")
+                } else {
+                    item == "session"
+                }
+            }
+            "send" | "receive" => {
+                if session {
+                    item == "match_spec"
+                } else {
+                    item == "session"
+                }
+            }
+            // A disabled on_load pattern returns undefined for any atom key.
+            // The guarded original pattern performs the enabled-item check.
+            "on_load" => session || item == "session",
+            "any" => !session && item == "session",
+            _ => false,
+        },
+    }
+}
+
 fn selected_trace_info_sessions(
     map: &SessionMap,
     include: impl Fn(u64, &TraceRegistry) -> bool,
@@ -4304,6 +4414,14 @@ fn selected_trace_info_query<'call>(
         Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
         _ => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
+    let target = match args
+        .with_term_ref(offset, selected_trace_info_target)
+        .map_err(|_| ExceptionSpec::RustPanic)
+        .and_then(|target| target)
+    {
+        Ok(target) => target,
+        Err(error) => return selected_monitor_raise(call, error),
+    };
     let session = if scoped {
         let session = args
             .with_term_ref(0, |value| {
@@ -4331,8 +4449,12 @@ fn selected_trace_info_query<'call>(
                         .ok_or(ExceptionSpec::Badarg)?;
                     SelectedMonitorSessionSpecifier::Custom(argument)
                 };
+                if !selected_trace_info_valid_item(&target, item.as_str(), true) {
+                    return Err(ExceptionSpec::Badarg);
+                }
                 process
                     .with_trace_info_snapshot(|sessions| {
+                        selected_trace_info_pin_sessions(call, sessions)?;
                         selected_live_monitor_session(sessions, specifier)
                             .map(|(id, _)| Some(id))
                             .ok_or(ExceptionSpec::Badarg)
@@ -4348,14 +4470,9 @@ fn selected_trace_info_query<'call>(
     } else {
         Some(SESSION_DEFAULT)
     };
-    let target = match args
-        .with_term_ref(offset, selected_trace_info_target)
-        .map_err(|_| ExceptionSpec::RustPanic)
-        .and_then(|target| target)
-    {
-        Ok(target) => target,
-        Err(error) => return selected_monitor_raise(call, error),
-    };
+    if !selected_trace_info_valid_item(&target, item.as_str(), session.is_some()) {
+        return selected_monitor_raise(call, ExceptionSpec::Badarg);
+    }
     if let SelectedTraceInfoTarget::Pid(pid) = &target {
         if !matches!(
             (session, item.as_str()),
@@ -4429,7 +4546,7 @@ fn selected_trace_info_query<'call>(
                 None
             };
             match target {
-                SelectedTraceInfoTarget::Port(_) => {
+                SelectedTraceInfoTarget::Port(port) => {
                     if !matches!(
                         (session, item.as_str()),
                         (Some(_), "flags" | "tracer") | (None, "session")
@@ -4439,12 +4556,26 @@ fn selected_trace_info_query<'call>(
                     if !port_alive {
                         return Ok(SelectedTraceInfoAnswer::Undefined);
                     }
+                    if session.is_none() {
+                        selected_trace_info_pin_sessions(call, map)?;
+                    }
                     Ok(SelectedTraceInfoAnswer::Process {
                         item: item.clone(),
                         snapshot: dreamvm_resources::ResidentTraceInfoSnapshot {
-                            flags: 0,
-                            tracer: None,
-                            sessions: Vec::new(),
+                            flags: registry
+                                .and_then(|registry| registry.selected_port_tracees.get(&port))
+                                .map_or(0, |(flags, _, _)| *flags),
+                            tracer: registry
+                                .and_then(|registry| registry.selected_port_tracees.get(&port))
+                                .and_then(|(_, association, _)| association.destination())
+                                .map(selected_trace_info_destination),
+                            sessions: if session.is_none() {
+                                selected_trace_info_sessions(map, |_, registry| {
+                                    registry.selected_port_tracees.contains_key(&port)
+                                })?
+                            } else {
+                                Vec::new()
+                            },
                         },
                     })
                 }
@@ -4464,6 +4595,7 @@ fn selected_trace_info_query<'call>(
                         if item.as_str() != "session" {
                             return Err(ExceptionSpec::Badarg);
                         }
+                        selected_trace_info_pin_sessions(call, map)?;
                         Ok(SelectedTraceInfoAnswer::Sessions(
                             selected_trace_info_sessions(map, |_, registry| {
                                 selected_trace_info_pattern(registry, &key).is_some()
@@ -4487,11 +4619,25 @@ fn selected_trace_info_query<'call>(
                     if item.as_str() != "session" {
                         return Err(ExceptionSpec::Badarg);
                     }
+                    if !matches!(
+                        atom.as_str(),
+                        "any"
+                            | "new"
+                            | "new_processes"
+                            | "new_ports"
+                            | "send"
+                            | "receive"
+                            | "on_load"
+                    ) {
+                        return Err(ExceptionSpec::Badarg);
+                    }
+                    selected_trace_info_pin_sessions(call, map)?;
                     let mut sessions = selected_trace_info_sessions(map, |_, registry| match atom
                         .as_str()
                     {
                         "any" => true,
                         "new" | "new_processes" => registry.selected_new_process_trace.is_some(),
+                        "new_ports" => registry.selected_new_port_trace.is_some(),
                         "send" => registry.send_tracing.on,
                         "receive" => registry.recv_tracing.on,
                         "on_load" => registry.on_load.is_on,
@@ -4524,7 +4670,18 @@ fn selected_trace_info_query<'call>(
                                 return Err(ExceptionSpec::Badarg);
                             }
                             let (flags, tracer) = if atom.as_str() == "new_ports" {
-                                (0, None)
+                                registry
+                                    .selected_new_port_trace
+                                    .as_ref()
+                                    .map(|(flags, association)| {
+                                        (
+                                            *flags,
+                                            association
+                                                .destination()
+                                                .map(selected_trace_info_destination),
+                                        )
+                                    })
+                                    .unwrap_or((0, None))
                             } else {
                                 registry
                                     .selected_new_process_trace
@@ -5740,7 +5897,14 @@ pub fn bif_erts_internal_system_monitor_1_selected<'call>(
     let vm = trace_vm();
     let snapshot = {
         let sessions = vm.trace.read().unwrap();
-        let Some((id, _handle)) = selected_live_monitor_session(&sessions, specifier) else {
+        let resolved = match selected_retained_monitor_session(call, &sessions, specifier) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                drop(sessions);
+                return selected_monitor_raise(call, selected_monitor_custody_error(error));
+            }
+        };
+        let Some((id, _handle)) = resolved else {
             drop(sessions);
             return selected_monitor_raise(call, ExceptionSpec::Badarg);
         };
@@ -5779,7 +5943,14 @@ pub fn bif_erts_internal_system_monitor_3_selected<'call>(
     let vm = trace_vm();
     let (session_id, handle) = {
         let sessions = vm.trace.read().unwrap();
-        let Some(resolved) = selected_live_monitor_session(&sessions, specifier) else {
+        let resolved = match selected_retained_monitor_session(call, &sessions, specifier) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                drop(sessions);
+                return selected_monitor_raise(call, selected_monitor_custody_error(error));
+            }
+        };
+        let Some(resolved) = resolved else {
             drop(sessions);
             return selected_monitor_raise(call, ExceptionSpec::Badarg);
         };

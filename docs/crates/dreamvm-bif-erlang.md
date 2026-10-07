@@ -37,6 +37,15 @@ atomic, including updates through the existing scheduler setter.
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 
+Selected trace-info readback admits session-pin storage before upgrading any
+custom handle. Every successful upgrade remains in the original stateless
+retirement cohort through the registry snapshot, then retires after its
+resident lease. Item-family validation precedes that storage admission; closed
+Port observations return undefined before allocating listing pins. Port flags,
+tracers and session membership read the same canonical per-session Port rows,
+and future-Port readback observes the same default consumed by birth. This
+readback does not enable incomplete Port event masks.
+
 Message trace routes and their provider generation are snapshotted under
 one registry read lock. A selected send retains its owned route policy
 through retry; unrelated call-pattern or module publication does not make
