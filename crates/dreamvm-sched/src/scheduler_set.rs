@@ -775,8 +775,11 @@ mod tests {
         assert!(partial.is_err());
         let partial_terminal = partial_env.term_domain_lifecycle_snapshot();
         assert_eq!(partial_terminal.phase, TermPublicationPhase::Terminal);
-        assert_eq!(partial_terminal.leases_acquired, 2);
-        assert_eq!(partial_terminal.leases_released, 2);
+        // The final sibling acquires its lease before runtime-helper admission
+        // refuses. Unwinding retires that partial kernel and both completed
+        // schedulers through the same domain lease owner.
+        assert_eq!(partial_terminal.leases_acquired, 3);
+        assert_eq!(partial_terminal.leases_released, 3);
         assert_eq!(partial_terminal.terminalizations, 1);
         assert!(!partial_identity.accepts_local_identity());
     }

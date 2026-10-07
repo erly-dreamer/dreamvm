@@ -1372,13 +1372,43 @@ mod selected_node_teardown_tests {
             OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown")),
         );
 
+        // The accepted teardown carrier wakes through its original arrival
+        // Action. Installation precedes the signal-terminal observation.
+        assert!(scheduler.kernel.resident_has_staged_ingress(&target));
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging(&target, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        assert!(!scheduler.kernel.resident_has_staged_ingress(&target));
+
         let (status, signals) = scheduler
             .test_with_resident(&target, |process| {
                 (process.status.clone(), process.inbox.signal_len())
             })
             .expect("the selected teardown target remains resident");
-        assert_eq!(status, ProcessStatus::Runnable);
+        // A taskless owner is woken through canonical Service membership,
+        // rather than queued as bytecode with no execution payload.
+        assert_eq!(status, ProcessStatus::Waiting);
         assert_eq!(signals, 1);
+        assert!(
+            scheduler
+                .kernel
+                .residents
+                .resident_has_pending_service(&target)
+                .unwrap()
+        );
+        for _ in 0..64 {
+            scheduler.run_one();
+            if !scheduler.test_contains_resident(&target) {
+                break;
+            }
+        }
+        assert!(
+            !scheduler.test_contains_resident(&target),
+            "the original shutdown signal physically closes the taskless target"
+        );
     }
 }
 

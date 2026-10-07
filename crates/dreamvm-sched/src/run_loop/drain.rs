@@ -18279,6 +18279,35 @@ mod resident_locality_tests {
             deferred: false,
             ack: None,
         });
+        // Ackless publication retains the original arrival, then the DOWN
+        // fold. Drive both canonical owners before inspecting the mailbox.
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging(&watcher, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        for _ in 0..64 {
+            if scheduler
+                .test_with_resident(&watcher, |process| {
+                    process.inbox.signal_len() == 0
+                        && process.resident_signal_fold_request().is_none()
+                })
+                .unwrap()
+            {
+                break;
+            }
+            scheduler.kernel.drain_native_process_signals(&watcher);
+        }
+        assert!(
+            scheduler
+                .test_with_resident(&watcher, |process| {
+                    process.inbox.signal_len() == 0
+                        && process.resident_signal_fold_request().is_none()
+                })
+                .unwrap(),
+            "the original ackless DOWN fold settles"
+        );
         assert_eq!(
             scheduler.test_with_resident(&watcher, |process| process.inbox.message_len()),
             Some(1),

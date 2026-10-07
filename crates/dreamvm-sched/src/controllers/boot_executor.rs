@@ -2598,7 +2598,17 @@ mod tests {
                  end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        // The public callback wrapper owns the scheduled Ref receive and
+        // error translation. Exercise it before the primitive Port boundary.
+        let wrappers =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                .expect("parse pinned OTP erlang wrappers");
+        sched
+            .activate_preloaded_module_batch(vec![wrappers])
+            .expect("activate canonical public Port wrappers");
         load_beam(&mut sched, &dir, "boot_spawn_port_live");
 
         let outcome = BootExecutor::new(&mut sched)

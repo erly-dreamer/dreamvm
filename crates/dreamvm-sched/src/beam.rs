@@ -12173,6 +12173,34 @@ mod tests {
         )
     }
 
+    fn settle_selected_dist_fixture_inputs(scheduler: &mut Scheduler) {
+        use crate::resident_store::PendingResidentKind;
+        for _ in 0..64 {
+            scheduler.run_one();
+            if scheduler.io.dist_inbox_rx.is_empty()
+                && scheduler.io.sched_inbox_rx.is_empty()
+                && scheduler.io.arrival_inbox_rx.is_empty()
+                && scheduler.io.routed_pid_inbox_rx.is_empty()
+                && scheduler.io.pending_selected_nodeup.is_none()
+                && scheduler.io.pending_selected_nodedown.is_none()
+                && scheduler
+                    .kernel
+                    .residents
+                    .pending_len(PendingResidentKind::Action)
+                    == 0
+                && scheduler
+                    .kernel
+                    .residents
+                    .pending_len(PendingResidentKind::Service)
+                    == 0
+                && scheduler.kernel.pending_owner_exit_retry_len() == 0
+            {
+                return;
+            }
+        }
+        panic!("original distribution input and resident service did not settle");
+    }
+
     fn spawn_waiting_dist_beam(scheduler: &mut Scheduler) -> DreamPid {
         let (module, function) = infinite_loop_module(scheduler.atom_table(), "dist_waiting");
         let pid = spawn_portable_test_module(
@@ -12503,7 +12531,7 @@ mod tests {
             ref_: ref_.clone(),
             by: remote.clone(),
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         sched
             .test_with_resident(&pid, |process| {
@@ -12666,7 +12694,7 @@ mod tests {
             ref_: ref_.clone(),
             by: remote.clone(),
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         assert!(
             sched.dist_outbox().take_relationship_noprocs().is_empty(),
@@ -12812,7 +12840,7 @@ mod tests {
             envelope,
             priority: false,
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         for (pid, what) in [(&named, "RegExit"), (&owner, "AliasExit")] {
             let message = sched
@@ -12926,7 +12954,7 @@ mod tests {
             ),
             priority: false,
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
         assert!(
             !sched.is_alive(&owner),
             "direct alias kill remains untrappable"
@@ -13080,7 +13108,7 @@ mod tests {
                 selected_test_off_vm_call_source(1),
             )
             .expect("the selected off-VM call enters bounded ingress");
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
         let mut monitors = sched.dist_outbox().take_off_vm_channel_monitors();
         assert_eq!(monitors.len(), 1);
         let call = monitors.pop().unwrap();
@@ -13116,7 +13144,7 @@ mod tests {
             alias: local_fixture_ref(&sched, &alias),
             message: late,
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
@@ -13622,7 +13650,7 @@ mod tests {
             from: dreamvm_resources::DistMonitorObject::Pid(watched_pid.clone()),
             reason: dreamvm_resources::SelectedEtfExitReason::Normal,
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         let down = sched
             .test_take_mailbox_message(&watcher_pid)
@@ -13846,7 +13874,7 @@ mod tests {
                 mref: ref_.clone(),
                 registered_name: Some(name.clone()),
             });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
         let down = sched
             .test_take_mailbox_message(&watcher)
             .unwrap()
@@ -13900,6 +13928,7 @@ mod tests {
                 mref: ref_.clone(),
                 registered_name: None,
             });
+        settle_selected_dist_fixture_inputs(&mut sched);
         assert!(matches!(sched.run_one(), RunResult::Drained));
 
         assert_eq!(
@@ -13939,7 +13968,7 @@ mod tests {
             from: remote.clone(),
             id: 42,
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         sched
             .test_with_resident(&pid, |process| {
@@ -14644,7 +14673,7 @@ mod tests {
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             connection_id: Some(42),
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
         assert_selected_node_info_message(
@@ -14766,7 +14795,7 @@ mod tests {
             node: erly_symbols::NodeName::parse("hidden@host").unwrap(),
             connection_id: Some(7),
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         assert!(
             sched
@@ -14798,7 +14827,7 @@ mod tests {
             link_pairs: vec![],
             local_monitors: vec![],
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         assert!(
             sched
@@ -14946,7 +14975,7 @@ mod tests {
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             connection_id: Some(42),
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
 
         let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
         assert_selected_node_info_message(
@@ -15022,7 +15051,7 @@ mod tests {
                 dreamvm_resources::DistMonitorObject::Pid(remote.clone()),
             )],
         });
-        let _ = sched.run_one();
+        settle_selected_dist_fixture_inputs(&mut sched);
         let reason = erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"));
         let exit = sched
             .test_take_mailbox_message(&linker)
@@ -15768,7 +15797,23 @@ mod tests {
         )
         .unwrap_or_else(|_| panic!("the exact native generation accepts its panic terminal"));
 
-        let _ = sched.run_one();
+        // Admission retains the original exit purpose through bounded
+        // preparation and physical close; it is not a one-turn operation.
+        for _ in 0..64 {
+            sched.run_one();
+            if !sched.test_contains_resident(&host)
+                && !sched
+                    .kernel
+                    .residents
+                    .has_pending(crate::resident_store::PendingResidentKind::Action)
+                && !sched
+                    .kernel
+                    .residents
+                    .has_pending(crate::resident_store::PendingResidentKind::Service)
+            {
+                break;
+            }
+        }
 
         assert!(
             !sched.is_alive(&host),
@@ -15832,7 +15877,23 @@ mod tests {
         tx.send_selected_native_exit_source(host.clone(), SelectedNativeExitSource::normal())
             .unwrap_or_else(|_| panic!("the exact native generation accepts its normal terminal"));
 
-        let _ = sched.run_one();
+        // Admission retains the original exit purpose through bounded
+        // preparation and physical close; it is not a one-turn operation.
+        for _ in 0..64 {
+            sched.run_one();
+            if !sched.test_contains_resident(&host)
+                && !sched
+                    .kernel
+                    .residents
+                    .has_pending(crate::resident_store::PendingResidentKind::Action)
+                && !sched
+                    .kernel
+                    .residents
+                    .has_pending(crate::resident_store::PendingResidentKind::Service)
+            {
+                break;
+            }
+        }
         assert!(
             !sched.is_alive(&host),
             "the normal terminal closes its owner"
@@ -15943,15 +16004,16 @@ mod tests {
         );
     }
 
-    /// Both `HostOp` lanes drain in a single `run_one` once external ingress is
-    /// active: a first-party (unbounded) op and an external (bounded) op both
-    /// land after one pass, so neither lane starves the other.
+    /// Both `HostOp` lanes complete through their original ordered cutoffs
+    /// once external ingress is active. Retained build slices may span turns;
+    /// neither the first-party nor the external lane starves the other.
     #[test]
-    fn both_host_op_lanes_drain_in_one_pass() {
+    fn both_host_op_lanes_complete_without_starvation() {
         use dreamvm_node_substrate::{SelectedHostSendSource, SendDest};
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
+        let sender = admit_host_ingress_sender(&mut sched);
 
         // Activate the bounded lane, then load BOTH lanes before draining.
         let bounded = sched.host_op_bounded_sender();
@@ -15959,7 +16021,7 @@ mod tests {
 
         first_party
             .send_selected_host_source(
-                pid.clone(),
+                sender.clone(),
                 SendDest::LocalPid(pid.clone()),
                 SelectedHostSendSource::from_typed(1_i64),
             )
@@ -15967,17 +16029,24 @@ mod tests {
                 panic!("the exact resident generation accepts its first-party send")
             });
         bounded
-            .try_send(selected_bounded_test_send(&sched, &pid, 2))
+            .try_send(attached_bounded_test_send(&sched, &sender, &pid, 2))
             .expect("under-capacity send must not block");
 
-        let _ = sched.run_one();
+        // Both original heads share the ordered cutoff. Finish their
+        // retained build slices before observing destination publication.
+        for _ in 0..64 {
+            sched.run_one();
+            if sched.test_with_resident(&pid, |process| process.inbox.message_len()) == Some(2) {
+                break;
+            }
+        }
 
         assert_eq!(
             sched
                 .test_with_resident(&pid, |process| process.inbox.message_len())
                 .unwrap(),
             2,
-            "one drain pass must service both the first-party and the external lane"
+            "bounded drain must service both the first-party and the external lane"
         );
         let mut values = Vec::new();
         while let Some(message) = sched.test_take_mailbox_message(&pid).unwrap() {
@@ -17001,6 +17070,14 @@ mod tests {
                 sched.park_for_io(10);
                 for _ in 0..64 {
                     sched.deliver_async_io_messages();
+                    // Port output first enters the original staged arrival.
+                    // Install that Action before the taskless mailbox fold.
+                    if sched.kernel.resident_has_staged_ingress(&owner) {
+                        assert!(matches!(
+                            sched.kernel.drain_selected_resident_staging(&owner, None),
+                            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+                        ));
+                    }
                     sched.drain_taskless_process_work(&owner);
                     let message = match sched.test_take_mailbox_message(&owner) {
                         Ok(message) => message,

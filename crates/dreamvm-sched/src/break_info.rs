@@ -904,13 +904,15 @@ mod tests {
     }
 
     #[test]
-    fn selected_port_data_formatter_matches_the_prior_stopped_identity_output() {
+    fn selected_port_data_formatter_uses_local_beam_identity_channels() {
         let sched = scheduler();
         let domain = sched.vm_identity_domain();
         let pid = domain.mint_pid(7, 0).expect("valid local pid");
         let port = domain.mint_port(8).expect("valid local port");
         let reference = domain.mint_ref([9, 10, 11]).expect("valid local reference");
-        let expected = format!("{{{pid},{port},{reference}}}");
+        // OTP erl_printf_term.c prints local channel zero and reference
+        // numbers in reverse order, independently of Rust identity Display.
+        let expected = "{<0.7.0>,#Port<0.8>,#Ref<0.11.10.9>}";
         let term = erly_etf::Term::Tuple(vec![
             erly_etf::Term::Pid(pid.to_erly()),
             erly_etf::Term::Port(port.to_erly()),
@@ -924,7 +926,7 @@ mod tests {
                 sched.atom_table(),
             )
             .as_deref(),
-            Some(expected.as_str())
+            Some(expected)
         );
     }
 

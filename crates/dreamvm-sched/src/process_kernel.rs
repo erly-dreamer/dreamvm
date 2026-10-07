@@ -92120,6 +92120,10 @@ mod tests {
         use dreamvm_resources::cross_sched::Channel;
 
         let mut kernel = claimed_kernel();
+        // This proof exercises routed publication. Standalone kernels leave
+        // sibling routing disabled; join its canonical facade before birth.
+        let directory = kernel.state().pid_directory_handle().enable_inbox_routes();
+        kernel.state_mut().install_inbox_directory(directory);
         let parent = kernel.spawn_resident(SpawnOpts::default());
         let child = kernel.spawn_resident(SpawnOpts::default());
         let route = kernel
