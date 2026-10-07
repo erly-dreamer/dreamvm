@@ -5,9 +5,7 @@
 
 mod support;
 
-use support::{
-    assert_result_lines_match, otp_root, result_lines, run_dream_escript, run_otp_escript,
-};
+use support::{assert_result_lines_match, otp_root, run_dream_escript, run_otp_escript};
 
 const DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
@@ -83,7 +81,7 @@ fn builtin_module_port_state_matches_process_session_for_each_event_class() {
     };
     let script = support::executable_tempfile("trace-builtin-module", ".escript", DRIVER);
     let otp = run_otp_escript(&otp_root, &script, &[]);
-    let expected = result_lines(&otp);
+    let expected = probe_lines(&otp);
     assert_eq!(
         expected,
         ["process=['receive',send,call,exception_from,done_send] \
@@ -91,7 +89,7 @@ fn builtin_module_port_state_matches_process_session_for_each_event_class() {
         "OTP built-in module oracle changed: {otp}"
     );
     let dream = run_dream_escript(&otp_root, &script, &[]);
-    let actual = result_lines(&dream);
+    let actual = probe_lines(&dream);
     assert_result_lines_match(&actual, &expected, &dream, "built-in module port tracer");
 }
 
@@ -132,9 +130,17 @@ fn builtin_module_os_port_state_receives_etf_command() {
     };
     let script = support::executable_tempfile("trace-builtin-module-os", ".escript", OS_DRIVER);
     let otp = run_otp_escript(&otp_root, &script, &[]);
-    let expected = result_lines(&otp);
+    let expected = probe_lines(&otp);
     assert_eq!(expected, ["os=send"], "OTP OS port oracle changed: {otp}");
     let dream = run_dream_escript(&otp_root, &script, &[]);
-    let actual = result_lines(&dream);
+    let actual = probe_lines(&dream);
     assert_result_lines_match(&actual, &expected, &dream, "built-in module OS port tracer");
+}
+
+fn probe_lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|line| line.starts_with("process=") || line.starts_with("os="))
+        .map(str::to_owned)
+        .collect()
 }

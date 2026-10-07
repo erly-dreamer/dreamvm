@@ -2,9 +2,7 @@
 
 mod support;
 
-use support::{
-    assert_result_lines_match, otp_root, result_lines, run_dream_escript, run_otp_escript,
-};
+use support::{assert_result_lines_match, otp_root, run_dream_escript, run_otp_escript};
 
 const DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
@@ -42,13 +40,21 @@ fn exit_traces_follow_reverse_session_registration() {
     };
     let script = support::executable_tempfile("trace-exit-sessions", ".escript", DRIVER);
     let otp = run_otp_escript(&otp_root, &script, &[]);
-    let expected = result_lines(&otp);
+    let expected = probe_lines(&otp);
     assert_eq!(
         expected,
         ["events=[plain,timestamp]"],
         "OTP exit oracle changed: {otp}"
     );
     let dream = run_dream_escript(&otp_root, &script, &[]);
-    let actual = result_lines(&dream);
+    let actual = probe_lines(&dream);
     assert_result_lines_match(&actual, &expected, &dream, "ordered exit sessions");
+}
+
+fn probe_lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|line| line.starts_with("events="))
+        .map(str::to_owned)
+        .collect()
 }
