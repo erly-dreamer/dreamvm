@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -666,11 +666,7 @@ fn checksum(binary: Binary<'_>) -> u64 {
 
 #[rustler::nif]
 fn status(which: i64) -> Atom {
-    if which == 0 {
-        ready()
-    } else {
-        custom_status()
-    }
+    if which == 0 { ready() } else { custom_status() }
 }
 
 #[rustler::nif]

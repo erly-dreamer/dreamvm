@@ -18538,20 +18538,16 @@ mod tests {
             definition.identity()
                 == NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry)
         }));
-        let artifact = emit_static_module_artifact(&module, &key, &bif_table)
-            .expect("counter fixture artifact emission")
-            .expect("counter fixture has other admitted native definitions");
+        // Every function in this fixture is outside current static admission.
+        // A rejection-only projection has no native object or artifact; the
+        // runtime retains ordinary interpreter counters dispatch.
+        assert!(projection.definitions().is_empty());
+        assert!(projection.object_identity().is_none());
         assert!(
-            artifact
-                .manifest()
-                .rejected_entries()
-                .contains(&function.entry.0)
+            emit_static_module_artifact(&module, &key, &bif_table)
+                .expect("counter fixture artifact planning must succeed")
+                .is_none()
         );
-        assert!(!artifact.manifest().definitions().iter().any(|definition| {
-            definition.identity()
-                == NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry)
-                && definition.entry_ordinal().is_some()
-        }));
     }
 
     #[test]
