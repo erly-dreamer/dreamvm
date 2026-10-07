@@ -2351,15 +2351,25 @@ struct VmGlobalGuard {
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-/// Keep one exact VM installation across a controller's bounded drive loop.
-/// The mutable borrow prevents this context from driving another scheduler.
-pub(crate) struct SchedulerDriveContext<'drive> {
+/// Drive one scheduler on the current thread with its VM context installed.
+///
+/// Create this context after moving the scheduler to its dedicated OS thread.
+/// Keep it around synchronous scheduler turns and service callbacks. Dropping
+/// it restores the thread's previous VM context. It cannot move to another
+/// thread or outlive its exclusive scheduler borrow.
+#[must_use = "the drive context must remain alive while driving its scheduler"]
+pub struct SchedulerDriveContext<'drive> {
     scheduler: &'drive mut Scheduler,
     _vm_global_guard: VmGlobalGuard,
 }
 
 impl SchedulerDriveContext<'_> {
-    pub(crate) fn run_one(&mut self) -> RunResult {
+    /// Run one ordinary scheduler turn under the installed VM context.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the scheduler encounters an implementation invariant violation.
+    pub fn run_one(&mut self) -> RunResult {
         let result = self.scheduler.run_one_slot(true);
         if matches!(&result, RunResult::NodeTerminated(_))
             || matches!(&result, RunResult::HaltRequested(_))
@@ -2370,7 +2380,8 @@ impl SchedulerDriveContext<'_> {
         result
     }
 
-    pub(crate) fn scheduler_mut(&mut self) -> &mut Scheduler {
+    /// Borrow the same scheduler for service callbacks or shutdown work.
+    pub fn scheduler_mut(&mut self) -> &mut Scheduler {
         self.scheduler
     }
 }
@@ -3822,9 +3833,13 @@ impl Scheduler {
         result
     }
 
-    /// Borrow a controller drive scope with this VM installed until return or
-    /// unwind. Process slots still clear their PID attribution before hooks.
-    pub(crate) fn drive_context(&mut self) -> SchedulerDriveContext<'_> {
+    /// Install this scheduler's VM context for a synchronous drive loop.
+    ///
+    /// Call this after moving the scheduler onto its dedicated OS thread. Keep
+    /// the returned context through turns and callbacks, then drop it before
+    /// driving another VM on that thread. Process attribution still clears at
+    /// each slot boundary.
+    pub fn drive_context(&mut self) -> SchedulerDriveContext<'_> {
         let guard = self.install_vm_globals();
         SchedulerDriveContext {
             scheduler: self,

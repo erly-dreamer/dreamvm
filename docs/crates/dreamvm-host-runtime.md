@@ -1261,4 +1261,11 @@ the original exact-generation native exit lane; it cannot silently strand a
 live service waiting for its worker.
 Memory collection queries every original scheduler home and reduces only
 identity and byte scalars. An unavailable home fails the query; it cannot become
-a plausible local-only sample. The service constructs its tagged reply through
+a plausible local-only sample.
+
+Dedicated scheduler threads retain the scheduler's existing drive context
+through their synchronous loop, service callbacks and cooperative shutdown.
+Ordinary BEAM turns reuse that exact VM installation; native-only runtime
+composition keeps its native process-kernel drive path. The context is created
+on the physical driver thread and restores previous thread-local state when
+that driver returns or unwinds.

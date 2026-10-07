@@ -51,6 +51,7 @@ pub use dreamvm_node_substrate::{
     NativeCallbackTryRecvError,
 };
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken};
+pub use run_loop::SchedulerDriveContext;
 pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
 

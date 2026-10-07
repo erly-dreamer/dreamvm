@@ -668,6 +668,8 @@ impl SchedulerRuntime {
                 .stack_size(scheduler_stack_size())
                 .spawn(move || {
                     let _guard = sibling_handle.enter();
+                    #[cfg(feature = "beam")]
+                    let mut sibling = sibling.drive_context();
                     let _ = sibling_ready_tx.send(());
                     let Ok(mut service) = sibling_start_rx.recv() else {
                         return;
@@ -783,6 +785,8 @@ impl SchedulerRuntime {
                 // Enter the runtime so `Handle::current()` resolves on this
                 // thread (async-BIF offload; gen_server drive-task spawn).
                 let _guard = drive_handle.enter();
+                #[cfg(feature = "beam")]
+                let mut scheduler = scheduler.drive_context();
                 let boot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     boot(&mut scheduler, &drive_handle)
                 }));
@@ -1132,7 +1136,7 @@ impl SchedulerRuntime {
 }
 
 #[cfg(feature = "beam")]
-fn run_scheduler_once(scheduler: &mut Scheduler) -> RunResult {
+fn run_scheduler_once(scheduler: &mut dreamvm_sched::SchedulerDriveContext<'_>) -> RunResult {
     scheduler.run_one()
 }
 

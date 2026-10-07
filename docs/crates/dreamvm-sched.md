@@ -4900,3 +4900,10 @@ its scheduler request before that source transition resumes; generation and
 all inventoried input roots stay with the same holder. Allocation and root
 refusals retain the unchanged scheduler action instead. An accepted table
 publication never follows this restart path.
+
+`SchedulerDriveContext` lends one scheduler to a synchronous runtime driver
+on its physical OS thread. Its original VM-global guard spans turns and service
+callbacks without republishing the same thread-local owners on each turn.
+Individual slots retain their original process attribution, resident leases,
+source retirement and wake boundaries. The context is non-Send and restores
+previous thread-local installations on drop.
