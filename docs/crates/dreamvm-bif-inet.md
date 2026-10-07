@@ -320,6 +320,13 @@ socket without enabling a selected SCTP provider route. A forwarded
 remaining matching prefix. Malformed handles, malformed owners, and closed
 resources fall through to the loaded OTP wrappers so their distinct exception
 frames and closed-result shapes remain authoritative.
+Canonical Port `inet:monitor/1` and `inet:cancel_monitor/1` use their loaded
+OTP wrappers after the shared readiness and trace boundary. The wrapper owns
+`inet_db` type metadata and delegates the monitor halves, immutable original
+Home, and cancellation FIFO to the canonical Port monitor protocol. Only an
+exact reference still retained by the Resource monitor registry selects the
+native Resource cancellation provider; no Port identity is reconstructed from
+a wire reference or mirrored into that registry.
 `inet:monitor/1` delivers the classic
 `{'DOWN', Ref, port, Socket, Reason}` shape on explicit close or owner death;
 `inet:cancel_monitor/1` retires an active monitor. Both IPv4 and IPv6 stream

@@ -71135,6 +71135,53 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return FallThrough;
         }
 
+        // Canonical inet monitors are ordinary Port monitors. The loaded
+        // wrapper also records their type in inet_db for cancellation; native
+        // Resource callers keep the exact existing resource monitor provider.
+        if module_name == "inet" && arity == 1 {
+            if func_name == "monitor"
+                && self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.term_context)
+                    .is_some_and(|terms| {
+                        with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                            value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                        })
+                        .unwrap_or(false)
+                    })
+            {
+                return FallThrough;
+            }
+            if func_name == "cancel_monitor" {
+                let canonical_reference = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.term_context)
+                    .is_some_and(|terms| {
+                        with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                            if value.class().map_err(|_| ())?
+                                != dreamvm_term::LexicalTermClass::Reference
+                            {
+                                return Ok(false);
+                            }
+                            let reference =
+                                value.with_ordinary_ref(Clone::clone).map_err(|_| ())?;
+                            let resource_monitor = reference.is_some_and(|reference| {
+                                dreamvm_bif_inet::snapshot_current_monitor_registry().is_some_and(
+                                    |registry| registry.contains_resource_monitor(&reference),
+                                )
+                            });
+                            Ok(!resource_monitor)
+                        })
+                        .unwrap_or(false)
+                    });
+                if canonical_reference {
+                    return FallThrough;
+                }
+            }
+        }
+
         // The loaded classic UDP wrapper owns the exact ancillary encoder and
         // caller-tagged port_command protocol. Native Resource sends retain
         // their selected provider; canonical Ports use the sole table owner.

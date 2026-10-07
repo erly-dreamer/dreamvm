@@ -1,8 +1,9 @@
 //! Per-VM monitors for classic inet socket resources.
 //!
 //! OTP implements `inet:monitor/1` for classic sockets with a port monitor.
-//! DREAM's classic sockets are resources instead of ports, so their monitor
-//! lifecycle lives here: registration records the observing process and its
+//! Native Resource socket callers retain their monitor lifecycle here.
+//! Canonical classic Ports use the loaded OTP wrapper and port monitor owner.
+//! Resource registration records the observing process and its
 //! VM-local mailbox-delivery handles, cancellation removes a live record, and
 //! socket teardown drains every record for that resource exactly once.
 
@@ -86,6 +87,22 @@ impl InetMonitorRegistry {
     #[must_use]
     pub fn identity_domain(&self) -> &VmIdentityDomain {
         &self.identity_domain
+    }
+
+    /// Whether this exact VM-qualified reference retains a Resource monitor.
+    ///
+    /// This borrowed dispatch classification does not cancel or publish a
+    /// monitor. Canonical Port references retain their loaded OTP wrapper.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn contains_resource_monitor(&self, reference: &Ref) -> bool {
+        reference.local_parts(&self.identity_domain).is_some()
+            && self
+                .state
+                .lock()
+                .expect("inet monitor registry poisoned")
+                .by_ref
+                .contains_key(reference)
     }
 
     /// Register a selected socket monitor without retaining a process word.

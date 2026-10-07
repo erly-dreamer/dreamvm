@@ -1951,7 +1951,8 @@ impl PreparedSelectedTcpAccept {
             .resource
             .take()
             .expect("one selected TCP accept publication");
-        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.as_ref().cloned()) {
+        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.as_ref().cloned())
+        {
             let inner = resource
                 .with_value(|state| state.clone_inner())
                 .expect("fresh selected TCP resource is open");
@@ -4970,7 +4971,8 @@ pub fn bif_port_1_selected<'call>(
 // inet:port/1
 // ---------------------------------------------------------------------------
 
-/// Selected classic socket monitor. The returned reference is installed before
+/// Monitor a native Resource socket. Classic Port sockets use the loaded OTP
+/// wrapper and canonical Port monitor protocol. The reference is installed before
 /// its registry record becomes visible, then the close race is resolved by a
 /// liveness recheck against the exact retained socket identity.
 
@@ -5016,7 +5018,8 @@ pub fn bif_inet_monitor_1_selected<'call>(
     outcome
 }
 
-/// Selected `inet:cancel_monitor/1` installs its boolean before changing the
+/// Cancel a retained native Resource monitor. Classic Port references use the
+/// loaded OTP wrapper. This provider installs its boolean before changing the
 /// registry. The owner holds the monitor lock through both steps so close and
 /// cancel cannot disagree about whether the reference was live.
 
