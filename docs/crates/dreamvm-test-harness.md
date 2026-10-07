@@ -103,3 +103,7 @@ cargo check -p dreamvm-test-harness --no-default-features --lib
 ```
 
 The default library and integration tests run through the workspace test gate.
+
+Debugger support defaults to disabled, matching OTP without `+D`.
+`configure_debugger(true)` explicitly enables it before calls or scheduler
+construction, using the built scheduler's canonical VM registry.

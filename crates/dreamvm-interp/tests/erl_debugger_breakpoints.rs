@@ -80,6 +80,7 @@ fn list(items: Vec<Term>) -> Term {
 #[test]
 fn breakpoint_enumeration_and_line_verdicts_match_otp() {
     let mut harness = Harness::new();
+    harness.configure_debugger(true);
     for fixture in [FIXTURE, "cover_compiled", "factorial"] {
         harness
             .load_fixture(fixture)

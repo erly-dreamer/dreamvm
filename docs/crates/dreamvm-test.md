@@ -319,3 +319,7 @@ existing selected encoder admits those roles directly; stateless calls keep
 their existing ETF conversion. Syntax failure diagnostics retain their original
 projection and formatting, and compilation still uses its original portable
 form-splitting path. All stages share the original caller deadline.
+
+Debugger support defaults to disabled, matching OTP without `+D`.
+`configure_debugger(true)` explicitly enables it before calls or scheduler
+construction, using the built scheduler's canonical VM registry.

@@ -13,7 +13,8 @@
 //!     {true, {erl_debugger_attach_test, target, 1}, 42, suspended, completed}
 //!
 //! The `+D` flag (debugger support) is required on OTP for
-//! `erl_debugger:register/1`; DREAM models the debugger as always available.
+//! `erl_debugger:register/1`; DREAM explicitly enables debugger support for
+//! this oracle.
 
 #[path = "support/portable_terms.rs"]
 mod portable_terms;
@@ -31,6 +32,7 @@ fn atom(name: &str) -> Term {
 #[test]
 fn debugger_attach_hit_suspend_resume() {
     let mut harness = Harness::new();
+    harness.configure_debugger(true);
     harness
         .load_fixture(FIXTURE)
         .expect("erl_debugger_attach_test fixture must load");

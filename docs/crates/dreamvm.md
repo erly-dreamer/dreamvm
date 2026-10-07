@@ -242,3 +242,7 @@ Existing recursive call-out fixtures continue to check exact literal values and
 argument preservation under ordinary scheduler allocation pressure. The reload
 scenario uses the selected portable entry and observes the replacement module
 on the next external call. These tests install no generated-code hook.
+
+Debugger support defaults to disabled, matching OTP without `+D`.
+`configure_debugger(true)` explicitly enables it before calls or scheduler
+construction, using the built scheduler's canonical VM registry.

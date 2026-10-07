@@ -37,6 +37,7 @@ fn atom(name: &str) -> Term {
 #[test]
 fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
     let mut harness = Harness::new();
+    harness.configure_debugger(true);
     harness
         .load_fixture(FIXTURE)
         .expect("erl_debugger_autohit_test fixture must load");
@@ -77,6 +78,7 @@ fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
 #[test]
 fn debugger_breakpoint_badkey_on_unloaded_module() {
     let mut harness = Harness::new();
+    harness.configure_debugger(true);
     harness
         .load_fixture(FIXTURE)
         .expect("erl_debugger_autohit_test fixture must load");

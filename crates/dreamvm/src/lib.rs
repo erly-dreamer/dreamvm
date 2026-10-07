@@ -358,6 +358,7 @@ pub struct SchedulerSeed {
     /// set that builds the BIF table; this one additionally sets the
     /// `VmSettings` extensions effect gate.
     dream_extensions: bool,
+    debugger_enabled: bool,
     /// Exact pre-scheduler native-text facts and generated expectation.
     /// Absent for generic and low-level VM construction.
     native_code_service: Option<(
@@ -380,9 +381,20 @@ impl SchedulerSeed {
             logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
             test_capabilities: Vec::new(),
             dream_extensions: false,
+            debugger_enabled: false,
             native_code_service: None,
             runtime_limits: dreamvm_sched::SchedulerRuntimeLimits::default(),
         }
+    }
+
+    /// Enable or disable Erlang debugger support for subsequent calls.
+    ///
+    /// Debugger support is disabled by default, matching OTP without `+D`.
+    /// Configure it before building schedulers or running BEAM calls. Existing
+    /// schedulers retain their own configured registry setting.
+    ///
+    pub fn configure_debugger(&mut self, enabled: bool) {
+        self.debugger_enabled = enabled;
     }
 
     /// Install the checked VM policies used by every scheduler built from this
@@ -557,6 +569,7 @@ impl SchedulerSeed {
                 )
             }
         };
+        sched.vm_registries().set_debugger_enabled(self.debugger_enabled);
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
         }
@@ -664,6 +677,20 @@ impl Vm {
     /// Replaces any previously-configured path in full.
     pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
         self.seed.configure_code_path(path);
+    }
+
+    /// Enable or disable Erlang debugger support for subsequent calls.
+    ///
+    /// Debugger support is disabled by default, matching OTP without `+D`.
+    /// Configure it before building schedulers or running BEAM calls. Existing
+    /// schedulers retain their own configured registry setting.
+    ///
+    /// ```
+    /// let mut vm = dreamvm::Vm::new();
+    /// vm.configure_debugger(true);
+    /// ```
+    pub fn configure_debugger(&mut self, enabled: bool) {
+        self.seed.configure_debugger(enabled);
     }
 
     /// Configure the backend of schedulers subsequently seeded by this VM.

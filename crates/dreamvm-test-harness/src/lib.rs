@@ -158,6 +158,16 @@ pub struct Harness {
 
 #[cfg(feature = "runtime")]
 impl Harness {
+    /// Enable or disable Erlang debugger support for subsequent calls.
+    ///
+    /// Debugger support is disabled by default, matching OTP without `+D`.
+    /// Configure it before building schedulers or running BEAM calls. Existing
+    /// schedulers retain their own configured registry setting.
+    ///
+    pub fn configure_debugger(&mut self, enabled: bool) {
+        self.vm.configure_debugger(enabled);
+    }
+
     /// Construct a new harness with a fresh [`Vm`].
     ///
     /// Delegates to [`Vm::new`] then preloads OTP runtime wrappers and iterators.

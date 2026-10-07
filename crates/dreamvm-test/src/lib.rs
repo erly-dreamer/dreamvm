@@ -383,6 +383,16 @@ impl Vm {
         }
     }
 
+    /// Enable or disable Erlang debugger support for subsequent calls.
+    ///
+    /// Debugger support is disabled by default, matching OTP without `+D`.
+    /// Configure it before building schedulers or running BEAM calls. Existing
+    /// schedulers retain their own configured registry setting.
+    ///
+    pub fn configure_debugger(&mut self, enabled: bool) {
+        self.inner.configure_debugger(enabled);
+    }
+
     /// Create a VM whose code path can resolve installed OTP modules.
     ///
     /// The OTP root is discovered in this order:
