@@ -412,6 +412,10 @@ pub enum ResidentEtsRawKeyRejection {
 
 /// One call-local immutable slot traversal in the selected backend topology.
 #[must_use = "the slot cursor retains its exact table version"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the cursor retains its admitted hash traversal without another allocation"
+)]
 pub enum ResidentEtsSlotCursor {
     /// One of the canonical hash head's sixteen physical slots.
     Hash(dreamvm_term::ResidentEtsHashSlotCursor),
@@ -4446,10 +4450,10 @@ impl dreamvm_term::MagicReferenceRecovery for ResidentEtsRegistry {
                 .references
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(table) = references.get(identity).and_then(|id| tables.get(id)) {
-                if table.tid.identity() == identity {
-                    return Some(table.tid.payload());
-                }
+            if let Some(table) = references.get(identity).and_then(|id| tables.get(id))
+                && table.tid.identity() == identity
+            {
+                return Some(table.tid.payload());
             }
         }
         let owner = {
