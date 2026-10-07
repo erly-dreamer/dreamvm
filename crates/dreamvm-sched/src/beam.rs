@@ -9420,7 +9420,18 @@ mod tests {
             .expect("the entry returns its first argument");
         let result = dreamvm_etf::owned_to_etf(result)
             .expect("the selected return owner converts to portable ETF");
-        assert_eq!(result, argument);
+        let erly_etf::Term::Tuple(fields) = result else {
+            panic!("the original tuple argument must be returned");
+        };
+        assert_eq!(fields.len(), 2);
+        assert_eq!(
+            fields[0],
+            erly_etf::Term::Atom(erly_symbols::Atom::known("owned"))
+        );
+        assert!(matches!(
+            fields[1],
+            erly_etf::Term::Integer(41) | erly_etf::Term::SmallInteger(41)
+        ));
     }
 
     #[test]
@@ -10174,7 +10185,7 @@ mod tests {
         let (module, func_idx) = trivial_module(&atom_table, "budget_test", 0);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        spawn_portable_test_module(
+        let pid = spawn_portable_test_module(
             &mut sched,
             module,
             EntryPoint {
@@ -10184,14 +10195,20 @@ mod tests {
             SpawnOpts::default(),
         );
 
-        // The process exits cleanly: it consumed well under SLOT_BUDGET (4000)
-        // reductions, so fcalls will be positive after the slot.
-        let result = sched.run_one();
-        assert!(
-            matches!(result, RunResult::Exited(_, SchedulerExitReason::Normal, _)),
-            "trivial process must exit cleanly; got: {:?}",
-            result
-        );
+        // Return first retains its exact source holder for the next inventory.
+        // This owner handoff does not exhaust or reset the original slot budget.
+        assert!(matches!(sched.run_one(), RunResult::Yielded(ref ran) if ran == &pid));
+        sched
+            .kernel
+            .with_beam_task(&pid, |task| {
+                assert_eq!(task.interp.ip, 2, "the original Return is retained");
+                assert!(task.interp.fcalls > 0, "the slot budget is not exhausted");
+            })
+            .expect("the exact returned process remains seated");
+        assert!(matches!(
+            sched.run_one(),
+            RunResult::Exited(ref ran, SchedulerExitReason::Normal, _) if ran == &pid
+        ));
         assert_eq!(
             sched.process_count(),
             0,
@@ -10379,8 +10396,24 @@ mod tests {
         for _ in 0..16 {
             match sched.run_one() {
                 RunResult::Yielded(pid) => {
-                    assert_eq!(pid, spinner, "only the spinner should yield");
-                    spinner_yielded = true;
+                    if pid == spinner {
+                        sched
+                            .kernel
+                            .with_beam_task(&pid, |task| {
+                                assert!(task.interp.fcalls <= 0, "the spinner exhausts its budget");
+                            })
+                            .expect("the exact spinner remains seated");
+                        spinner_yielded = true;
+                    } else {
+                        assert_eq!(pid, worker, "only the original worker may hand off Return");
+                        sched
+                            .kernel
+                            .with_beam_task(&pid, |task| {
+                                assert_eq!(task.interp.ip, 2, "the worker retains its Return");
+                                assert!(task.interp.fcalls > 0);
+                            })
+                            .expect("the exact worker return remains seated");
+                    }
                 }
                 RunResult::Exited(pid, SchedulerExitReason::Normal, _) => {
                     assert_eq!(pid, worker, "only the worker should exit");
