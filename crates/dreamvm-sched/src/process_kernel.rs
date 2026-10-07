@@ -2209,6 +2209,7 @@ pub(crate) struct PreparedSelectedRelationshipTraceState {
     events: Vec<PreparedSelectedRelationshipTraceEvent>,
     ports: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
     work_charged: usize,
+    clock_modes: Vec<u32>,
 }
 
 #[cfg(feature = "beam")]
@@ -2222,6 +2223,7 @@ impl PreparedSelectedRelationshipTrace {
             events: Vec::new(),
             ports: None,
             work_charged: 0,
+            clock_modes: Vec::new(),
         });
         Ok(Self { storage })
     }
@@ -2233,14 +2235,15 @@ impl PreparedSelectedRelationshipTrace {
     }
 
     fn needs_postlease(&self) -> bool {
-        self.events.iter().any(|event| {
-            matches!(
-                event,
-                PreparedSelectedRelationshipTraceEvent::Module(_)
-                    | PreparedSelectedRelationshipTraceEvent::RoutedPort { .. }
-                    | PreparedSelectedRelationshipTraceEvent::Port(_)
-            )
-        })
+        self.clock_modes.iter().any(|mode| *mode != 0)
+            || self.events.iter().any(|event| {
+                matches!(
+                    event,
+                    PreparedSelectedRelationshipTraceEvent::Module(_)
+                        | PreparedSelectedRelationshipTraceEvent::RoutedPort { .. }
+                        | PreparedSelectedRelationshipTraceEvent::Port(_)
+                )
+            })
     }
 
     pub(crate) fn retire(self) -> std::thread::Result<()> {
@@ -3026,12 +3029,14 @@ fn prepare_selected_spawn_seq_trace(
 
 #[cfg(feature = "beam")]
 trait SelectedRootlessTraceRoute {
+    const PORT_SUBJECT: bool;
     fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination;
     fn flags(&self) -> u32;
 }
 
 #[cfg(feature = "beam")]
 impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedProcTraceRoute {
+    const PORT_SUBJECT: bool = false;
     fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination {
         &self.destination
     }
@@ -3042,12 +3047,87 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedProcTraceRo
 
 #[cfg(feature = "beam")]
 impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRoute {
+    const PORT_SUBJECT: bool = true;
     fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination {
         &self.destination
     }
     fn flags(&self) -> u32 {
         self.flags
     }
+}
+
+#[cfg(feature = "beam")]
+fn admitted_port_trace_clock(mode: u32) -> dreamvm_trace::message::TraceTimestampSnapshot {
+    use dreamvm_trace::{flags, message::TraceTimestampSnapshot as Clock};
+    match mode {
+        flags::TRACE_TS_NOW => Clock::Now {
+            mega_seconds: 0,
+            seconds: 0,
+            microseconds: 0,
+        },
+        flags::TRACE_TS_MONOTONIC => Clock::Monotonic(0),
+        flags::TRACE_TS_STRICT_MONOTONIC => Clock::StrictMonotonic { time: 0, unique: 0 },
+        _ => Clock::None,
+    }
+}
+
+#[cfg(feature = "beam")]
+fn port_trace_clock_admission_length(mode: u32) -> usize {
+    use dreamvm_trace::flags;
+    match mode {
+        flags::TRACE_TS_NOW => 8,
+        flags::TRACE_TS_MONOTONIC => 2,
+        flags::TRACE_TS_STRICT_MONOTONIC => 6,
+        _ => 0,
+    }
+}
+
+#[cfg(feature = "beam")]
+fn encode_port_trace_clock(
+    clock: dreamvm_trace::message::TraceTimestampSnapshot,
+) -> ([u8; 35], usize) {
+    fn integer(output: &mut [u8; 35], cursor: &mut usize, value: i64) {
+        if let Ok(value) = u8::try_from(value) {
+            output[*cursor..*cursor + 2].copy_from_slice(&[97, value]);
+            *cursor += 2;
+        } else if let Ok(value) = i32::try_from(value) {
+            output[*cursor] = 98;
+            output[*cursor + 1..*cursor + 5].copy_from_slice(&value.to_be_bytes());
+            *cursor += 5;
+        } else {
+            let magnitude = value.unsigned_abs();
+            let length = ((64 - magnitude.leading_zeros()) as usize).div_ceil(8);
+            output[*cursor..*cursor + 3].copy_from_slice(&[110, length as u8, u8::from(value < 0)]);
+            output[*cursor + 3..*cursor + 3 + length]
+                .copy_from_slice(&magnitude.to_le_bytes()[..length]);
+            *cursor += 3 + length;
+        }
+    }
+    use dreamvm_trace::message::TraceTimestampSnapshot as Clock;
+    let mut output = [0; 35];
+    let mut cursor = 0;
+    match clock {
+        Clock::None => {}
+        Clock::Now {
+            mega_seconds,
+            seconds,
+            microseconds,
+        } => {
+            output[..2].copy_from_slice(&[104, 3]);
+            cursor = 2;
+            for value in [mega_seconds, seconds, microseconds] {
+                integer(&mut output, &mut cursor, value);
+            }
+        }
+        Clock::Monotonic(value) => integer(&mut output, &mut cursor, value),
+        Clock::StrictMonotonic { time, unique } => {
+            output[..2].copy_from_slice(&[104, 2]);
+            cursor = 2;
+            integer(&mut output, &mut cursor, time);
+            integer(&mut output, &mut cursor, unique);
+        }
+    }
+    (output, cursor)
 }
 
 #[cfg(feature = "beam")]
@@ -3107,9 +3187,7 @@ fn prepare_selected_port_lifecycle_trace(
         None,
         routes,
         |_, route| {
-            let timestamp = dreamvm_trace::message::snapshot_timestamp(
-                dreamvm_trace::flags::ts_type(route.flags),
-            );
+            let timestamp = admitted_port_trace_clock(dreamvm_trace::flags::ts_type(route.flags));
             match &event {
                 SelectedPortLifecycleTrace::Schedule { entering } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_schedule(
@@ -3205,6 +3283,16 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_trace::registry::SelectedTraceDestination as Destination;
     let mut header = PreparedSelectedRelationshipTrace::try_empty()?;
+    let mut clock_modes = Vec::new();
+    if Route::PORT_SUBJECT
+        && routes
+            .iter()
+            .any(|route| dreamvm_trace::flags::ts_type(route.flags()) != 0)
+    {
+        clock_modes
+            .try_reserve_exact(routes.len())
+            .map_err(|_| ())?;
+    }
     let mut events = Vec::new();
     let mut payloads = Vec::new();
     events.try_reserve_exact(routes.len()).map_err(|_| ())?;
@@ -3212,6 +3300,11 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
     let mut work_charged = 0usize;
     for (index, route) in routes.iter().enumerate() {
         let recipe = recipe(index, route);
+        let clock_mode = if recipe.selected_port_tracee().is_some() {
+            dreamvm_trace::flags::ts_type(route.flags())
+        } else {
+            0
+        };
         if let Destination::Module {
             module,
             state: source,
@@ -3228,6 +3321,9 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
                     scheduler_id,
                 ),
             ));
+            if clock_modes.capacity() != 0 {
+                clock_modes.push(0);
+            }
             continue;
         }
         let global_destination;
@@ -3255,6 +3351,13 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
         }) else {
             continue;
         };
+        if let Destination::Port(tracer) = &destination
+            && recipe
+                .selected_port_tracee()
+                .is_some_and(|tracee| tracee == tracer)
+        {
+            continue;
+        }
         match destination {
             Destination::Process(tracer) => {
                 let Some(route) = state.prepare_resident_delivery_route(&tracer)? else {
@@ -3263,6 +3366,9 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
                 events.push(PreparedSelectedRelationshipTraceEvent::Process(
                     route.prepare_call_trace(recipe).map_err(|_| ())?,
                 ));
+                if clock_modes.capacity() != 0 {
+                    clock_modes.push(clock_mode);
+                }
             }
             Destination::Port(port) => {
                 let table = port_table.as_deref().ok_or(())?;
@@ -3283,6 +3389,9 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
                 );
                 work_charged =
                     work_charged.saturating_add(event.prepare_relationship_before_publication()?);
+                if clock_modes.capacity() != 0 {
+                    clock_modes.push(clock_mode);
+                }
                 if let Some(sender) = remote_sender {
                     let frame =
                         dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame {
@@ -3322,6 +3431,7 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
         )
     };
     header.events = events;
+    header.clock_modes = clock_modes;
     header.ports = ports;
     header.work_charged = work_charged;
     Ok(header)
@@ -61199,6 +61309,100 @@ impl ProcessKernel {
             && prepared.cursor < prepared.events.len()
         {
             let index = prepared.cursor;
+            let clock_mode = prepared.clock_modes.get(index).copied().unwrap_or(0);
+            if clock_mode != 0 {
+                // Default enabled/3 precedes its clock. This is observation of
+                // the same admitted endpoint, not another destination credit.
+                let live = match &prepared.events[index] {
+                    PreparedSelectedRelationshipTraceEvent::Process(delivery) => self
+                        .state
+                        .pid_directory_handle()
+                        .resolve_route(delivery.destination_pid())
+                        .is_ok(),
+                    PreparedSelectedRelationshipTraceEvent::Port(event) => port_table
+                        .selected_port_home(&event.port)
+                        .map_err(|_| ())?
+                        .is_some(),
+                    PreparedSelectedRelationshipTraceEvent::RoutedPort { frame, .. } => port_table
+                        .selected_port_home(&frame.as_ref().expect("original frame").port)
+                        .map_err(|_| ())?
+                        .is_some(),
+                    _ => unreachable!("an admitted default clock retains its exact endpoint"),
+                };
+                prepared.clock_modes[index] = 0;
+                if !live {
+                    let event = std::mem::replace(
+                        &mut prepared.events[index],
+                        PreparedSelectedRelationshipTraceEvent::Complete,
+                    );
+                    prepared.cursor += 1;
+                    if matches!(&event, PreparedSelectedRelationshipTraceEvent::Port(_)) {
+                        let outcome = prepared
+                            .ports
+                            .as_mut()
+                            .expect("original Port batch")
+                            .discard_next_trace();
+                        retain_first_panic(outcome.retire(), &mut first);
+                    }
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))),
+                        &mut first,
+                    );
+                    continue;
+                }
+                let timestamp = dreamvm_trace::message::snapshot_timestamp(clock_mode);
+                let (suffix, length) = encode_port_trace_clock(timestamp);
+                let original_length = port_trace_clock_admission_length(clock_mode);
+                let mut refused = None;
+                match &mut prepared.events[index] {
+                    PreparedSelectedRelationshipTraceEvent::Process(delivery) => {
+                        delivery.select_call_trace_timestamp(timestamp);
+                    }
+                    PreparedSelectedRelationshipTraceEvent::Port(event) => {
+                        event.parts.select_port_timestamp(timestamp);
+                        if let Err(outcome) = prepared
+                            .ports
+                            .as_mut()
+                            .expect("original admitted Port batch")
+                            .complete_next_trace_suffix(original_length, &suffix[..length])
+                        {
+                            refused = Some(outcome);
+                        }
+                    }
+                    PreparedSelectedRelationshipTraceEvent::RoutedPort { frame, .. } => {
+                        let frame = frame.as_mut().expect("original unpublished frame");
+                        frame
+                            .parts
+                            .as_mut()
+                            .expect("original Port parts")
+                            .select_port_timestamp(timestamp);
+                        let payload = frame.payload.as_mut().expect("original encoded payload");
+                        let prefix = payload.len() - original_length;
+                        assert!(
+                            prefix + length <= payload.capacity(),
+                            "clock capacity precedes the effect"
+                        );
+                        payload.truncate(prefix);
+                        payload.extend_from_slice(&suffix[..length]);
+                    }
+                    _ => unreachable!("only original builtin Port events complete a clock"),
+                }
+                if let Some(outcome) = refused {
+                    // OTP's default trace callback ignores actual port_command
+                    // failure. The accepted original effect is never replayed.
+                    let event = std::mem::replace(
+                        &mut prepared.events[index],
+                        PreparedSelectedRelationshipTraceEvent::Complete,
+                    );
+                    prepared.cursor += 1;
+                    retain_first_panic(outcome.retire(), &mut first);
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))),
+                        &mut first,
+                    );
+                    continue;
+                }
+            }
             if let PreparedSelectedRelationshipTraceEvent::Module(event) =
                 &mut prepared.events[index]
             {

@@ -314,6 +314,29 @@ pub(crate) struct PreparedEncodedIpTrace {
 }
 
 impl PreparedEncodedIpTrace {
+    pub(crate) fn complete_trace_suffix(&mut self, original_len: usize, suffix: &[u8]) -> bool {
+        let prefix = self.binary.wire.len() - original_len;
+        let length = prefix
+            .checked_add(suffix.len())
+            .expect("admitted trace length")
+            - 5;
+        let Ok(length) = u32::try_from(length) else {
+            return false;
+        };
+        assert_eq!(
+            self.binary.written, 0,
+            "the original trace has not been published"
+        );
+        assert!(
+            prefix + suffix.len() <= self.binary.wire.capacity(),
+            "clock capacity precedes the effect"
+        );
+        self.binary.wire.truncate(prefix);
+        self.binary.wire.extend_from_slice(suffix);
+        self.binary.wire[1..5].copy_from_slice(&put_be32(length));
+        true
+    }
+
     /// Recover the exact versioned payload before any queue publication.
     pub(crate) fn into_payload(self) -> Vec<u8> {
         self.binary.into_unframed_payload()

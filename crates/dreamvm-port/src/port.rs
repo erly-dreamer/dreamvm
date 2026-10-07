@@ -294,6 +294,37 @@ pub(crate) struct PreparedSelectedTraceOsWrite {
 }
 
 impl PreparedSelectedTraceOsWrite {
+    pub(crate) fn complete_trace_suffix(&mut self, original_len: usize, suffix: &[u8]) -> bool {
+        let payload_len = self
+            .payload_len
+            .checked_sub(original_len)
+            .and_then(|prefix| prefix.checked_add(suffix.len()))
+            .expect("an admitted trace suffix belongs to its original payload");
+        let maximum = match self.packet_header_len {
+            0 => usize::MAX,
+            1 => u8::MAX as usize,
+            2 => u16::MAX as usize,
+            4 => u32::MAX as usize,
+            _ => unreachable!("an admitted packet header has a supported width"),
+        };
+        if payload_len > maximum {
+            return false;
+        }
+        let prefix = self.framed.len() - original_len;
+        assert!(
+            prefix + suffix.len() <= self.framed.capacity(),
+            "trace clock capacity precedes the effect"
+        );
+        self.framed.truncate(prefix);
+        self.framed.extend_from_slice(suffix);
+        self.payload_len = payload_len;
+        if self.packet_header_len != 0 {
+            self.framed[..self.packet_header_len]
+                .copy_from_slice(&(payload_len as u32).to_be_bytes()[4 - self.packet_header_len..]);
+        }
+        true
+    }
+
     pub(crate) fn retire(self) -> std::thread::Result<()> {
         let Self {
             start,
@@ -1082,6 +1113,10 @@ impl Port {
             let Ok((mut turn, framed)) = ready.await else {
                 return;
             };
+            let payload_len = framed
+                .len()
+                .checked_sub(packet_header_len)
+                .expect("the completed frame retains its original packet header");
             let queued_len = framed.len() as u64;
             turn.wait().await;
             if !command_closed.load(Ordering::Acquire) {

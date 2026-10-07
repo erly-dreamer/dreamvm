@@ -1239,6 +1239,55 @@ impl ResidentTraceIdentity {
     }
 }
 
+impl ResidentTracePortParts {
+    /// Complete the scalar clock while retaining the exact original Port roles.
+    #[doc(hidden)]
+    pub fn select_port_timestamp(
+        &mut self,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) {
+        match self {
+            Self::PortSchedule {
+                timestamp: original,
+                ..
+            }
+            | Self::PortSendMessage {
+                timestamp: original,
+                ..
+            }
+            | Self::PortSendConnected {
+                timestamp: original,
+                ..
+            }
+            | Self::PortSendClosed {
+                timestamp: original,
+                ..
+            }
+            | Self::PortProcessEvent {
+                timestamp: original,
+                ..
+            }
+            | Self::PortNameEvent {
+                timestamp: original,
+                ..
+            }
+            | Self::PortOpen {
+                timestamp: original,
+                ..
+            }
+            | Self::PortClosed {
+                timestamp: original,
+                ..
+            }
+            | Self::PortReceive {
+                timestamp: original,
+                ..
+            } => *original = timestamp,
+            _ => unreachable!("clock completion retains a genuine Port recipe"),
+        }
+    }
+}
+
 /// Frozen OTP GC information, captured on one side of the collection.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
@@ -2561,6 +2610,16 @@ impl ResidentCallTraceRecipe {
         match &self.tracee {
             ResidentTraceIdentity::Process(pid) => Some(pid),
             ResidentTraceIdentity::Port(_) => None,
+        }
+    }
+
+    /// Exact Port subject used by the built-in tracer self check.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_port_tracee(&self) -> Option<&dreamvm_term::Port> {
+        match &self.tracee {
+            ResidentTraceIdentity::Process(_) => None,
+            ResidentTraceIdentity::Port(port) => Some(port),
         }
     }
 
@@ -9837,6 +9896,18 @@ impl PreparedResidentMessageBatch {
 }
 
 impl PreparedResidentCallTraceBatch {
+    /// Complete the clock on the original unpublished trace recipe.
+    #[doc(hidden)]
+    pub(crate) fn select_timestamp(
+        &mut self,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) {
+        let Some(StagedEntry::ResidentCallTrace(recipe)) = &mut self.entry else {
+            unreachable!("an admitted call trace still owns its original entry");
+        };
+        recipe.timestamp = timestamp;
+    }
+
     /// Prepare one destination-built call trace without touching its tracer.
     #[doc(hidden)]
     #[allow(

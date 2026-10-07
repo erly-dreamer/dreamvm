@@ -490,6 +490,69 @@ impl SelectedTracePortCommitOutcome {
 }
 
 impl PreparedSelectedTracePortBatch {
+    /// Withdraw the original next route after the built-in tracer discards it.
+    /// Its unused credit and payload must retire outside the table loan.
+    ///
+    /// # Panics
+    /// Panics when no original route remains.
+    pub fn discard_next_trace(&mut self) -> SelectedTracePortCommitOutcome {
+        SelectedTracePortCommitOutcome::uncommitted(
+            self.entries
+                .pop()
+                .expect("one original trace route remains"),
+        )
+    }
+
+    /// Complete the original frame's clock using capacity admitted before the effect.
+    /// A packet-limit refusal returns that same unused route for offloan retirement.
+    ///
+    /// # Errors
+    /// Returns the original route when its actual generated timestamp exceeds its packet limit.
+    ///
+    /// # Panics
+    /// Panics if no original route remains, or its clock capacity was not admitted.
+    #[allow(
+        clippy::result_large_err,
+        reason = "clock refusal retains the original admitted driver token for offloan retirement"
+    )]
+    pub fn complete_next_trace_suffix(
+        &mut self,
+        original_len: usize,
+        suffix: &[u8],
+    ) -> Result<(), SelectedTracePortCommitOutcome> {
+        let entry = self
+            .entries
+            .last_mut()
+            .expect("one original trace route remains");
+        let completed = match entry {
+            PreparedSelectedTracePortBatchEntry::Os(_, _, write) => {
+                write.complete_trace_suffix(original_len, suffix)
+            }
+            PreparedSelectedTracePortBatchEntry::Ip(_, _, frame, _) => {
+                frame.complete_trace_suffix(original_len, suffix)
+            }
+            PreparedSelectedTracePortBatchEntry::Ram(_, _, payload, _)
+            | PreparedSelectedTracePortBatchEntry::Skipped(_, payload)
+            | PreparedSelectedTracePortBatchEntry::InetUnconnected(_, _, payload) => {
+                let prefix = payload.len() - original_len;
+                assert!(
+                    prefix + suffix.len() <= payload.capacity(),
+                    "clock capacity precedes the effect"
+                );
+                payload.truncate(prefix);
+                payload.extend_from_slice(suffix);
+                true
+            }
+        };
+        if completed {
+            Ok(())
+        } else {
+            Err(SelectedTracePortCommitOutcome::uncommitted(
+                self.entries.pop().expect("original route"),
+            ))
+        }
+    }
+
     /// Whether every original frame has consumed its admitted queue seat.
     #[must_use]
     pub fn is_empty(&self) -> bool {

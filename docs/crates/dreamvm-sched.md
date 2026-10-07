@@ -5224,9 +5224,9 @@ accepted header publishes getting_linked when a link was newly installed,
 then RECEIVE `{Caller,{connect,Target}}`, then connected SEND and the original
 completion. This follows OTP's non-bang set_port_connected order; bang input
 continues to precede its owner change. Refusal retires every preadmitted event
-without exposing a RECEIVE for a rejected target. Event timestamp capture is
-still at preparation rather than the actual driver boundary, so timestamp
-acceptance and public Port masks remain open.
+without exposing a RECEIVE for a rejected target. Default clocks complete on
+the admitted route at emission. Deferred graph-event chronology and public
+Port masks remain open.
 
 Queued Port control scheduling retains the original input and both canonical
 route snapshots in the same cold Home header before the callback effect.
@@ -5234,9 +5234,9 @@ The header constructs `in` at its input phase, then constructs RECEIVE after
 `in` settles. Only the Ready phase permits the original request to execute.
 An effect refusal retains that same Ready input; an accepted result moves
 the descriptor into its existing completion header. The header constructs
-`out` after the operation and response tracing, before publishing the sole
-caller completion. Each boundary selects its timestamp during construction,
-not during initial route admission. Construction refusal retains the exact
+`out` after the operation, response tracing and original caller completion.
+Each default route selects its timestamp at emission, after original route
+admission. Construction refusal retains the exact
 phase and source, including an already executed result, without replaying
 the operation. Independent source retirement follows owner loans.
 
@@ -5255,3 +5255,21 @@ truncated framing. Each trace list element retains the actual driver's binary
 backing and visible extent. Input/callback refusal preserves the original
 request and completed input phase; accepted effects never replay. Public Port
 masks and exact driver-boundary timestamp acceptance remain held.
+
+Port lifecycle clock admission and emission are separate on the original cold
+trace header. Each default route admits its destination, role encodings and
+maximum timestamp capacity before the irreversible operation. Preparation
+uses only the selected timestamp shape, without reading a clock or consuming
+a strict-monotonic sequence. The original per-route postlease emission then
+selects the actual clock on the same PID recipe or framed Port bytes, after observing
+the same canonical endpoint as Live. A dead endpoint retires its unused
+original credit without sampling a strict-monotonic sequence. Custom
+tracers keep the original timestamp mode in their callback options and perform
+their own sampling; no numeric clock is generated for them.
+
+This corrects premature lifecycle sampling without claiming that every Port
+producer has reached its exact OTP emission boundary. Deferred getting-linked
+chronology, remaining driver scheduling producers and integrated custom-event
+cancellation evidence still require their paired joins before public masks
+can be admitted. No new trace destination, result channel or replay owner is
+introduced by clock completion.

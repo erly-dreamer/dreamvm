@@ -818,3 +818,20 @@ only coalesces small leased windows when that count reaches SMALL_WRITE_VEC.
 The prepared callback owns the original byte sequence plus those exact driver
 windows. Refusal leaves the Home caller's original owned source available for
 retry, before any callback executes.
+
+### Completing an admitted trace clock
+
+A prepared default-tracer frame retains its original OS write turn, RAM bytes
+or IP queue receipt. Preparation reserves capacity for the largest scalar
+timestamp suffix without extending the published payload or charging output
+bytes. At emission, the same payload replaces its provisional zero-valued
+suffix with the actual ETF timestamp. OS packet lengths, IP frame lengths and
+output accounting use the completed byte length. No destination or driver
+credit is prepared again.
+
+An actual generated timestamp can cross a one-byte or two-byte packet limit.
+The original unused receipt then retires offloan as an undelivered trace. OTP's
+default tracer ignores port-command failure and returns `ok`
+(`erl_tracer_nif.c`, `trace`, the `enif_port_command` branch). The accepted
+traced operation and its original completion remain accepted; this failure
+does not retry the driver or pad the observable ETF frame.

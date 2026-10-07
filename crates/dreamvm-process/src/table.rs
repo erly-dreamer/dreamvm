@@ -3254,6 +3254,31 @@ pub struct PreparedResidentSignalDelivery {
 }
 
 impl PreparedResidentSignalDelivery {
+    /// Borrow the exact PID of this original admitted delivery target.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn destination_pid(&self) -> &Pid {
+        match &self.route {
+            PreparedResidentDeliveryTarget::OwnerLocal(pid) => pid,
+            PreparedResidentDeliveryTarget::Routed(target) => match &target.wake {
+                SelectedOwnerExitWake::Local { route, .. }
+                | SelectedOwnerExitWake::Routed { route, .. } => route.key().pid(),
+            },
+        }
+    }
+
+    /// Complete the default tracer clock without replacing its admitted route.
+    #[doc(hidden)]
+    pub fn select_call_trace_timestamp(
+        &mut self,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) {
+        let PreparedResidentDeliveryBatch::CallTrace(batch) = &mut self.batch else {
+            unreachable!("clock completion belongs to the original call trace batch");
+        };
+        batch.select_timestamp(timestamp);
+    }
+
     /// Select the live result on one prepared liveness reply.
     #[doc(hidden)]
     pub fn mark_process_liveness_alive(&mut self) {

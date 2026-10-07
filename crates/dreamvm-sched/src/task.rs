@@ -3809,8 +3809,37 @@ impl PendingSelectedPortTrace {
             return Err(dreamvm_etf::SelectedEtfEncodeFailure::WireLimit);
         }
         let mut output = Vec::new();
+        // Clock completion uses the same output admission. The extra capacity
+        // is never part of the provisional or emitted wire length.
+        let clock_capacity = match &self.parts {
+            dreamvm_process::inbox::ResidentTracePortParts::PortSchedule { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortSendMessage {
+                timestamp, ..
+            }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortSendConnected {
+                timestamp, ..
+            }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortSendClosed {
+                timestamp, ..
+            }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortProcessEvent {
+                timestamp, ..
+            }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortNameEvent { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortClosed { timestamp, .. }
+            | dreamvm_process::inbox::ResidentTracePortParts::PortReceive { timestamp, .. }
+                if !matches!(timestamp, TraceTimestampSnapshot::None) =>
+            {
+                35
+            }
+            _ => 0,
+        };
+        let capacity = total
+            .checked_add(clock_capacity)
+            .ok_or(dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
         output
-            .try_reserve_exact(total)
+            .try_reserve_exact(capacity)
             .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
         Ok(PendingSelectedPortTraceFlatten {
             segments,
