@@ -90,6 +90,7 @@ impl PeerReadPolicy {
 pub(crate) struct DetachedOwnedDistSend {
     target: dreamvm_process::DistSendTarget,
     from: DreamPid,
+    original_connection_id: Option<u64>,
     payload: dreamvm_process::ResidentOwnedSendPayload,
     off_vm_call_ref: Option<DreamRef>,
     native_fiber_receipt: Option<(DreamRef, dreamvm_process::DirectoryGeneration)>,
@@ -177,6 +178,7 @@ enum SelectedDistSendStage {
 pub(crate) struct SelectedDistSendHead {
     token_generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
     from: DreamPid,
+    original_connection_id: Option<u64>,
     target: dreamvm_process::DistSendTarget,
     off_vm_call_ref: Option<DreamRef>,
     native_fiber_receipt: Option<(DreamRef, dreamvm_process::DirectoryGeneration)>,
@@ -326,6 +328,7 @@ impl SelectedDistSendHead {
         let DetachedOwnedDistSend {
             target,
             from,
+            original_connection_id,
             payload,
             off_vm_call_ref,
             native_fiber_receipt,
@@ -345,6 +348,7 @@ impl SelectedDistSendHead {
         Self {
             from,
             target,
+            original_connection_id,
             off_vm_call_ref,
             native_fiber_receipt,
             token_generation,
@@ -376,6 +380,28 @@ impl SelectedDistSendHead {
             self.retire_uninstalled();
             return SelectedDistHeadDrive::Complete;
         }
+        if !matches!(
+            self.stage,
+            Some(
+                SelectedDistSendStage::Installed { .. }
+                    | SelectedDistSendStage::TerminalReceipt { .. }
+            )
+        ) && self.original_connection_id.is_some_and(|original| {
+            let peer = match &self.target {
+                dreamvm_process::DistSendTarget::Pid { pid, .. } => pid.node_atom(),
+                dreamvm_process::DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
+                dreamvm_process::DistSendTarget::RegName { node, .. } => node.atom().clone(),
+            };
+            node.identity_domain()
+                .connected_node_entry(&peer)
+                .is_none_or(|current| u64::from(current.connection_id) != original)
+        }) {
+            // OTP dist.c drops an encoded send whose original connection died.
+            // The accepted ordinary send succeeds; an off-VM call loses its server.
+            self.retire_uninstalled();
+            let _ = self.publish_native_fiber_receipt(node, scheduler, true);
+            return self.complete_terminal_receipt(scheduler, "noconnection", true);
+        }
         let stage = self
             .stage
             .take()
@@ -388,12 +414,22 @@ impl SelectedDistSendHead {
                 };
                 let from = self.from.to_erly();
                 let traced = token.is_some();
-                let Ok(term_budget) =
+                let Ok((term_budget, connection_id)) =
                     node.selected_dist_send_term_budget(&peer, &from, &wire_target, traced)
                 else {
                     retire_selected_dist_initial(message, token);
                     return self.complete_off_vm_failure(scheduler, "noconnection");
                 };
+                if self
+                    .original_connection_id
+                    .is_some_and(|original| original != connection_id)
+                {
+                    retire_selected_dist_initial(message, token);
+                    let _ = self.publish_native_fiber_receipt(node, scheduler, true);
+                    return self.complete_terminal_receipt(scheduler, "noconnection", true);
+                }
+                // A cold send selects the controller once, before encoding can yield.
+                self.original_connection_id.get_or_insert(connection_id);
                 let token = match token {
                     Some(token) => match selected_dist_token_envelope(token) {
                         Ok(token) => Some(token),
@@ -910,7 +946,7 @@ impl SelectedDistSendHead {
         true
     }
 
-    fn retire_uninstalled(mut self) {
+    fn retire_uninstalled(&mut self) {
         let Some(stage) = self.stage.take() else {
             return;
         };
@@ -2018,10 +2054,12 @@ pub(crate) fn detach_owned_dist_sends(
             let native_fiber_receipt = send
                 .native_fiber_send_receipt()
                 .map(|(receipt, generation)| (receipt.clone(), generation));
+            let original_connection_id = send.original_connection_id();
             let (target, from, payload) = send.into_parts();
             DetachedOwnedDistSend {
                 target,
                 from,
+                original_connection_id,
                 payload,
                 off_vm_call_ref,
                 native_fiber_receipt,
@@ -2552,6 +2590,10 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
     }
     let connect_state = scheduler.connect_state();
     for send in scheduler.pending_dist_sends() {
+        if send.original_connection_id().is_some() {
+            // An accepted connected send never becomes new connection demand.
+            continue;
+        }
         // Every target shape carries its node's canonical `erly_symbols::Atom`:
         // `AtomIndex` wraps that identity rather than replacing it (ADR 0004),
         // so the name is readable without consulting the atom table the flush

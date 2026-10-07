@@ -530,6 +530,7 @@ pub enum SendError {
 #[must_use = "an owned distribution send must route or retire"]
 pub struct PendingOwnedDistSend {
     target: DistSendTarget,
+    original_connection_id: Option<u64>,
     from: Pid,
     payload: crate::ResidentOwnedSendPayload,
     purpose: Option<PendingOwnedDistSendPurpose>,
@@ -565,6 +566,12 @@ impl PendingOwnedDistSend {
         &self.target
     }
 
+    /// Connection selected before the original send became visible.
+    #[doc(hidden)]
+    pub fn original_connection_id(&self) -> Option<u64> {
+        self.original_connection_id
+    }
+
     /// Borrow the cancellation identity of one off-VM call send.
     #[doc(hidden)]
     pub fn off_vm_call_ref(&self) -> Option<&DreamRef> {
@@ -595,6 +602,7 @@ impl PendingOwnedDistSend {
     pub fn into_parts(self) -> (DistSendTarget, Pid, crate::ResidentOwnedSendPayload) {
         let Self {
             target,
+            original_connection_id: _,
             from,
             payload,
             purpose: _,
@@ -609,6 +617,7 @@ impl PendingOwnedDistSend {
 #[must_use = "a selected distribution admission must commit or retire"]
 pub struct PreparedOwnedDistSendAdmission {
     target: DistSendTarget,
+    original_connection_id: Option<u64>,
     from: Pid,
     purpose: Option<PendingOwnedDistSendPurpose>,
 }
@@ -9306,8 +9315,18 @@ impl ProcessState {
         self.pending_owned_dist_sends
             .try_reserve(1)
             .map_err(|_| ())?;
+        let node = match &target {
+            DistSendTarget::Pid { pid, .. } => pid.node_atom(),
+            DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
+            DistSendTarget::RegName { node, .. } => node.atom().clone(),
+        };
+        let original_connection_id = self
+            .identity_domain
+            .connected_node_entry(&node)
+            .map(|entry| u64::from(entry.connection_id));
         Ok(PreparedOwnedDistSendAdmission {
             target,
+            original_connection_id,
             from,
             purpose: None,
         })
@@ -9329,8 +9348,18 @@ impl ProcessState {
         self.pending_owned_dist_sends
             .try_reserve(1)
             .map_err(|_| ())?;
+        let node = match &target {
+            DistSendTarget::Pid { pid, .. } => pid.node_atom(),
+            DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
+            DistSendTarget::RegName { node, .. } => node.atom().clone(),
+        };
+        let original_connection_id = self
+            .identity_domain
+            .connected_node_entry(&node)
+            .map(|entry| u64::from(entry.connection_id));
         Ok(PreparedOwnedDistSendAdmission {
             target,
+            original_connection_id,
             from,
             purpose: Some(PendingOwnedDistSendPurpose::FiberGenCall { reply_ref }),
         })
@@ -9352,8 +9381,18 @@ impl ProcessState {
         self.pending_owned_dist_sends
             .try_reserve(1)
             .map_err(|_| ())?;
+        let node = match &target {
+            DistSendTarget::Pid { pid, .. } => pid.node_atom(),
+            DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
+            DistSendTarget::RegName { node, .. } => node.atom().clone(),
+        };
+        let original_connection_id = self
+            .identity_domain
+            .connected_node_entry(&node)
+            .map(|entry| u64::from(entry.connection_id));
         Ok(PreparedOwnedDistSendAdmission {
             target,
+            original_connection_id,
             from,
             purpose: Some(PendingOwnedDistSendPurpose::OffVmCall { reply_ref }),
         })
@@ -9368,11 +9407,13 @@ impl ProcessState {
     ) {
         let PreparedOwnedDistSendAdmission {
             target,
+            original_connection_id,
             from,
             purpose,
         } = admission;
         self.pending_owned_dist_sends.push(PendingOwnedDistSend {
             target,
+            original_connection_id,
             from,
             payload,
             purpose,

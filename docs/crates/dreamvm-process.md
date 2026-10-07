@@ -1,5 +1,11 @@
 # dreamvm-process
 
+A selected distribution-send admission captures the canonical connected
+connection ID before publication and carries it through the original outbox
+source. An originally cold admission carries no connected ID and retains its
+ordinary connection demand. No later encoder or queue consumer reselects the
+connection for an already connected send.
+
 Selected owner-exit suspension release admits a live co-resident target through
 the canonical owner-local lane when shared routes are disabled. Its original
 prepared release uses the resident status visitor to withdraw the hold and

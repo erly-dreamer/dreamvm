@@ -817,13 +817,14 @@ impl DreamNode {
         from: &erly_symbols::Pid,
         target: &erly_erldist::PreparedDistSendTarget,
         traced: bool,
-    ) -> Result<usize, erly_erldist::PreparedDistSendFailureKind> {
+    ) -> Result<(usize, u64), erly_erldist::PreparedDistSendFailureKind> {
         let Some(connection) = self.pool.get(peer) else {
             return Err(erly_erldist::PreparedDistSendFailureKind::ConnectionClosed);
         };
         connection
             .conn
             .selected_preencoded_send_term_budget(from, target, traced)
+            .map(|budget| (budget, connection.connection_id()))
     }
 
     #[allow(clippy::too_many_arguments)]

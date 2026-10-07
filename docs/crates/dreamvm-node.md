@@ -1,5 +1,16 @@
 # dreamvm-node
 
+Selected sends bound at original admission to a connected controller never
+request a replacement connection. The same ID is checked at each retained
+encoding step, including the final synchronous frame-install step. A lost or
+replaced connection retires the original wire sources without publication;
+ordinary sends retain successful accepted-drop semantics, while off-VM calls
+retain their existing server-down completion. This follows OTP `dist.c`, which
+captures the connection ID during dsig preparation and checks it again after
+encoding before queue admission. Originally cold sends still request a dial,
+then bind once to the actual controller admitted with their encoding budget
+before encoding can yield. The original controller ID is never reselected.
+
 The selected ordinary native-fiber send head retains the original send Ref and
 resident generation until frame admission and acknowledgment publication. Busy
 notifications enter the same scheduler inbox before that acknowledgment. Its
@@ -162,7 +173,7 @@ shutdown still reach the peer.
 
 A send is one of the things that establishes a connection. Before the drive
 cycle dials, it reads the sends parked for this cycle and requests an outbound
-connection for every target node absent from the peer pool, so a message
+connection for every originally cold target absent from the peer pool, so a message
 addressed to a node that has never been contacted rides the link it just
 brought up rather than being dropped for want of a peer. Requests are deduped
 by the queue's weak work index, so a burst to one cold node produces one dial. This
@@ -171,9 +182,7 @@ remote send parks on the same queue: the `!` operator, `erlang:send/2,3`, a
 native host send, and an alias reply. In the selected composition,
 `erlang:send/3` with `[noconnect]` resolves before tracing, sequential-token
 advance, or distribution publication when no connection exists, so it parks
-nothing. The default composition still stages one legacy distribution send on
-that path; this is an explicit cutover residual, not the selected contract. A
-dial that fails leaves the peer out of the pool and the message is dropped,
+nothing. A dial that fails leaves the peer out of the pool and the message is dropped,
 which is BEAM's fire-and-forget behaviour for a send to an unreachable node.
 
 Selected sequential-token sends retain their exact VM reset stamp through
