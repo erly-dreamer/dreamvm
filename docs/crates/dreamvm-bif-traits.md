@@ -125,6 +125,13 @@ allocation. Unsupported backends and already-retained refusals return the exact
 payload with distinct typed reasons. The producer independently retires every
 detached owner and contains later incidents.
 
+Trace-session removal preadmits one typed original-row seat through the same
+`NativeCall` backend before mutation. The allocation-free handoff retains the
+removed `TraceRegistry` until the original stateless owner releases its heap
+loan. This original-owner API uses the shared-layer `dreamvm-trace` vocabulary;
+that crate depends only on terms and canonical symbols, preserving the layer
+DAG. It introduces no registry, callback collector, or opaque graph owner.
+
 ## BEAM behavior
 
 `BifArgs` holds the exact evaluated argument cohort. `TermRef` equality,

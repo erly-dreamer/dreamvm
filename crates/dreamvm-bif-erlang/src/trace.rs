@@ -114,7 +114,9 @@ pub fn retire_selected_trace_session_on(vm: &crate::vm_registries::VmRegistries,
         return false;
     };
     drop(sessions);
-    drop(registry);
+    if let Err(incident) = registry.retire_selected_sources() {
+        std::panic::resume_unwind(incident);
+    }
     true
 }
 
@@ -669,6 +671,20 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
         }
     };
     let active = sessions.selected_session_handle(id).is_some();
+    if active && let Err(error) = call.prepare_trace_session_retirement() {
+        drop(sessions);
+        return selected_monitor_raise(
+            call,
+            match error {
+                dreamvm_bif_traits::NativeCallBackendRejection::Allocation => {
+                    ExceptionSpec::SystemLimit
+                }
+                dreamvm_bif_traits::NativeCallBackendRejection::Invariant => {
+                    ExceptionSpec::RustPanic
+                }
+            },
+        );
+    }
     let outcome = match call.return_bool(args, active) {
         Ok(outcome) => outcome,
         Err(dreamvm_bif_traits::NativeCallInstallRejection::Allocation) => {
@@ -680,13 +696,15 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
             return selected_monitor_raise(call, ExceptionSpec::RustPanic);
         }
     };
-    let removed = if active {
-        retire_selected_trace_session_locked(&vm, &mut sessions, id)
-    } else {
-        None
-    };
+    if active {
+        // Validate the original prepared source seat before the closure may
+        // remove the row. Transfer then consumes that same row allocation-free.
+        call.retain_trace_session_retirement_with(|| {
+            retire_selected_trace_session_locked(&vm, &mut sessions, id)
+        })
+        .expect("prepared trace retirement source seat unavailable");
+    }
     drop(sessions);
-    drop(removed);
     outcome
 }
 

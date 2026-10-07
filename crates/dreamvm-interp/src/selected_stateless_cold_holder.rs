@@ -24,6 +24,7 @@ impl ResidentStatelessBifOwner {
         // Exhaustive field classification makes a new owning field require an
         // explicit decision here. Words remain the original lexical seats.
         let ResidentStatelessBifCohort {
+            trace_session_retirement,
             retirement_incident,
             retirement,
             generation: _,
@@ -54,7 +55,8 @@ impl ResidentStatelessBifOwner {
             terminal,
             once_terminal,
         } = holder;
-        if retirement_incident.is_some()
+        if !trace_session_retirement.is_empty()
+            || retirement_incident.is_some()
             || !owner.same_owner(lender)
             || !retirement
                 .as_ref()
@@ -105,6 +107,7 @@ impl ResidentStatelessBifOwner {
             }
         });
         cleanup.0.push(StatelessSources {
+            trace_session_retirement: core::mem::take(&mut holder.trace_session_retirement),
             retirement_incident: holder.retirement_incident.take(),
             owner: Some(holder.owner),
             init_get_argument: holder.init_get_argument.take(),
@@ -149,6 +152,7 @@ impl core::ops::DerefMut for ResidentStatelessBifOwner {
 /// Preadmitted cleanup backing; no execution seat or resume operation.
 pub struct StatelessRetirement(Vec<StatelessSources>);
 struct StatelessSources {
+    trace_session_retirement: Vec<dreamvm_trace::registry::TraceRegistry>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,
     owner: Option<ExecutionModuleDispatchBorrow>,
     init_get_argument: Option<InitGetArgumentAnswer>,
@@ -191,6 +195,14 @@ impl StatelessRetirement {
         for sources in self.0 {
             if let Some(incident) = sources.retirement_incident {
                 keep!(Err::<(), _>(incident));
+            }
+            for registry in sources.trace_session_retirement {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    registry.retire_selected_sources()
+                })) {
+                    Ok(result) => keep!(result),
+                    Err(incident) => keep!(Err::<(), _>(incident)),
+                }
             }
             retire!(sources.owner);
             retire!(sources.init_get_argument);

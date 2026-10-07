@@ -270,3 +270,12 @@ pub fn flag_atoms(flags: u32) -> impl DoubleEndedIterator<Item = &'static str> {
     .into_iter()
     .filter_map(move |(bit, name)| (flags & bit != 0).then_some(name))
 }
+
+/// OTP's flags shared by process and Port tracees.
+/// Corresponds to ERTS_TRACEE_MODIFIER_FLAGS in erl_process.h.
+pub const TRACEE_MODIFIER_FLAGS: u32 =
+    TRACE_SILENT | TRACE_TS_TYPE_MASK | TRACE_SCHED_NO | TRACE_RECEIVE | TRACE_SEND;
+/// OTP's complete Port tracee mask, including shared modifiers.
+pub const PORT_TRACEE_FLAGS: u32 = TRACEE_MODIFIER_FLAGS | TRACE_PORTS | TRACE_SCHED_PORTS;
+/// OTP's complete process tracee mask, excluding Port-only events.
+pub const PROCESS_TRACEE_FLAGS: u32 = (TRACEE_FLAGS & !PORT_TRACEE_FLAGS) | TRACEE_MODIFIER_FLAGS;

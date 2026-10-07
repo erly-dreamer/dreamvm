@@ -7551,6 +7551,7 @@ impl Drop for ResidentInitNotification {
 }
 
 struct ResidentStatelessBifCohort {
+    trace_session_retirement: Vec<dreamvm_trace::registry::TraceRegistry>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,
     retirement: Option<StatelessRetirement>,
     generation: core::num::NonZeroU64,
@@ -8060,6 +8061,7 @@ pub enum ResidentStatelessBifStagedTerminal {
 }
 
 struct ResidentStatelessBifCallBackend<'call> {
+    trace_session_retirement: Option<&'call mut Vec<dreamvm_trace::registry::TraceRegistry>>,
     retirement_incident: Option<&'call mut Option<Box<dyn core::any::Any + Send>>>,
     retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     terminal: Option<ResidentStatelessBifStagedTerminal>,
@@ -8070,6 +8072,7 @@ struct ResidentStatelessBifCallBackend<'call> {
 impl<'call> ResidentStatelessBifCallBackend<'call> {
     fn new(direct_fixed_atoms: bool) -> Self {
         Self {
+            trace_session_retirement: None,
             retirement_incident: None,
             retained_pins: Vec::new(),
             terminal: None,
@@ -8081,8 +8084,10 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
     fn with_prepared_fixed_atom(
         prepared_fixed_atom: Option<erly_symbols::Atom>,
         retirement_incident: &'call mut Option<Box<dyn core::any::Any + Send>>,
+        trace_session_retirement: &'call mut Vec<dreamvm_trace::registry::TraceRegistry>,
     ) -> Self {
         Self {
+            trace_session_retirement: Some(trace_session_retirement),
             retirement_incident: Some(retirement_incident),
             retained_pins: Vec::new(),
             terminal: None,
@@ -8093,6 +8098,35 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
 }
 
 impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
+    fn prepare_trace_session_retirement(&mut self) -> Result<(), NativeCallBackendRejection> {
+        let rows = self
+            .trace_session_retirement
+            .as_mut()
+            .ok_or(NativeCallBackendRejection::Invariant)?;
+        if !rows.is_empty() {
+            return Err(NativeCallBackendRejection::Invariant);
+        }
+        rows.try_reserve_exact(1)
+            .map_err(|_| NativeCallBackendRejection::Allocation)
+    }
+
+    fn retain_trace_session_retirement_with(
+        &mut self,
+        remove: &mut dyn FnMut() -> Option<dreamvm_trace::registry::TraceRegistry>,
+    ) -> Result<(), NativeCallBackendRejection> {
+        let rows = self
+            .trace_session_retirement
+            .as_mut()
+            .ok_or(NativeCallBackendRejection::Invariant)?;
+        if !rows.is_empty() || rows.capacity() == 0 {
+            return Err(NativeCallBackendRejection::Invariant);
+        }
+        if let Some(registry) = remove() {
+            rows.push(registry);
+        }
+        Ok(())
+    }
+
     fn retain_retirement_incident(
         &mut self,
         incident: Box<dyn core::any::Any + Send>,
@@ -30251,6 +30285,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
         admitted.install(ResidentStatelessBifCohort {
+            trace_session_retirement: Vec::new(),
             retirement_incident: None,
             retirement: Some(retirement),
             generation,
@@ -43091,6 +43126,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let mut call_backend = ResidentStatelessBifCallBackend::with_prepared_fixed_atom(
             prepared_fixed_atom,
             &mut holder.retirement_incident,
+            &mut holder.trace_session_retirement,
         );
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
@@ -81078,6 +81114,31 @@ mod tests {
     static NATIVE_RETIREMENT_BODY_CALLS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    static NATIVE_REGISTRY_OWNER_DROPS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct NativeRegistryProgram {
+        panics: bool,
+    }
+    impl dreamvm_trace::registry::SelectedTraceMatchProgram for NativeRegistryProgram {
+        fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+        fn source_for_trace_info(&self) -> OwnedTerm {
+            OwnedTerm::portable_nil()
+        }
+    }
+    impl Drop for NativeRegistryProgram {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            assert!(!NATIVE_RETIREMENT_IN_SCOPE.load(Ordering::SeqCst));
+            NATIVE_REGISTRY_OWNER_DROPS.fetch_add(1, Ordering::SeqCst);
+            if self.panics {
+                panic!("registry program retirement incident");
+            }
+        }
+    }
+
     struct NativeRetirementPayload;
     impl Drop for NativeRetirementPayload {
         fn drop(&mut self) {
@@ -81107,9 +81168,31 @@ mod tests {
             }
         }
         NATIVE_RETIREMENT_BODY_CALLS.fetch_add(1, Ordering::SeqCst);
+        call.prepare_trace_session_retirement()
+            .expect("row custody admitted before effect");
+        let mut registry = dreamvm_trace::registry::TraceRegistry::default();
+        registry.send_tracing.match_spec =
+            Some(dreamvm_trace::registry::SelectedTraceMatchProgramRef::new(
+                Arc::new(NativeRegistryProgram { panics: true }),
+            ));
+        registry.recv_tracing.match_spec =
+            Some(dreamvm_trace::registry::SelectedTraceMatchProgramRef::new(
+                Arc::new(NativeRegistryProgram { panics: false }),
+            ));
         let outcome = call
             .return_prepared_atom(args, Atom::known("ok"))
             .expect("accepted terminal preadmitted");
+        call.retain_trace_session_retirement_with(|| Some(registry))
+            .expect("validated original row transfers without allocation");
+        let mut removed_again = false;
+        assert_eq!(
+            call.retain_trace_session_retirement_with(|| {
+                removed_again = true;
+                None
+            }),
+            Err(NativeCallBackendRejection::Invariant)
+        );
+        assert!(!removed_again, "occupied cleanup rejects before removal");
         let incident =
             std::panic::catch_unwind(|| drop(Owner)).expect_err("source retirement panics");
         match call.retain_retirement_incident(incident) {
@@ -81350,6 +81433,7 @@ mod tests {
         // trace incident remains first without dropping the new payload under loan.
         for preexisting in [false, true] {
             NATIVE_RETIREMENT_BODY_CALLS.store(0, Ordering::SeqCst);
+            NATIVE_REGISTRY_OWNER_DROPS.store(0, Ordering::SeqCst);
             NATIVE_RETIREMENT_PAYLOAD_DROPS.store(0, Ordering::SeqCst);
             let request = match process.reserve_resident_stateless_bif(
                 ResidentBifTarget::Stateless(
@@ -81386,6 +81470,7 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(NATIVE_RETIREMENT_PAYLOAD_DROPS.load(Ordering::SeqCst), 0);
+                assert_eq!(NATIVE_REGISTRY_OWNER_DROPS.load(Ordering::SeqCst), 0);
                 NATIVE_RETIREMENT_IN_SCOPE.store(false, Ordering::SeqCst);
                 invocation
             });
@@ -81415,6 +81500,11 @@ mod tests {
                 contain_inline_owned_drop(incident);
                 assert_eq!(NATIVE_RETIREMENT_PAYLOAD_DROPS.load(Ordering::SeqCst), 1);
             }
+            assert_eq!(
+                NATIVE_REGISTRY_OWNER_DROPS.load(Ordering::SeqCst),
+                2,
+                "a panicking first registry program does not skip the second owner"
+            );
             assert!(process.take_resident_code_mutation_retirement().is_none());
         }
         drop(process.dispatch_module.take());

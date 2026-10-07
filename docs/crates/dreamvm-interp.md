@@ -136,6 +136,14 @@ Existing trace/code incidents remain in their original retirement role. The inli
 trace and direct process-BIF backends without an original stateless cohort return
 an exact typed unsupported refusal.
 
+Explicit session destroy reserves a typed original-row vector in its cold
+stateless cohort before removal. The backend borrows that vector and retains
+the exact removed `TraceRegistry` without allocation. Cold withdrawal moves the
+same backing into `StatelessSources`, where registry owner retirement runs after
+all heap and resident loans, preserves the first incident, and independently
+contains later incidents. Only cold admitted allocations gain these fields;
+inline retirement and idle process extents remain unchanged.
+
 Selected `erlang:demonitor/2` dispatch with a valid `flush` option resolves
 the pinned OTP
 `erts_internal:flush_monitor_messages/3` export before reserving its call

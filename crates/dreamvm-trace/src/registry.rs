@@ -726,6 +726,12 @@ pub struct TraceRegistry {
     /// these flags and this exact process, port, module or session association
     /// at birth.
     pub selected_new_process_trace: Option<(u32, SelectedTraceeAssociation)>,
+    /// Sole per-session Port membership and tracer association. Keys are
+    /// qualified original Port identities, never recreated wire coordinates.
+    pub selected_port_tracees:
+        HashMap<dreamvm_term::Port, (u32, SelectedTraceeAssociation, SelectedTraceeRegistration)>,
+    /// Future-Port default consumed by the same canonical birth transaction.
+    pub selected_new_port_trace: Option<(u32, SelectedTraceeAssociation)>,
     /// The session's deferred `trace_pattern(on_load, ...)` pattern, replayed
     /// at module scope every time a module's code becomes current.
     pub on_load: OnLoadPattern,
@@ -2406,6 +2412,798 @@ fn selected_covering_call_pattern<'registry>(
         }
     }
     None
+}
+
+/// Canonical Port identity qualified against the caller's VM domain.
+/// This is an identity receipt, not Live membership or permission to mutate it.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct SelectedPortTraceIdentity {
+    port: dreamvm_term::Port,
+    domain: dreamvm_term::VmIdentityDomain,
+}
+impl std::fmt::Debug for SelectedPortTraceIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedPortTraceIdentity")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+impl SelectedPortTraceIdentity {
+    /// Qualify the original Port without recreating its wire identity.
+    #[must_use]
+    pub fn qualify(
+        port: &dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Option<Self> {
+        port.local_parts(domain)?;
+        Some(Self {
+            port: port.clone(),
+            domain: domain.clone(),
+        })
+    }
+    /// Match the original consumer VM domain. Qualification happened before
+    /// admission, so sealing that same domain cannot revoke close retirement.
+    #[must_use]
+    pub fn belongs_to_vm(&self, domain: &dreamvm_term::VmIdentityDomain) -> bool {
+        self.domain.same_vm(domain)
+    }
+    /// Borrow the original qualified Port.
+    #[must_use]
+    pub fn port(&self) -> &dreamvm_term::Port {
+        &self.port
+    }
+}
+
+/// One immutable Port-source event route in tracee registration order.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SelectedPortTraceRoute {
+    /// Exact session whose Port association admitted this event.
+    pub session_id: u64,
+    /// Original detached process, Port or module tracer destination.
+    pub destination: SelectedTraceDestination,
+    /// Session-local flags, including timestamp modifiers.
+    pub flags: u32,
+    /// Existing message match program, absent for unconditional events.
+    pub program: Option<SelectedTraceMatchProgramRef>,
+    registration_order: u64,
+}
+
+/// Port event class selects the original session mask and message program.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedPortTraceClass {
+    /// Port lifecycle, name and link events.
+    Ports,
+    /// Actual Port callback scheduler transitions.
+    Schedule,
+    /// Messages emitted by the original Port callback.
+    Send,
+    /// Commands accepted by the original Port callback.
+    Receive,
+}
+
+/// Frozen routes and the exact upgraded session handles retained by that
+/// snapshot. Even a suppressed destination keeps its original pin offguard.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedPortTraceRouteSnapshot {
+    routes: Vec<SelectedPortTraceRoute>,
+    pins: Vec<Arc<SelectedTraceSessionHandle>>,
+}
+impl SelectedPortTraceRouteSnapshot {
+    /// Borrow the same preadmitted route cohort.
+    #[must_use]
+    pub fn routes(&self) -> &[SelectedPortTraceRoute] {
+        &self.routes
+    }
+    /// Withdraw routes and session pins for independent postloan retirement.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<SelectedPortTraceRoute>,
+        Vec<Arc<SelectedTraceSessionHandle>>,
+    ) {
+        (self.routes, self.pins)
+    }
+}
+
+/// Original prepared Port birth. Keep the same trace write guard from
+/// preparation through commit; retire this source after all publication loans.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PreparedSelectedPortTraceBirth {
+    identity: SelectedPortTraceIdentity,
+    changes: Vec<(SelectedTraceeReservation, Option<SelectedTraceePublication>)>,
+    routes: Vec<SelectedPortTraceRoute>,
+    retired: Vec<Option<(u32, SelectedTraceeAssociation)>>,
+}
+/// Original birth sources withdrawn together for independent retirement.
+#[doc(hidden)]
+pub type SelectedPortTraceBirthParts = (
+    Vec<(SelectedTraceeReservation, Option<SelectedTraceePublication>)>,
+    Vec<SelectedPortTraceRoute>,
+    Vec<Option<(u32, SelectedTraceeAssociation)>>,
+);
+impl PreparedSelectedPortTraceBirth {
+    /// Whether this original birth has no session publication or event source.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.routes.is_empty() && self.retired.is_empty()
+    }
+    /// Retire every original owner independently after all publication loans.
+    ///
+    /// # Errors
+    /// Returns the first destructor panic after attempting every owner.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let (changes, routes, retired) = self.into_parts();
+        let mut first = None;
+        let mut keep = |result: std::thread::Result<()>| {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    core::mem::forget(replacement);
+                }
+            }
+        };
+        for (reservation, publication) in changes {
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(publication),
+            )));
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(reservation),
+            )));
+        }
+        for route in routes {
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(route.destination),
+            )));
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(route.program),
+            )));
+        }
+        for source in retired {
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(source),
+            )));
+        }
+        first.map_or(Ok(()), Err)
+    }
+    /// Borrow preadmitted open-event routes before result publication.
+    #[must_use]
+    pub fn routes(&self) -> &[SelectedPortTraceRoute] {
+        &self.routes
+    }
+    /// Withdraw all original sources for independent postloan retirement.
+    #[must_use]
+    pub fn into_parts(self) -> SelectedPortTraceBirthParts {
+        (self.changes, self.routes, self.retired)
+    }
+}
+
+impl SessionMap {
+    /// Observe authoritative future-Port defaults without allocating a cohort.
+    #[must_use]
+    pub fn has_selected_new_port_trace(&self) -> bool {
+        self.0
+            .values()
+            .any(|registry| registry.selected_new_port_trace.is_some())
+    }
+    /// Reserve Port membership under the same guard used for publication.
+    /// Errors preserve membership and the original request.
+    ///
+    /// # Errors
+    /// Returns original storage or session refusal before publication.
+    /// # Panics
+    /// Panics if the canonical reservation fails to retain its session.
+    pub fn reserve_selected_port_tracee(
+        &mut self,
+        session_id: u64,
+        additional: usize,
+    ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
+        let reservation = self.reserve_selected_tracee(session_id, 0)?;
+        self.1
+            .checked_add(
+                u64::try_from(additional)
+                    .map_err(|_| SelectedTraceePublicationRejection::Allocation)?,
+            )
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+        self.0
+            .get_mut(&session_id)
+            .expect("reserved session")
+            .selected_port_tracees
+            .try_reserve(additional)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        Ok(reservation)
+    }
+    /// Publish an admitted Port association allocation-free. The original
+    /// canonical Live owner qualifies membership before calling this method.
+    /// Returns displaced state for postloan retirement, or unchanged input
+    /// when the exact reserved session has disappeared.
+    ///
+    /// # Errors
+    /// Returns original storage or session refusal before publication.
+    ///
+    /// # Panics
+    /// Panics when an internal consumer passes a different VM domain or
+    /// abandons the original admitted registry guard before commit.
+    pub fn publish_selected_port_tracee(
+        &mut self,
+        reservation: &SelectedTraceeReservation,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+        publication: SelectedTraceePublication,
+    ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "Port trace publication requires its original VM"
+        );
+        let Some(row) = self.0.get_mut(&reservation.session_id) else {
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
+        };
+        if !selected_tracee_reservation_matches(row, reservation) {
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
+        }
+        let revision = self.2;
+        self.2 = self
+            .2
+            .checked_add(1)
+            .expect("admitted Port publication revision");
+        Ok(match publication {
+            SelectedTraceePublication::Remove => row
+                .selected_port_tracees
+                .remove(identity.port())
+                .map(|(flags, association, _)| (flags, association)),
+            SelectedTraceePublication::Set { flags, association } => {
+                assert_ne!(flags, 0, "zero Port flags remove the association");
+                assert!(
+                    row.selected_port_tracees.contains_key(identity.port())
+                        || row.selected_port_tracees.len() < row.selected_port_tracees.capacity(),
+                    "Port association capacity was admitted"
+                );
+                let order = match row.selected_port_tracees.get(identity.port()) {
+                    Some((_, _, registration)) => registration.registration_order,
+                    None => {
+                        let order = self.1;
+                        self.1 = self.1.checked_add(1).expect("admitted Port registration");
+                        order
+                    }
+                };
+                row.selected_port_tracees
+                    .insert(
+                        identity.port().clone(),
+                        (
+                            flags,
+                            association,
+                            SelectedTraceeRegistration {
+                                registration_order: order,
+                                publication_revision: revision,
+                            },
+                        ),
+                    )
+                    .map(|(flags, association, _)| (flags, association))
+            }
+        })
+    }
+    /// Borrow the exact session's future-Port default under its registry guard.
+    #[must_use]
+    pub fn selected_new_port_trace(
+        &self,
+        session_id: u64,
+    ) -> Option<&(u32, SelectedTraceeAssociation)> {
+        self.0.get(&session_id)?.selected_new_port_trace.as_ref()
+    }
+    /// Replace a prepared future-Port default after return admission. The same
+    /// reserved session and guard must cover paired process-default publication.
+    ///
+    /// # Errors
+    /// Returns original storage or session refusal before publication.
+    /// # Panics
+    /// Panics if an internal consumer publishes zero flags as an association.
+    pub fn publish_selected_new_port_trace(
+        &mut self,
+        reservation: &SelectedTraceeReservation,
+        publication: SelectedTraceePublication,
+    ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
+        let Some(row) = self.0.get_mut(&reservation.session_id) else {
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
+        };
+        if !selected_tracee_reservation_matches(row, reservation) {
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
+        }
+        Ok(match publication {
+            SelectedTraceePublication::Remove => row.selected_new_port_trace.take(),
+            SelectedTraceePublication::Set { flags, association } => {
+                assert_ne!(flags, 0, "zero future-Port flags remove the default");
+                row.selected_new_port_trace.replace((flags, association))
+            }
+        })
+    }
+    /// Prepare complete future-default inheritance and original open routes.
+    /// All storage is admitted before cloning any association. The caller must
+    /// retain this same registry guard through Live/result publication.
+    ///
+    /// # Errors
+    /// Returns original storage or session refusal before publication.
+    ///
+    /// # Panics
+    /// Panics when an internal consumer passes a different VM domain or
+    /// abandons the original admitted registry guard before commit.
+    pub fn prepare_selected_port_trace_birth(
+        &mut self,
+        identity: SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<PreparedSelectedPortTraceBirth, SelectedTraceePublicationRejection> {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "Port birth requires its original VM"
+        );
+        let mut changes = Vec::new();
+        let mut routes = Vec::new();
+        let mut retired = Vec::new();
+        let mut session_ids = Vec::new();
+        session_ids
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        session_ids.extend(self.0.keys().copied());
+        session_ids.sort_unstable();
+        let count = self
+            .0
+            .values()
+            .filter(|row| row.selected_new_port_trace.is_some())
+            .count();
+        changes
+            .try_reserve_exact(count)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        routes
+            .try_reserve_exact(count)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        retired
+            .try_reserve_exact(count)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        let count64 = u64::try_from(count)
+            .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
+        self.1
+            .checked_add(count64)
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+        self.2
+            .checked_add(count64)
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+        // Reserve every original session map before retaining arbitrary module
+        // state. Failed capacity admission leaves the defaults untouched.
+        for row in self
+            .0
+            .values_mut()
+            .filter(|row| row.selected_new_port_trace.is_some())
+        {
+            row.selected_port_tracees
+                .try_reserve(1)
+                .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        }
+        let mut order = self.1;
+        for session_id in session_ids {
+            let row = self.0.get(&session_id).expect("same registry guard");
+            let Some((flags, association)) = &row.selected_new_port_trace else {
+                continue;
+            };
+            let handle = if session_id == SESSION_DEFAULT {
+                None
+            } else {
+                let Some(handle) = row.selected_session_handle.as_ref().and_then(Weak::upgrade)
+                else {
+                    continue;
+                };
+                Some(handle)
+            };
+            let reservation = SelectedTraceeReservation {
+                session_id,
+                session_handle: handle,
+            };
+            if flags & crate::flags::TRACE_PORTS != 0
+                && let Some(destination) = association.destination()
+            {
+                routes.push(SelectedPortTraceRoute {
+                    session_id,
+                    destination,
+                    flags: *flags,
+                    program: None,
+                    registration_order: order,
+                });
+            }
+            changes.push((
+                reservation,
+                Some(SelectedTraceePublication::Set {
+                    flags: *flags,
+                    association: association.clone(),
+                }),
+            ));
+            order += 1;
+        }
+        routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.registration_order));
+        Ok(PreparedSelectedPortTraceBirth {
+            identity,
+            changes,
+            routes,
+            retired,
+        })
+    }
+    /// Commit original Port inheritance without allocation or source retirement.
+    /// The exact same registry guard must still protect the prepared defaults.
+    ///
+    /// # Panics
+    /// Panics when an internal consumer passes a different VM domain or
+    /// abandons the original admitted registry guard before commit.
+    pub fn commit_selected_port_trace_birth(
+        &mut self,
+        prepared: &mut PreparedSelectedPortTraceBirth,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) {
+        for (reservation, publication) in &mut prepared.changes {
+            let retired = self
+                .publish_selected_port_tracee(
+                    reservation,
+                    &prepared.identity,
+                    domain,
+                    publication
+                        .take()
+                        .expect("one Port inheritance publication"),
+                )
+                .expect("same trace guard retains the reserved session");
+            prepared.retired.push(retired);
+        }
+    }
+    /// Freeze original Port routes; callers run the retained message match
+    /// program and module tracer callback before actual destination publication.
+    ///
+    /// # Errors
+    /// Returns original storage or session refusal before publication.
+    ///
+    /// # Panics
+    /// Panics when an internal consumer passes a different VM domain or
+    /// abandons the original admitted registry guard before commit.
+    pub fn selected_port_trace_routes(
+        &self,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+        class: SelectedPortTraceClass,
+    ) -> Result<SelectedPortTraceRouteSnapshot, std::collections::TryReserveError> {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "Port route snapshot requires its original VM"
+        );
+        let flag = match class {
+            SelectedPortTraceClass::Ports => crate::flags::TRACE_PORTS,
+            SelectedPortTraceClass::Schedule => crate::flags::TRACE_SCHED_PORTS,
+            SelectedPortTraceClass::Send => crate::flags::TRACE_SEND,
+            SelectedPortTraceClass::Receive => crate::flags::TRACE_RECEIVE,
+        };
+        let mut routes = Vec::new();
+        let mut pins = Vec::new();
+        routes.try_reserve_exact(self.0.len())?;
+        pins.try_reserve_exact(self.0.len())?;
+        for (&session_id, row) in &self.0 {
+            let Some((flags, association, registration)) =
+                row.selected_port_tracees.get(identity.port())
+            else {
+                continue;
+            };
+            if flags & flag == 0 {
+                continue;
+            }
+            let event = match class {
+                SelectedPortTraceClass::Send => Some(&row.send_tracing),
+                SelectedPortTraceClass::Receive => Some(&row.recv_tracing),
+                _ => None,
+            };
+            if event.is_some_and(|event| !event.on) {
+                continue;
+            }
+            if session_id != SESSION_DEFAULT {
+                let Some(handle) = row.selected_session_handle.as_ref().and_then(Weak::upgrade)
+                else {
+                    continue;
+                };
+                pins.push(handle);
+            }
+            let Some(destination) = association.destination() else {
+                continue;
+            };
+            routes.push(SelectedPortTraceRoute {
+                session_id,
+                destination,
+                flags: *flags,
+                program: event.and_then(|event| event.match_spec.clone()),
+                registration_order: registration.registration_order,
+            });
+        }
+        routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.registration_order));
+        Ok(SelectedPortTraceRouteSnapshot { routes, pins })
+    }
+    /// Preadmit the complete retirement cohort before irreversible close.
+    /// Retain the same write guard through withdrawal; no rows change here.
+    ///
+    /// # Errors
+    /// Returns original storage or session refusal before publication.
+    ///
+    /// # Panics
+    /// Panics when an internal consumer passes a different VM domain or
+    /// abandons the original admitted registry guard before commit.
+    pub fn prepare_selected_port_trace_retirement(
+        &self,
+        identity: SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<PreparedSelectedPortTraceRetirement, SelectedTraceePublicationRejection> {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "Port close requires its original VM"
+        );
+        let count = u64::try_from(self.0.len())
+            .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
+        self.2
+            .checked_add(count)
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+        let mut retired = Vec::new();
+        retired
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        Ok(PreparedSelectedPortTraceRetirement { identity, retired })
+    }
+    /// Withdraw all associations into their original preadmitted cohort.
+    /// This is allocation-free and never drops tracer state under the guard.
+    ///
+    /// # Panics
+    /// Panics when an internal consumer passes a different VM domain or
+    /// abandons the original admitted registry guard before commit.
+    pub fn commit_selected_port_trace_retirement(
+        &mut self,
+        prepared: &mut PreparedSelectedPortTraceRetirement,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) {
+        assert!(
+            prepared.identity.belongs_to_vm(domain),
+            "Port close retains its original VM"
+        );
+        for row in self.0.values_mut() {
+            if let Some((flags, association, _)) =
+                row.selected_port_tracees.remove(prepared.identity.port())
+            {
+                self.2 = self
+                    .2
+                    .checked_add(1)
+                    .expect("Port withdrawal revision was admitted");
+                prepared.retired.push((flags, association));
+            }
+        }
+    }
+}
+/// Original complete Port close retirement storage, admitted before effects.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PreparedSelectedPortTraceRetirement {
+    identity: SelectedPortTraceIdentity,
+    retired: Vec<(u32, SelectedTraceeAssociation)>,
+}
+impl PreparedSelectedPortTraceRetirement {
+    /// Withdraw original associations for independent postloan retirement.
+    #[must_use]
+    pub fn into_retired(self) -> Vec<(u32, SelectedTraceeAssociation)> {
+        self.retired
+    }
+}
+
+/// Original detached Port associations, withdrawn without allocation.
+/// Retire each member after registry and resident loans end.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedPortTraceRetirement {
+    rows: HashMap<dreamvm_term::Port, (u32, SelectedTraceeAssociation, SelectedTraceeRegistration)>,
+    future: Option<(u32, SelectedTraceeAssociation)>,
+}
+impl SelectedPortTraceRetirement {
+    /// Retire every original association independently, retaining the first
+    /// incident while containing any later incident destructor.
+    ///
+    /// # Errors
+    /// Returns the first destructor panic after attempting every owner.
+    pub fn retire(self) -> std::thread::Result<()> {
+        fn fold(
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+            result: std::thread::Result<()>,
+        ) {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    *first = Some(incident);
+                } else if let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(replacement);
+                }
+            }
+        }
+        let mut first = None;
+        for (_, (_, association, _)) in self.rows {
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(association))),
+            );
+        }
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.future))),
+        );
+        first.map_or(Ok(()), Err)
+    }
+}
+impl TraceRegistry {
+    /// Withdraw Port owners from an already removed session for postloan
+    /// independent retirement. The remaining registry stays on its same source.
+    #[must_use]
+    pub fn take_selected_port_trace_retirement(&mut self) -> SelectedPortTraceRetirement {
+        SelectedPortTraceRetirement {
+            rows: core::mem::take(&mut self.selected_port_tracees),
+            future: self.selected_new_port_trace.take(),
+        }
+    }
+}
+impl SessionMap {
+    /// Admit full Port-domain disable before publishing its original count.
+    /// The same registry guard must span preparation and withdrawal.
+    ///
+    /// # Errors
+    /// Returns session or revision-space refusal without changing associations.
+    pub fn prepare_selected_port_trace_disable_all(
+        &mut self,
+        session_id: u64,
+    ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
+        let reservation = self.reserve_selected_tracee(session_id, 0)?;
+        let count = u64::try_from(self.0[&session_id].selected_port_tracees.len())
+            .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
+        self.2
+            .checked_add(count)
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+        Ok(reservation)
+    }
+    /// Withdraw all Port associations and the future default allocation-free.
+    /// The original permission publishes both process and Port domains under
+    /// this same registry guard; the returned sources retire only after it ends.
+    ///
+    /// # Panics
+    /// Panics if the consumer abandoned the exact prepared session guard.
+    pub fn commit_selected_port_trace_disable_all(
+        &mut self,
+        reservation: &SelectedTraceeReservation,
+    ) -> SelectedPortTraceRetirement {
+        let row = self
+            .0
+            .get_mut(&reservation.session_id)
+            .expect("same prepared session");
+        assert!(
+            selected_tracee_reservation_matches(row, reservation),
+            "same exact session"
+        );
+        let count =
+            u64::try_from(row.selected_port_tracees.len()).expect("admitted Port revision count");
+        self.2 = self
+            .2
+            .checked_add(count)
+            .expect("admitted Port disable revisions");
+        row.take_selected_port_trace_retirement()
+    }
+}
+
+impl TraceRegistry {
+    #[doc(hidden)]
+    /// Retire the removed registry offguard, containing every graph owner
+    /// independently so a module resource finalizer cannot skip later sources.
+    pub fn retire_selected_sources(self) -> std::thread::Result<()> {
+        let mut registry = self;
+        fn fold(
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+            result: std::thread::Result<()>,
+        ) {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    *first = Some(incident);
+                } else if let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(replacement);
+                }
+            }
+        }
+        let mut first = None;
+        for (_, pattern) in core::mem::take(&mut registry.patterns) {
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern))),
+            );
+        }
+        for (_, pattern) in core::mem::take(&mut registry.local_patterns) {
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern))),
+            );
+        }
+        for (_, pattern) in core::mem::take(&mut registry.meta_patterns) {
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.match_spec))),
+            );
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pattern.tracer))),
+            );
+        }
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(registry.send_tracing.match_spec.take())
+            })),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(registry.recv_tracing.match_spec.take())
+            })),
+        );
+        for (_, (_, association, _)) in core::mem::take(&mut registry.selected_tracees) {
+            fold(
+                &mut first,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(association))),
+            );
+        }
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(registry.selected_new_process_trace.take())
+            })),
+        );
+        fold(
+            &mut first,
+            registry.take_selected_port_trace_retirement().retire(),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(registry.on_load.match_spec.take())
+            })),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(registry.on_load.meta_match_spec.take())
+            })),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(registry.on_load.meta_tracer.take())
+            })),
+        );
+        fold(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(registry))),
+        );
+        first.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(test)]

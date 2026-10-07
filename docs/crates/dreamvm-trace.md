@@ -28,6 +28,25 @@ publication after return admission, and canonical birth inherits that same
 default. The retired PID-only future-default pair and unused reader are
 removed; no inverse future-process state remains.
 
+Selected Port tracees use the same session registry, registration order and
+publication revision as process tracees. Their original Port identity is
+qualified before admission against the actual VM domain; the retained receipt
+continues to qualify terminal retirement after that domain is sealed. Birth
+prepares every session map seat, route and displaced-source slot under the
+same guard that publishes the original Live Port and result. Close preadmits
+withdrawal storage before irreversible mutation. Port route snapshots retain
+their exact session pins even when a destination is suppressed, and all pins
+and arbitrary module state retire independently after registry loans.
+
+Port send and receive routes retain the original session message program.
+Their consumer must apply that program and the module tracer callback before
+publishing an event. The Port event subject is the original Port, never a PID
+substitute. Open carries owner and the exact driver atom; closed carries the
+original reason. All-domain `new` publication remains restricted until the
+paired callback producers consume both process and Port masks atomically.
+Session destroy and global disable withdraw the same Port associations and
+future default; neither introduces an inverse membership owner.
+
 ## What it owns
 
 Three modules, all pure (no per-VM container, no I/O):

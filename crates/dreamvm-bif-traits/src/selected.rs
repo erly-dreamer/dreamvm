@@ -1877,6 +1877,29 @@ pub enum NativeCallRetirementIncidentRejection {
 /// caller can install the mapped exception as the only terminal.
 #[doc(hidden)]
 pub trait NativeCallBackend {
+    /// Admit one exact trace-session row into this call's original cleanup seat.
+    ///
+    /// # Errors
+    ///
+    /// Allocation refusal preserves the original cohort; an unsupported backend
+    /// returns `Invariant`. Call this before removing the registry row.
+    fn prepare_trace_session_retirement(&mut self) -> Result<(), NativeCallBackendRejection> {
+        Err(NativeCallBackendRejection::Invariant)
+    }
+
+    /// Validate the original cleanup seat, then remove and retain one exact row.
+    /// A refusal must not invoke the removal callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invariant` before callback entry if no admitted free seat exists.
+    fn retain_trace_session_retirement_with(
+        &mut self,
+        _remove: &mut dyn FnMut() -> Option<dreamvm_trace::registry::TraceRegistry>,
+    ) -> Result<(), NativeCallBackendRejection> {
+        Err(NativeCallBackendRejection::Invariant)
+    }
+
     /// Retain the first owned retirement incident without changing the terminal.
     /// A declined handoff returns the exact payload to its original owner.
     ///
@@ -1979,6 +2002,39 @@ impl<'call> NativeCall<'call> {
             _invariant: PhantomData,
             _thread_bound: PhantomData,
         }
+    }
+
+    /// Reserve original-owner cleanup storage before removing a trace session.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation or unsupported-backend refusal without an effect.
+    #[doc(hidden)]
+    pub fn prepare_trace_session_retirement(&mut self) -> Result<(), NativeCallBackendRejection> {
+        self.backend.prepare_trace_session_retirement()
+    }
+
+    /// Validate original-owner custody before invoking one destructive removal.
+    /// The backend invokes `remove` once and retains its exact returned row for
+    /// postlease retirement, without changing the staged terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal before invoking `remove` if preparation is invalid.
+    ///
+    /// # Panics
+    /// Panics if a backend invokes the one-shot removal more than once.
+    #[doc(hidden)]
+    pub fn retain_trace_session_retirement_with(
+        &mut self,
+        remove: impl FnOnce() -> Option<dreamvm_trace::registry::TraceRegistry>,
+    ) -> Result<(), NativeCallBackendRejection> {
+        let mut remove = Some(remove);
+        self.backend.retain_trace_session_retirement_with(&mut || {
+            remove
+                .take()
+                .expect("the backend invokes one original removal")()
+        })
     }
 
     /// Transfer an owned retirement incident after staging an accepted terminal.

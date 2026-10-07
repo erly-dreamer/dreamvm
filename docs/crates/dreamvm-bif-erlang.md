@@ -1,5 +1,15 @@
 # dreamvm-bif-erlang
 
+Selected session destruction retires each original pattern, tracer and
+process or Port association independently after releasing the registry guard.
+An explicit destroy preadmits original registry source storage before staging
+its terminal or removing the row. It transfers that same registry to the cold
+NativeCall retirement cohort, so graph owners and their first cleanup incident
+retire after the resident lease. Final magic-owner
+cleanup completes the same source cohort before propagating its first incident
+to the existing outer owner containment.
+
+
 Selected `erts_internal:processes_next/1` admits a Small cursor between zero
 and the calling VM's canonical process limit. Zero snapshots the complete
 all-home LiveSet; the returned terminal cursor ends traversal without a second
