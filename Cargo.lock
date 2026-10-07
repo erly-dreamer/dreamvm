@@ -2420,6 +2420,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
+ "dreamvm-interp",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node",
