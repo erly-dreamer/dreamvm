@@ -30,7 +30,7 @@
 #                     check-runtime-shims, check-facade-aliases,
 #                     check-compat-matrix, surface inventory, fixture and trace
 #                     checks, external Rust consumers, and native SDK lints),
-#                     plus the default-off term-heap kernel migration matrix.
+#                     with the ordinary C1 composition exercised in nextest.
 #                     Run before final acceptance. Delegates to `cargo xtask
 #                     preflight`.
 # `just plt-check`: explicit release/nightly full DREAM-built PLT
@@ -44,8 +44,6 @@
 # `just acceptance-test <binary> [filter]` -- run one acceptance test binary
 #                     against freshly built runtime and Phoenix artifacts.
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
-# `just term-heap-kernel-matrix` -- the default-off term-kernel migration
-#                     composition, which no other recipe compiles.
 # `just rustler-oracle` checks the retained stock OTP/Rustler NIF oracle.
 # `just compat-cli` -- compare launcher help, version, status, and streams with
 #                     the OTP and Elixir tools selected by mise.
