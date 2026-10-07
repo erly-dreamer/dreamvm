@@ -55492,9 +55492,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // TestHeap/PutList/CallOnly/CallExt/IsNil) -- the union covers ~100% of
         // both workloads' dispatches. Keep these inline in `run`; route the rest
         // to `dispatch_cold`.
-        if self.debugger_entry_pending() {
-            self.with_canonical_dispatch(ip, fcalls, |this| this.finish_debugger_entry(module))?;
-        }
         match instr {
             // --- trivial straight-line handlers: pure local `*ip += 1` ---
             Instruction::Label { .. } => {
@@ -55507,6 +55504,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             && (holder.site == ResidentStatelessBifSite::NifStartBifIntercept
                                 || holder.target == ResidentBifTarget::RuntimeDebuggerNotify)
                     })
+                    || self.debugger_entry_pending()
                 {
                     self.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
                 } else {
@@ -58661,6 +58659,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// at its callee entry before executing the bytecode fallback.
     fn op_marker(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if self.debugger_entry_pending() {
+            let owner = self.cur_module.owner().dispatch_borrow();
+            self.finish_debugger_entry(&owner)?;
+        }
         if let Some(holder) = self.process.resident_stateless_bif.as_ref()
             && holder.resume_ip == self.process.ip
             && holder.target == ResidentBifTarget::RuntimeDebuggerNotify
