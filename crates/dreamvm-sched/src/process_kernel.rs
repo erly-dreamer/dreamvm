@@ -51213,27 +51213,28 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             } else {
                 old.map_or(0, |(flags, _)| *flags) & !mask
             };
-            let association = if request.enable {
-                match &request.destination {
-                    Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
-                        Some(Association::Direct(Destination::Process(pid.clone())))
-                    }
-                    Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
-                        Some(Association::Direct(Destination::Port(port.clone())))
-                    }
-                    Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
-                        Some(Association::Direct(Destination::Module {
-                            module: module.clone(),
-                            state: state.clone(),
-                        }))
-                    }
-                    None => sessions
-                        .selected_session_handle(request.session_id)
-                        .map(|handle| Association::Session(Arc::downgrade(&handle))),
+            // erl_trace.c::erts_change_new_p_tracing always replaces the
+            // default tracer, including on disable. A nil tracer clears all
+            // remaining tracee flags in get_new_p_tracing.
+            let association = match &request.destination {
+                Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
+                    Some(Association::Direct(Destination::Process(pid.clone())))
                 }
-            } else {
-                old.map(|(_, association)| association.clone())
+                Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
+                    Some(Association::Direct(Destination::Port(port.clone())))
+                }
+                Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
+                    Some(Association::Direct(Destination::Module {
+                        module: module.clone(),
+                        state: state.clone(),
+                    }))
+                }
+                None if request.enable => sessions
+                    .selected_session_handle(request.session_id)
+                    .map(|handle| Association::Session(Arc::downgrade(&handle))),
+                None => None,
             };
+            let flags = if association.is_some() { flags } else { 0 };
             let mut publication = Some(if flags == 0 {
                 Publication::Remove
             } else {
@@ -51264,20 +51265,36 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 }
             });
             drop(sessions);
-            drop(publication);
-            // The exact request retains its source association through refusal.
-            // Displaced module state retires only after the registry loan ends.
-            drop(displaced);
-            match result {
+            let mut first = None;
+            let result = match result {
                 Err(incident) => {
-                    self.task.interp.retain_resident_code_mutation_retirement(
-                        dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
-                    );
-                    return Err(YieldingResumeFailure::BackendInvariant);
+                    first = Some(incident);
+                    Err(YieldingResumeFailure::BackendInvariant)
                 }
-                Ok(Err(_)) => return Err(YieldingResumeFailure::TraceProgramGeneration),
-                Ok(Ok(())) => {}
+                Ok(Err(_)) => Err(YieldingResumeFailure::TraceProgramGeneration),
+                Ok(Ok(())) => Ok(()),
+            };
+            // Original request state remains rooted through refusal. Each
+            // detached source retires independently after the registry loan;
+            // arbitrary module-state destructors cannot skip the suffix.
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reservation))),
+                &mut first,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(publication))),
+                &mut first,
+            );
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
+                &mut first,
+            );
+            if let Some(incident) = first {
+                self.task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
+                );
             }
+            result?;
             return Ok(YieldingTrace4Settlement::Returned);
         }
         if matches!(

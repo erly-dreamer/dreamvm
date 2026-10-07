@@ -2872,7 +2872,14 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     }
-                    let destination = if enable {
+                    // Future-default disable still replaces its tracer in OTP.
+                    // Preserve an explicit tracer, but never supply the caller or
+                    // session tracer for a false request with no tracer option.
+                    let destination = if enable
+                        || matches!(
+                            target,
+                            dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                        ) {
                         match parsed.explicit_tracer {
                             Some(SelectedTraceDestination::Process(pid)) => {
                                 Some(YieldingTraceDestination::Process(pid))
@@ -2883,6 +2890,7 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             Some(SelectedTraceDestination::Module { module, state }) => {
                                 Some(YieldingTraceDestination::Module { module, state })
                             }
+                            None if !enable => None,
                             None if self.handle.as_ref().is_none_or(|handle| {
                                 matches!(handle.tracer(), SelectedSessionTracer::Undefined)
                             }) =>

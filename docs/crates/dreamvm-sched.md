@@ -4,7 +4,10 @@ Selected future-process tracing prepares its scalar zero return before taking
 the canonical trace registry guard. Session capacity and the exact association
 are admitted before the original yielding publication permission installs the
 return and changes the same session default. Birth inheritance consumes that
-default; displaced module state retires after the registry loan ends.
+default. Disable replaces the future tracer too; without an explicit tracer,
+OTP clears the remaining default flags. Detached reservation, unused
+publication and displaced module state retire independently after the registry
+loan ends, retaining the first incident without replaying an accepted terminal.
 `new_processes` filters port-only flags. The all-domain `new` target currently
 admits process-only masks; port masks, including shared send/receive and
 timestamp modifiers, remain refused until future-port publication is joined.
