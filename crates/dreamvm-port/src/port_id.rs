@@ -300,20 +300,48 @@ impl PortIdGenerator {
     }
 
     pub(crate) fn retire_selected_port(&self, id: u64) {
+        if let Some(observer) = self.withdraw_selected_port(id)
+            && let Err(incident) = observer.notify()
+        {
+            std::panic::resume_unwind(incident);
+        }
+    }
+
+    pub(crate) fn withdraw_selected_port(&self, id: u64) -> Option<SelectedPortLiveRetirement> {
         let (removed, observer) = {
             let mut state = self
                 .live
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let removed = state.ids.remove(&id);
-            (removed, state.close_observer.clone())
+            (state.ids.remove(&id), state.close_observer.clone())
         };
         debug_assert!(removed.is_some(), "only a live port can be retired");
-        if removed.is_some()
-            && let Some(observer) = observer
+        removed.and_then(|_| observer.map(|observer| SelectedPortLiveRetirement { id, observer }))
+    }
+}
+
+pub(crate) struct SelectedPortLiveRetirement {
+    id: u64,
+    observer: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+impl SelectedPortLiveRetirement {
+    pub(crate) fn notify(self) -> std::thread::Result<()> {
+        let Self { id, observer } = self;
+        let mut first =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(id))).err();
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(observer)))
         {
-            observer(id);
+            if first.is_none() {
+                first = Some(incident);
+            } else if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(secondary);
+            }
         }
+        first.map_or(Ok(()), Err)
     }
 }
 

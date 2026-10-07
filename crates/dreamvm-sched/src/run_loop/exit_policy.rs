@@ -575,18 +575,12 @@ impl Scheduler {
             }
             // Physical teardown is independent of ordinary linked Port exit
             // delivery and still closes every local connected-owner seat.
-            let services = self.kernel.services.clone();
-            let retired = self
-                .io
-                .port_table
-                .shutdown_close_ports_for_owner(&pid, |closed| {
-                    let (port, _, data) = closed.into_parts();
-                    let _ = services.unregister_port(&port);
-                    if let Err(incident) = data.retire() {
-                        std::panic::resume_unwind(incident);
-                    }
-                })
-                .expect("the original close keeps its exact local owner");
+            let retired = super::shutdown_retire_ports(
+                &mut self.io.port_table,
+                &self.env.vm_registries,
+                &self.kernel.services,
+                Some(&pid),
+            );
             if let Some(incident) = retired {
                 prepared.retain_preclose_panic(Err(incident));
             }

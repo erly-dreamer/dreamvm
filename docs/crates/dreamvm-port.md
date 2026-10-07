@@ -757,3 +757,11 @@ result retains driver and activity sources. After that guard ends, it attempts
 observer activation and physical driver close once, preserving incidents for
 independent retirement. Ordinary callers use the combined operation; neither
 path recreates an accepted callback on trace or destination refusal.
+
+Canonical Live withdrawal retains its original close-observer capability in
+the same committed source. Observer invocation and capture retirement follow
+the outer trace guard, including ordinary close and owner-free physical halt.
+Physical shutdown consumes the actual table seat without requiring an
+accessible socket owner or entered runtime; OS descriptors retain their
+original admitting executor. No lifecycle delivery or monitor DOWN is added
+to the whole-VM halt terminal.

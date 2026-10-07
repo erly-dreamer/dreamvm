@@ -1766,6 +1766,7 @@ impl PreparedPortOpenCommit<'_> {
 #[doc(hidden)]
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedClosedPort {
+    live_close_observer: Option<crate::port_id::SelectedPortLiveRetirement>,
     deferred_os_port: Option<Port>,
     callbacks_pending: bool,
     port: DreamPort,
@@ -1852,6 +1853,72 @@ impl SelectedPortRetirement {
     }
 }
 
+/// Original physical shutdown sources, withdrawn after the trace fence admits.
+#[doc(hidden)]
+#[must_use = "physical shutdown callbacks and sources must retire after guards"]
+pub struct SelectedPortShutdown {
+    live_close_observer: Option<crate::port_id::SelectedPortLiveRetirement>,
+    port: DreamPort,
+    os_port: Option<Port>,
+    sources: SelectedPortRetirement,
+}
+
+impl SelectedPortShutdown {
+    /// Finish the original descriptor through its admitting runtime, then
+    /// retire every displaced source independently outside registry guards.
+    ///
+    /// # Errors
+    /// Returns the first callback or source retirement incident.
+    pub fn finish(self) -> std::thread::Result<()> {
+        let Self {
+            port: _,
+            os_port,
+            mut sources,
+            live_close_observer,
+        } = self;
+        if let Some(observer) = live_close_observer {
+            sources.observer_incident = observer.notify().err();
+        }
+        if let Some(resource) = &sources.classic_resource {
+            sources.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resource.close_with_reason(&normal_owned_down_reason())
+            }))
+            .and_then(|result| result)
+            .err();
+        }
+        if let Some(mut port) = os_port {
+            sources.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                port.close_on_admitting_runtime()
+            }))
+            .err();
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
+            {
+                if sources.close_incident.is_none() {
+                    sources.close_incident = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        }
+        sources.retire()
+    }
+
+    /// Exact full Port retained from the original table seat.
+    #[must_use]
+    pub fn port(&self) -> &DreamPort {
+        &self.port
+    }
+
+    /// Whether the original opaque port data remains retained.
+    #[must_use]
+    pub fn has_port_data(&self) -> bool {
+        self.sources.port_data.is_some()
+    }
+}
+
 impl SelectedClosedPort {
     /// Attempt each accepted close callback once, after registry guards end.
     /// Incidents remain in this original result for independent retirement.
@@ -1878,6 +1945,17 @@ impl SelectedClosedPort {
         } else {
             false
         };
+        if let Some(observer) = self.live_close_observer.take()
+            && let Err(incident) = observer.notify()
+        {
+            if self.observer_incident.is_none() {
+                self.observer_incident = Some(incident);
+            } else if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(secondary);
+            }
+        }
         if let Some(resource) = &self.classic_resource {
             self.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 resource.close_with_reason(reason)
@@ -1909,7 +1987,9 @@ impl SelectedClosedPort {
     /// Panics if the accepted close callbacks have not finished.
     pub fn into_parts(self) -> (DreamPort, DreamPid, SelectedPortRetirement) {
         assert!(
-            !self.callbacks_pending && self.deferred_os_port.is_none(),
+            !self.callbacks_pending
+                && self.deferred_os_port.is_none()
+                && self.live_close_observer.is_none(),
             "accepted close callbacks finish before source retirement"
         );
         (
@@ -2150,6 +2230,7 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port.id, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                live_close_observer: None,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port: port.id,
@@ -2172,6 +2253,7 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                live_close_observer: None,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port,
@@ -2193,6 +2275,7 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                live_close_observer: None,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port,
@@ -2214,6 +2297,7 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                live_close_observer: None,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port,
@@ -5819,9 +5903,11 @@ impl PortTable {
             else {
                 unreachable!("selected classic close retains a live seat");
             };
-            self.drain_monitors_to_downs(port_id, &port, reason);
+            let live_close_observer =
+                self.drain_monitors_to_downs_canonical(port_id, &port, reason);
             let close_incident = None;
             return SelectedClosedPort {
+                live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port,
@@ -5835,9 +5921,10 @@ impl PortTable {
         }
         if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            self.drain_monitors_to_downs(port_id, &id, reason);
+            let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port: id,
@@ -5850,9 +5937,10 @@ impl PortTable {
             };
         }
         if let Some((_driver, id, owner)) = self.inet_drivers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id, reason);
+            let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port: id,
@@ -5865,9 +5953,10 @@ impl PortTable {
             };
         }
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id, reason);
+            let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
                 port: id,
@@ -5884,9 +5973,10 @@ impl PortTable {
             .remove(&port_id)
             .expect("a prepared selected close retains one live port");
         subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-        self.drain_monitors_to_downs(port_id, &port.id, reason);
+        let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &port.id, reason);
         debug_assert_eq!(port.owner_pid, prepared_owner);
         SelectedClosedPort {
+            live_close_observer,
             port: port.id.clone(),
             owner: port.owner_pid.clone(),
             deferred_os_port: Some(port),
@@ -6026,195 +6116,135 @@ impl PortTable {
     pub fn shutdown_close_ports_for_owner(
         &mut self,
         owner: &DreamPid,
-        mut retire: impl FnMut(SelectedClosedPort),
+        mut retire: impl FnMut(SelectedPortShutdown),
     ) -> Result<Option<Box<dyn std::any::Any + Send>>, PortIdentityError> {
         self.require_local_pid(owner)?;
         let mut incident = None;
-        while let Some(key) = self
-            .ports
-            .iter()
-            .find_map(|(key, port)| (&port.owner_pid == owner).then_some(*key))
-        {
-            let port_data = self.port_data.remove(&key);
-            self.monitored_by.remove(&key);
-            let mut port = self
-                .ports
-                .remove(&key)
-                .expect("the shutdown owner scan retains one OS port");
-            subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-            let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                port.close_on_admitting_runtime();
-                #[cfg(any(test, feature = "fault-inject"))]
-                if std::mem::take(&mut self.fail_next_owner_port_close) {
-                    panic!("injected selected shutdown post-close failure");
-                }
-            }));
-            PreparedPortOwnerClose::retain_first_incident(&mut incident, closed);
-            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                retire(SelectedClosedPort {
-                    deferred_os_port: None,
-                    callbacks_pending: false,
-                    port: port.id,
-                    owner: port.owner_pid,
-                    port_data,
-                    classic_resource: None,
-                    close_incident: None,
-                    observer_incident: None,
-                    observer_activity: None,
-                });
-            }));
-            PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
-        }
-        while let Some(key) = self
-            .ram_files
-            .iter()
-            .find_map(|(key, (_, _, port_owner))| (port_owner == owner).then_some(*key))
-        {
-            let port_data = self.port_data.remove(&key);
-            self.monitored_by.remove(&key);
-            let (ram, port, port_owner) = self
-                .ram_files
-                .remove(&key)
-                .expect("the shutdown owner scan retains one RAM-file port");
-            subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                retire(SelectedClosedPort {
-                    deferred_os_port: None,
-                    callbacks_pending: false,
-                    port,
-                    owner: port_owner,
-                    port_data,
-                    classic_resource: None,
-                    close_incident: None,
-                    observer_incident: None,
-                    observer_activity: None,
-                });
-            }));
-            PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
-        }
-        while let Some(key) = self
-            .inet_drivers
-            .iter()
-            .find_map(|(key, (_, _, port_owner))| (port_owner == owner).then_some(*key))
-        {
-            let port_data = self.port_data.remove(&key);
-            self.monitored_by.remove(&key);
-            let (_driver, port, port_owner) = self
-                .inet_drivers
-                .remove(&key)
-                .expect("the shutdown owner scan retains one inet driver");
-            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                retire(SelectedClosedPort {
-                    deferred_os_port: None,
-                    callbacks_pending: false,
-                    port,
-                    owner: port_owner,
-                    port_data,
-                    classic_resource: None,
-                    close_incident: None,
-                    observer_incident: None,
-                    observer_activity: None,
-                });
-            }));
-            PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
-        }
-        while let Some(key) = self
-            .ip_tracers
-            .iter()
-            .find_map(|(key, (_, _, port_owner, _))| (port_owner == owner).then_some(*key))
-        {
-            let port_data = self.port_data.remove(&key);
-            self.monitored_by.remove(&key);
-            let (_tracer, port, port_owner, _name) = self
-                .ip_tracers
-                .remove(&key)
-                .expect("the shutdown owner scan retains one IP tracer");
-            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                retire(SelectedClosedPort {
-                    deferred_os_port: None,
-                    callbacks_pending: false,
-                    port,
-                    owner: port_owner,
-                    port_data,
-                    classic_resource: None,
-                    close_incident: None,
-                    observer_incident: None,
-                    observer_activity: None,
-                });
-            }));
-            PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
-        }
-        while let Some(key) = self
-            .classic_ports
-            .iter()
-            .find_map(|(key, seat)| match seat {
-                ClassicPortSeat::Live { resource, .. }
-                    if resource.owner().as_ref() == Some(owner) =>
-                {
-                    Some(*key)
-                }
-                _ => None,
-            })
-        {
-            let port_data = self.port_data.remove(&key);
-            self.monitored_by.remove(&key);
-            let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.remove(&key)
-            else {
-                unreachable!("the shutdown owner scan retains one live classic port");
-            };
-            self.id_gen.retire_selected_port(key);
-            let close_incident = resource
-                .close_with_reason(&normal_owned_down_reason())
-                .err();
-            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                retire(SelectedClosedPort {
-                    deferred_os_port: None,
-                    callbacks_pending: false,
-                    port,
-                    owner: owner.clone(),
-                    port_data,
-                    classic_resource: Some(resource),
-                    close_incident,
-                    observer_incident: None,
-                    observer_activity: None,
-                });
-            }));
-            PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
+        while let Some(port) = self.shutdown_next_port(Some(owner))? {
+            let closed = self.shutdown_take_port(&port)?;
+            #[cfg(any(test, feature = "fault-inject"))]
+            if std::mem::take(&mut self.fail_next_owner_port_close) {
+                PreparedPortOwnerClose::retain_first_incident(
+                    &mut incident,
+                    std::panic::catch_unwind(|| {
+                        panic!("injected selected shutdown post-close failure")
+                    }),
+                );
+            }
+            PreparedPortOwnerClose::retain_first_incident(
+                &mut incident,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retire(closed))),
+            );
         }
         Ok(incident)
     }
 
-    /// Withdraw one actual classic Live seat during whole-VM halt.
-    /// No identity minting, owner lookup, cohort allocation or DOWN publication
-    /// is required. Pending births retain their existing rollback authority.
-    /// Retire the returned owners after this table loan ends, before taking
-    /// the next seat. This also works after the VM identity domain is sealed.
+    /// Borrow the next actual shutdown seat without changing it or opening a
+    /// resource locator. None selects the complete original local table.
+    ///
+    /// # Errors
+    /// Returns a foreign owner refusal before observing any seat.
     #[doc(hidden)]
-    #[must_use]
-    pub fn shutdown_take_classic_port(&mut self) -> Option<(DreamPort, SelectedPortRetirement)> {
-        let key = self
-            .classic_ports
-            .iter()
-            .find_map(|(key, seat)| matches!(seat, ClassicPortSeat::Live { .. }).then_some(*key))?;
-        let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.remove(&key) else {
-            unreachable!("the physical halt scan retains the same classic Live seat");
-        };
-        let port_data = self.port_data.remove(&key);
-        self.monitored_by.remove(&key);
-        self.id_gen.retire_selected_port(key);
-        let close_incident = resource
-            .close_with_reason(&normal_owned_down_reason())
-            .err();
-        Some((
-            port,
-            SelectedPortRetirement {
-                port_data,
-                classic_resource: Some(resource),
-                close_incident,
+    pub fn shutdown_next_port(
+        &self,
+        owner: Option<&DreamPid>,
+    ) -> Result<Option<DreamPort>, PortIdentityError> {
+        if let Some(owner) = owner {
+            self.require_local_pid(owner)?;
+        }
+        let matches = |actual: &DreamPid| owner.is_none_or(|owner| owner == actual);
+        if let Some(port) = self.ports.values().find(|port| matches(&port.owner_pid)) {
+            return Ok(Some(port.id.clone()));
+        }
+        if let Some((_, port, _)) = self
+            .ram_files
+            .values()
+            .find(|(_, _, actual)| matches(actual))
+        {
+            return Ok(Some(port.clone()));
+        }
+        if let Some((_, port, _)) = self
+            .inet_drivers
+            .values()
+            .find(|(_, _, actual)| matches(actual))
+        {
+            return Ok(Some(port.clone()));
+        }
+        if let Some((_, port, _, _)) = self
+            .ip_tracers
+            .values()
+            .find(|(_, _, actual, _)| matches(actual))
+        {
+            return Ok(Some(port.clone()));
+        }
+        Ok(self.classic_ports.values().find_map(|seat| match seat {
+            ClassicPortSeat::Live { port, resource }
+                if owner.is_none_or(|owner| resource.owner().as_ref() == Some(owner)) =>
+            {
+                Some(port.clone())
+            }
+            _ => None,
+        }))
+    }
+
+    /// Withdraw the exact original shutdown seat and its Live row without
+    /// observer callbacks, resource closure, DOWN publication or allocation.
+    /// The caller retains its trace guard from preadmission through withdrawal.
+    ///
+    /// # Errors
+    /// Returns identity refusal before removal.
+    ///
+    /// # Panics
+    /// Panics if the caller did not retain the same actual table seat.
+    #[doc(hidden)]
+    pub fn shutdown_take_port(
+        &mut self,
+        port: &DreamPort,
+    ) -> Result<SelectedPortShutdown, PortIdentityError> {
+        let key = self.require_local_port(port)?;
+        let mut closed = SelectedPortShutdown {
+            live_close_observer: None,
+            port: port.clone(),
+            os_port: None,
+            sources: SelectedPortRetirement {
+                port_data: None,
+                classic_resource: None,
+                close_incident: None,
                 observer_incident: None,
                 observer_activity: None,
             },
-        ))
+        };
+        if let Some(actual) = self.ports.get(&key) {
+            assert_eq!(&actual.id, port, "shutdown retains the exact full Port");
+            let actual = self.ports.remove(&key).expect("same original OS seat");
+            subtract_pending_messages(&self.pending_messages, actual.pending_message_count());
+            closed.os_port = Some(actual);
+        } else if let Some((_, actual, _)) = self.ram_files.get(&key) {
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            let (ram, _, _) = self.ram_files.remove(&key).expect("same original RAM seat");
+            subtract_pending_messages(&self.pending_messages, ram.pending_len());
+        } else if let Some((_, actual, _)) = self.inet_drivers.get(&key) {
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            self.inet_drivers.remove(&key);
+        } else if let Some((_, actual, _, _)) = self.ip_tracers.get(&key) {
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            self.ip_tracers.remove(&key);
+        } else {
+            let Some(ClassicPortSeat::Live { port: actual, .. }) = self.classic_ports.get(&key)
+            else {
+                panic!("shutdown retains the same original Live seat");
+            };
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.remove(&key)
+            else {
+                unreachable!("same original classic seat");
+            };
+            closed.sources.classic_resource = Some(resource);
+        }
+        closed.sources.port_data = self.port_data.remove(&key);
+        self.monitored_by.remove(&key);
+        closed.live_close_observer = self.id_gen.withdraw_selected_port(key);
+        Ok(closed)
     }
 
     /// Transfer port ownership to a new process (`port_connect/2`).
@@ -6826,9 +6856,22 @@ impl PortTable {
         port: &DreamPort,
         reason: &RetainedPortMonitorReason,
     ) {
-        self.id_gen.retire_selected_port(port_id);
+        if let Some(observer) = self.drain_monitors_to_downs_canonical(port_id, port, reason)
+            && let Err(incident) = observer.notify()
+        {
+            std::panic::resume_unwind(incident);
+        }
+    }
+
+    fn drain_monitors_to_downs_canonical(
+        &mut self,
+        port_id: u64,
+        port: &DreamPort,
+        reason: &RetainedPortMonitorReason,
+    ) -> Option<crate::port_id::SelectedPortLiveRetirement> {
+        let observer = self.id_gen.withdraw_selected_port(port_id);
         let Some(monitors) = self.monitored_by.remove(&port_id) else {
-            return;
+            return observer;
         };
         for m in monitors {
             let object = match m.name {
@@ -6843,6 +6886,7 @@ impl PortTable {
                 reason: reason.clone(),
             });
         }
+        observer
     }
 
     /// Reserve exact selected pending-DOWN storage before port mutation.
@@ -8127,7 +8171,8 @@ mod tests {
         let incident = table
             .shutdown_close_ports_for_owner(&owner, |closed| {
                 retired += 1;
-                assert!(closed.into_parts().2.is_some());
+                assert!(closed.has_port_data());
+                closed.finish().expect("original shutdown sources retire");
             })
             .expect("shutdown closes one exact local owner without reserving");
 

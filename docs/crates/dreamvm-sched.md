@@ -5040,3 +5040,12 @@ Home cutoff, while refusal retains the exact uneffected unlink request. Repeated
 unlink does not emit an invented event. Pinned OTP io.c port_unlink supplies
 this event law; connected acknowledgements belong to SEND tracing and are not
 fabricated PORTS events.
+
+Physical halt and owner shutdown fallback preadmit each actual Port's trace
+association retirement before destructive withdrawal. The trace guard spans
+canonical table and Live removal, then allocation-free association transfer.
+Allocation refusal leaves both authorities unchanged for the existing cleanup
+retry. Callback, service-registration, opaque data and association owners
+retire independently after the guard, including homes without residents and
+OS ports without an entered runtime. Whole-VM halt enters this fence before
+ordinary owner cleanup can remove its original table seats.

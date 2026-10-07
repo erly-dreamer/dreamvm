@@ -86,6 +86,69 @@ pub(crate) fn thread_user_cpu_us() -> Option<u64> {
     }
 }
 
+/// Physical terminal cleanup uses the same trace-to-Live fence as ordinary
+/// close, without admitting lifecycle delivery after dispatch has halted.
+fn shutdown_retire_ports(
+    table: &mut dreamvm_port::PortTable,
+    vm: &dreamvm_bif_erlang::VmRegistries,
+    services: &dreamvm_process::ProcessServices,
+    owner: Option<&DreamPid>,
+) -> Option<Box<dyn std::any::Any + Send>> {
+    let domain = table.identity_domain().clone();
+    let mut first = None;
+    let mut attempt = 0;
+    while let Some(port) = table
+        .shutdown_next_port(owner)
+        .expect("shutdown retains its original local owner")
+    {
+        let mut sessions = vm
+            .trace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
+            .expect("shutdown retains the original full Port domain");
+        let mut retirement = if sessions.has_selected_port_trace(&identity, &domain) {
+            match sessions.prepare_selected_port_trace_retirement(identity, &domain) {
+                Ok(retirement) => Some(retirement),
+                Err(dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation) => {
+                    drop(sessions);
+                    crate::process_kernel::wait_selected_cleanup_admission(&mut attempt);
+                    continue;
+                }
+                Err(failure) => {
+                    panic!("shutdown trace retirement violates its invariant: {failure:?}")
+                }
+            }
+        } else {
+            None
+        };
+        let closed = table
+            .shutdown_take_port(&port)
+            .expect("shutdown retains the exact original table seat");
+        if let Some(retirement) = &mut retirement {
+            sessions.commit_selected_port_trace_retirement(retirement, &domain);
+        }
+        drop(sessions);
+        attempt = 0;
+        let unregister = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = services.unregister_port(&port);
+        }));
+        let sources = closed.finish();
+        let associations = retirement.map_or(Ok(()), |retirement| retirement.retire());
+        for incident in [unregister.err(), sources.err(), associations.err()]
+            .into_iter()
+            .flatten()
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
+    first
+}
+
 /// One scheduler drive's exact reduction-accounting phase.
 ///
 /// A resident may finish before dispatch starts, or a selected service may
@@ -2066,74 +2129,6 @@ impl BeamSlotDriver<'_> {
         RunResult::Waiting(pid)
     }
 
-    fn close_owned_ports(
-        &mut self,
-        kernel: &mut crate::process_kernel::ProcessKernel,
-        pid: &DreamPid,
-    ) -> Result<(), dreamvm_port::PortIdentityError> {
-        let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-        self.close_owned_ports_with_reason(kernel, pid, &normal)
-    }
-
-    fn close_owned_ports_with_reason(
-        &mut self,
-        kernel: &mut crate::process_kernel::ProcessKernel,
-        pid: &DreamPid,
-        reason: &OwnedTerm,
-    ) -> Result<(), dreamvm_port::PortIdentityError> {
-        let term_pid = pid.clone();
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
-        let committed = self
-            .io
-            .port_table
-            .prepare_close_ports_for_owner(&term_pid)?
-            .commit_contained(reason);
-        let (closed_ports, mut incident) = committed.into_parts();
-        self.env.migration_override.remove(&term_pid);
-        self.env.inet_monitor_registry.remove_watcher(&term_pid);
-        for closed in closed_ports {
-            let (port, _owner, port_data) = closed.into_parts();
-            let unregistered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = kernel.services.unregister_port(&port);
-            }));
-            if let Err(next) = unregistered {
-                if incident.is_none() {
-                    incident = Some(next);
-                } else {
-                    crate::host_attachment::retire_panic_contained(next);
-                }
-            }
-            let retired = port_data.retire();
-            if let Err(next) = retired {
-                if incident.is_none() {
-                    incident = Some(next);
-                } else {
-                    crate::host_attachment::retire_panic_contained(next);
-                }
-            }
-        }
-        dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
-            &self.env.tcp_registry,
-            &self.env.inet_monitor_registry,
-            &term_pid,
-            &handle,
-            reason,
-        );
-        dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
-            &self.env.udp_registry,
-            &self.env.inet_monitor_registry,
-            &term_pid,
-            &handle,
-            reason,
-        );
-        self.env.prim_socket_registry.close_owned_by(&term_pid);
-        if let Some(incident) = incident {
-            std::panic::resume_unwind(incident);
-        }
-        Ok(())
-    }
-
     /// Retire selected owner resources without recoverable collection-capacity
     /// refusal after VM halt.
     ///
@@ -2147,17 +2142,12 @@ impl BeamSlotDriver<'_> {
         pid: &DreamPid,
     ) {
         let term_pid = pid.clone();
-        let incident = self
-            .io
-            .port_table
-            .shutdown_close_ports_for_owner(&term_pid, |closed| {
-                let (port, _owner, port_data) = closed.into_parts();
-                let _ = kernel.services.unregister_port(&port);
-                if let Err(incident) = port_data.retire() {
-                    std::panic::resume_unwind(incident);
-                }
-            })
-            .expect("the active halt owner remains in the local identity domain");
+        let incident = shutdown_retire_ports(
+            &mut self.io.port_table,
+            &self.env.vm_registries,
+            &kernel.services,
+            Some(&term_pid),
+        );
         if let Some(incident) = incident {
             crate::host_attachment::retire_panic_contained(incident);
         }
@@ -2198,14 +2188,7 @@ impl BeamSlotDriver<'_> {
         {
             selected.retain_preclose_panic(Err(incident));
         }
-        let port_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.close_owned_ports(kernel, pid)
-        }));
-        match port_close {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => self.shutdown_close_owned_ports(kernel, pid),
-            Err(incident) => crate::host_attachment::retire_panic_contained(incident),
-        }
+        self.shutdown_close_owned_ports(kernel, pid);
         if let Some(incident) = self.io.port_table.shutdown_retire_monitor_downs() {
             crate::host_attachment::retire_panic_contained(incident);
         }
@@ -4631,14 +4614,13 @@ impl Scheduler {
                 // Every original table retires its own actual Live seats,
                 // including homes without a local process. Sealed ordinary
                 // ingress and connected-owner snapshots are not halt authority.
-                while let Some((port, sources)) = self.io.port_table.shutdown_take_classic_port() {
-                    let unregister = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let _ = self.kernel.services.unregister_port(&port);
-                    }));
-                    let retired = sources.retire();
-                    for incident in [unregister.err(), retired.err()].into_iter().flatten() {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
+                if let Some(incident) = shutdown_retire_ports(
+                    &mut self.io.port_table,
+                    &self.env.vm_registries,
+                    &self.kernel.services,
+                    None,
+                ) {
+                    crate::host_attachment::retire_panic_contained(incident);
                 }
                 if let Some(result) = self.finish_empty_run_queue(false) {
                     return result;
