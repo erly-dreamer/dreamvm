@@ -38822,9 +38822,20 @@ impl RegionSetOwner {
                 }
             }
 
-            // Initialize the ordinary root-pair task before its first Values
-            // step so a fitting tuple order can discharge that same task.
-            if purpose == PreparedLexicalSemanticPurpose::FlatMapKeyOrder
+            // Discharge fitting resident tuples in the same qualified loan.
+            // Arithmetic tuple descendants use ordinary total order; the
+            // immediate helper covers only Small, Atom and Nil fields.
+            let scoped_tuple_relation = match purpose {
+                PreparedLexicalSemanticPurpose::FlatMapKeyOrder => {
+                    Some(PreparedLexicalSemanticRelation::LoaderMapKeyOrder)
+                }
+                PreparedLexicalSemanticPurpose::ArithmeticOrder => {
+                    Some(PreparedLexicalSemanticRelation::ArithmeticOrder)
+                }
+                _ => None,
+            };
+            // Initialize the original task without changing its relation.
+            if scoped_tuple_relation.is_some()
                 && workspace.semantic.operation.is_none()
                 && workspace.semantic.pending_pair_capacity.is_none()
                 && workspace.semantic.pair_tasks.is_empty()
@@ -38882,7 +38893,7 @@ impl RegionSetOwner {
                         .push(PreparedLexicalSemanticPairTask::Values {
                             left: PreparedLexicalSemanticValueLocus::Root,
                             right: PreparedLexicalSemanticValueLocus::Root,
-                            relation: PreparedLexicalSemanticRelation::LoaderMapKeyOrder,
+                            relation: scoped_tuple_relation.expect("qualified tuple order purpose"),
                         });
                     Ok::<_, PreparedLexicalSemanticWorkspaceRejection>(())
                 })();
@@ -38895,9 +38906,9 @@ impl RegionSetOwner {
                 }
             }
 
-            // Flat insertion compares tuple fields in ordinary forward order.
-            // Its direct-root Atom ordinal rule does not apply to descendants.
-            if purpose == PreparedLexicalSemanticPurpose::FlatMapKeyOrder
+            // Flat insertion's direct-root Atom ordinal rule does not apply
+            // to descendants. Arithmetic tuple fields share this exact order.
+            if scoped_tuple_relation.is_some()
                 && workspace.semantic.scalar_cursor.is_none()
                 && workspace.semantic.pair_tasks.len() == 1
                 && matches!(
@@ -38905,8 +38916,8 @@ impl RegionSetOwner {
                     Some(PreparedLexicalSemanticPairTask::Values {
                         left: PreparedLexicalSemanticValueLocus::Root,
                         right: PreparedLexicalSemanticValueLocus::Root,
-                        relation: PreparedLexicalSemanticRelation::LoaderMapKeyOrder,
-                    })
+                        relation,
+                    }) if Some(*relation) == scoped_tuple_relation
                 )
                 && workspace.semantic.operation.is_some()
                 && let Some(source) = open_source.as_ref()
@@ -38967,7 +38978,7 @@ impl RegionSetOwner {
                         finish_lexical_semantic_pair(
                             &mut workspace.semantic,
                             purpose,
-                            PreparedLexicalSemanticRelation::LoaderMapKeyOrder,
+                            scoped_tuple_relation.expect("qualified original tuple relation"),
                         )
                         .map_err(|rejection| {
                             workspace.clear();
@@ -92958,6 +92969,10 @@ mod tests {
             let child_right = builder.tuple(&[two])?;
             let nested_left = builder.tuple(&[child_left])?;
             let nested_right = builder.tuple(&[child_right])?;
+            let float_left = builder.float(1.5)?;
+            let float_right = builder.float(2.5)?;
+            let float_tuple_left = builder.tuple(&[float_left])?;
+            let float_tuple_right = builder.tuple(&[float_right])?;
             let stored_map = builder.canonical_map(
                 &[(fields_right, one)],
                 CanonicalMapBuildBudget::new(
@@ -92978,6 +92993,8 @@ mod tests {
                 nested_right,
                 fields_equal,
                 stored_map,
+                float_tuple_left,
+                float_tuple_right,
             ])?;
             builder.select_result(output)
         })
@@ -92998,7 +93015,7 @@ mod tests {
             .unwrap();
         let tuple_roots = tuple_owner
             .with_term_ref(&domain.lease, commit.exported_root, |term| {
-                (0..10)
+                (0..12)
                     .map(|index| term.tuple_element_word(index).unwrap().unwrap())
                     .collect::<Vec<_>>()
             })
@@ -93045,6 +93062,54 @@ mod tests {
                 }
             }
         }
+        // The same scoped tuple discharge serves arithmetic comparison.
+        // Unsupported nested objects and floats still enter the original
+        // rooted traversal. Floats remain scoped scalars there; nested
+        // objects require their exact descendant roots.
+        for budget in [64, 1, 8] {
+            for (left, right, expected, compound) in [
+                (0, 1, core::cmp::Ordering::Less, false),
+                (2, 3, core::cmp::Ordering::Less, false),
+                (2, 8, core::cmp::Ordering::Equal, false),
+                (4, 5, core::cmp::Ordering::Less, false),
+                (6, 7, core::cmp::Ordering::Less, true),
+                (10, 11, core::cmp::Ordering::Less, false),
+            ] {
+                let mut roots = tuple_roots.clone();
+                let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+                let result = try_finish_map_update_semantic_pair_for_test(
+                    &tuple_owner,
+                    &domain.lease,
+                    &capability,
+                    55,
+                    &mut workspace,
+                    &mut roots,
+                    PreparedLexicalSemanticPurpose::ArithmeticOrder,
+                    left,
+                    right,
+                    None,
+                    budget,
+                )
+                .unwrap();
+                assert_eq!(result, PreparedLexicalSemanticResult::Ordering(expected));
+                assert!(workspace.semantic.is_clear());
+                // The enclosing caller owns publication and identity caches.
+                workspace.clear();
+                assert!(workspace.is_clear());
+                if compound {
+                    assert!(
+                        roots.len() > tuple_roots.len(),
+                        "arithmetic fallback retains exact descendant roots: budget={budget}, pair=({left},{right})"
+                    );
+                } else {
+                    assert_eq!(
+                        roots.len(),
+                        tuple_roots.len(),
+                        "arithmetic scalar fields stay inside the original loan"
+                    );
+                }
+            }
+        }
         let mut direct = PreparedMapUpdateCandidateSemanticWorkspace::new();
         match tuple_owner
             .prepare_map_update_flat_key_order(
@@ -93070,7 +93135,7 @@ mod tests {
             other => panic!("fitting scoped candidate order returned {other:?}"),
         }
         assert!(direct.is_clear());
-        assert_eq!(tuple_roots.len(), 10);
+        assert_eq!(tuple_roots.len(), 12);
 
         let mut fallback = PreparedMapUpdateCandidateSemanticWorkspace::new();
         let need = match tuple_owner

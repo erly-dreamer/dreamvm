@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+Rooted arithmetic comparison can discharge fitting resident tuples inside
+the original qualified semantic source loan using the existing immediate
+tuple-order helper. It preserves the original arithmetic relation, charged
+work and budget. Unsupported fields and exhausted work continue through the
+same retained generic traversal; no source or projected word escapes the loan.
+
 The ordinary bitstring builder's inline classification is also available to
 its fresh-construction completion producer. A finalized temporary writer may
 remain the original qualified completed source until canonical inline output
