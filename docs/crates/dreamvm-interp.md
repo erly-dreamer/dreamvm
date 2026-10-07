@@ -2534,3 +2534,10 @@ from that same immutable bucket or ordered node. Reserved output storage
 advances one object per charged step. The complete key-and-list result uses
 the existing prepared import and postlease retirement; it never performs a
 fresh lookup after navigation.
+
+Kernel `standard_error:start_link/0` preserves an already registered stderr
+process from the explicit BootExecutor IO prelude. The state-free name probe
+uses the ordinary VM service; an absent name executes the loaded OTP child
+before `user_drv` initializes stderr options. Any admitted ignore request keeps
+its original compatibility receipt across destination retries, including
+uncompleted result preparation. Registration is probed only before admission.

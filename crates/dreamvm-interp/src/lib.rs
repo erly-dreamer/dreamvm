@@ -30859,7 +30859,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         )
     }
 
-    fn selected_compatibility_build_replay_ready(
+    fn selected_compatibility_build_request_retained(
         &self,
         site: ResidentStatelessBifSite,
         tail: bool,
@@ -30875,8 +30875,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.owner.same_dispatch_owner(owner)
                 && holder.arguments.is_empty()
                 && holder.compatibility_build.is_some()
-                && holder.terminal.is_some()
         })
+    }
+
+    fn selected_compatibility_build_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> bool {
+        self.selected_compatibility_build_request_retained(site, tail, owner)
+            && self
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| holder.terminal.is_some())
     }
 
     /// Whether this exact completed return retains an unpublished stop action.
@@ -63891,12 +63903,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
-    /// DREAM installs `dreamvm_user_io` as `standard_error` before kernel boot,
-    /// so OTP's `standard_error` child would be redundant. Returning `ignore`
-    /// lets `kernel_sup` discard that temporary child normally. Interactive
-    /// launchers replace the `user` side with the real
-    /// `user_drv`/`group`/`prim_tty` stack; stderr keeps its dedicated host
-    /// sink.
+    /// A caller may install its stderr IO server before kernel startup.
+    /// Preserve that registered owner; otherwise OTP starts its real stderr
+    /// supervisor bridge before user_drv initializes the device options.
     fn try_intercept_standard_error(
         &mut self,
         module_name: &str,
@@ -63907,6 +63916,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "standard_error" || func_name != "start_link" || arity != 0 {
             return None;
+        }
+        let site = if is_tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if !self
+            .process
+            .selected_compatibility_build_request_retained(site, is_tail, &owner)
+        {
+            let context = self.proc_ctx.as_ref()?;
+            let name = context.atom_table.intern("standard_error").ok()?;
+            if !matches!(
+                context.services.whereis_name(&name),
+                Some(dreamvm_process::RegName::Pid(_))
+            ) {
+                return None;
+            }
         }
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
 
