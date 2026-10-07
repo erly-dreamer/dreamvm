@@ -428,6 +428,8 @@ pub struct VmRegistries {
     pub(crate) unique_integer_counter: AtomicU64,
     /// Canonical VM identity domain for references minted by selected BIFs.
     identity_domain: dreamvm_term::VmIdentityDomain,
+    /// Weak same-VM recovery authority for canonical atomics references.
+    pub(crate) atomics_magic_references: Arc<crate::erts_internal::AtomicsMagicReferenceDomain>,
     /// Weak same-VM recovery authority for canonical counters references.
     pub(crate) counters_magic_references: Arc<crate::counters::CountersMagicReferenceDomain>,
     /// DREAM offloads submitted by this VM and the ceiling declared by its
@@ -1248,12 +1250,15 @@ impl VmRegistries {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         identity_domain: dreamvm_term::VmIdentityDomain,
     ) -> Self {
+        let atomics_magic_references =
+            crate::erts_internal::AtomicsMagicReferenceDomain::new(identity_domain.clone());
         let counters_magic_references =
             crate::counters::CountersMagicReferenceDomain::new(identity_domain.clone());
         Self {
             unique_integer_counter: AtomicU64::new(1),
             identity_domain: identity_domain.clone(),
             counters_magic_references,
+            atomics_magic_references,
             blocking_pool: Arc::new(
                 dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
             ),

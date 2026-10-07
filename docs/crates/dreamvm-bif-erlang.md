@@ -350,18 +350,23 @@ builtin lookup; the interpreter's process-owned intercept clears the table
 before ordinary BIF dispatch. Its off-slot lexical fallback returns `ok`.
 
 The selected `erts_internal:atomics_new/2` allocates the shared atomic array
-from lexical size and option arguments and publishes its resource only through
-the destination build. The selected `atomics` resource operations borrow that
-exact retained payload, validate one-based indices and signed or unsigned
+from lexical size and option arguments and publishes a VM-minted magic
+reference through the destination build. Every atomics operation qualifies
+that exact reference and borrows its retained array payload, validates
+one-based indices and signed or unsigned
 64-bit ranges, and use sequentially ordered atomic updates. OTP's preloaded
 `atomics.beam` owns `new/2`, `sub/3`, and `sub_get/3`; its NIF stubs reach the
 selected get, put, add, add_get, exchange, compare_exchange, and info leaves.
 The C allocator accepts extra nonnegative option bits and reads only bit zero,
 which the selected entry preserves. The former native bypasses and their
 owning-term callbacks are absent from the selected registration inventory.
-The selected dispatcher classifies these resource BIFs as once-only. It also
+The selected dispatcher classifies these atomic BIFs as once-only. It also
 names `ok` as the prepared fixed atom for put, add, and successful compare
 exchange, so a destination retry cannot repeat an atomic mutation.
+Text and ETF encoding save only a weak same-VM recovery association. Final
+payload retirement removes it; decoding thereafter yields an ordinary
+reference that atomics operations reject. No resource-pointer fallback
+authorizes an atomics operation.
 
 The selected `erlang:raise/3` inventory row is a deliberate interpreter
 terminal: its lexical validator checks the class and every stacktrace frame

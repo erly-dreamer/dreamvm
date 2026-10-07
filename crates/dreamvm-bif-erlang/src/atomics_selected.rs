@@ -76,13 +76,16 @@ pub fn bif_erts_internal_atomics_new_selected<'call>(
     } else {
         AtomicsMode::Signed
     };
-    let allocation = match AtomicsResource::try_new(size, mode) {
+    let allocation = match crate::vm_registries::with_current_or_fallback(|vm| {
+        vm.atomics_magic_references.try_new(size, mode)
+    }) {
         Ok(allocation) => allocation,
         Err(_) => return raise(call, ExceptionSpec::SystemLimit),
     };
-    let resource = allocation.into_resource_ref();
+    let identity = allocation.reference.clone();
+    let payload = allocation.magic_payload();
     match call.return_built(args, &[], move |builder| {
-        let reference = builder.resource(resource)?;
+        let reference = builder.magic_reference(identity, payload)?;
         builder.select(reference)
     }) {
         Ok(outcome) => outcome,
@@ -95,9 +98,14 @@ fn with_atomics<R>(
     read: impl for<'resource> FnOnce(&'resource AtomicsResource) -> Result<R, ExceptionSpec>,
 ) -> Result<R, ExceptionSpec> {
     args.with_term_ref(0, |value| {
-        value.with_resource(|resource| {
-            resource
-                .with_downcast::<AtomicsResource, _>(read)
+        value.with_magic_ref(|reference| {
+            reference
+                .with_downcast::<AtomicsResource, _>(|allocation| {
+                    if !reference.identity_matches(&allocation.reference) {
+                        return Err(ExceptionSpec::Badarg);
+                    }
+                    read(allocation)
+                })
                 .unwrap_or(Err(ExceptionSpec::Badarg))
         })
     })

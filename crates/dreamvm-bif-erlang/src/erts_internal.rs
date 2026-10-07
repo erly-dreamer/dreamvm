@@ -3,8 +3,12 @@
 //! OTP preloaded modules call this surface for low-level term operations,
 //! runtime queries, and services that C BEAM normally implements inside ERTS.
 //! This module owns the stateless entries and the entries backed by
-//! [`crate::VmRegistries`]. It also implements the native `atomics` resource
-//! and its public `atomics:*` operations.
+//! [`crate::VmRegistries`]. It also implements the shared `atomics` array
+//! and its public `atomics:*` operations. Atomics handles are VM-minted magic
+//! references retaining the same array across messages and collection. Text
+//! and ETF encoding preserve their reference identity; local decoding recovers
+//! the array while a payload-bearing handle remains live. After final retirement,
+//! decoded ordinary references are rejected by atomics operations.
 //!
 //! ## Dispatch boundaries
 //!
@@ -66,8 +70,12 @@ use dreamvm_error::{
     YieldingRootId, YieldingRootSeed,
 };
 
-use dreamvm_term::{ErasedResource, LexicalTermClass, ResourceRef};
+use dreamvm_term::{
+    LexicalTermClass, LocalRefIdentityKey, MagicPayload, MagicReferenceRecovery, Ref,
+};
 use erly_symbols::Atom;
+use std::collections::{HashMap, TryReserveError};
+use std::sync::{Mutex, Weak};
 
 fn selected_scalar_install_failure<'call>(
     call: &mut NativeCall<'call>,
@@ -102,8 +110,8 @@ fn selected_scalar_install_failure<'call>(
 // The selected lexical NIF leaves are in `atomics_selected.rs`. OTP's
 // preloaded `atomics.beam` owns new/2, sub/3, and sub_get/3 wrappers.
 //
-// The returned opaque `atomics_ref()` is a retained resource wrapping an
-// `Arc<AtomicsResource>`.
+// The returned opaque `atomics_ref()` is a VM-minted magic reference retaining
+// the exact array. Serialized identities recover it only while that array lives.
 
 /// Signed/unsigned mode for an atomics array.
 
@@ -117,48 +125,178 @@ enum AtomicsMode {
 ///
 /// Backing representation is `Vec<AtomicI64>` regardless of sign mode; sign
 /// mode only affects the bounds exposed by `info/1` and how overflow wraps
-/// for unsigned -- both sign modes use the same two's-complement hardware
+/// for unsigned; both sign modes use the same two's-complement hardware
 /// wrap, so the storage is identical (OTP does the same).
 struct AtomicsResource {
-    cells: Vec<AtomicI64>,
+    /// Exact canonical reference shell exposed to BEAM code.
+    reference: Ref,
+    /// Recovery owner retained until this allocation's final drop.
+    recovery: Arc<AtomicsMagicReferenceDomain>,
+    /// Signedness selected by the allocator.
     mode: AtomicsMode,
+    /// One atomic per logical counter. `cells.len()` is the array size.
+    cells: Vec<AtomicI64>,
 }
 
-impl AtomicsResource {
-    fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
-        let erased: Arc<dyn ErasedResource> = self;
-        ResourceRef::from_erased(erased, std::any::type_name::<AtomicsResource>())
+impl Drop for AtomicsResource {
+    fn drop(&mut self) {
+        self.recovery
+            .remove_magic_reference(&self.reference, self.allocation_key());
     }
+}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AtomicsResourceKey(usize);
+
+impl AtomicsResource {
+    /// Allocate a zero-initialised atomics array of `size` cells.
     fn try_new(
+        recovery: Arc<AtomicsMagicReferenceDomain>,
         size: usize,
         mode: AtomicsMode,
-    ) -> Result<Arc<Self>, std::collections::TryReserveError> {
+    ) -> Result<Arc<Self>, TryReserveError> {
         let mut cells = Vec::new();
         cells.try_reserve_exact(size)?;
         cells.resize_with(size, || AtomicI64::new(0));
-        Ok(Arc::new(Self { cells, mode }))
+        let reference = recovery
+            .identity_domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .expect("a running atomics registry retains an active VM identity");
+        Ok(Arc::new(Self {
+            reference,
+            recovery,
+            mode,
+            cells,
+        }))
     }
+
+    fn allocation_key(&self) -> AtomicsResourceKey {
+        AtomicsResourceKey(self as *const Self as usize)
+    }
+
+    fn magic_payload(self: &Arc<Self>) -> MagicPayload {
+        MagicPayload::with_save_hook(Arc::clone(self), save_atomics_magic_reference)
+    }
+}
+
+struct AtomicsMagicReferenceEntry {
+    allocation: Weak<AtomicsResource>,
+    allocation_key: AtomicsResourceKey,
+}
+
+/// Per-VM weak recovery authority for serialized atomics references.
+pub(crate) struct AtomicsMagicReferenceDomain {
+    identity_domain: dreamvm_term::VmIdentityDomain,
+    entries: Mutex<HashMap<LocalRefIdentityKey, AtomicsMagicReferenceEntry>>,
+}
+
+impl AtomicsMagicReferenceDomain {
+    pub(crate) fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Arc<Self> {
+        let domain = Arc::new(Self {
+            identity_domain: identity_domain.clone(),
+            entries: Mutex::new(HashMap::new()),
+        });
+        let recovery: Arc<dyn MagicReferenceRecovery> = domain.clone();
+        identity_domain.bind_magic_reference_recovery(Arc::downgrade(&recovery));
+        domain
+    }
+
+    fn try_new(
+        self: &Arc<Self>,
+        size: usize,
+        mode: AtomicsMode,
+    ) -> Result<Arc<AtomicsResource>, TryReserveError> {
+        AtomicsResource::try_new(Arc::clone(self), size, mode)
+    }
+
+    fn save_magic_reference(
+        &self,
+        allocation: &Arc<AtomicsResource>,
+        reference: &Ref,
+    ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+        let Some(key) = reference.exact_local_identity_key() else {
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
+        };
+        if allocation.reference.exact_local_identity_key().as_ref() != Some(&key) {
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
+        }
+
+        let allocation_key = AtomicsResourceKey(Arc::as_ptr(allocation) as usize);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get(&key)
+            && let Some(existing_allocation) = existing.allocation.upgrade()
+        {
+            if Arc::ptr_eq(&existing_allocation, allocation) {
+                return Ok(());
+            }
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityCollision);
+        }
+        entries.insert(
+            key,
+            AtomicsMagicReferenceEntry {
+                allocation: Arc::downgrade(allocation),
+                allocation_key,
+            },
+        );
+        Ok(())
+    }
+
+    fn remove_magic_reference(&self, reference: &Ref, allocation_key: AtomicsResourceKey) {
+        let Some(key) = reference.exact_local_identity_key() else {
+            return;
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(&key)
+            .is_some_and(|entry| entry.allocation_key == allocation_key)
+        {
+            entries.remove(&key);
+        }
+    }
+}
+
+impl MagicReferenceRecovery for AtomicsMagicReferenceDomain {
+    fn recover_magic_reference(&self, reference: &Ref) -> Option<MagicPayload> {
+        let key = reference.exact_local_identity_key()?;
+        let allocation = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let allocation = entries.get(&key)?.allocation.upgrade();
+            if allocation.is_none() {
+                entries.remove(&key);
+            }
+            allocation
+        }?;
+        Some(allocation.magic_payload())
+    }
+}
+
+fn save_atomics_magic_reference(
+    opaque: &Arc<dyn Any + Send + Sync>,
+    reference: &Ref,
+) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+    let allocation = Arc::clone(opaque)
+        .downcast::<AtomicsResource>()
+        .expect("an atomics magic payload retains its exact allocation");
+    allocation
+        .recovery
+        .save_magic_reference(&allocation, reference)
 }
 
 #[path = "atomics_selected.rs"]
 mod atomics_selected;
 
 pub use atomics_selected::*;
-
-impl ErasedResource for AtomicsResource {
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn force_close(&self) {
-        // No scarce resource; GC reclaims the array.
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
 
 // ---------------------------------------------------------------------------
 // erts_internal:binary_to_integer/2
