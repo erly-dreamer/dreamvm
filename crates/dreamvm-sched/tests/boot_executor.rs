@@ -115,11 +115,24 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
         &erlc,
         &dir,
         "boot_apply_target",
-        "-module(boot_apply_target).\n-export([go/0]).\ngo() -> ok.\n",
+        "-module(boot_apply_target).\n-export([go/0, complete/0]).\n\
+         status() -> init ! {self(),get_status}, receive {init,Status} -> Status end.\n\
+         go() -> {starting,{phase,[one,2],<<3>>}} = status(), ok.\n\
+         complete() -> {started,{phase,[one,2],<<3>>}} = status(), ok.\n",
     );
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
+    let relay = make_script(vec![BootInstruction::Apply(
+        dreamvm_code_server::ApplyEntry {
+            module: atom("dreamvm_user_io"),
+            function: atom("ensure_init_relay"),
+            args: vec![],
+        },
+    )]);
+    BootExecutor::new(&mut sched)
+        .run(&relay)
+        .expect("original init relay starts");
     // Embedded mode keeps the post-`kernel_load_completed` `primLoad` eager
     // (mirroring `init.erl::eval_script`'s `prim_load = (Mode == embedded)`).
     // Embedded mode disables post-marker autoload, so `primLoad` itself must
@@ -130,6 +143,14 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
         BootInstruction::PreLoaded(vec![]),
         BootInstruction::KernelLoadCompleted,
         BootInstruction::PrimLoad(vec![atom("boot_apply_target")]),
+        BootInstruction::Progress(Term::Tuple(vec![
+            Term::Atom(atom("phase")),
+            Term::List {
+                elements: vec![Term::Atom(atom("one")), Term::SmallInteger(2)],
+                tail: Box::new(Term::Nil),
+            },
+            Term::Binary(vec![3]),
+        ])),
         BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
             module: atom("boot_apply_target"),
             function: atom("go"),
@@ -138,8 +159,23 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
     ]);
 
     BootExecutor::new(&mut sched)
+        .with_init_status_lifecycle()
         .run(&script)
         .expect("prim_load must make the later apply callable");
+
+    // An auxiliary executor does not replace the completed system lifecycle,
+    // even if its script carries a private progress annotation.
+    let complete = make_script(vec![
+        BootInstruction::Progress(Term::Atom(atom("helper"))),
+        BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
+            module: atom("boot_apply_target"),
+            function: atom("complete"),
+            args: vec![],
+        }),
+    ]);
+    BootExecutor::new(&mut sched)
+        .run(&complete)
+        .expect("actual normal boot completion retains arbitrary progress");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

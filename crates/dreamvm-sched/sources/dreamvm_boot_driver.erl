@@ -21,6 +21,7 @@
 %%     Instr  = {prim_load, [Module :: atom()]}
 %%            | {kernel_process, Server :: atom(), {Mod, Fun, Args}}
 %%            | {apply, {Mod, Fun, Args}}
+%%            | boot_status_begin | {progress, Info :: term()}
 %%
 %% Successful boot: the driver returns `ok` (its caller observes a
 %% normal exit). Failure: the driver `exit({boot_failed, Reason})` so
@@ -128,6 +129,12 @@ init_static_nif(Mod) ->
 
 eval_script([], _Init) ->
     ok;
+eval_script([boot_status_begin | Rest], Init) ->
+    publish_boot_status(Init, begin_boot),
+    eval_script(Rest, Init);
+eval_script([{progress, Info} | Rest], Init) ->
+    publish_boot_status(Init, {progress, Info}),
+    eval_script(Rest, Init);
 eval_script([{prim_load, Modules} | Rest], Init) ->
     load_modules(Modules),
     eval_script(Rest, Init);
@@ -137,6 +144,19 @@ eval_script([{kernel_process, Server, {Mod, Fun, Args}} | Rest], Init) ->
 eval_script([{apply, {Mod, Fun, Args}} | Rest], Init) ->
     handle_apply(Mod, Fun, Args),
     eval_script(Rest, Init).
+
+%% The original init relay owns the status. Its monitor observes this
+%% driver's actual normal exit, rather than publishing started before return.
+%% A standalone executor without an init relay retains its existing behavior.
+publish_boot_status(undefined, _Update) -> ok;
+publish_boot_status(Init, Update) when is_pid(Init) ->
+    Ref = make_ref(),
+    Init ! {dreamvm_boot_status, self(), Ref, Update},
+    receive
+        {dreamvm_boot_status, Ref, ok} -> ok;
+        {dreamvm_boot_status, Ref, {error, Reason}} ->
+            exit({boot_failed, {init_status, Reason}})
+    end.
 
 load_modules([]) ->
     ok;

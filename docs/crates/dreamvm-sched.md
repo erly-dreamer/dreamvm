@@ -129,6 +129,15 @@ relay; absence leaves the boot gate armed and returns a typed boot failure.
 Closed notification admission retires the unsent source outside guards and
 returns a typed failure to the CLI.
 
+The same registered BEAM init relay answers `init:get_status/0`. Actual boot
+progress remains an arbitrary rooted term in that process. The original boot
+driver publishes each progress directive in order and the relay observes its
+normal terminal monitor before reporting internal `started`. Synthetic
+application-controller bootstrap joins that completion; ordinary apply helpers
+do not reset init state. Accepted stop and reboot retain the last provided
+progress while answering internal `stopping`, and continue serving ordinary
+I/O requests during cleanup.
+
 Synchronous portable batch activation owns the code writer permission before
 staging any input. Busy admission returns the unchanged portable cohort with
 its exact wakeable retry; publication holds that permission through sealing.

@@ -8324,7 +8324,9 @@ fn read_erlang_startup_file(
         })],
     };
 
-    if let Err(e) = run_boot_executor_with_distribution(scheduler, &script, boot_distribution) {
+    if let Err(e) =
+        run_boot_executor_with_distribution(scheduler, &script, boot_distribution, false)
+    {
         tracing::warn!(
             "$HOME/.erlang evaluation via c:erlangrc/0 failed (non-fatal, boot continues): {e}"
         );
@@ -8996,8 +8998,14 @@ fn run_boot_executor_with_distribution(
     scheduler: &mut Scheduler,
     script: &dreamvm_code_server::BootScript,
     boot_distribution: Option<&mut DistributionRuntime>,
+    publishes_boot_status: bool,
 ) -> Result<(), dreamvm_sched::BootExecError> {
     let executor = dreamvm_sched::BootExecutor::new(scheduler);
+    let executor = if publishes_boot_status {
+        executor.with_init_status_lifecycle()
+    } else {
+        executor
+    };
     let Some(distribution) = boot_distribution else {
         return executor.run(script);
     };
@@ -9136,7 +9144,7 @@ fn run_boot_script(
         script.instructions.len()
     );
 
-    let mut executor = BootExecutor::new(scheduler);
+    let mut executor = BootExecutor::new(scheduler).with_init_status_lifecycle();
     if let Some(root) = root_dir {
         executor = executor.with_root_dir(root);
     }
@@ -9537,7 +9545,7 @@ fn run_start_apps(
         );
     }
 
-    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution, !boot_script_ran)
         .map_err(|e| DaemonError::load(format!("start_apps: {e}")))?;
 
     for app in &apps {
@@ -9601,7 +9609,7 @@ fn run_deferred_distributed_apps(
         apps.len()
     );
 
-    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution, false)
         .map_err(|e| DaemonError::load(format!("start_distributed_apps: {e}")))?;
 
     for app in apps {
@@ -9688,7 +9696,7 @@ fn register_init_relay(
         })],
     };
 
-    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution, false)
         .map_err(|e| DaemonError::load(format!("init relay bring-up: {e}")))
 }
 
@@ -9757,7 +9765,7 @@ fn register_kernel_io_processes(
         })],
     };
 
-    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution, false)
         .map_err(|e| DaemonError::load(format!("kernel IO bring-up: {e}")))?;
 
     match user_mod.as_deref() {

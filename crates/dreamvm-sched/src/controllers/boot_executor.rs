@@ -330,6 +330,7 @@ pub struct BootExecutor<'a> {
     idle_hook: Option<&'a mut BootIdleHook<'a>>,
     /// Optional per-slot progress hook (see [`BootProgressHook`]).
     progress_hook: Option<&'a mut BootProgressHook<'a>>,
+    publishes_boot_status: bool,
 }
 
 impl<'a> BootExecutor<'a> {
@@ -343,7 +344,18 @@ impl<'a> BootExecutor<'a> {
             boot_vars: std::collections::HashMap::new(),
             idle_hook: None,
             progress_hook: None,
+            publishes_boot_status: false,
         }
+    }
+
+    /// Publish this system startup's progress and actual completion through init.
+    ///
+    /// Use this for the system boot script or its application-controller
+    /// bootstrap. Ordinary apply helpers retain the existing init lifecycle.
+    #[must_use]
+    pub fn with_init_status_lifecycle(mut self) -> Self {
+        self.publishes_boot_status = true;
+        self
     }
 
     /// Install an on-drain [`BootIdleHook`]. The hook fires whenever the run
@@ -450,9 +462,16 @@ impl<'a> BootExecutor<'a> {
             boot_vars,
             idle_hook,
             progress_hook,
+            publishes_boot_status,
         } = self;
 
-        let driver_pid = start_boot_driver(scheduler, script, root_dir.as_deref(), &boot_vars)?;
+        let driver_pid = start_boot_driver_with_init_status(
+            scheduler,
+            script,
+            root_dir.as_deref(),
+            &boot_vars,
+            publishes_boot_status,
+        )?;
 
         match drive_until_exit(
             scheduler,
@@ -497,6 +516,16 @@ fn start_boot_driver(
     root_dir: Option<&std::path::Path>,
     boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
 ) -> Result<dreamvm_term::Pid, BootExecError> {
+    start_boot_driver_with_init_status(scheduler, script, root_dir, boot_vars, false)
+}
+
+fn start_boot_driver_with_init_status(
+    scheduler: &mut Scheduler,
+    script: &BootScript,
+    root_dir: Option<&std::path::Path>,
+    boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
+    publishes_boot_status: bool,
+) -> Result<dreamvm_term::Pid, BootExecError> {
     // OTP starts erl_prim_loader before init walks the boot script. DREAM does
     // not run that server, so seed its persistent config before any script can
     // reach code_server:init/3. Repeating this is harmless.
@@ -515,7 +544,7 @@ fn start_boot_driver(
         )
     });
 
-    let script_term = build_script_etf(scheduler, script);
+    let script_term = build_script_etf(scheduler, script, publishes_boot_status);
 
     let driver_idx = scheduler
         .atom_table()
@@ -681,11 +710,18 @@ fn apply_path_directives(
 // ---------------------------------------------------------------------------
 
 /// Build the portable selected script source without creating resident words.
-fn build_script_etf(scheduler: &Scheduler, script: &BootScript) -> erly_etf::Term {
+fn build_script_etf(
+    scheduler: &Scheduler,
+    script: &BootScript,
+    publishes_boot_status: bool,
+) -> erly_etf::Term {
     let atom = |name: &str| erly_etf::Term::Atom(Atom::known(name));
     let mut items = Vec::with_capacity(script.instructions.len());
     let embedded = scheduler.env.boot_mode.get() == dreamvm_config::BootMode::Embedded;
     let mut prim_load = true;
+    if publishes_boot_status {
+        items.push(atom("boot_status_begin"));
+    }
 
     for instruction in &script.instructions {
         match instruction {
@@ -713,9 +749,12 @@ fn build_script_etf(scheduler: &Scheduler, script: &BootScript) -> erly_etf::Ter
                     build_mfa_etf(&entry.module, &entry.function, &entry.args),
                 ]));
             }
-            BootInstruction::PreLoaded(_)
-            | BootInstruction::Progress(_)
-            | BootInstruction::Path(_) => {}
+            BootInstruction::Progress(info) => {
+                if publishes_boot_status {
+                    items.push(erly_etf::Term::Tuple(vec![atom("progress"), info.clone()]));
+                }
+            }
+            BootInstruction::PreLoaded(_) | BootInstruction::Path(_) => {}
         }
     }
     etf_proper_list(items)

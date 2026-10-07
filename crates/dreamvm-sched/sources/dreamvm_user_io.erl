@@ -372,64 +372,97 @@ init_sink_loop() ->
     init_sink_loop(undefined).
 
 init_sink_loop(Heart) ->
-    NextHeart = receive
+    init_sink_loop(Heart, {starting, starting}, undefined).
+
+init_sink_loop(Heart, {Internal, Provided} = Status, Boot) ->
+    receive
+        {From, get_status} when is_pid(From) ->
+            From ! {init, Status},
+            init_sink_loop(Heart, Status, Boot);
+        {dreamvm_boot_status, Driver, Ref, begin_boot}
+          when is_pid(Driver), is_reference(Ref), Boot =:= undefined ->
+            Monitor = monitor(process, Driver),
+            Driver ! {dreamvm_boot_status, Ref, ok},
+            init_sink_loop(Heart, Status, {Driver, Monitor});
+        {dreamvm_boot_status, Driver, Ref, {progress, Info}}
+          when is_pid(Driver), is_reference(Ref),
+               is_tuple(Boot), element(1, Boot) =:= Driver ->
+            Driver ! {dreamvm_boot_status, Ref, ok},
+            init_sink_loop(Heart, {Internal, Info}, Boot);
+        {dreamvm_boot_status, Driver, Ref, _Update}
+          when is_pid(Driver), is_reference(Ref) ->
+            Driver ! {dreamvm_boot_status, Ref, {error, stale_boot}},
+            init_sink_loop(Heart, Status, Boot);
+        {'DOWN', Monitor, process, Driver, normal}
+          when Boot =:= {Driver, Monitor} ->
+            init_sink_loop(Heart, {started, Provided}, undefined);
+        {'DOWN', Monitor, process, Driver, _Reason}
+          when Boot =:= {Driver, Monitor} ->
+            init_sink_loop(Heart, Status, undefined);
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
-            %% `whereis(user)` is re-read per request: `user` may not be
-            %% registered yet when an early boot io_request arrives, and real
-            %% `init` guards the same way rather than caching the pid.
+            %% Resolve the current user for each request. The original init
+            %% owner can outlive user startup and replacement.
             case whereis(user) of
                 undefined -> ok;
                 User -> User ! IoReq
             end,
-            Heart;
+            init_sink_loop(Heart, Status, Boot);
         {dreamvm_init_started, Targets} ->
             notify_started_targets(Targets),
-            Heart;
+            init_sink_loop(Heart, Status, Boot);
         {dreamvm_kernel_heart, Driver, Pid} when is_pid(Driver), is_pid(Pid) ->
             Driver ! {dreamvm_kernel_heart_recorded, self()},
-            Pid;
+            init_sink_loop(Pid, Status, Boot);
         {stop, reboot} ->
-            reboot_sink();
+            reboot_sink(Provided, Boot);
         {stop, stop} ->
-            stop_sink(0, Heart);
-        {stop, {stop, Status}} ->
-            stop_sink(Status, Heart);
+            stop_sink(0, Heart, Provided, Boot);
+        {stop, {stop, ExitStatus}} ->
+            stop_sink(ExitStatus, Heart, Provided, Boot);
         _Any ->
-            Heart
-    end,
-    init_sink_loop(NextHeart).
+            init_sink_loop(Heart, Status, Boot)
+    end.
 
 %% The selected receiver publishes one retained action. The runtime owns
 %% application cleanup, then heart notification and the final halt transition.
 request_stop(_Status, _Heart) ->
     erlang:nif_error(undef).
 
-stop_sink(Status, Heart) ->
+stop_sink(Status, Heart, Provided, Boot) ->
     ok = ?MODULE:request_stop(Status, Heart),
-    shutdown_sink_loop().
+    shutdown_sink_loop(Provided, Boot).
 
 %% OTP do_stop(reboot, _) skips stop_heart, leaving the watchdog to restart.
 request_reboot() ->
     erlang:nif_error(undef).
 
-reboot_sink() ->
+reboot_sink(Provided, Boot) ->
     ok = ?MODULE:request_reboot(),
-    shutdown_sink_loop().
+    shutdown_sink_loop(Provided, Boot).
 
-%% OTP init:shutdown_loop keeps handling init I/O while AC callbacks and
-%% Heart finish. The accepted control stays solely in the runtime action seat;
-%% later controls are ignored here rather than publishing another action.
-shutdown_sink_loop() ->
+%% Keep original I/O and status requests live during accepted shutdown. The
+%% last arbitrary provided progress remains rooted in this same init process.
+shutdown_sink_loop(Provided, Boot) ->
     receive
+        {From, get_status} when is_pid(From) ->
+            From ! {init, {stopping, Provided}},
+            shutdown_sink_loop(Provided, Boot);
+        {'DOWN', Monitor, process, Driver, _Reason}
+          when Boot =:= {Driver, Monitor} ->
+            shutdown_sink_loop(Provided, undefined);
+        {dreamvm_boot_status, Driver, Ref, _Update}
+          when is_pid(Driver), is_reference(Ref) ->
+            Driver ! {dreamvm_boot_status, Ref, {error, stopping}},
+            shutdown_sink_loop(Provided, Boot);
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
             case whereis(user) of
                 undefined -> ok;
                 User -> User ! IoReq
-            end;
+            end,
+            shutdown_sink_loop(Provided, Boot);
         _Any ->
-            ok
-    end,
-    shutdown_sink_loop().
+            shutdown_sink_loop(Provided, Boot)
+    end.
 
 %% The scheduler supplies subscription order reversed, as OTP init does.
 %% Keep ordinary send validation, name lookup and tracing in this init owner.
