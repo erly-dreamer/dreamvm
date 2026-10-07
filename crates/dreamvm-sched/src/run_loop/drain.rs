@@ -12869,6 +12869,17 @@ impl Scheduler {
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
         for pid in self.kernel.pids_with_pending_traps() {
+            // Terminal custody owns cancellation of this same pending future.
+            // A retained Closing body must not enter an ordinary BEAM loan or
+            // poll a late completion while its exact owner exit is pending.
+            if self
+                .kernel
+                .residents
+                .resident_has_pending_owner_exit(&pid)
+                .expect("a retained trap notification has qualified terminal authority")
+            {
+                continue;
+            }
             if retry_exclusions.iter().any(|excluded| excluded == &pid) {
                 // Inbound work between polls may cancel the retained future
                 // or retire the process. Re-publish only the exact still-

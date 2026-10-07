@@ -3348,7 +3348,10 @@ Native callback admission checks the original qualified owner-exit purpose
 before acquiring a live resident loan. A fatal selected send can retain that
 purpose while terminal preparation retries; process status alone does not
 authorize another callback. The same terminal retry owns eventual attachment
-and argument retirement.
+and argument retirement. Trap completion uses the same qualified owner-exit
+check before polling a future or borrowing a live BEAM task. Once terminal
+custody is retained, its original cleanup owns cancellation and retirement;
+a late completion cannot reacquire an ordinary task loan.
 
 The active BEAM cut now seals and folds its current arrival-owner claim under the
 complete running inventory, then moves the terminal directly into the
