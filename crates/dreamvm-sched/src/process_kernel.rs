@@ -50270,7 +50270,7 @@ fn selected_builtin_tracer_destination(
             }
             let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
             match (pid, port) {
-                (Some(pid), None) if !tracee.is_some_and(|tracee| pid == *tracee) => {
+                (Some(pid), None) if tracee.is_none_or(|tracee| pid != *tracee) => {
                     Ok(Some(Destination::Process(pid)))
                 }
                 (Some(_), None) | (None, None) => Ok(None),
