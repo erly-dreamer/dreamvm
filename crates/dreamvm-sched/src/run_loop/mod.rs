@@ -1061,28 +1061,12 @@ fn settle_running_pending_send<'scope>(
         slot.async_bif_vm_state,
         active_kernel.process().pid.clone(),
     );
-    #[cfg(feature = "test-observability")]
-    let diagnostic_fiber = active_kernel.process().fiber_park().is_some();
-    let settlement = active_kernel.settle_running_selected_send(
+    match active_kernel.settle_running_selected_send(
         task,
         heap_scope,
         &mut slot.io.port_table,
         pending,
-    );
-    #[cfg(feature = "test-observability")]
-    if diagnostic_fiber {
-        let outcome = match &settlement {
-            crate::process_kernel::RunningResidentSendSettlement::Installed(_) => "installed",
-            crate::process_kernel::RunningResidentSendSettlement::Retry(_) => "retry",
-            crate::process_kernel::RunningResidentSendSettlement::Fatal(_) => "fatal",
-            _ => "other",
-        };
-        eprintln!(
-            "FIBER_SEND_DIAGNOSTIC phase=settlement pid={:?} outcome={outcome}",
-            active_kernel.process().pid
-        );
-    }
-    match settlement {
+    ) {
         crate::process_kernel::RunningResidentSendSettlement::PortHome(pending) => {
             PendingResidentMaterializationAttempt::PortHomePostlease(pending)
         }
@@ -5679,8 +5663,6 @@ impl Scheduler {
                                     );
                                 }
                                 PendingResidentMaterializationAttempt::NativeFiber(outcome) => {
-                                    #[cfg(feature = "test-observability")]
-                                    eprintln!("FIBER_SEND_DIAGNOSTIC phase=completion pid={erl_pid:?} kind={:?}", std::mem::discriminant(&outcome));
                                     match outcome {
                                 crate::task::PendingNativeFiberSendSuccess::EffectDone => {
                                     active_kernel.process_mut().set_fiber_park(
@@ -5722,8 +5704,6 @@ impl Scheduler {
                                     active_kernel.with_resident_ops(&mut heap_scope, |residents| {
                                         residents.publish_pending_trap(&erl_pid);
                                     });
-                                    #[cfg(feature = "test-observability")]
-                                    eprintln!("FIBER_SEND_DIAGNOSTIC phase=trap_published pid={erl_pid:?} returned=waiting");
                                     selected_native_fiber_wait = true;
                                     break (
                                         Err(InterpError::Yielded {
