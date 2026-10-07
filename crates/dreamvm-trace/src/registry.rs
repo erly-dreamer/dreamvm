@@ -2577,6 +2577,40 @@ pub struct SelectedPortTraceRouteSnapshot {
     pins: Vec<Arc<SelectedTraceSessionHandle>>,
 }
 impl SelectedPortTraceRouteSnapshot {
+    /// Retire each original route and pin independently after all loans.
+    ///
+    /// # Errors
+    /// Returns the first destructor panic after attempting every source.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let (routes, pins) = self.into_parts();
+        let mut first = None;
+        let mut keep = |result: std::thread::Result<()>| {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    core::mem::forget(replacement);
+                }
+            }
+        };
+        for route in routes {
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(route.destination),
+            )));
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(route.program),
+            )));
+        }
+        for pin in pins {
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(pin),
+            )));
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// Borrow the same preadmitted route cohort.
     #[must_use]
     pub fn routes(&self) -> &[SelectedPortTraceRoute] {
@@ -2677,6 +2711,25 @@ impl SessionMap {
         self.0
             .values()
             .any(|registry| registry.selected_new_port_trace.is_some())
+    }
+    /// Observe any original Port association under its actual registry guard.
+    /// This does not infer membership from an aggregate event mask.
+    ///
+    /// # Panics
+    /// Panics if the supplied original identity belongs to a different VM.
+    #[must_use]
+    pub fn has_selected_port_trace(
+        &self,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> bool {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "Port trace observation requires its original VM"
+        );
+        self.0
+            .values()
+            .any(|registry| registry.selected_port_tracees.contains_key(identity.port()))
     }
     /// Reserve Port membership under the same guard used for publication.
     /// Errors preserve membership and the original request.
@@ -3085,6 +3138,31 @@ pub struct PreparedSelectedPortTraceRetirement {
     retired: Vec<(u32, SelectedTraceeAssociation)>,
 }
 impl PreparedSelectedPortTraceRetirement {
+    /// Retire every withdrawn original association independently after loans.
+    ///
+    /// # Errors
+    /// Returns the first destructor panic after attempting every source.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        let mut keep = |result: std::thread::Result<()>| {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    core::mem::forget(replacement);
+                }
+            }
+        };
+        for (_, association) in self.into_retired() {
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(association),
+            )));
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// Withdraw original associations for independent postloan retirement.
     #[must_use]
     pub fn into_retired(self) -> Vec<(u32, SelectedTraceeAssociation)> {
