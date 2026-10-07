@@ -4053,6 +4053,70 @@ mod tests {
         );
     }
 
+    // Prefill the genuine pipe before admitting its reader. The first completed
+    // read owns all bytes, independent of concurrent writer timing.
+    #[cfg(unix)]
+    #[test]
+    fn fd_read_episode_retains_two_line_outputs_until_rearm() {
+        use tokio::net::unix::pipe;
+
+        let handle = local_handle();
+        let _enter = handle.enter();
+        let (mut feed, read) = pipe::pipe().expect("original input pipe");
+        let (write, _output) = pipe::pipe().expect("original output pipe");
+        handle.block_on(async {
+            feed.write_all(b"flat\n").await.expect("prefill one input");
+        });
+        let io = Arc::new(IoAccounting::new());
+        let mut port = Port::open_fd_streams_with_io_accounting(
+            read,
+            Box::new(write),
+            &PortConfig {
+                binary_mode: true,
+                eof: true,
+                packet: PacketMode::Line(2),
+                ..Default::default()
+            },
+            make_port_id(51),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+            Arc::clone(&io),
+        );
+        handle.block_on(async {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(1), port.messages.recv())
+                .await.expect("original completed pipe read").expect("reader source");
+            let PortMessage::ReadEpisode(mut original) = message else {
+                panic!("the original reader transfers its byte owner");
+            };
+            assert_eq!(original.raw, b"flat\n");
+            let raw_owner = original.raw.as_ptr();
+            assert_eq!(port.bytes_in.load(Ordering::Relaxed), 0);
+            original.bind_accounting(Arc::clone(&port.bytes_in), Arc::clone(&io));
+            // A second actual input cannot be read until this source retires.
+            feed.write_all(b"next\n").await.expect("queue next input");
+            original.prepare(&mut port.read_framing).expect("first framing admission");
+            assert!(matches!(original.current(), PortMessage::LineData { bytes, eol: false } if bytes == b"fl"));
+            assert_eq!(original.raw.as_ptr(), raw_owner);
+            assert!(original.advance());
+            original.prepare(&mut port.read_framing).expect("second framing admission");
+            assert!(matches!(original.current(), PortMessage::LineData { bytes, eol: true } if bytes == b"at"));
+            assert_eq!(original.raw.as_ptr(), raw_owner);
+            assert_eq!(io.totals(), (5, 0), "account the completed read once");
+            assert!(!original.advance());
+            assert!(matches!(port.messages.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            original.retire(true).unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+            let next = tokio::time::timeout(std::time::Duration::from_secs(1), port.messages.recv())
+                .await.expect("completion rearms original reader").expect("next original read");
+            let PortMessage::ReadEpisode(next) = next else {
+                panic!("rearmed reader transfers the next original source");
+            };
+            assert_eq!(next.raw, b"next\n");
+            next.retire(false).unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+        });
+        port.close(&handle);
+    }
+
     /// Full `open_port({fd, In, Out}, [eof, binary])` round-trip over a pair of
     /// OWNED OS pipes (no `unsafe`, no inherited-fd assumption): bytes written
     /// to the `In` pipe arrive as `{Port, {data, _}}`, bytes the port writes go

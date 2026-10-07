@@ -900,3 +900,10 @@ consumers use the selected PortTable FIFO, prepare its original read source,
 and retire it after the table loan ends. The VM I/O isolation proof uses this
 path and preserves actual driver bytes and accounting. This test adaptation
 does not establish readiness scheduling parity or enable public Port masks.
+
+The owned-pipe episode proof prefills a genuine OS pipe before reader admission
+and observes its original completed buffer. Installed line framing emits both
+outputs from that same byte owner, accounts the read once, and holds the next
+input until offloan retirement acknowledges rearm. This establishes the
+single-input callback invariant, not a fixed number of scheduling pairs for
+separately ready tasks.
