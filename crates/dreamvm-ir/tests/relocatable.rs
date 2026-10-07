@@ -879,7 +879,7 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
     let instructions = every_instruction_variant(&atom_image);
     assert_eq!(
         instructions.len(),
-        129,
+        130,
         "audit every current persistent Instruction shape"
     );
     assert_eq!(
