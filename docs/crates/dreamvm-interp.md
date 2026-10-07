@@ -2576,3 +2576,8 @@ Exact equality of qualified Small, Atom and Nil operands bypasses graph
 semantic admission only while the original holder and workspace are clear.
 It charges scalar comparison work and leaves the graph read barrier untouched.
 Retained graph operations continue through their original rooted protocol.
+
+The same clear-state exact-equality probe also observes the peer's qualified
+root class. An Atom or Nil against a different class is a terminal mismatch.
+Congruent classes, graph-backed atoms and other numeric comparisons retain the
+canonical graph path; no compound children are compared by this probe.

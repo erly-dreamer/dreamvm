@@ -56557,9 +56557,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     term.exact_immediate()
                         .map_err(|_| InterpError::MalformedLexicalOperand)
                 })?;
-                if let (Some(left), Some(right)) = (left, right) {
+                let equal = match (&left, &right) {
+                    (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => {
+                        Some(left == right)
+                    }
+                    (
+                        LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
+                        LexicalExactProbe::OtherClass(class),
+                    )
+                    | (
+                        LexicalExactProbe::OtherClass(class),
+                        LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
+                    ) if *class != LexicalTermClass::Atom => Some(false),
+                    (
+                        LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
+                        LexicalExactProbe::OtherClass(class),
+                    )
+                    | (
+                        LexicalExactProbe::OtherClass(class),
+                        LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
+                    ) if *class != LexicalTermClass::Nil => Some(false),
+                    _ => None,
+                };
+                if let Some(equal) = equal {
                     charge_lexical_semantic_work(fcalls, 1);
-                    return Ok(left == right);
+                    return Ok(equal);
                 }
             }
         }
@@ -78938,34 +78960,40 @@ enum LexicalExactImmediate {
     Nil,
 }
 
+enum LexicalExactProbe {
+    Immediate(LexicalExactImmediate),
+    OtherClass(LexicalTermClass),
+}
+
 impl LexicalOperandRef<'_> {
-    fn exact_immediate(
-        &self,
-    ) -> Result<Option<LexicalExactImmediate>, RegionSetTermProjectionRejection> {
-        match self {
+    fn exact_immediate(&self) -> Result<LexicalExactProbe, RegionSetTermProjectionRejection> {
+        let immediate = match self {
             Self::Resident(term) => {
                 if let Some(value) = term.as_small() {
-                    return Ok(Some(LexicalExactImmediate::Small(value)));
+                    Some(LexicalExactImmediate::Small(value))
+                } else if term.is_nil() {
+                    Some(LexicalExactImmediate::Nil)
+                } else {
+                    term.as_atom()?.map(LexicalExactImmediate::Atom)
                 }
-                if term.is_nil() {
-                    return Ok(Some(LexicalExactImmediate::Nil));
-                }
-                term.as_atom()
-                    .map(|atom| atom.map(LexicalExactImmediate::Atom))
             }
             Self::Activated(term) => {
                 if let Some(atom) = term.direct_atom() {
-                    return Ok(Some(LexicalExactImmediate::Atom(atom.clone())));
-                }
-                match term.class() {
-                    Ok(LexicalTermClass::Nil) => Ok(Some(LexicalExactImmediate::Nil)),
-                    Ok(LexicalTermClass::Integer) => term
-                        .as_small()
-                        .map(|value| value.map(LexicalExactImmediate::Small)),
-                    Ok(_) => Ok(None),
-                    Err(error) => Err(error),
+                    Some(LexicalExactImmediate::Atom(atom.clone()))
+                } else {
+                    match term.class()? {
+                        LexicalTermClass::Nil => Some(LexicalExactImmediate::Nil),
+                        LexicalTermClass::Integer => {
+                            term.as_small()?.map(LexicalExactImmediate::Small)
+                        }
+                        class => return Ok(LexicalExactProbe::OtherClass(class)),
+                    }
                 }
             }
+        };
+        match immediate {
+            Some(value) => Ok(LexicalExactProbe::Immediate(value)),
+            None => self.class().map(LexicalExactProbe::OtherClass),
         }
     }
 
