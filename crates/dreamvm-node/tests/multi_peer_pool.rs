@@ -312,9 +312,26 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
             .await
             .expect("poll outbound peer")
         {
-            if let erly_erldist_tokio::DistEvent::Message(msg) = ev
-                && matches!(msg.as_ref(), DistMessage::Send { .. })
-            {
+            if let erly_erldist_tokio::DistEvent::Message(msg) = ev {
+                // Both peers negotiate SEND_SENDER, so the selected encoder
+                // carries the original sender in opcode 22 rather than SEND.
+                let DistMessage::SendSender {
+                    from,
+                    to,
+                    message,
+                    trace_token,
+                } = msg.as_ref()
+                else {
+                    panic!("expected negotiated SEND_SENDER, got {msg:?}");
+                };
+                assert_eq!(from, &local_target.to_erly());
+                assert_eq!(to, &out_target.to_erly());
+                assert!(matches!(
+                    message,
+                    EtfTerm::SmallInteger(42) | EtfTerm::Integer(42)
+                ));
+                assert!(trace_token.is_none());
+                assert!(!got_outbound, "the original outbound SEND arrives once");
                 got_outbound = true;
             }
         }
