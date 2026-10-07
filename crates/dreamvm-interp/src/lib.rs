@@ -55585,10 +55585,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fcalls: &mut i32,
         f: impl FnOnce(&mut Self) -> Result<DispatchStep, InterpError>,
     ) -> Result<(), DispatchStop> {
-        let step = self
-            .with_canonical_state(ip, fcalls, f)
-            .map_err(DispatchStop::Error)?;
-        Self::continue_or_stop(step)
+        match self.with_canonical_state(ip, fcalls, f) {
+            Ok(step) => Self::continue_or_stop(step),
+            Err(error) => Err(DispatchStop::Error(error)),
+        }
     }
 
     #[inline(always)]
@@ -76281,9 +76281,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 new_uniq,
                 environment_len,
             };
-            self.process
-                .prepare_resident_make_fun3(*dst, module.shared(), env, answer)?;
-            self.finish_resident_stateless_bif_replay()
+            match self
+                .process
+                .prepare_resident_make_fun3(*dst, module.shared(), env, answer)
+            {
+                Ok(()) => self.finish_resident_stateless_bif_replay(),
+                Err(error) => Err(error),
+            }
         }
     }
 
