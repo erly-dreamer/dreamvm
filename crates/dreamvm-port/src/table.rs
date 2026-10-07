@@ -5268,27 +5268,38 @@ impl PortTable {
         }))
     }
 
-    /// Flush every IP-tracer port's queued frames to its socket.
+    /// Flush queued IP-tracer frames and retain fatal outcomes in the original FIFO.
     ///
-    /// Called by the scheduler after a dispatch slot (the same cadence as
-    /// `drain_port_messages`) so trace frames reach the remote client promptly.
-    /// A disconnected client returns a listener-backed tracer to its accept
-    /// loop, matching OTP's `close_client`; a `WouldBlock` leaves frames queued
-    /// for the next flush. The failed-id cleanup is defensive for a tracer
-    /// constructed without a listener (the live `open_port` path always has
-    /// one).
-    pub fn flush_ip_tracers(&mut self) {
-        let mut failed: Vec<u64> = Vec::new();
-        for (id, (tracer, _, _, _)) in self.ip_tracers.iter_mut() {
+    /// Listener-backed client failure returns to listening. A direct-connected
+    /// fatal source stays in its installed driver until the scheduler consumes
+    /// its exact Exit front through canonical close and source retirement.
+    /// Already retained Exit sources are not polled or appended again.
+    ///
+    /// # Errors
+    /// Returns storage refusal before polling any driver when the original
+    /// delivery FIFO cannot admit every possible fatal outcome.
+    pub fn flush_ip_tracers(&mut self) -> Result<bool, PortIdentityError> {
+        self.reserve_pending_port_delivery_capacity(self.ip_tracers.len())?;
+        let mut retained = false;
+        for (id, (tracer, port, owner, _)) in &mut self.ip_tracers {
+            if self.pending_port_deliveries.iter().any(|delivery| {
+                delivery.port == *port && matches!(delivery.message, PortMessage::Exit)
+            }) {
+                continue;
+            }
             if tracer.flush().is_err() {
-                failed.push(*id);
+                self.pending_port_deliveries
+                    .push_back(SelectedPortDelivery {
+                        port: port.clone(),
+                        owner: owner.clone(),
+                        binary_mode: false,
+                        owner_linked: self.id_gen.selected_port_linked_to(*id, owner),
+                        message: PortMessage::Exit,
+                    });
+                retained = true;
             }
         }
-        for id in failed {
-            if self.ip_tracers.remove(&id).is_some() {
-                self.id_gen.retire_selected_port(id);
-            }
-        }
+        Ok(retained)
     }
 
     /// Register an in-VM `ram_file_drv` port and return its fresh VM-owned

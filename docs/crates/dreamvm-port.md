@@ -576,6 +576,16 @@ before installing the saved-result trap. A private parse-error reply records
 its pair after the reply installs. A valid request records `active` before its
 one-shot host syscall and `inactive` when that syscall finishes; destination
 retry uses the saved reply without repeating either the effect or the edges.
+IP tracer polling retains a direct-connected fatal outcome as one exact Exit
+source in the existing Port delivery FIFO. The installed driver and name route
+remain owned until that front enters canonical close, monitor/link publication,
+and postloan source retirement. Queue capacity admits before any poll; refusal
+preserves every installed driver. A retained Exit is not polled or queued again,
+and an accepted Home cutoff blocks polling until its original episode finishes.
+Listener-backed disconnect still returns to the same listener. This cleanup
+join does not introduce descriptor readiness registration or admit public trace
+masks; `trace_ip_drv` has no driver `flush` callback.
+
 The IP tracer's `$p` control holds the live tracer, reserves the same pair,
 and returns its binary listen-port reply before publishing callback activity.
 Direct IP tracer `port_command` accepts arbitrary bytes, including data that

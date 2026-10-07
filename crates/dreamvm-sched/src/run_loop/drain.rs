@@ -14100,8 +14100,11 @@ impl Scheduler {
         // Selected trace publication enqueues complete frames in the sole
         // port-owned driver queue. Service its nonblocking accept/write step
         // every slot so admitted frames reach the live client.
-        if self.port_table_mut().has_ip_tracers() {
-            self.port_table_mut().flush_ip_tracers();
+        if !self.kernel.selected_host_op_cutoff_active() && self.port_table_mut().has_ip_tracers() {
+            match self.port_table_mut().flush_ip_tracers() {
+                Ok(false) => {}
+                Ok(true) | Err(_) => self.arm_selected_native_continuation_retry(),
+            }
         }
     }
 
