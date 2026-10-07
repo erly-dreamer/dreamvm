@@ -779,15 +779,17 @@ impl Scheduler {
                     let (_, _, reason, stacktrace) = exception.into_parts();
                     // Physical close is complete. The exact exit reason becomes
                     // the result; the unused trace retires outside owner loans.
-                    if let Err(incident) = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| drop(stacktrace)),
-                    ) {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stacktrace)))
+                    {
                         crate::host_attachment::retire_panic_contained(incident);
-                        tracing::error!(
-                            "normal exit stacktrace retirement contained a panic"
-                        );
+                        tracing::error!("normal exit stacktrace retirement contained a panic");
                     }
-                    Some(RunResult::Exited(pid, crate::SchedulerExitReason::Normal, reason))
+                    Some(RunResult::Exited(
+                        pid,
+                        crate::SchedulerExitReason::Normal,
+                        reason,
+                    ))
                 }
                 result => result,
             };
@@ -966,15 +968,17 @@ impl Scheduler {
                     let (_, _, reason, stacktrace) = exception.into_parts();
                     // Physical close is complete. The exact exit reason becomes
                     // the result; the unused trace retires outside owner loans.
-                    if let Err(incident) = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| drop(stacktrace)),
-                    ) {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stacktrace)))
+                    {
                         crate::host_attachment::retire_panic_contained(incident);
-                        tracing::error!(
-                            "normal exit stacktrace retirement contained a panic"
-                        );
+                        tracing::error!("normal exit stacktrace retirement contained a panic");
                     }
-                    Some(RunResult::Exited(pid, crate::SchedulerExitReason::Normal, reason))
+                    Some(RunResult::Exited(
+                        pid,
+                        crate::SchedulerExitReason::Normal,
+                        reason,
+                    ))
                 }
                 result => result,
             };

@@ -1683,21 +1683,31 @@ impl Scheduler {
                 .with_resident(pid, |process| process.flags.gc_request)
                 .flatten();
             if let Some(mode) = requested {
-                let Ok(Some((stats, gc_reductions, kill, incident))) = self.kernel.collect_parked_beam_process(pid, mode) else {
+                let Ok(Some((stats, gc_reductions, kill, incident))) =
+                    self.kernel.collect_parked_beam_process(pid, mode)
+                else {
                     return false;
                 };
                 self.env.vm_registries.gc_accounting.record(&stats);
                 self.charge_parked_system_reductions(pid, gc_reductions);
                 if kill {
                     if let Some(incident) = incident {
-                        self.terminate_process_immediately_with_incident(pid, ExitReason::Killed, incident);
+                        self.terminate_process_immediately_with_incident(
+                            pid,
+                            ExitReason::Killed,
+                            incident,
+                        );
                     } else {
                         self.terminate_process_immediately(pid, ExitReason::Killed);
                     }
                     return true;
                 }
                 if let Some(incident) = incident {
-                    self.terminate_process_immediately_with_incident(pid, ExitReason::SystemLimit, incident);
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
                     return true;
                 }
             }
@@ -11668,9 +11678,15 @@ impl Scheduler {
                     Err(_) => Err(event),
                 }
             }
-            DistEvent::NativeFiberSendComplete { sender, receipt, admitted } => {
+            DistEvent::NativeFiberSendComplete {
+                sender,
+                receipt,
+                admitted,
+            } => {
                 if self.local_pid_key(sender).is_none()
-                    || receipt.local_parts(self.kernel.state().identity_domain()).is_none()
+                    || receipt
+                        .local_parts(self.kernel.state().identity_domain())
+                        .is_none()
                 {
                     return Ok(());
                 }
@@ -11695,7 +11711,10 @@ impl Scheduler {
                     true
                 }).unwrap_or(false);
                 if matched {
-                    assert!(self.kernel.publish_pending_trap(sender), "an admitted send retains its original trap notification");
+                    assert!(
+                        self.kernel.publish_pending_trap(sender),
+                        "an admitted send retains its original trap notification"
+                    );
                 }
                 Ok(())
             }
@@ -16266,10 +16285,17 @@ mod selected_apply_route_fail_close_tests {
     }
 
     fn scheduler() -> Scheduler {
-        Scheduler::new(
+        let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        )
+        );
+        // These tests invoke owner-local publication directly, before a run
+        // entry can claim the canonical Store home.
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("direct apply-route fixtures run on their final home thread");
+        scheduler
     }
 
     fn register_route(

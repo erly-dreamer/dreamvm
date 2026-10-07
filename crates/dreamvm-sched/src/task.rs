@@ -2536,7 +2536,9 @@ pub(crate) struct PendingResidentInetControlForward {
 // retaining its refusal must not add a new allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingNativeFiberSendSuccess {
-    DistPending { receipt: dreamvm_term::Ref },
+    DistPending {
+        receipt: dreamvm_term::Ref,
+    },
     EffectDone,
     Deliver(dreamvm_process::FiberDeliver),
     ContinueMultiCall(PendingResidentFiberMultiCall),
@@ -3319,12 +3321,14 @@ impl PendingSelectedPortTrace {
                     .first
                     .as_ref()
                     .expect("one referenced first role is encoded")
-                    .chunks()[*index].as_ref(),
+                    .chunks()[*index]
+                    .as_ref(),
                 SelectedPortTraceWireSegment::SecondOwned(index) => self
                     .second
                     .as_ref()
                     .expect("one referenced second role is encoded")
-                    .chunks()[*index].as_ref(),
+                    .chunks()[*index]
+                    .as_ref(),
             };
             let remaining = bytes.len() - flatten.segment_offset;
             let count = remaining.min(work_budget.max(1) - work_charged);
@@ -3951,7 +3955,11 @@ fn push_port_trace_scalar(
     segments
         .try_reserve(chunks.len())
         .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
-    segments.extend(chunks.into_iter().map(SelectedPortTraceWireSegment::Encoded));
+    segments.extend(
+        chunks
+            .into_iter()
+            .map(SelectedPortTraceWireSegment::Encoded),
+    );
     Ok(())
 }
 
