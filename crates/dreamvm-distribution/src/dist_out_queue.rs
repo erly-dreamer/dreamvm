@@ -225,6 +225,38 @@ pub struct DistOutQueue {
 }
 
 impl DistOutQueue {
+    /// Bind the existing controller and pending notifications to their VM.
+    ///
+    /// Admission precedes mutation. The byte account, busy generation, limits,
+    /// sender lists, and notification order remain unchanged.
+    pub(crate) fn bind_controller_domain(
+        &mut self,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<(), crate::DistError> {
+        let Some(original) = self.dist_port.as_ref() else {
+            return Ok(());
+        };
+        if original.local_parts(domain).is_some() {
+            return Ok(());
+        }
+        if original.is_internal() {
+            return Err(crate::DistError::InboundDestinationChanged);
+        }
+        let id = original.with_erly_parts(|_, id, _| id);
+        let controller = domain.mint_port(id)?;
+        for (_, port) in &mut self.suspends {
+            *port = controller.clone();
+        }
+        for (_, port) in &mut self.parks {
+            *port = controller.clone();
+        }
+        for port in &mut self.resumes {
+            *port = controller.clone();
+        }
+        self.dist_port = Some(controller);
+        Ok(())
+    }
+
     /// A queue with the given `+zdbbl` limit and distribution-port identity.
     pub fn new(limit: u64, dist_port: Option<DreamPort>) -> Self {
         Self {

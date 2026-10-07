@@ -148,6 +148,10 @@ pub enum DistError {
     #[error("inbound distribution retry belongs to another VM destination")]
     InboundDestinationChanged,
 
+    /// The owning VM could not mint its local distribution controller.
+    #[error("cannot bind distribution controller to owning VM: {0}")]
+    ControllerIdentity(#[from] dreamvm_term::VmIdentityError),
+
     /// A source-erased wire identity had an invalid exact-current shape.
     ///
     /// This is a protocol failure, not an unsupported payload to skip: keeping

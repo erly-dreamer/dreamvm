@@ -553,11 +553,11 @@ impl PeerConnection {
         busy_limit: u64,
     ) -> Self {
         let peer_identity_lease = ExternalNodeLease::acquire(conn.peer_name(), peer_creation);
-        // OTP's `cid` is the local node's distribution controller port. DREAM has
-        // no real dist port, so synthesise one on the local node with the peer
-        // creation as an opaque, per-connection id (stable for the connection's
-        // lifetime). `None` local node (bare pre-registration client) yields no
-        // dist port -- no `+zdbbl` monitor can meaningfully fire there.
+        // OTP's `cid` is the local distribution controller port. Before a VM
+        // binds this connection, retain its wire identity with the peer creation
+        // as a stable opaque controller id. The canonical VM binding mints the
+        // same id with internal provenance before scheduler notification use.
+        // A bare pre-registration client has no controller or busy notification.
         let dist_port = local_node.as_ref().map(|node| {
             dreamvm_term::Port::external(erly_symbols::Port::new(
                 node.clone(),
@@ -923,14 +923,16 @@ impl PeerConnection {
             })
     }
 
-    /// Bind inbound routing to the VM that owns this connection.
+    /// Bind inbound routing and the distribution controller to their owning VM.
     ///
     /// Call this before routing the first decoded batch. The binding survives
-    /// batch completion and cannot be replaced by another VM.
+    /// batch completion and cannot be replaced by another VM. Controller
+    /// qualification preserves queued bytes and existing busy notifications.
     ///
     /// # Errors
     ///
-    /// Returns [`DistError::InboundDestinationChanged`] for another VM owner.
+    /// Returns [`DistError::InboundDestinationChanged`] for another VM owner,
+    /// or [`DistError::ControllerIdentity`] if the VM cannot mint its controller.
     pub fn bind_inbound_domain(&mut self, domain: &VmIdentityDomain) -> Result<(), DistError> {
         if self
             .inbound_domain
@@ -939,6 +941,7 @@ impl PeerConnection {
         {
             return Err(DistError::InboundDestinationChanged);
         }
+        self.out_queue.bind_controller_domain(domain)?;
         self.inbound_domain = Some(domain.clone());
         Ok(())
     }

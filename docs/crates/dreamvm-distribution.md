@@ -27,6 +27,14 @@ is reserved before enqueue. Unlike system-originated control traffic, this
 operation carries the issuing process identity and joins the existing
 park/resume list even when the output queue was already busy.
 
+The canonical connection VM binding also qualifies its existing distribution
+controller Port before pooling or scheduler notification publication. Wire-local
+node fields alone do not establish in-VM provenance. The binding preserves the
+same output queue, watermark, queued bytes, sender lists, and pending notification
+order; every retained busy notification names that one exact VM-owned controller.
+A foreign VM rebind is rejected before mutation, and failed controller admission
+leaves the original queue and connection binding unchanged.
+
 ## Responsibilities
 
 ### Connections and handshakes
