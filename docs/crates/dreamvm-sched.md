@@ -5067,6 +5067,17 @@ Bang connect adds no endpoint and emits no getting_linked event. Direct Port
 trace mutation still requires final original-Home publication after its
 callback, because an earlier Home query does not fence a running target grant.
 
+Explicit Port register and unregister use the original selected name purpose.
+The canonical Live locator selects the original Home, while the caller retains
+its exact process-BIF call and roots. The same FIFO head adjudicates the final
+name target under trace then name-registry guards and preadmits the actual name
+event before mutation. A changed unregister target returns the original
+uneffected transaction for re-adjudication. Accepted custom events retain the
+sole original generation/IP-qualified completion independently of caller
+cancellation. Source and event retirement follow both registry guards.
+Close-derived unregister remains a paired producer requirement before PORTS
+masks activate; explicit names do not claim that terminal event is joined.
+
 Physical halt and owner shutdown fallback preadmit each actual Port's trace
 association retirement before destructive withdrawal. The trace guard spans
 canonical table and Live removal, then allocation-free association transfer.

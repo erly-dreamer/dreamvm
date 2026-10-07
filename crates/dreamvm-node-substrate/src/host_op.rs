@@ -2157,6 +2157,11 @@ pub enum HostOp {
     #[cfg(feature = "beam")]
     SelectedPortHome(crate::selected_port_home::SelectedPortHomeRequest),
 
+    /// Final original-Home name publication, retaining the original transaction.
+    #[doc(hidden)]
+    #[cfg(feature = "beam")]
+    SelectedPortName(crate::selected_port_home::SelectedPortNameRequest),
+
     /// Original classic driver terminal on its captured Port-table home.
     /// This source-free completion has no caller PID or result-slot authority.
     /// The scheduler qualifies the exact full Port before canonical close.
@@ -2640,6 +2645,10 @@ pub enum ResidentHostOp {
     #[doc(hidden)]
     #[cfg(feature = "beam")]
     PortHomeCompleted(crate::selected_port_home::SelectedPortHomeCompletion),
+    /// Original generation/IP-qualified selected name result.
+    #[doc(hidden)]
+    #[cfg(feature = "beam")]
+    PortNameCompleted(crate::selected_port_home::SelectedPortNameCompletion),
 
     /// Complete the same original target-ordered primitive connect request.
     #[doc(hidden)]
@@ -2874,6 +2883,13 @@ impl ResidentHostOp {
                 panic!("native child wake requires its original task purpose")
             }
             #[cfg(feature = "beam")]
+            Self::PortNameCompleted(completion) => {
+                if let Err(incident) = completion.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+                panic!("Port name completion requires its original name terminal")
+            }
+            #[cfg(feature = "beam")]
             Self::PortHomeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {
                     retire_primitive_connect_incident(incident);
@@ -3020,6 +3036,12 @@ impl ResidentHostOp {
         match self {
             #[cfg(feature = "beam")]
             Self::NativeChildReady { .. } => {}
+            #[cfg(feature = "beam")]
+            Self::PortNameCompleted(completion) => {
+                if let Err(incident) = completion.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+            }
             #[cfg(feature = "beam")]
             Self::PortHomeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {

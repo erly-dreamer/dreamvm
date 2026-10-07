@@ -2586,6 +2586,7 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
 pub(crate) struct PendingResidentNameRegistry {
     /// An uncommitted operation waits for complete custom argument admission.
     pub(crate) operation: Option<dreamvm_process::name_registry::SelectedNameRegistryOperation>,
+    pub(crate) port_home: Option<PendingResidentPortNameHome>,
     pub(crate) expected_target: Option<dreamvm_process::RegName>,
     pub(crate) documents_ready: bool,
     pub(crate) call: Option<dreamvm_interp::ResidentProcessBifCall>,
@@ -2598,9 +2599,32 @@ pub(crate) struct PendingResidentNameRegistry {
     pub(crate) port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
+pub(crate) struct PendingResidentPortNameHome {
+    pub(crate) port: dreamvm_term::Port,
+    pub(crate) home: usize,
+    pub(crate) phase: PortNamePhase,
+}
+pub(crate) enum PortNamePhase {
+    Admission(dreamvm_node_substrate::selected_port_home::SelectedPortNameRequest),
+    Running,
+    Completed(dreamvm_node_substrate::selected_port_home::SelectedPortNameCompletion),
+}
+impl PendingResidentPortNameHome {
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        match self.phase {
+            PortNamePhase::Admission(request) => request.retire(),
+            PortNamePhase::Completed(result) => result.retire(),
+            PortNamePhase::Running => Ok(()),
+        }
+    }
+}
+
 impl PendingResidentNameRegistry {
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
-        let mut first = None;
+        let mut first = self
+            .port_home
+            .take()
+            .and_then(|source| source.retire().err());
         for slot in &mut self.events {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match slot.take() {

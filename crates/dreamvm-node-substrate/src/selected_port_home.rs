@@ -749,3 +749,63 @@ impl SelectedPortHomeCompletion {
         first.map_or(Ok(()), Err)
     }
 }
+
+/// Original name transaction transferred to the canonical Port Home FIFO.
+#[doc(hidden)]
+pub struct SelectedPortNameRequest {
+    pub port: Port,
+    pub operation: dreamvm_process::name_registry::SelectedNameRegistryOperation,
+    pub resume_ip: usize,
+    pub completion: ResidentHostEffects,
+}
+impl core::fmt::Debug for SelectedPortNameRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SelectedPortNameRequest")
+            .field("port", &self.port)
+            .field("resume_ip", &self.resume_ip)
+            .finish_non_exhaustive()
+    }
+}
+impl SelectedPortNameRequest {
+    /// Retire the original uneffected transaction outside resident loans.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// The sole original name result or an uneffected changed-target transaction.
+#[doc(hidden)]
+pub struct SelectedPortNameCompletion {
+    pub port: Port,
+    pub resume_ip: usize,
+    pub retry: Option<dreamvm_process::name_registry::SelectedNameRegistryOperation>,
+    pub rejection: Option<dreamvm_process::name_registry::SelectedNameRegistryRejection>,
+    pub incident: Option<Box<dyn std::any::Any + Send>>,
+}
+impl core::fmt::Debug for SelectedPortNameCompletion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SelectedPortNameCompletion")
+            .field("port", &self.port)
+            .field("resume_ip", &self.resume_ip)
+            .field("rejection", &self.rejection)
+            .finish_non_exhaustive()
+    }
+}
+impl SelectedPortNameCompletion {
+    /// Retire this sole result, preserving its first contained incident.
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = self.incident.take();
+        if let Err(later) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self))) {
+            if first.is_none() {
+                first = Some(later);
+            } else {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}

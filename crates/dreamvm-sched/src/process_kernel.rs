@@ -3059,6 +3059,10 @@ enum SelectedPortLifecycleTrace<'a> {
         operation: &'a erly_symbols::Atom,
         peer: &'a DreamPid,
     },
+    Name {
+        operation: &'a erly_symbols::Atom,
+        name: &'a erly_symbols::Atom,
+    },
 
     Closed {
         reason: &'a OwnedTerm,
@@ -3105,6 +3109,14 @@ fn prepare_selected_port_lifecycle_trace(
                         port.clone(),
                         (*operation).clone(),
                         (*peer).clone(),
+                        timestamp,
+                    )
+                }
+                SelectedPortLifecycleTrace::Name { operation, name } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_name_event(
+                        port.clone(),
+                        (*operation).clone(),
+                        (*name).clone(),
                         timestamp,
                     )
                 }
@@ -38970,6 +38982,58 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        let target_port = match &operation {
+            Operation::Register {
+                target: RegName::Port(port),
+                ..
+            } => Some(port.clone()),
+            Operation::Unregister { name } => match self.services.whereis_name(name) {
+                Some(RegName::Port(port)) => Some(port),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(port) = target_port
+            && let Ok(Some(home)) = port_table.selected_port_home(&port)
+        {
+            task.pending_resident_materialization
+                .try_admit()
+                .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
+            let resume_ip = task.interp.direct_process_bif_source_ip(&call)?;
+            let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
+                self.classic_datagram_home
+                    .as_ref()
+                    .expect("the original caller retains its ingress")
+                    .clone(),
+                self.process().pid.clone(),
+                self.schedule_directory_generation(),
+            );
+            let source = dreamvm_node_substrate::selected_port_home::SelectedPortNameRequest {
+                port: port.clone(),
+                operation,
+                resume_ip,
+                completion,
+            };
+            return Ok(RunningSelectedProcessBifSettlement::NameRegistry(
+                crate::task::PendingResidentNameRegistry {
+                    operation: None,
+                    port_home: Some(crate::task::PendingResidentPortNameHome {
+                        port,
+                        home,
+                        phase: crate::task::PortNamePhase::Admission(source),
+                    }),
+                    expected_target: None,
+                    documents_ready: false,
+                    call: Some(call),
+                    result,
+                    events: Vec::new(),
+                    next: 0,
+                    port_batch: None,
+                    failure: None,
+                    retired_routes: Vec::new(),
+                },
+            ));
+        }
         let registry = self.context.state.name_registry_handle();
         let mut registry = registry
             .write()
@@ -39044,6 +39108,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(RunningSelectedProcessBifSettlement::NameRegistry(
                 crate::task::PendingResidentNameRegistry {
                     operation: Some(operation),
+                    port_home: None,
                     expected_target: if rejection.is_some() {
                         None
                     } else {
@@ -39086,6 +39151,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
         let pending = crate::task::PendingResidentNameRegistry {
             operation: None,
+            port_home: None,
             expected_target: None,
             documents_ready: true,
             call: Some(call),
@@ -39252,6 +39318,74 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     > {
         use crate::task::PendingResidentNameRegistryTrace as Event;
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        if let Some(home) = pending.port_home.as_mut() {
+            let crate::task::PortNamePhase::Completed(completion) = &home.phase else {
+                return RunningResidentMaterialization::Retry(pending);
+            };
+            if completion.incident.is_some() || completion.retry.is_some() || pending.call.is_none()
+            {
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            if let Some(rejection) = completion.rejection {
+                use dreamvm_process::name_registry::SelectedNameRegistryRejection as Rejection;
+                let spec = match rejection {
+                    Rejection::Cause(cause) => {
+                        dreamvm_bif_traits::ExceptionSpec::RegisterCause(cause)
+                    }
+                    Rejection::MissingName => dreamvm_bif_traits::ExceptionSpec::Badarg,
+                    Rejection::Resource => dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                    Rejection::PortAuthorityUnavailable => {
+                        dreamvm_bif_traits::ExceptionSpec::RustPanic
+                    }
+                };
+                let call = pending.call.take().expect("one original name terminal");
+                let settled = self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                            spec,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
+                return match settled {
+                    Ok(RunningSelectedProcessBifSettlement::Continue) => {
+                        RunningResidentMaterialization::Retry(pending)
+                    }
+                    outcome => {
+                        task.pending_resident_materialization.set(Some(
+                            crate::task::PendingResidentMaterialization::NameRegistry(pending),
+                        ));
+                        RunningResidentMaterialization::Fatal(match outcome {
+                            Err(failure) => failure,
+                            _ => Failure::TerminalInstall,
+                        })
+                    }
+                };
+            }
+            match task.interp.finish_direct_process_bif_return_atom(
+                heap_scope,
+                pending
+                    .call
+                    .take()
+                    .expect("one accepted original name result"),
+                &pending.result,
+            ) {
+                Ok(()) => return RunningResidentMaterialization::Retry(pending),
+                Err(failure) => {
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::NameRegistry(pending),
+                    ));
+                    return RunningResidentMaterialization::Fatal(failure);
+                }
+            }
+        }
         if let Some(rejection) = pending.failure.take() {
             if !pending.events.is_empty() || !pending.retired_routes.is_empty() {
                 pending.failure = Some(rejection);
@@ -54140,6 +54274,10 @@ enum SelectedPortCloseTraceCompletion {
         incident: Option<Box<dyn std::any::Any + Send>>,
         receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
     },
+    NameCaller(
+        dreamvm_node_substrate::ResidentHostEffects,
+        dreamvm_node_substrate::selected_port_home::SelectedPortNameCompletion,
+    ),
 }
 
 #[cfg(feature = "beam")]
@@ -54164,6 +54302,31 @@ impl PreparedSelectedPortCloseTrace {
             sessions,
             port,
             SelectedPortLifecycleTrace::Process { operation, peer },
+            scheduler_id,
+            port_senders,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original Port and name roles retain distinct qualification"
+    )]
+    pub(crate) fn prepare_name_event(
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        operation: &erly_symbols::Atom,
+        name: &erly_symbols::Atom,
+        scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
+    ) -> Result<Self, Option<Self>> {
+        Self::prepare_atomic_event(
+            state,
+            table,
+            sessions,
+            port,
+            SelectedPortLifecycleTrace::Name { operation, name },
             scheduler_id,
             port_senders,
         )
@@ -54460,6 +54623,9 @@ impl PreparedSelectedPortCloseTrace {
                     completion.incident.take()
                 }
                 SelectedPortCloseTraceCompletion::Driver { incident, .. } => incident.take(),
+                SelectedPortCloseTraceCompletion::NameCaller(_, completion) => {
+                    completion.incident.take()
+                }
             });
         if let Some(incident) = source.incident.take() {
             retain_first_panic(Err(incident), &mut first);
@@ -54504,6 +54670,15 @@ impl PreparedSelectedPortCloseTrace {
         if let Some(completion) = source.completion {
             match completion {
                 SelectedPortCloseTraceCompletion::Caller(destination, completion) => {
+                    retain_first_panic(completion.retire(), &mut first);
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(destination)
+                        })),
+                        &mut first,
+                    );
+                }
+                SelectedPortCloseTraceCompletion::NameCaller(destination, completion) => {
                     retain_first_panic(completion.retire(), &mut first);
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -54596,6 +54771,12 @@ impl Drop for PendingSelectedHostRelationship {
             HostOp::ClassicDriverFailed { .. } => {}
             #[cfg(feature = "beam")]
             HostOp::SelectedPortHome(request) => {
+                if let Err(incident) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            #[cfg(feature = "beam")]
+            HostOp::SelectedPortName(request) => {
                 if let Err(incident) = request.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -72365,6 +72546,36 @@ impl ProcessKernel {
         Some(trace)
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_selected_port_name_trace(
+        &mut self,
+        mut trace: PreparedSelectedPortCloseTrace,
+        destination: dreamvm_node_substrate::ResidentHostEffects,
+        completion: dreamvm_node_substrate::selected_port_home::SelectedPortNameCompletion,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        trace.storage[0].completion = Some(SelectedPortCloseTraceCompletion::NameCaller(
+            destination,
+            completion,
+        ));
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
+            None,
+            Some(trace),
+            Vec::new(),
+        ));
+    }
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_port_name(
+        &mut self,
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortNameRequest,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship::from_operation(Some(
+                HostOp::SelectedPortName(request),
+            )));
+    }
+
     /// Retain an executed close and its trace on the original Home FIFO head.
     #[cfg(feature = "beam")]
     pub(crate) fn retain_selected_port_close_trace(
@@ -72510,6 +72721,9 @@ impl ProcessKernel {
                     completion.incident.take()
                 }
                 SelectedPortCloseTraceCompletion::Driver { incident, .. } => incident.take(),
+                SelectedPortCloseTraceCompletion::NameCaller(_, completion) => {
+                    completion.incident.take()
+                }
             });
         if let Some(incident) = source.incident.take() {
             retain_first_panic(Err(incident), &mut first);
@@ -72553,6 +72767,25 @@ impl ProcessKernel {
                 }
                 if let Err(rejected) = destination.send_recovering(
                     dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion),
+                ) {
+                    rejected.into_op().reject_process_gone();
+                }
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(destination)))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            SelectedPortCloseTraceCompletion::NameCaller(destination, mut completion) => {
+                if let Some(incident) = first {
+                    if completion.incident.is_none() {
+                        completion.incident = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                if let Err(rejected) = destination.send_recovering(
+                    dreamvm_node_substrate::ResidentHostOp::PortNameCompleted(completion),
                 ) {
                     rejected.into_op().reject_process_gone();
                 }
@@ -72708,6 +72941,34 @@ impl ProcessKernel {
             port,
             operation,
             peer,
+            scheduler_id,
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original Port and name roles retain distinct qualification"
+    )]
+    pub(crate) fn prepare_port_name_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        operation: &erly_symbols::Atom,
+        name: &erly_symbols::Atom,
+        scheduler_id: u32,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        PreparedSelectedPortCloseTrace::prepare_name_event(
+            &mut self.state,
+            table,
+            sessions,
+            port,
+            operation,
+            name,
             scheduler_id,
             self.host_op_router
                 .as_ref()
@@ -75069,6 +75330,186 @@ impl ProcessKernel {
             Some(incident) => Err(incident),
             None => Ok(nominate),
         })
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_selected_port_name(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<std::thread::Result<bool>> {
+        use crate::task::{PendingResidentMaterialization as Purpose, PortNamePhase as Phase};
+        if self.resident_has_pending_owner_exit(pid) {
+            return Some(Ok(false));
+        }
+        let mut pending = self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::NameRegistry(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            pending.port_home.as_ref()?;
+            if let Some(call) = pending.call.as_ref() {
+                task.interp.direct_process_bif_source_ip(call).ok()?;
+            }
+            match task.pending_resident_materialization.take() {
+                Some(Purpose::NameRegistry(pending)) => Some(pending),
+                _ => unreachable!("the original name purpose was qualified"),
+            }
+        })??;
+        if pending.call.is_none() {
+            return Some(pending.retire().map(|()| true));
+        }
+        let home = pending
+            .port_home
+            .as_mut()
+            .expect("original Port name source");
+        if let Phase::Completed(completion) = &mut home.phase {
+            if completion.incident.is_some() {
+                return Some(pending.retire().map(|()| false));
+            }
+            if let Some(operation) = completion.retry.take() {
+                pending.operation = Some(operation);
+                let home = pending
+                    .port_home
+                    .take()
+                    .expect("same uneffected target receipt");
+                self.with_beam_task_mut(pid, |task| {
+                    task.pending_resident_materialization
+                        .set(Some(Purpose::NameRegistry(pending)))
+                })
+                .expect("same name caller remains admitted");
+                return Some(home.retire().map(|()| true));
+            }
+            self.with_beam_task_mut(pid, |task| {
+                task.pending_resident_materialization
+                    .set(Some(Purpose::NameRegistry(pending)))
+            })
+            .expect("the original name result remains qualified");
+            return Some(Ok(true));
+        }
+        let home_id = home.home;
+        let source = match std::mem::replace(&mut home.phase, Phase::Running) {
+            Phase::Admission(source) => Some(source),
+            phase => {
+                home.phase = phase;
+                None
+            }
+        };
+        self.with_beam_task_mut(pid, |task| {
+            task.pending_resident_materialization
+                .set(Some(Purpose::NameRegistry(pending)))
+        })
+        .expect("restore original name purpose before ingress");
+        let Some(source) = source else {
+            return Some(Ok(false));
+        };
+        let sender = match &self.host_op_router {
+            Some(router) => router
+                .senders
+                .get(home_id)
+                .expect("original Live Port Home has one ingress")
+                .clone(),
+            None => self.captured_host_op_sender(),
+        };
+        let sent = sender.send_recovering(HostOp::SelectedPortName(source));
+        if let Err(rejected) = sent {
+            let HostOp::SelectedPortName(source) = rejected.into_op() else {
+                unreachable!("same rejected name source");
+            };
+            let mut source = Some(source);
+            self.with_beam_task_mut(pid, |task| {
+                if let Some(Purpose::NameRegistry(pending)) =
+                    task.pending_resident_materialization.as_mut()
+                    && let Some(home) = pending.port_home.as_mut()
+                    && matches!(home.phase, Phase::Running)
+                    && home.home == home_id
+                    && source.as_ref().is_some_and(|source| {
+                        source.port == home.port
+                            && pending.call.as_ref().is_some_and(|call| {
+                                task.interp.direct_process_bif_source_ip(call).ok()
+                                    == Some(source.resume_ip)
+                            })
+                    })
+                {
+                    home.phase = Phase::Admission(source.take().expect("same refused name source"));
+                }
+            });
+            if let Some(source) = source {
+                return Some(source.retire().map(|()| false));
+            }
+            return Some(Ok(true));
+        }
+        let mut lease = self
+            .residents
+            .lease_pid(pid)
+            .expect("original name caller directory")
+            .expect("original name caller remains resident");
+        lease.process_mut().status = ProcessStatus::TrapWaiting;
+        lease.finish_parked();
+        Some(Ok(false))
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn accept_port_name_completion(
+        &mut self,
+        caller: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        completion: dreamvm_node_substrate::selected_port_home::SelectedPortNameCompletion,
+    ) {
+        let mut source = Some(completion);
+        if self
+            .state
+            .pid_directory_handle()
+            .directory_generation(&caller)
+            == Some(generation)
+            && self.residents.claim_current_thread().is_ok()
+            && let Ok(Some(mut lease)) = self.residents.lease_pid(&caller)
+        {
+            let accepted = lease
+                .with_active_beam(|scope| {
+                    let (task, _, _, resident) = scope.into_parts();
+                    if resident.process().status != ProcessStatus::TrapWaiting {
+                        return false;
+                    }
+                    let Some(crate::task::PendingResidentMaterialization::NameRegistry(pending)) =
+                        task.pending_resident_materialization.as_mut()
+                    else {
+                        return false;
+                    };
+                    let Some(call) = pending.call.as_ref() else {
+                        return false;
+                    };
+                    let Some(home) = pending.port_home.as_mut() else {
+                        return false;
+                    };
+                    let completion = source.as_ref().expect("one original name result");
+                    if !matches!(home.phase, crate::task::PortNamePhase::Running)
+                        || home.port != completion.port
+                        || task.interp.direct_process_bif_source_ip(call).ok()
+                            != Some(completion.resume_ip)
+                    {
+                        return false;
+                    }
+                    home.phase = crate::task::PortNamePhase::Completed(
+                        source.take().expect("one qualified name result"),
+                    );
+                    true
+                })
+                .unwrap_or(false);
+            if accepted {
+                lease.process_mut().status = ProcessStatus::Runnable;
+                let _ = lease.finish_queued(false);
+            } else {
+                lease
+                    .restore_origin()
+                    .expect("rejected name completion restores original seat");
+            }
+        }
+        if let Some(source) = source
+            && let Err(incident) = source.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
     }
 
     /// Transfer the sole executed result to the original parked Port home call.

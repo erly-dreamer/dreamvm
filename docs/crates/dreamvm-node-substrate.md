@@ -476,3 +476,9 @@ source. The exact caller PID remains scalar actor metadata, distinct from the
 Port subject. Accepted work does not recheck caller liveness. Probe, enabled
 callback and publication remain ordered behind the original Port Home head,
 including an outstanding owner grant.
+
+Port name transactions carry only the original canonical operation, Port and
+call IP through that same Home ingress. Their existing resident envelope
+qualifies the caller generation. A changed unregister target returns the
+original uneffected operation for re-adjudication; accepted name events retain
+that sole completion independently of caller cancellation.

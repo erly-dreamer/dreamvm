@@ -4475,6 +4475,171 @@ impl Scheduler {
         (incident, trace)
     }
 
+    fn apply_original_home_port_name(
+        &mut self,
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortNameRequest,
+    ) {
+        use crate::process_kernel::retain_first_panic;
+        use dreamvm_node_substrate::selected_port_home::SelectedPortNameCompletion;
+        use dreamvm_process::name_registry::{
+            SelectedNameRegistryOperation as Operation, SelectedNameRegistryRejection as Rejection,
+        };
+        let original = request.port.clone();
+        let matches_source = original
+            .local_parts(request.completion.identity_domain())
+            .is_some()
+            && match &request.operation {
+                Operation::Register { target, .. } => target == &RegName::Port(original.clone()),
+                Operation::Unregister { .. } => true,
+            };
+        if !matches_source
+            || !self
+                .io
+                .port_table
+                .accepts_original_port_home(&original)
+                .unwrap_or(false)
+        {
+            if let Err(incident) = request.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            panic!("admitted name source must retain its exact original Port Home");
+        }
+        let vm = Arc::clone(&self.env.vm_registries);
+        let sessions = vm
+            .trace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = self.kernel.state().name_registry_handle();
+        let mut registry = registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let alive = self.io.port_table.is_port_open(&original).unwrap_or(false);
+        let (name, registered) = match &request.operation {
+            Operation::Register { name, .. } => (name.atom().clone(), true),
+            Operation::Unregister { name } => (name.atom().clone(), false),
+        };
+        let domain = self.io.port_table.identity_domain().clone();
+        let identity =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&original, &domain);
+        let mut trace = None;
+        let mut refused = false;
+        let mut changed = false;
+        let mut rejection = None;
+        let mut terminal = |adjudication: Result<RegName, Rejection>| {
+            let target = match adjudication {
+                Ok(target) => target,
+                Err(error) => {
+                    rejection = Some(error);
+                    return false;
+                }
+            };
+            if target != RegName::Port(original.clone()) {
+                changed = true;
+                return false;
+            }
+            if let Some(identity) = identity.as_ref()
+                && sessions.has_selected_port_trace(identity, &domain)
+            {
+                match self.kernel.prepare_port_name_trace(
+                    &mut self.io.port_table,
+                    &sessions,
+                    &original,
+                    &Atom::known(if registered { "register" } else { "unregister" }),
+                    &name,
+                    self.id.0,
+                ) {
+                    Ok(source) => trace = Some(source),
+                    Err(source) => {
+                        trace = source;
+                        refused = true;
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let committed = match &request.operation {
+            Operation::Register { name, target } => {
+                registry.selected_register(name.clone(), target.clone(), alive, &mut terminal)
+            }
+            Operation::Unregister { name } => registry.selected_unregister(name, &mut terminal),
+        };
+        #[allow(
+            clippy::drop_non_drop,
+            reason = "end callback borrower before releasing either registry guard"
+        )]
+        drop(terminal);
+        drop(registry);
+        drop(sessions);
+        if refused {
+            if let Some(trace) = trace
+                && let Err(incident) = trace.retire()
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            self.kernel.retain_pending_port_name(request);
+            self.arm_selected_native_continuation_retry();
+            return;
+        }
+        let dreamvm_node_substrate::selected_port_home::SelectedPortNameRequest {
+            port,
+            operation,
+            resume_ip,
+            completion,
+        } = request;
+        let mut incident = None;
+        if committed
+            && let Some(source) = trace.as_mut()
+            && source.is_builtin()
+        {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    source.publish_builtin(&mut self.kernel, &mut self.io.port_table)
+                }))
+                .and_then(|result| result),
+                &mut incident,
+            );
+        }
+        if trace.as_ref().is_some_and(|source| source.is_builtin()) {
+            retain_first_panic(
+                trace.take().expect("same builtin name event").retire(),
+                &mut incident,
+            );
+        }
+        let retry = if changed {
+            Some(operation)
+        } else {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(operation))),
+                &mut incident,
+            );
+            None
+        };
+        let result = SelectedPortNameCompletion {
+            port,
+            resume_ip,
+            retry,
+            rejection,
+            incident,
+        };
+        if let Some(trace) = trace {
+            self.kernel
+                .retain_selected_port_name_trace(trace, completion, result);
+            self.arm_selected_native_continuation_retry();
+            return;
+        }
+        if let Err(rejected) = completion.send_recovering(
+            dreamvm_node_substrate::ResidentHostOp::PortNameCompleted(result),
+        ) {
+            rejected.into_op().reject_process_gone();
+        }
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(completion)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "refusal retains the original Home FIFO head"
@@ -6498,6 +6663,11 @@ impl Scheduler {
                         );
                         return;
                     }
+                    dreamvm_node_substrate::ResidentHostOp::PortNameCompleted(completion) => {
+                        self.kernel
+                            .accept_port_name_completion(subject, generation, completion);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion) => {
                         self.kernel
                             .accept_port_home_completion(subject, generation, completion);
@@ -6657,6 +6827,7 @@ impl Scheduler {
             return;
         };
         match op {
+            HostOp::SelectedPortName(request) => self.apply_original_home_port_name(request),
             HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
             HostOp::SelectedPortTraceMutation(source) => {
                 self.apply_original_home_port_trace_mutation(source)

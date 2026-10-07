@@ -43518,6 +43518,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Qualify the original selected process call without projecting arguments.
+    #[doc(hidden)]
+    pub fn direct_process_bif_source_ip(
+        &self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<usize, ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        Ok(call.resume_ip)
+    }
+
     fn direct_process_bif_argument_word(
         &self,
         call: &ResidentProcessBifCall,

@@ -244,6 +244,13 @@ run_home() ->
 
 sibling_home(Parent) ->
     receive {ports, Socket, ExitSocket, ReceiverPort} ->
+        %% The caller may be on a sibling while the Port stays on its Home.
+        true = erlang:register(dream_original_home_port, Socket),
+        Socket = erlang:whereis(dream_original_home_port),
+        {registered_name, dream_original_home_port} =
+            erlang:port_info(Socket, registered_name),
+        true = erlang:unregister(dream_original_home_port),
+        undefined = erlang:whereis(dream_original_home_port),
         {ok, [{active, false}]} = prim_inet:getopts(Socket, [active]),
         ok = gen_udp:send(Socket, {127,0,0,1}, ReceiverPort, <<1>>),
         ActiveRef = erlang:monitor(port, Socket),

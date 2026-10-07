@@ -3988,6 +3988,18 @@ impl Scheduler {
     }
 
     fn drive_selected_name_trace_callback(&mut self, pid: &DreamPid) {
+        if let Some(progress) = self.kernel.advance_selected_port_name(pid) {
+            match progress {
+                Ok(true) => self.nominate_selected_lexical_semantic_service(pid, 0),
+                Ok(false) => {}
+                Err(incident) => self.terminate_process_immediately_with_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                ),
+            }
+            return;
+        }
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         match self.kernel.retire_stale_selected_name_traces(pid) {
             Ok(true) => {
