@@ -554,6 +554,16 @@ Cancellation finishes the retained physical close and exact name cleanup after
 loans. This custody checkpoint does not correct the prebuilt lifecycle event
 timestamps or complete connect scheduling, so public masks remain held.
 
+Ordinary channel-alias sends retain their existing prepared send purpose
+through all ordered trace callbacks. Their possible remote demonitor seat is
+admitted before alias reservation. The original postloan send progression
+then consumes only the same payload's qualified ready phase, established after
+original completion/prepublication admission. It commits traces and the one-shot reply and its established-monitor
+cleanup, invokes the owned callback, and independently retires the token and
+withdrawn request. The same prepared purpose resumes its original BEAM,
+native-fiber, debugger, or Rust-host completion with a consumed payload;
+no second reply source or queue is installed.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler

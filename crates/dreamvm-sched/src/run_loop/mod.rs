@@ -4167,6 +4167,21 @@ impl Scheduler {
                 return;
             }
         }
+        match self.kernel.drive_selected_send_channel_reply(pid) {
+            Ok(true) => {
+                self.nominate_selected_resident_service(pid, 0);
+                return;
+            }
+            Ok(false) => {}
+            Err(incident) => {
+                self.terminate_process_immediately_with_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return;
+            }
+        }
         match self
             .kernel
             .drive_selected_send_port_trace(pid, &mut self.io.port_table)

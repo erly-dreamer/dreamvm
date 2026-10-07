@@ -1630,7 +1630,7 @@ fn prepare_selected_send_destination_in(
                     Err(()) => return Err(target),
                 }
             } else {
-                match state.reserve_selected_channel_alias(alias) {
+                match state.prepare_selected_channel_reply(alias) {
                     Ok(Some(reservation)) => Destination::ChannelAlias { reservation },
                     Ok(None) => Destination::Dead,
                     Err(()) => return Err(target),
@@ -23123,6 +23123,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             channel @ PendingResidentSendPayload::DeferredCallerAlias { .. }
             | channel @ PendingResidentSendPayload::ChannelAlias { .. }
+            | channel @ PendingResidentSendPayload::ChannelReplyReady { .. }
             | channel @ PendingResidentSendPayload::Remote { .. }
             | channel @ PendingResidentSendPayload::Port { .. } => payload = channel,
             ready @ PendingResidentSendPayload::Ready(_) => payload = ready,
@@ -23798,6 +23799,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             retained @ PendingResidentSendPayload::DeferredCallerAlias { .. }
             | retained @ PendingResidentSendPayload::ChannelAlias { .. }
+            | retained @ PendingResidentSendPayload::ChannelReplyReady { .. }
             | retained @ PendingResidentSendPayload::Remote { .. }
             | retained @ PendingResidentSendPayload::Port { .. }
             | retained @ PendingResidentSendPayload::Ready(_) => payload = retained,
@@ -23916,6 +23918,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 payload,
             });
         }
+        if let PendingResidentSendPayload::ChannelAlias {
+            reservation,
+            payload: source,
+        } = payload
+        {
+            return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                admission,
+                completion,
+                ordinary,
+                seq_trace,
+                payload: PendingResidentSendPayload::ChannelReplyReady {
+                    reservation,
+                    payload: source,
+                },
+            });
+        }
         if let Err(incident) =
             Self::commit_prepared_selected_send_traces_in(context, ordinary, seq_trace)
         {
@@ -23932,21 +23950,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return fatal(Failure::Publication, true, Some(incident));
                 }
             }
-            PendingResidentSendPayload::ChannelAlias {
-                reservation,
-                payload,
-            } => {
-                let (message, token) = payload.into_owned_parts();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(token);
-                    let sender = reservation.commit();
-                    if let Some(sender) = sender {
-                        sender.send_owned(message);
-                    }
-                }));
-                if let Err(incident) = result {
-                    return fatal(Failure::Publication, true, Some(incident));
-                }
+            PendingResidentSendPayload::ChannelAlias { .. }
+            | PendingResidentSendPayload::ChannelReplyReady { .. } => {
+                unreachable!("channel reply settles on the original postloan send")
             }
             PendingResidentSendPayload::DeferredCallerAlias {
                 alias,
@@ -25204,7 +25210,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                 }
             };
-            if needs_callback_loan {
+            if needs_callback_loan
+                || matches!(payload, PendingResidentSendPayload::ChannelAlias { .. })
+            {
                 match PreparedSelectedSendAdmission::try_new(containment) {
                     Ok(prepared) => admission = Some(prepared),
                     Err(containment) => {
@@ -25315,6 +25323,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         }
 
+        if let PendingResidentSendPayload::ChannelAlias {
+            reservation,
+            payload: source,
+        } = payload
+        {
+            return RunningResidentSendSettlement::Retry(
+                crate::task::PendingResidentSend::Prepared {
+                    admission,
+                    completion,
+                    ordinary,
+                    seq_trace,
+                    payload: PendingResidentSendPayload::ChannelReplyReady {
+                        reservation,
+                        payload: source,
+                    },
+                },
+            );
+        }
         let postpublication_containment = admission
             .take()
             .map(PreparedSelectedSendAdmission::into_containment)
@@ -25344,15 +25370,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return RunningResidentSendSettlement::Fatal(failure);
                 }
             }
-            PendingResidentSendPayload::ChannelAlias {
-                reservation,
-                payload,
-            } => {
-                let (message, token) = payload.into_owned_parts();
-                drop(token);
-                if let Some(sender) = reservation.commit() {
-                    sender.send_owned(message);
-                }
+            PendingResidentSendPayload::ChannelAlias { .. }
+            | PendingResidentSendPayload::ChannelReplyReady { .. } => {
+                unreachable!("channel reply settles on the original postloan send")
             }
             PendingResidentSendPayload::Remote {
                 mut admission,
@@ -65851,6 +65871,148 @@ impl ProcessKernel {
         Ok(true)
     }
 
+    #[cfg(feature = "beam")]
+    fn selected_channel_reply_ready(pending: &crate::task::PendingResidentSend) -> bool {
+        use crate::task::{
+            PendingResidentOrdinarySendTrace as Trace, PendingResidentSend as Send,
+            PendingResidentSendPayload as Payload, PendingResidentSeqTraceSend as Seq,
+        };
+        matches!(pending, Send::Prepared { payload: Payload::ChannelReplyReady { .. }, ordinary, seq_trace, .. }
+            if ordinary.iter().all(|entry| matches!(entry, Trace::Ready(_) | Trace::Dropped))
+                && matches!(seq_trace, None | Some(Seq::Ready(_))))
+    }
+
+    /// Settle the exact channel payload only after all original trace callbacks.
+    /// This runs with no resident lease and leaves the original completion intact.
+    #[cfg(feature = "beam")]
+    fn commit_selected_channel_reply_after_loan(
+        &mut self,
+        pending: &mut crate::task::PendingResidentSend,
+    ) -> std::thread::Result<bool> {
+        use crate::task::{PendingResidentSend as Send, PendingResidentSendPayload as Payload};
+        if !Self::selected_channel_reply_ready(pending) {
+            return Ok(false);
+        }
+        let Send::Prepared {
+            ordinary,
+            seq_trace,
+            payload,
+            ..
+        } = pending
+        else {
+            unreachable!("the exact original channel send is prepared");
+        };
+        {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            ActiveBeamKernelResidentScope::<'_>::commit_prepared_selected_send_traces_in(
+                &mut context,
+                std::mem::take(ordinary),
+                seq_trace.take(),
+            )?;
+        }
+        let Payload::ChannelReplyReady {
+            reservation,
+            payload: source,
+        } = std::mem::replace(payload, Payload::Dropped)
+        else {
+            unreachable!("the original reply source is withdrawn once");
+        };
+        let (message, token) = source.into_owned_parts();
+        let mut first = retire_selected_send_values(token);
+        let (sender, request) = self.state.commit_selected_channel_reply(reservation);
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(sender) = sender {
+                    sender.send_owned(message);
+                } else {
+                    drop(message);
+                }
+            })),
+            &mut first,
+        );
+        retain_first_panic(
+            retire_selected_send_values(request).map_or(Ok(()), Err),
+            &mut first,
+        );
+        first.map_or(Ok(true), Err)
+    }
+
+    /// Withdraw and restore the same send holder around its postloan channel reply.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_selected_send_channel_reply(
+        &mut self,
+        pid: &DreamPid,
+    ) -> std::thread::Result<bool> {
+        use crate::task::PendingResidentMaterialization as Purpose;
+        self.residents
+            .claim_current_thread()
+            .map_err(|error| Box::new(error) as crate::host_attachment::HostPanic)?;
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|error| Box::new(error) as crate::host_attachment::HostPanic)?
+        else {
+            return Ok(false);
+        };
+        let mut pending = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, _resident) = scope.into_parts();
+                let Some(Purpose::Send(pending)) = task.pending_resident_materialization.as_ref()
+                else {
+                    return None;
+                };
+                if !Self::selected_channel_reply_ready(pending) {
+                    return None;
+                }
+                task.pending_resident_materialization.take()
+            })
+            .ok()
+            .flatten();
+        if let Err(error) = lease.restore_origin() {
+            let mut first = Some(Box::new(error) as crate::host_attachment::HostPanic);
+            if let Some(Purpose::Send(source)) = pending.take() {
+                retain_first_panic(
+                    source.retire_with_incident().map_or(Ok(()), Err),
+                    &mut first,
+                );
+            }
+            return Err(first.expect("original restoration incident"));
+        }
+        let Some(Purpose::Send(mut original)) = pending else {
+            return Ok(false);
+        };
+        let result = self.commit_selected_channel_reply_after_loan(&mut original);
+        let mut source = Some(original);
+        let restored = self.resident_is_alive(pid)
+            && self
+                .with_beam_task_mut(pid, |task| {
+                    assert!(
+                        task.pending_resident_materialization.is_none(),
+                        "the original send owns its withdrawn completion"
+                    );
+                    task.pending_resident_materialization
+                        .set(Some(Purpose::Send(
+                            source.take().expect("one original prepared send"),
+                        )));
+                })
+                .is_some();
+        if !restored {
+            let mut first = result.err();
+            if let Some(source) = source {
+                retain_first_panic(
+                    source.retire_with_incident().map_or(Ok(()), Err),
+                    &mut first,
+                );
+            }
+            return first.map_or(Ok(false), Err);
+        }
+        result
+    }
+
     /// Commit one original Port trace prefix after restoring the resident loan.
     #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_send_port_trace(
@@ -77113,6 +77275,12 @@ impl ProcessKernel {
     ) -> Result<(), Option<crate::host_attachment::HostPanic>> {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
+        if self
+            .commit_selected_channel_reply_after_loan(pending)
+            .map_err(Some)?
+        {
+            return Ok(());
+        }
         let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {
             return Ok(());
         };

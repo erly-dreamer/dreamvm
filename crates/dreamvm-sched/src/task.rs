@@ -4006,6 +4006,12 @@ pub(crate) enum PendingResidentSendPayload {
         reservation: dreamvm_process::SelectedChannelAliasReservation,
         payload: dreamvm_process::ResidentOwnedSendPayload,
     },
+    // The original completion and prepublication admission have succeeded.
+    // Only the postloan send progression consumes this same source.
+    ChannelReplyReady {
+        reservation: dreamvm_process::SelectedChannelAliasReservation,
+        payload: dreamvm_process::ResidentOwnedSendPayload,
+    },
     DeferredCallerAlias {
         alias: dreamvm_term::Ref,
         generation: dreamvm_process::DirectoryGeneration,
