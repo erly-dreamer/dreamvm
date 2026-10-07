@@ -44902,11 +44902,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     None
                 };
                 task.interp.finish_direct_port_return_build(armed, built);
-                report_running_resident_stateless_build_retirement(
-                    retirement_incident,
-                    "direct-port-open",
-                );
-                return Ok(match birth {
+                let settlement = match birth {
                     Some(birth) => {
                         let mut pending =
                             PendingSelectedRootlessTrace::port_birth(birth, trace, None);
@@ -44919,7 +44915,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     }
                     None => RunningSelectedPortSettlement::Continue,
-                });
+                };
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "direct-port-open",
+                );
+                return Ok(settlement);
             }
             ResidentPortCallRecipe::CommandOwned {
                 target_argument,
