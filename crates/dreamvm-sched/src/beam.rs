@@ -9420,7 +9420,7 @@ mod tests {
             .expect("the entry returns its first argument");
         let result = dreamvm_etf::owned_to_etf(result)
             .expect("the selected return owner converts to portable ETF");
-        let erly_etf::Term::Tuple(fields) = result else {
+        let erly_etf::Term::Tuple(ref fields) = result else {
             panic!("the original tuple argument must be returned");
         };
         assert_eq!(fields.len(), 2);
