@@ -89,7 +89,7 @@ fn assert_identity(vm: &Vm, expected: &str) {
             &[] as &[i64],
             Duration::from_secs(2),
         )
-        .expect("the committed BEAM probe observes the embedded VM identity");
+        .unwrap_or_else(|error| panic!("the committed BEAM identity probe: {error}"));
 
     assert_eq!(node.as_str(), expected);
     assert!(alive);
@@ -207,7 +207,7 @@ fn static_named_vm_routes_plain_and_monitor_aliases() {
             &[] as &[i64],
             Duration::from_secs(2),
         )
-        .expect("plain and monitor aliases route inside the named VM");
+        .unwrap_or_else(|error| panic!("the committed BEAM alias probe: {error}"));
 
     assert_eq!(plain_node.as_str(), node_name);
     assert_eq!(plain_delivery.as_str(), "delivered");
@@ -423,6 +423,16 @@ impl FixtureLibrary {
             dreamvm_test_fixtures::fixture_bytes("named_boot_probe"),
         )
         .expect("write committed application callback");
+        // is_alive/0 is an Erlang function in the actual preloaded erlang
+        // module, not a native BIF. Declare its pinned wrapper in this minimal
+        // fixture library so the ordinary code-path resolver can load it.
+        for module in ["erlang", "erts_internal"] {
+            std::fs::write(
+                ebin.join(format!("{module}.beam")),
+                dreamvm_test_fixtures::fixture_bytes(&format!("otp/{module}")),
+            )
+            .expect("write committed preloaded wrapper");
+        }
         Self { root }
     }
 

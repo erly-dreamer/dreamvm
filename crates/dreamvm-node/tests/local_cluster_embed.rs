@@ -399,6 +399,16 @@ impl FixtureLibrary {
             dreamvm_test_fixtures::fixture_bytes("named_boot_probe"),
         )
         .expect("write committed identity probe");
+        // is_alive/0 is an Erlang function in the actual preloaded erlang
+        // module, not a native BIF. Declare its pinned wrapper in this minimal
+        // fixture library so the ordinary code-path resolver can load it.
+        for module in ["erlang", "erts_internal"] {
+            std::fs::write(
+                ebin.join(format!("{module}.beam")),
+                dreamvm_test_fixtures::fixture_bytes(&format!("otp/{module}")),
+            )
+            .expect("write committed preloaded wrapper");
+        }
         Self { root }
     }
 
