@@ -58835,15 +58835,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// return
     /// Opcode helper for [`Instruction::Return`].
     fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
-        if matches!(self.cur_module.module_name().as_str(), "iex" | "group") {
-            eprintln!(
-                "IEX_GROUP_RETURN pid={:?} module={} ip={} frames={}",
-                self.process.pid,
-                self.cur_module.module_name().as_str(),
-                self.process.ip,
-                self.process.call_stack.len(),
-            );
-        }
         self.selected_return_trace_preflight()?;
         match self.process.call_stack.pop() {
             Some(mut frame) => {
@@ -71124,25 +71115,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> MfaDispatchOutcome {
         let module_name = module.as_str();
         let func_name = function.as_str();
-        if matches!(
-            self.cur_module.module_name().as_str(),
-            "iex" | "group" | "group_history"
-        ) || matches!(
-            (module_name, func_name, arity),
-            ("iex", "start", 2)
-                | ("elixir", "start_cli", 0)
-                | ("Elixir.Kernel.CLI", "main", 1)
-                | ("Elixir.IEx.Server", "run_from_shell", 2)
-                | ("Elixir.IEx.Server", "start_evaluator", 2)
-                | ("Elixir.IEx.Evaluator", "init", 5)
-        ) {
-            eprintln!(
-                "IEX_OWNER_ENTRY pid={:?} caller={} ip={} target={module_name}:{func_name}/{arity}",
-                self.process.pid,
-                self.cur_module.module_name().as_str(),
-                self.process.ip,
-            );
-        }
         let MfaDispatchHints {
             static_bif: static_bif_hint,
             process_bif: process_bif_hint,
@@ -74817,19 +74789,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::Send`].
     fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        if matches!(
-            self.cur_module.module_name().as_str(),
-            "io" | "group" | "user_drv" | "standard_error"
-        ) {
-            eprintln!(
-                "IEX_IO_op_send phase=op_send pid={:?} module={} ip={} retained_send={}",
-                self.process.pid,
-                self.cur_module.module_name().as_str(),
-                self.process.ip,
-                self.process.selected_send.is_some(),
-            );
-        }
-
         if self.process.selected_send.is_some() {
             return self.selected_process_send_opcode(None, SelectedSendSite::Opcode, None);
         }
@@ -75033,18 +74992,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        if matches!(
-            self.cur_module.module_name().as_str(),
-            "io" | "group" | "user_drv" | "standard_error"
-        ) {
-            eprintln!(
-                "IEX_IO_op_wait phase=op_wait pid={:?} module={} ip={} retained_send={}",
-                self.process.pid,
-                self.cur_module.module_name().as_str(),
-                self.process.ip,
-                self.process.selected_send.is_some(),
-            );
-        }
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Borrow (not clone) the caller pid for the signal drain: disjoint
@@ -75513,18 +75460,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        if matches!(
-            self.cur_module.module_name().as_str(),
-            "io" | "group" | "user_drv" | "standard_error"
-        ) {
-            eprintln!(
-                "IEX_IO_op_wait_timeout phase=op_wait_timeout pid={:?} module={} ip={} retained_send={}",
-                self.process.pid,
-                self.cur_module.module_name().as_str(),
-                self.process.ip,
-                self.process.selected_send.is_some(),
-            );
-        }
 
         let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
         if let Some(ctx) = self.proc_ctx.as_mut() {

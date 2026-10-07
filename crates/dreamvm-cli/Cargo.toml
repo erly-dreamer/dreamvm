@@ -43,7 +43,6 @@ dreamvm-build = { path = "../dreamvm-build" }
 # precedence resolution live here so the CLI stays a thin shell.
 dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-nif = { path = "../dreamvm-nif" }
 # Logging configure seam (B3): the resolved VmConfig logging knobs are applied
 # at startup via dreamvm_logging::configure.
 dreamvm-logging = { path = "../dreamvm-logging" }
@@ -288,6 +287,7 @@ erly-symbols = { workspace = true }
 criterion = { workspace = true }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-native = { path = "../dreamvm-native" }
+dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 object = { workspace = true }
