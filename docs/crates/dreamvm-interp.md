@@ -1561,9 +1561,11 @@ The interpreter owns the pinned OTP module-to-EEP-54 formatter selector used
 by both default exception injection and selected scheduler-side BIF exception
 construction. Default exception injection retains its separate genuine-BIF
 classification, so optimized Erlang helpers do not acquire BIF-only metadata.
-Boot-rooted traces replace DREAM's boot-driver tail with OTP's `init` chain;
-the internal `dreamvm_boot_driver:eval/1` helper is likewise omitted so a
-caught `-eval` stack runs directly from `erl_eval:exprs` into `init:start_it`.
+Boot-rooted captured traces replace the current `handle_apply/3` and
+`eval_script/2` boot-driver tail with OTP's `init` chain. Supplied traces
+retain their original frames. The internal `dreamvm_boot_driver:eval/1`
+helper is likewise omitted so a caught `-eval` stack runs directly from
+`erl_eval:exprs` into `init:start_it`.
 
 Panics from supported native boundaries are caught before they can unwind
 through the scheduler. Interpreter invariant failures are still bugs and should

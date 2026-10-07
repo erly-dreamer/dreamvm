@@ -6016,7 +6016,7 @@ fn normalize_captured_boot_tail<T>(
 ) {
     let n = frames.len();
     if n < 2
-        || !is_frame(&frames[n - 1], "dreamvm_boot_driver", "eval_script", 1)
+        || !is_frame(&frames[n - 1], "dreamvm_boot_driver", "eval_script", 2)
         || !is_frame(&frames[n - 2], "dreamvm_boot_driver", "handle_apply", 3)
     {
         return;
