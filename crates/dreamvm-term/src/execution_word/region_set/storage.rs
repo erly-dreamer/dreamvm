@@ -2585,52 +2585,18 @@ impl RetainedBinaryRange {
         })
     }
 
-    /// Retain an actual driver iovec window, including a small leased window.
-    /// Port RECEIVE tracing wraps each driver window as a reference-counted
-    /// binary; its visible length does not select inline storage. The backing
-    /// remains the complete immutable driver arena for referenced-byte size.
+    /// Retain the original copied driver iovec arena, including small arenas.
+    /// Port RECEIVE wraps each nonempty window as a leased binary; its visible
+    /// length does not select inline storage or inflate the backing size.
     ///
     /// # Errors
-    /// Returns extent or original backing admission refusal before publication.
+    /// Returns original arena owner admission refusal before publication.
     #[doc(hidden)]
-    pub fn try_from_driver_shared_window(
-        backing: Arc<[u8]>,
-        offset: usize,
-        len: usize,
+    pub fn try_from_driver_copied_bytes(
+        bytes: Vec<u8>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
-        let end = offset
-            .checked_add(len)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if end > backing.len() {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        let bit_start = u64::try_from(offset)
-            .ok()
-            .and_then(|n| n.checked_mul(8))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let bit_len = u64::try_from(len)
-            .ok()
-            .and_then(|n| n.checked_mul(8))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let descriptor = ResidentBinaryLeaseDescriptor::try_from_storage(
-            BinaryLeaseGeneration::Young,
-            BinaryStorage::ordinary(backing),
-        )
-        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-        Self::from_source(
-            RetainedBinaryRangeOrigin::Source,
-            PreparedResidentBinaryMatchSource {
-                root_alias_eligible: false,
-                original_context_cursor: None,
-                backing: PreparedResidentBinaryMatchBacking::Leased {
-                    descriptor,
-                    bit_start,
-                },
-                bit_len,
-                bit_position: 0,
-                bit_end: bit_len,
-            },
-        )
+        let source = PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes(bytes)?;
+        Self::from_source(RetainedBinaryRangeOrigin::Source, source)
     }
 
     /// Narrow a qualified leased driver input while preserving its original

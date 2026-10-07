@@ -663,7 +663,14 @@ pub fn decode_owned_port_output_vector(
             .map_err(|_| ResidentPortCallError::SystemLimit)?;
         parts.push(Part::Copied(run));
     }
-    let arena: std::sync::Arc<[u8]> = copied_bytes.into();
+    let arena = if copied_bytes.is_empty() {
+        None
+    } else {
+        Some(
+            RetainedBinaryRange::try_from_driver_copied_bytes(copied_bytes)
+                .map_err(|_| ResidentPortCallError::SystemLimit)?,
+        )
+    };
     let mut windows = Vec::new();
     for part in parts {
         match part {
@@ -677,12 +684,11 @@ pub fn decode_owned_port_output_vector(
                 let mut start = run.start;
                 while start < run.end {
                     let len = (run.end - start).min(MAX_WINDOW);
-                    let range = RetainedBinaryRange::try_from_driver_shared_window(
-                        std::sync::Arc::clone(&arena),
-                        start,
-                        len,
-                    )
-                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    let range = arena
+                        .as_ref()
+                        .expect("a nonempty copied run retains its original arena")
+                        .checked_driver_byte_subrange(start, len)
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
                     windows
                         .try_reserve(1)
                         .map_err(|_| ResidentPortCallError::SystemLimit)?;
