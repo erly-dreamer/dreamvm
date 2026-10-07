@@ -1259,10 +1259,16 @@ OTP's file layout exactly:
   Selected `erl_debugger:supported/0` reads the VM's exact `+D` boot mode and
   installs its boolean through the lexical destination. With debugger support
   disabled, selected breakpoint and enumeration intercepts leave the call to
-  OTP's preloaded `undef` body before argument validation. Its remaining raw
-  owning-term BIF bodies are inverse-only; attach, instrumentation, and
-  stack-inspection BIFs still need selected providers. Late debugger enablement
-  and per-module instrumentation snapshots remain compatibility gaps.
+  OTP's preloaded `undef` body before argument validation. Selected register,
+  unregister and whereis calls qualify the original local PID and small
+  session, then use the existing process-BIF effect holder. The scheduler
+  holds the sole VM debugger registry lock through canonical-directory
+  liveness observation and result admission; registry mutation follows the
+  exact terminal publication. Disabled mode raises `undef` before argument
+  validation, as pinned `erl_debugger.c` does. Instrumentation and
+  stack-inspection BIFs still need selected providers. Late debugger
+  enablement and per-module instrumentation snapshots remain compatibility
+  gaps.
   Pinned `erts_internal.beam` owns `breakpoint/4`; the selected
   `notify_breakpoint_hit/3` intercept serves enabled debugger calls. With
   debugger support disabled, OTP's private NIF stub raises `undef` from that

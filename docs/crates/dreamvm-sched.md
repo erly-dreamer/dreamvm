@@ -1,5 +1,10 @@
 # dreamvm-sched
 
+Debugger registration uses the VM's sole registry lock and canonical live PID
+directory. The original process-BIF call admits and publishes its tuple or
+atom result before registration changes. Refusal preserves registry state;
+unregister validates the matching session before removing the original entry.
+
 Native message recipes prepare their declared owned input roles before
 destination publication. TTY readiness preserves the original arbitrary
 reader token through the existing complete-root owned build transaction;

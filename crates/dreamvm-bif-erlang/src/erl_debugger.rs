@@ -85,9 +85,9 @@
 //!
 //! OTP source: `erts/emulator/beam/erl_debugger.c`.
 //!
-//! The selected build currently retains only `supported/0` in this module.
+//! The selected build retains `supported/0` and registration operations in this module.
 //! Its breakpoint and enumeration calls are handled by interpreter intercepts;
-//! other selected debugger BIFs remain a documented compatibility gap.
+//! instrumentation and stack-inspection BIFs remain a documented compatibility gap.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
@@ -109,4 +109,117 @@ pub fn bif_erl_debugger_supported_selected<'call>(
             call.raise(ExceptionSpec::SystemLimit)
                 .expect("a rejected debugger capability leaves an exception terminal")
         })
+}
+
+/// Register one local PID as debugger. Requires the VM's `+D` boot mode.
+/// An occupied live registration returns `{error, already_exists}`.
+/// OTP: `erl_debugger.c::erl_debugger_register_1`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "register",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_register_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    selected_debugger_operation(call, args, process, false)
+}
+
+/// Remove the matching debugger PID/session. A different PID succeeds;
+/// a matching PID with a wrong small-integer session raises `badarg`.
+/// Requires `+D`. OTP: `erl_debugger.c::erl_debugger_unregister_2`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "unregister",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_unregister_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    selected_debugger_operation(call, args, process, true)
+}
+
+fn selected_debugger_operation<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+    unregister: bool,
+) -> NativeOutcome<'call> {
+    let raise = |call: &mut NativeCall<'call>, spec| {
+        call.raise(spec)
+            .expect("a rejected debugger operation retains its exception terminal")
+    };
+    if !crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_enabled()) {
+        return raise(call, ExceptionSpec::ErrorName("undef"));
+    }
+    let pid = match args.with_term_ref(0, |value| value.with_pid(Clone::clone)) {
+        Ok(Ok(Some(pid))) if pid.local_parts(process.text_identity_domain()).is_some() => pid,
+        Ok(Ok(_)) => return raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+            return raise(call, ExceptionSpec::SystemLimit);
+        }
+        _ => return raise(call, ExceptionSpec::RustPanic),
+    };
+    let operation = if unregister {
+        let session = match args.with_term_ref(1, |value| value.as_small()) {
+            Ok(Some(session)) => session,
+            Ok(None) => return raise(call, ExceptionSpec::Badarg),
+            Err(_) => return raise(call, ExceptionSpec::RustPanic),
+        };
+        dreamvm_process::process_bif::SelectedDebuggerOperation::Unregister { pid, session }
+    } else {
+        dreamvm_process::process_bif::SelectedDebuggerOperation::Register { pid }
+    };
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => {
+            process
+                .select_debugger(operation)
+                .expect("one debugger call selects one effect");
+            outcome
+        }
+        Err(_) => raise(call, ExceptionSpec::SystemLimit),
+    }
+}
+
+/// Return the live registered debugger PID, or `undefined`. Requires `+D`.
+/// OTP: `erl_debugger.c::erl_debugger_whereis_0`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "whereis",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_whereis_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    if !crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_enabled()) {
+        return call
+            .raise(ExceptionSpec::ErrorName("undef"))
+            .expect("disabled debugger retains its exception terminal");
+    }
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => {
+            process
+                .select_debugger(dreamvm_process::process_bif::SelectedDebuggerOperation::Whereis)
+                .expect("one debugger observation selects one effect");
+            outcome
+        }
+        Err(_) => call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("a refused debugger observation retains its exception terminal"),
+    }
 }

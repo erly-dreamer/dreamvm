@@ -1,5 +1,10 @@
 # dreamvm-process
 
+Debugger register, unregister and whereis select source-free PID/session
+operations in the existing process-BIF effect holder. Original call arguments
+remain on its canonical root inventory until the scheduler admits the exact
+terminal.
+
 The process iterator scans the canonical stable publication shards under the
 same read guards and live-phase qualification as `processes/0`. Its integer
 cursor selects shard boundaries scaled to the canonical process limit. Initial

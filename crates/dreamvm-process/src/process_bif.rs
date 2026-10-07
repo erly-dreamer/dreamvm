@@ -697,6 +697,18 @@ pub enum SelectedStatisticsQuery {
     Io,
 }
 
+/// One source-free transaction against the VM's sole debugger registry.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum SelectedDebuggerOperation {
+    /// Observe the live registered debugger without changing registry state.
+    Whereis,
+    /// Replace an absent or stale registration after its return is admitted.
+    Register { pid: Pid },
+    /// Remove only the matching PID/session registration.
+    Unregister { pid: Pid, session: i64 },
+}
+
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
 /// After panic and terminal validation, the scheduler prepares every required
@@ -705,6 +717,8 @@ pub enum SelectedStatisticsQuery {
 /// inventory. Rootless scalar effects require no carrier preparation.
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
+    /// Settle a debugger registration through the original lexical call.
+    Debugger(SelectedDebuggerOperation),
     /// Duplicate an admitted socket writer's actual file resource off scheduler.
     SocketSendfileDuplication(
         dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationRequest,
@@ -2664,6 +2678,17 @@ impl<'resident> ProcessBifContext<'resident> {
         })
     }
 
+    /// Stage a debugger transaction without publishing registry state.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn select_debugger(&mut self, operation: SelectedDebuggerOperation) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::Debugger(operation));
+        Ok(())
+    }
+
     /// Stage a rootless registered-name transaction for the running scheduler.
     #[doc(hidden)]
     // The caller maps opaque admission refusal to its selected terminal.
@@ -2735,6 +2760,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)
+                    | SelectedProcessBifEffect::Debugger(_)
                     | SelectedProcessBifEffect::GroupLeader(_)
                     | SelectedProcessBifEffect::Alias(_)
                     | SelectedProcessBifEffect::LinkAttempt { .. }

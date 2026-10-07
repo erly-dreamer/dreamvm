@@ -1207,6 +1207,76 @@ impl VmRegistries {
             .contains(&tag)
     }
 
+    /// Observe the registered live PID under the sole registry read lock.
+    #[doc(hidden)]
+    pub fn selected_debugger_whereis<T, E>(
+        &self,
+        alive: impl FnOnce(&dreamvm_term::Pid) -> bool,
+        terminal: impl FnOnce(Option<&dreamvm_term::Pid>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let current = self
+            .debugger
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pid = current
+            .as_ref()
+            .map(|(pid, _)| pid)
+            .filter(|pid| alive(pid));
+        terminal(pid)
+    }
+
+    /// Adjudicate registration under the sole debugger lock. The callback
+    /// admits and publishes the return before any registry mutation.
+    #[doc(hidden)]
+    pub fn selected_debugger_register<T, E>(
+        &self,
+        pid: dreamvm_term::Pid,
+        alive: impl FnOnce(&dreamvm_term::Pid) -> bool,
+        terminal: impl FnOnce(Option<u32>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut current = self
+            .debugger
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.as_ref().is_some_and(|(pid, _)| alive(pid)) {
+            return terminal(None);
+        }
+        let session = self.debugger_session_seq.load(Ordering::Relaxed) as u32;
+        let result = terminal(Some(session))?;
+        self.debugger_session_seq.fetch_add(1, Ordering::Relaxed);
+        *current = Some((pid, session));
+        self.debugger_attached.store(true, Ordering::Relaxed);
+        Ok(result)
+    }
+
+    /// Qualify unregister and publish its terminal before removing state.
+    /// A different PID succeeds; the matching PID with a wrong session fails.
+    #[doc(hidden)]
+    pub fn selected_debugger_unregister<T, E>(
+        &self,
+        pid: &dreamvm_term::Pid,
+        session: i64,
+        terminal: impl FnOnce(bool) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut current = self
+            .debugger
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = current
+            .as_ref()
+            .is_some_and(|(registered, _)| registered == pid);
+        let valid = !matches
+            || current
+                .as_ref()
+                .is_some_and(|(_, actual)| i64::from(*actual) == session);
+        let result = terminal(valid)?;
+        if matches && valid {
+            current.take();
+            self.debugger_attached.store(false, Ordering::Relaxed);
+        }
+        Ok(result)
+    }
+
     /// Set the debugger mode before the first BEAM dispatch slot starts.
     pub fn set_debugger_enabled(&self, enabled: bool) {
         self.debugger_enabled.store(enabled, Ordering::Release);

@@ -38566,6 +38566,136 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| Failure::TerminalInstall)
     }
 
+    /// Admit the exact debugger terminal before mutating its sole VM registry.
+    fn settle_running_selected_debugger(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        operation: dreamvm_process::process_bif::SelectedDebuggerOperation,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::SelectedDebuggerOperation as Operation;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        // Qualify the preadmitted destination and continuation before any effect.
+        let ok = self
+            .context
+            .state
+            .atom_table()
+            .intern("ok")
+            .map_err(|_| Failure::TerminalInstall)?;
+        task.interp
+            .prepare_direct_process_bif_return_atom(heap_scope, &call, &ok)?;
+        match operation {
+            Operation::Whereis => {
+                let live = self.context.state.live_set_handle();
+                let mut incident = false;
+                vm.selected_debugger_whereis(
+                    |pid| live.contains(pid),
+                    |pid| {
+                        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                            let result = match pid {
+                                Some(pid) => builder.pid(pid.clone())?,
+                                None => builder.atom(erly_symbols::Atom::known("undefined"))?,
+                            };
+                            builder.select_result(result)
+                        })
+                        .map_err(|_| Failure::TerminalInstall)?;
+                        let built = self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            Vec::new(),
+                        )?;
+                        incident = built.retirement_incident;
+                        task.interp
+                            .finish_direct_process_bif_return_build(call, built.built)
+                    },
+                )?;
+                report_running_resident_stateless_build_retirement(
+                    incident,
+                    "debugger-whereis-terminal",
+                );
+            }
+            Operation::Register { pid } => {
+                // Observe only the existing registration while the same lock is held.
+                let mut incident = false;
+                let live = self.context.state.live_set_handle();
+                vm.selected_debugger_register(
+                    pid,
+                    |pid| live.contains(pid),
+                    |session| {
+                        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                            let (tag, value) = match session {
+                                Some(session) => (
+                                    builder.atom(erly_symbols::Atom::known("ok"))?,
+                                    builder.small(i64::from(session))?,
+                                ),
+                                None => (
+                                    builder.atom(erly_symbols::Atom::known("error"))?,
+                                    builder.atom(erly_symbols::Atom::known("already_exists"))?,
+                                ),
+                            };
+                            let result = builder.tuple(&[tag, value])?;
+                            builder.select_result(result)
+                        })
+                        .map_err(|_| Failure::TerminalInstall)?;
+                        let built = self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            Vec::new(),
+                        )?;
+                        incident = built.retirement_incident;
+                        task.interp
+                            .finish_direct_process_bif_return_build(call, built.built)
+                    },
+                )?;
+                report_running_resident_stateless_build_retirement(
+                    incident,
+                    "debugger-registration-terminal",
+                );
+            }
+            Operation::Unregister { pid, session } => {
+                let mut call = Some(call);
+                let mut mismatch = false;
+                vm.selected_debugger_unregister(&pid, session, |valid| {
+                    if !valid {
+                        mismatch = true;
+                        return Ok(());
+                    }
+                    task.interp.finish_direct_process_bif_return_atom(
+                        heap_scope,
+                        call.take().expect("one valid unregister publishes once"),
+                        &ok,
+                    )
+                })?;
+                if mismatch {
+                    return self.settle_running_direct_process_bif(
+                        task,
+                        heap_scope,
+                        process_table,
+                        port_table,
+                        call.take().expect("a mismatch retains the original call"),
+                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                            terminal:
+                                dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                    spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                                    value: None,
+                                },
+                            retained_pins: Vec::new(),
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Adjudicate once under the sole registry lock. All process routes and
     /// rootless port holders exist before the canonical mutation commits.
     fn settle_running_selected_name_registry(
@@ -41974,6 +42104,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     port_table,
                     call,
                     flag,
+                );
+            }
+
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::Debugger(operation)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_debugger(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    operation,
                 );
             }
 
@@ -48562,7 +48709,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_process::SelectedProcessBifEffect::Alias(_) => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
-            dreamvm_process::SelectedProcessBifEffect::NameRegistry(_) => {
+            dreamvm_process::SelectedProcessBifEffect::NameRegistry(_)
+            | dreamvm_process::SelectedProcessBifEffect::Debugger(_) => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::NativeSpawn(_) => {
