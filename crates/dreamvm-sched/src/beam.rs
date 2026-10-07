@@ -7277,6 +7277,118 @@ mod tests {
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
 
+    // Both sources enter the real Home FIFO before either reads the Port row.
+    // The second probe must observe the first accepted publication, including
+    // when the original service actor no longer has a resident body.
+    #[tokio::test]
+    async fn port_trace_home_serializes_original_requests_before_probing() {
+        use dreamvm_bif_traits::SelectedTraceAdmissionCohort;
+        use dreamvm_error::{
+            SelectedTraceChangeOutcome as Outcome, YieldingTrace4Purpose, YieldingTrace4Request,
+            YieldingTraceDestination, YieldingTraceTarget,
+        };
+        use dreamvm_node_substrate::selected_port_trace_mutation::SelectedPortTraceMutation;
+        use dreamvm_process::{SelectedTraceChangeAck, SelectedTraceChangeRequest, Signal};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        sched
+            .kernel
+            .claim_resident_home()
+            .expect("original physical Home");
+        let domain = sched.vm_identity_domain().clone();
+        let actor = domain.mint_pid(901, 0).expect("local absent actor");
+        let port = sched
+            .port_table_mut()
+            .open_port(
+                &dreamvm_port::PortConfig {
+                    program: "/bin/cat".into(),
+                    ..Default::default()
+                },
+                actor.clone(),
+                &tokio::runtime::Handle::current(),
+            )
+            .expect("original live Port");
+        let admission = match crate::selected_tracer_callback::admit_selected_trace_transaction(
+            &sched.env.code_server,
+            &sched.env.bifs.bif_table,
+            &sched.env.bifs.process_bif_table,
+            &domain,
+        )
+        .expect("original code permission")
+        {
+            crate::selected_tracer_callback::SelectedTracerAdmissionProgress::Admitted(value) => {
+                value
+            }
+            _ => panic!("fresh code owner admits the trace transaction"),
+        };
+        let admission: Arc<dyn SelectedTraceAdmissionCohort> = admission;
+        let mut waits = Vec::new();
+        for enable in [true, false] {
+            let (ack, wait) = SelectedTraceChangeAck::channel();
+            waits.push(wait);
+            let source = SelectedTraceChangeRequest {
+                request: YieldingTrace4Request {
+                    purpose: YieldingTrace4Purpose::Ordinary,
+                    session_id: dreamvm_trace::registry::SESSION_DEFAULT,
+                    target: YieldingTraceTarget::Port(port.clone()),
+                    enable,
+                    flags: dreamvm_trace::flags::TRACE_PORTS,
+                    destination: enable.then(|| YieldingTraceDestination::Process(actor.clone())),
+                },
+                session: None,
+                admission: Some(Arc::clone(&admission)),
+                probe: None,
+                ack,
+            };
+            let transfer = SelectedPortTraceMutation::new(
+                domain.clone(),
+                actor.clone(),
+                Box::new(Signal::SelectedTraceChange { request: source }),
+            );
+            sched
+                .raw_host_op_sender()
+                .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortTraceMutation(
+                    transfer,
+                ))
+                .expect("same original Home ingress");
+        }
+        let mut context = Context::from_waker(Waker::noop());
+        for wait in &mut waits {
+            assert_eq!(Pin::new(wait).poll(&mut context), Poll::Pending);
+        }
+        for _ in 0..64 {
+            let _ = sched.run_one();
+            if waits
+                .iter_mut()
+                .all(|wait| matches!(Pin::new(wait).poll(&mut context), Poll::Ready(_)))
+            {
+                break;
+            }
+        }
+        for wait in &mut waits {
+            assert_eq!(
+                Pin::new(wait).poll(&mut context),
+                Poll::Ready(Outcome::Applied { changed: false })
+            );
+        }
+        let registries = sched.vm_registries();
+        let sessions = registries.trace.read().expect("trace observation");
+        assert!(
+            !sessions
+                .get(dreamvm_trace::registry::SESSION_DEFAULT)
+                .expect("default session")
+                .selected_port_tracees
+                .contains_key(&port)
+        );
+        drop(sessions);
+        admission
+            .retire()
+            .expect("original code admission retires offloan");
+    }
+
     #[test]
     fn host_dynamic_name_uses_otp_persistent_term_key() {
         let scheduler = Scheduler::new(AtomTable::default(), BifTable::default());
