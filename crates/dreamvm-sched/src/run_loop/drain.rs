@@ -13949,13 +13949,20 @@ impl Scheduler {
                             break;
                         }
                         Ok(None) => {
-                            if self
-                                .io
-                                .port_table
-                                .prepare_selected_read_episode_front()
-                                .is_err()
-                            {
-                                break;
+                            match self.io.port_table.prepare_selected_read_episode_front() {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let cancelled = self
+                                        .io
+                                        .port_table
+                                        .take_selected_port_delivery_front()
+                                        .expect("original withdrawn read source");
+                                    if let Err(incident) = cancelled.retire() {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
+                                    continue;
+                                }
+                                Err(_) => break,
                             }
                         }
                         Err(refused) => {

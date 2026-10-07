@@ -1021,7 +1021,7 @@ pub struct PreparedPortReadEpisode {
     raw: Vec<u8>,
     cursor: usize,
     terminal: bool,
-    output: Option<PortMessage>,
+    output: Vec<PortMessage>,
     complete: bool,
     started: bool,
     accounting: Option<(Arc<AtomicU64>, Arc<IoAccounting>)>,
@@ -1043,7 +1043,7 @@ impl std::fmt::Debug for PreparedPortReadEpisode {
 
 impl PreparedPortReadEpisode {
     fn current(&self) -> &PortMessage {
-        self.output.as_ref().unwrap_or(&PortMessage::ReadProgress)
+        self.output.first().unwrap_or(&PortMessage::ReadProgress)
     }
 
     pub(crate) fn bind_accounting(&mut self, bytes: Arc<AtomicU64>, io: Arc<IoAccounting>) {
@@ -1055,15 +1055,20 @@ impl PreparedPortReadEpisode {
         &mut self,
         framing: &mut crate::read_framing::OsReadFraming,
     ) -> Result<(), ()> {
-        if self.output.is_some() || self.complete {
+        if !self.output.is_empty() || self.complete {
             return Ok(());
         }
         let step = framing.prepare(&self.raw, self.cursor, self.terminal, self.started)?;
+        if step.message.is_some() {
+            self.output.try_reserve_exact(1).map_err(|_| ())?;
+        }
         // All output and next-state storage admits while both original sources
         // remain unchanged. These byte-only owners have no user destructors.
         *framing = step.next;
         self.cursor = step.cursor;
-        self.output = step.message;
+        if let Some(message) = step.message {
+            self.output.push(message);
+        }
         self.complete = step.complete;
         self.started = true;
         let (bytes, io) = self.accounting.as_ref().expect("original read accounting");
@@ -1073,7 +1078,7 @@ impl PreparedPortReadEpisode {
     }
 
     pub(crate) fn advance(&mut self) -> bool {
-        self.output = None;
+        self.output.clear();
         !self.complete
     }
 
@@ -1081,7 +1086,11 @@ impl PreparedPortReadEpisode {
         self.incident.take()
     }
 
-    pub(crate) fn retire(self, completed: bool) -> std::thread::Result<()> {
+    pub(crate) fn retire(mut self, completed: bool) -> std::thread::Result<()> {
+        self.retire_sources(completed)
+    }
+
+    fn retire_sources(&mut self, completed: bool) -> std::thread::Result<()> {
         fn keep(
             result: std::thread::Result<()>,
             first: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -1096,15 +1105,12 @@ impl PreparedPortReadEpisode {
                 }
             }
         }
-        let Self {
-            raw,
-            output,
-            accounting,
-            rearm,
-            activity,
-            mut incident,
-            ..
-        } = self;
+        let raw = std::mem::take(&mut self.raw);
+        let output = std::mem::take(&mut self.output);
+        let accounting = self.accounting.take();
+        let rearm = self.rearm.take();
+        let activity = self.activity.take();
+        let mut incident = self.incident.take();
         keep(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(raw))),
             &mut incident,
@@ -1134,6 +1140,24 @@ impl PreparedPortReadEpisode {
             &mut incident,
         );
         incident.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for PreparedPortReadEpisode {
+    fn drop(&mut self) {
+        // Send refusal and receiver teardown still own this original carrier.
+        // Retire each independent source before propagating its first incident.
+        if let Err(incident) = self.retire_sources(false) {
+            if std::thread::panicking() {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            } else {
+                std::panic::resume_unwind(incident);
+            }
+        }
     }
 }
 
@@ -1176,7 +1200,7 @@ fn completed_read(
         raw,
         cursor: 0,
         terminal,
-        output: None,
+        output: Vec::new(),
         complete: false,
         started: false,
         accounting: None,
@@ -2897,9 +2921,9 @@ mod selected_profile_reader_tests {
         };
         let (mut writer, reader) = tokio::io::duplex(16);
         let (tx, mut rx) = mpsc::channel(4);
-        let bytes_in = AtomicU64::new(0);
+        let bytes_in = Arc::new(AtomicU64::new(0));
         let pending = AtomicUsize::new(0);
-        let io = IoAccounting::new();
+        let io = Arc::new(IoAccounting::new());
         let read = read_raw(
             reader,
             &tx,
@@ -2913,9 +2937,29 @@ mod selected_profile_reader_tests {
             writer.write_all(b"x").await.expect("write one byte");
             drop(writer);
         };
-        let (complete, ()) = tokio::join!(read, write);
+        let consume = async {
+            let Some(PortMessage::ReadEpisode(mut original)) = rx.recv().await else {
+                panic!("the original read crosses only its existing channel");
+            };
+            assert_eq!(
+                bytes_in.load(Ordering::Relaxed),
+                0,
+                "channel acceptance is not callback accounting"
+            );
+            original.bind_accounting(Arc::clone(&bytes_in), Arc::clone(&io));
+            let mut framing = crate::read_framing::OsReadFraming::new(PacketMode::Raw);
+            original
+                .prepare(&mut framing)
+                .expect("original callback admission");
+            assert!(matches!(original.current(), PortMessage::Data(data) if data == b"x"));
+            assert_eq!(bytes_in.load(Ordering::Relaxed), 1);
+            original.advance();
+            original
+                .retire(true)
+                .expect("offloan completion permits original rearm");
+        };
+        let (complete, (), ()) = tokio::join!(read, write, consume);
         assert!(complete);
-        assert!(matches!(rx.recv().await, Some(PortMessage::Data(data)) if data == b"x"));
         assert!(
             journal
                 .front()

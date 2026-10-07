@@ -3,9 +3,10 @@
 OS readers retain original completed raw reads in the existing channel and
 FIFO. The installed Port owns framing, and the original cold Home header owns
 callback progression, once-only accounting, outputs and rearm. This checkpoint
-still needs its recursive message layout corrected, cancellation paired with
-canonical withdrawal, and implicit channel teardown contained. Direct consumer
-and real callback evidence remain open. Public trace masks remain held.
+uses a fallibly admitted output seat, cancels on canonical withdrawal, and
+contains independent source retirement during implicit channel teardown.
+Direct consumer and real callback evidence remain open. Public trace masks
+remain held.
 
 Flat command admission preserves the original OS busy snapshot and dormant
 worker when releasing the preparation's table loan. The owned command remains
@@ -507,6 +508,15 @@ Selected trace Port commands share the same bounded activity reservation and
 per-port worker count. A mixed trace fanout records no runnable-port edge until
 its whole batch admits; the committed OS worker then records its queue edge
 before the child descriptor can receive ETF bytes.
+The callback output has one fallibly admitted original vector seat, avoiding
+an envelope-recursive value or per-output boxing. The same source destructor
+independently contains activity and incident retirement on send refusal or
+receiver teardown; canonical withdrawal cancels without rearming. Registry
+presence, not the scheduling mask, selects the existing accepted read header.
+SEND-only association therefore retains every output even with empty In/Out
+routes. Without a VM trace registry, the same raw source advances in its
+original FIFO and cannot enter a custom SEND header.
+
 Selected OS reads move the original completed byte buffer through the existing
 reader channel and selected delivery FIFO. Packet and line framing live once
 in the installed OS Port. A prepared framing step admits its next byte state
