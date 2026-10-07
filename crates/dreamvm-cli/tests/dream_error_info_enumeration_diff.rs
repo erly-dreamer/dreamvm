@@ -191,15 +191,6 @@ scrub(Bin) ->
     re:replace(Bin, "#Ref<[0-9.]+>", "#Ref", [global, unicode, {return, binary}]).
 
 main() ->
-    try run_probe()
-    catch Class:Reason:Stack ->
-        First = case Stack of [Frame|_] -> Frame; [] -> none end,
-        io:format("ERROR_INFO_SETUP_FAILURE class=~p reason=~P first=~P~n",
-                  [Class, Reason, 4, First, 4]),
-        erlang:raise(Class, Reason, Stack)
-    end.
-
-run_probe() ->
     [render(unicode, F, A) || {F, A} <- unicode_cases()],
     [render(os, F, A) || {F, A} <- os_cases()],
     [render(re, F, A) || {F, A} <- re_cases()],
