@@ -19976,7 +19976,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
                     return Ok(false);
                 }
-                _ => return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication),
+                Ok(Err(failure)) => {
+                    eprintln!(
+                        "CALL_TRACE_SOURCE_FAILURE phase=match_context argument={index} arity={arity} failure={failure:?}"
+                    );
+                    return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication);
+                }
+                Err(failure) => {
+                    eprintln!(
+                        "CALL_TRACE_SOURCE_FAILURE phase=argument_loan argument={index} arity={arity} failure={failure:?}"
+                    );
+                    return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication);
+                }
             }
         }
         let plan = match PreparedTermBuildPlan::build(arity, |builder, roots| {
@@ -20624,14 +20635,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             })) => {
                 task.interp
                     .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                let _ = failure;
                 if retry_safe {
                     Ok(Some(true))
                 } else {
+                    eprintln!(
+                        "CALL_TRACE_SOURCE_FAILURE phase=detach work={work_charged} failure={failure:?}"
+                    );
                     Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication)
                 }
             }
-            Err(_) => Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication),
+            Err(failure) => {
+                eprintln!("CALL_TRACE_SOURCE_FAILURE phase=root_inventory failure={failure:?}");
+                Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication)
+            }
         }
     }
 
