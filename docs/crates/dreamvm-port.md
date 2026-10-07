@@ -742,3 +742,11 @@ gate. Only committed process relationship fanout releases the gate, preserving
 process DOWN before the causally generated Port DOWN across scheduler homes.
 The receipt retains wake capabilities and scalar progress, never a second
 reason, result, membership row, or operation queue.
+
+A traced Home close may retain its synchronous monitor-DOWN suffix behind a
+custom Closed callback. The original queue's credit token preserves those
+physical seats while other processes can still admit immediate noproc DOWNs.
+Every producer reserves around outstanding credits. Restoration consumes the
+same credit without allocation; abandoned sources release it and retire each
+notification independently after table loans. The retained suffix carries the
+original owner-exit receipt and cannot publish through another table.

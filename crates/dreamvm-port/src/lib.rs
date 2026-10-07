@@ -149,7 +149,7 @@ pub use table::{
 };
 pub use table::{
     PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortOwnerExitReceipt,
-    PortSnapshot, PortTable,
+    PortSnapshot, PortTable, PreparedPortTraceMonitorDownRetention,
 };
 
 #[doc(hidden)]

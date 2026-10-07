@@ -4992,3 +4992,26 @@ sources on refusal, and retains accepted trace sources through reader activation
 and independent postlease retirement. A refusal reuses the completed resource.
 Future-Port masks remain inactive pending the other original-Home lifecycle
 producers, cross-Home Port tracer delivery and custom callback cancellation.
+
+Original-Home close preadmits Closed delivery and association retirement before
+destructive commit. The original trace write guard spans global Live withdrawal
+and association removal. Untraced close allocates no trace header. Built-in
+Closed delivery precedes the original linked-exit and monitor-DOWN cohorts.
+
+A custom Closed callback retains its original preadmitted header on the same
+HostOp cutoff after acceptance. That header owns the same executed completion,
+original destination, prepared link exits and only the close's synchronous DOWN
+suffix. The suffix moves without allocation from the original pending FIFO and
+returns after callback delivery. Older DOWNs retain their order. An exact credit
+retains each detached suffix seat in that original FIFO; every pending-DOWN
+producer reserves around these credits, including immediate noproc monitors
+that can run while the callback parks. Restoration consumes the original credit
+once and cannot allocate. Retirement releases it outside table loans. The
+existing owner-exit receipt qualifies retained DOWNs as well as queued ones.
+Caller cancellation cannot withdraw this accepted target head or replay close.
+
+Registry sources, route pins and event sources retire independently after all
+registry and table loans. Shutdown of the original head retires its retained
+notifications instead of creating another close. Driver failure, bang close,
+physical shutdown and the other PORTS lifecycle producers remain paired
+requirements before future-Port masks or direct Port mutation activate.

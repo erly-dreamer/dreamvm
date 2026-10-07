@@ -3035,6 +3035,9 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRo
 
 #[cfg(feature = "beam")]
 enum SelectedPortLifecycleTrace<'a> {
+    Closed {
+        reason: &'a OwnedTerm,
+    },
     Open {
         owner: &'a DreamPid,
         driver: &'a erly_symbols::Atom,
@@ -3060,6 +3063,13 @@ fn prepare_selected_port_lifecycle_trace(
                 dreamvm_trace::flags::ts_type(route.flags),
             );
             match &event {
+                SelectedPortLifecycleTrace::Closed { reason } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_closed(
+                        port.clone(),
+                        (*reason).clone(),
+                        timestamp,
+                    )
+                }
                 SelectedPortLifecycleTrace::Open { owner, driver } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_open(
                         port.clone(),
@@ -53797,9 +53807,214 @@ impl Drop for PreparedSelectedNativeTimer {
     }
 }
 
+#[cfg(feature = "beam")]
+pub(crate) struct PreparedSelectedPortCloseTrace {
+    storage: Vec<SelectedPortCloseTraceState>,
+}
+
+#[cfg(feature = "beam")]
+struct SelectedPortCloseTraceState {
+    event: Option<PreparedSelectedRelationshipTrace>,
+    routes: Option<dreamvm_trace::registry::SelectedPortTraceRouteSnapshot>,
+    retirement: Option<dreamvm_trace::registry::PreparedSelectedPortTraceRetirement>,
+    unregister_port: Option<dreamvm_term::Port>,
+    links: Vec<dreamvm_process::PreparedResidentPortExitDelivery>,
+    downs: Option<dreamvm_port::PreparedPortTraceMonitorDownRetention>,
+    completion: Option<(
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeDestination,
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCompletion,
+    )>,
+}
+
+#[cfg(feature = "beam")]
+impl PreparedSelectedPortCloseTrace {
+    pub(crate) fn prepare(
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &mut dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        reason: &OwnedTerm,
+        scheduler_id: u32,
+    ) -> Result<Self, Option<Self>> {
+        let domain = table.identity_domain().clone();
+        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
+            .ok_or(None)?;
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| None)?;
+        let retirement = sessions
+            .prepare_selected_port_trace_retirement(identity.clone(), &domain)
+            .map_err(|_| None)?;
+        storage.push(SelectedPortCloseTraceState {
+            event: None,
+            routes: None,
+            retirement: Some(retirement),
+            unregister_port: Some(port.clone()),
+            links: Vec::new(),
+            downs: None,
+            completion: None,
+        });
+        let mut prepared = Self { storage };
+        match table.prepare_trace_monitor_down_retention(port) {
+            Ok(downs) => prepared.storage[0].downs = Some(downs),
+            Err(_) => return Err(Some(prepared)),
+        }
+        match sessions.selected_port_trace_routes(
+            &identity,
+            &domain,
+            dreamvm_trace::registry::SelectedPortTraceClass::Ports,
+        ) {
+            Ok(routes) => prepared.storage[0].routes = Some(routes),
+            Err(_) => return Err(Some(prepared)),
+        }
+        let routes = prepared.storage[0]
+            .routes
+            .as_ref()
+            .expect("original route snapshot");
+        if !routes.routes().is_empty() {
+            match prepare_selected_port_lifecycle_trace(
+                state,
+                table,
+                port,
+                routes.routes(),
+                SelectedPortLifecycleTrace::Closed { reason },
+                Some(scheduler_id),
+            ) {
+                Ok(event) => prepared.storage[0].event = Some(event),
+                Err(()) => return Err(Some(prepared)),
+            }
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) fn retain_notifications(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        checkpoint: usize,
+        links: Vec<dreamvm_process::PreparedResidentPortExitDelivery>,
+    ) {
+        let source = &mut self.storage[0];
+        assert!(source.links.is_empty());
+        source.links = links;
+        table.withdraw_trace_monitor_down_suffix(
+            checkpoint,
+            source.downs.as_mut().expect("original retained DOWN seats"),
+        );
+    }
+
+    pub(crate) fn fence_owner_exit_downs(&mut self, receipt: &dreamvm_port::PortOwnerExitReceipt) {
+        self.storage[0]
+            .downs
+            .as_mut()
+            .expect("original retained DOWN seats")
+            .fence_owner_exit(receipt);
+    }
+
+    pub(crate) fn publish_notifications(
+        &mut self,
+        kernel: &mut ProcessKernel,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<()> {
+        let mut first = None;
+        let source = &mut self.storage[0];
+        if let Some(port) = source.unregister_port.take() {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = kernel.services.unregister_port(&port);
+                })),
+                &mut first,
+            );
+        }
+        for link in source.links.drain(..) {
+            retain_first_panic(kernel.commit_selected_natural_port_exit(link), &mut first);
+        }
+        table.restore_trace_monitor_down_suffix(
+            source.downs.as_mut().expect("original retained DOWN seats"),
+        );
+        first.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn is_builtin(&self) -> bool {
+        self.storage[0]
+            .event
+            .as_ref()
+            .is_none_or(|event| !event.has_module())
+    }
+
+    pub(crate) fn publish_builtin(
+        &mut self,
+        kernel: &mut ProcessKernel,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<()> {
+        assert!(
+            self.is_builtin(),
+            "custom callbacks retain their original Home head"
+        );
+        match self.storage[0].event.take() {
+            Some(event) => kernel.with_resident_owner(|owner| {
+                publish_selected_relationship_trace(owner, Some(table), event)
+            }),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn commit_retirement(
+        &mut self,
+        sessions: &mut dreamvm_trace::registry::SessionMap,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) {
+        sessions.commit_selected_port_trace_retirement(
+            self.storage[0]
+                .retirement
+                .as_mut()
+                .expect("original close retirement"),
+            domain,
+        );
+    }
+
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        let mut source = self.storage.pop().expect("one original close trace header");
+        if let Some(event) = source.event.take() {
+            retain_first_panic(event.retire(), &mut first);
+        }
+        if let Some(routes) = source.routes.take() {
+            retain_first_panic(routes.retire(), &mut first);
+        }
+        if let Some(retirement) = source.retirement.take() {
+            retain_first_panic(retirement.retire(), &mut first);
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(source.unregister_port)
+            })),
+            &mut first,
+        );
+        for link in source.links {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(link))),
+                &mut first,
+            );
+        }
+        if let Some(downs) = source.downs {
+            retain_first_panic(downs.retire(), &mut first);
+        }
+        if let Some((destination, completion)) = source.completion {
+            retain_first_panic(completion.retire(), &mut first);
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(destination))),
+                &mut first,
+            );
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 /// Sole owner of process lifecycle, resident execution, and host ingress for
 /// one scheduler.
-struct PendingSelectedHostRelationship(Option<HostOp>);
+struct PendingSelectedHostRelationship(
+    Option<HostOp>,
+    #[cfg(feature = "beam")] Option<PreparedSelectedPortCloseTrace>,
+);
 
 #[cfg(not(feature = "beam"))]
 enum SelectedNativeHostLinkOutcome {
@@ -53809,6 +54024,14 @@ enum SelectedNativeHostLinkOutcome {
 }
 
 impl PendingSelectedHostRelationship {
+    fn from_operation(operation: Option<HostOp>) -> Self {
+        Self(
+            operation,
+            #[cfg(feature = "beam")]
+            None,
+        )
+    }
+
     fn take(mut self) -> HostOp {
         self.0
             .take()
@@ -53818,6 +54041,12 @@ impl PendingSelectedHostRelationship {
 
 impl Drop for PendingSelectedHostRelationship {
     fn drop(&mut self) {
+        #[cfg(feature = "beam")]
+        if let Some(trace) = self.1.take()
+            && let Err(incident) = trace.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
         let Some(op) = self.0.take() else { return };
         match op {
             HostOp::Monitor { ack: Some(ack), .. }
@@ -71470,9 +71699,86 @@ impl ProcessKernel {
             }
     }
 
+    /// Retain an executed close and its trace on the original Home FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_selected_port_close_trace(
+        &mut self,
+        mut trace: PreparedSelectedPortCloseTrace,
+        destination: dreamvm_node_substrate::selected_port_home::SelectedPortHomeDestination,
+        completion: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCompletion,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        trace.storage[0].completion = Some((destination, completion));
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship(None, Some(trace)));
+    }
+
+    /// Drive the exact accepted close before later Home operations can pass it.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_selected_port_close_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+    ) -> bool {
+        if self
+            .pending_selected_host_relationship
+            .as_ref()
+            .is_none_or(|head| head.1.is_none())
+        {
+            return false;
+        }
+        let mut head = self
+            .pending_selected_host_relationship
+            .take()
+            .expect("original close head");
+        let mut trace = head.1.take().expect("one accepted close trace source");
+        let source = &mut trace.storage[0];
+        let mut first = None;
+        if let Some(event) = source.event.as_mut() {
+            match self.advance_rootless_trace_postlease(table, event) {
+                Err(()) => {
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return true;
+                }
+                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+            }
+        }
+        let (destination, mut completion) = source
+            .completion
+            .take()
+            .expect("one original executed completion");
+        retain_first_panic(trace.publish_notifications(self, table), &mut first);
+        retain_first_panic(trace.retire(), &mut first);
+        if let Some(incident) = first {
+            if completion.incident.is_none() {
+                completion.incident = Some(incident);
+            } else {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        if let Err(rejected) = destination.send_recovering(
+            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion),
+        ) {
+            rejected.into_op().reject_process_gone();
+        }
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(destination)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        true
+    }
+
     /// Withdraw the retained relationship at the current HostOp FIFO head.
     #[cfg(feature = "beam")]
     pub(crate) fn take_pending_host_relationship(&mut self) -> Option<HostOp> {
+        if self
+            .pending_selected_host_relationship
+            .as_ref()
+            .is_some_and(|head| head.1.is_some())
+        {
+            return None;
+        }
         self.pending_selected_host_relationship
             .take()
             .map(PendingSelectedHostRelationship::take)
@@ -71482,11 +71788,9 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn retain_pending_host_link(&mut self, from: DreamPid, to: DreamPid) {
         assert!(self.pending_selected_host_relationship.is_none());
-        self.pending_selected_host_relationship =
-            Some(PendingSelectedHostRelationship(Some(HostOp::CommitLink {
-                from,
-                to,
-            })));
+        self.pending_selected_host_relationship = Some(
+            PendingSelectedHostRelationship::from_operation(Some(HostOp::CommitLink { from, to })),
+        );
     }
 
     /// Preserve the sole original Port operation at the existing FIFO head.
@@ -71496,9 +71800,10 @@ impl ProcessKernel {
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) {
         assert!(self.pending_selected_host_relationship.is_none());
-        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(Some(
-            HostOp::SelectedPortHome(request),
-        )));
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship::from_operation(Some(
+                HostOp::SelectedPortHome(request),
+            )));
     }
 
     /// Retain the original driver failure at the existing HostOp FIFO head.
@@ -71511,14 +71816,14 @@ impl ProcessKernel {
         closed_receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
     ) {
         assert!(self.pending_selected_host_relationship.is_none());
-        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(Some(
-            HostOp::ClassicDriverFailed {
+        self.pending_selected_host_relationship = Some(
+            PendingSelectedHostRelationship::from_operation(Some(HostOp::ClassicDriverFailed {
                 port,
                 reason,
                 emit_closed,
                 closed_receipt,
-            },
-        )));
+            })),
+        );
     }
 
     /// Retain the original monitor operation, including its acknowledgement.
@@ -71532,8 +71837,9 @@ impl ProcessKernel {
             } | HostOp::CommitMonitor { .. }
         ));
         assert!(self.pending_selected_host_relationship.is_none());
-        self.pending_selected_host_relationship =
-            Some(PendingSelectedHostRelationship(Some(operation)));
+        self.pending_selected_host_relationship = Some(
+            PendingSelectedHostRelationship::from_operation(Some(operation)),
+        );
     }
 
     #[cfg(feature = "beam")]
@@ -72702,13 +73008,15 @@ impl ProcessKernel {
                         Err(()) => {
                             assert!(self.pending_selected_host_relationship.is_none());
                             self.pending_selected_host_relationship =
-                                Some(PendingSelectedHostRelationship(Some(HostOp::Monitor {
-                                    from,
-                                    target,
-                                    ref_,
-                                    deferred,
-                                    ack,
-                                })));
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Monitor {
+                                        from,
+                                        target,
+                                        ref_,
+                                        deferred,
+                                        ack,
+                                    },
+                                )));
                             return None;
                         }
                     }
@@ -72734,31 +73042,30 @@ impl ProcessKernel {
                 {
                     assert!(self.pending_selected_host_relationship.is_none());
                     self.pending_selected_host_relationship =
-                        Some(PendingSelectedHostRelationship(Some(
+                        Some(PendingSelectedHostRelationship::from_operation(Some(
                             HostOp::CommitMonitor { from, target, ref_ },
                         )));
                 }
                 None
             }
             HostOp::Demonitor { from, ref_, ack } => {
-                let outcome =
-                    if from.local_parts(self.state.identity_domain()).is_none()
-                        || !self.resident_is_alive(&from)
-                    {
-                        Err(ProcessEffectError::ProcessGone)
-                    } else {
-                        match self.commit_selected_native_host_demonitor(&from, &ref_) {
-                            Ok(active) => Ok(ProcessEffectOutcome::Demonitored(active)),
-                            Err(()) => {
-                                assert!(self.pending_selected_host_relationship.is_none());
-                                self.pending_selected_host_relationship =
-                                    Some(PendingSelectedHostRelationship(Some(
-                                        HostOp::Demonitor { from, ref_, ack },
-                                    )));
-                                return None;
-                            }
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else {
+                    match self.commit_selected_native_host_demonitor(&from, &ref_) {
+                        Ok(active) => Ok(ProcessEffectOutcome::Demonitored(active)),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Demonitor { from, ref_, ack },
+                                )));
+                            return None;
                         }
-                    };
+                    }
+                };
                 if let Some(ack) = ack {
                     ack.complete(outcome);
                 }
@@ -72800,12 +73107,14 @@ impl ProcessKernel {
                         Err(()) => {
                             assert!(self.pending_selected_host_relationship.is_none());
                             self.pending_selected_host_relationship =
-                                Some(PendingSelectedHostRelationship(Some(HostOp::Link {
-                                    from,
-                                    to,
-                                    deferred,
-                                    ack,
-                                })));
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Link {
+                                        from,
+                                        to,
+                                        deferred,
+                                        ack,
+                                    },
+                                )));
                             return None;
                         }
                     }
@@ -72831,10 +73140,9 @@ impl ProcessKernel {
                 if attempt.is_err() {
                     assert!(self.pending_selected_host_relationship.is_none());
                     self.pending_selected_host_relationship =
-                        Some(PendingSelectedHostRelationship(Some(HostOp::CommitLink {
-                            from,
-                            to,
-                        })));
+                        Some(PendingSelectedHostRelationship::from_operation(Some(
+                            HostOp::CommitLink { from, to },
+                        )));
                 }
                 None
             }
@@ -72854,11 +73162,9 @@ impl ProcessKernel {
                         Err(()) => {
                             assert!(self.pending_selected_host_relationship.is_none());
                             self.pending_selected_host_relationship =
-                                Some(PendingSelectedHostRelationship(Some(HostOp::Unlink {
-                                    from,
-                                    to,
-                                    ack,
-                                })));
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Unlink { from, to, ack },
+                                )));
                             return None;
                         }
                     }

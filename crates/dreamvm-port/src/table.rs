@@ -2208,6 +2208,7 @@ pub struct PortTable {
     /// mailbox nor in the monitor set, so a flush that swept only those two
     /// would let a spurious DOWN land afterwards.
     pending_monitor_downs: VecDeque<PortMonitorDown>,
+    pending_monitor_down_credits: Arc<AtomicUsize>,
     /// Selected host-owned deliveries staged before destination construction.
     pending_port_deliveries: VecDeque<SelectedPortDelivery>,
     /// Outstanding original Connected capacity, never pending live membership.
@@ -2452,6 +2453,64 @@ impl PortMonitorDown {
     /// Returns a contained panic payload if retiring the retained reason panics.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
+/// The original close's detached monitor suffix and original FIFO seats.
+/// This token never grants notification publication to a different table.
+#[doc(hidden)]
+#[must_use = "retained DOWNs must restore to their original queue or retire offloan"]
+pub struct PreparedPortTraceMonitorDownRetention {
+    credits: Arc<AtomicUsize>,
+    prepared_count: usize,
+    reserved_count: usize,
+    downs: Vec<PortMonitorDown>,
+}
+
+impl PreparedPortTraceMonitorDownRetention {
+    fn release_credit(&mut self) {
+        let reserved = std::mem::take(&mut self.reserved_count);
+        if reserved != 0 {
+            let previous = self.credits.fetch_sub(reserved, Ordering::AcqRel);
+            assert!(
+                previous >= reserved,
+                "original DOWN queue credit is consumed once"
+            );
+        }
+    }
+
+    /// Qualify the same original owner-exit completion on the retained suffix.
+    pub fn fence_owner_exit(&mut self, receipt: &PortOwnerExitReceipt) {
+        for down in &mut self.downs {
+            down.owner_exit_receipt = Some(receipt.clone());
+        }
+    }
+
+    /// Retire every original source independently after all table loans.
+    ///
+    /// # Errors
+    /// Returns the first incident after attempting every source retirement.
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        self.release_credit();
+        let mut first = None;
+        for down in self.downs.drain(..) {
+            if let Err(incident) = down.retire() {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for PreparedPortTraceMonitorDownRetention {
+    fn drop(&mut self) {
+        self.release_credit();
     }
 }
 
@@ -2888,6 +2947,7 @@ impl PortTable {
             busy_suspends: VecDeque::new(),
             monitored_by: HashMap::new(),
             pending_monitor_downs: VecDeque::new(),
+            pending_monitor_down_credits: Arc::new(AtomicUsize::new(0)),
 
             pending_port_deliveries: VecDeque::new(),
             pending_port_delivery_credits: Arc::new(AtomicUsize::new(0)),
@@ -6387,9 +6447,7 @@ impl PortTable {
     ) -> Result<PreparedPortMonitorNoproc<'_>, PortIdentityError> {
         self.require_local_pid(&observer)?;
         self.require_local_ref(&mref)?;
-        self.pending_monitor_downs
-            .try_reserve(1)
-            .map_err(|_| PortIdentityError::Storage)?;
+        self.reserve_selected_monitor_downs(1)?;
         Ok(PreparedPortMonitorNoproc {
             table: self,
             down: PortMonitorDown {
@@ -6614,9 +6672,105 @@ impl PortTable {
         if std::mem::take(&mut self.fail_next_monitor_down_reservation) {
             return Err(PortIdentityError::Storage);
         }
+        let admitted = self
+            .pending_monitor_down_credits
+            .load(Ordering::Acquire)
+            .checked_add(additional)
+            .ok_or(PortIdentityError::Storage)?;
         self.pending_monitor_downs
-            .try_reserve(additional)
+            .try_reserve(admitted)
             .map_err(|_| PortIdentityError::Storage)
+    }
+
+    /// Reserve retained storage for the original close's exact monitor cohort.
+    /// No table, monitor or notification mutation occurs on refusal.
+    ///
+    /// # Errors
+    /// Returns the original identity or allocation refusal.
+    #[doc(hidden)]
+    pub fn prepare_trace_monitor_down_retention(
+        &self,
+        port: &DreamPort,
+    ) -> Result<PreparedPortTraceMonitorDownRetention, PortIdentityError> {
+        let key = self.require_local_port(port)?;
+        let count = self.monitored_by.get(&key).map_or(0, Vec::len);
+        self.pending_monitor_down_credits
+            .load(Ordering::Acquire)
+            .checked_add(count)
+            .ok_or(PortIdentityError::Storage)?;
+        let mut downs = Vec::new();
+        downs
+            .try_reserve_exact(count)
+            .map_err(|_| PortIdentityError::Storage)?;
+        Ok(PreparedPortTraceMonitorDownRetention {
+            credits: Arc::clone(&self.pending_monitor_down_credits),
+            prepared_count: count,
+            reserved_count: 0,
+            downs,
+        })
+    }
+
+    /// Move only the same synchronous close's pending-DOWN suffix.
+    /// Each withdrawn slot remains reserved in the same original queue.
+    ///
+    /// # Panics
+    /// Panics if the original suffix, queue or preadmitted capacity was lost.
+    #[doc(hidden)]
+    pub fn withdraw_trace_monitor_down_suffix(
+        &mut self,
+        checkpoint: usize,
+        retained: &mut PreparedPortTraceMonitorDownRetention,
+    ) {
+        assert!(Arc::ptr_eq(
+            &retained.credits,
+            &self.pending_monitor_down_credits
+        ));
+        assert!(retained.downs.is_empty() && retained.reserved_count == 0);
+        assert!(checkpoint <= self.pending_monitor_downs.len());
+        assert_eq!(
+            self.pending_monitor_downs.len() - checkpoint,
+            retained.prepared_count
+        );
+        assert!(retained.prepared_count <= retained.downs.capacity());
+        let previous = retained
+            .credits
+            .fetch_add(retained.prepared_count, Ordering::AcqRel);
+        assert!(
+            previous.checked_add(retained.prepared_count).is_some(),
+            "close queue credit was preadmitted"
+        );
+        retained.reserved_count = retained.prepared_count;
+        while self.pending_monitor_downs.len() > checkpoint {
+            retained.downs.push(
+                self.pending_monitor_downs
+                    .pop_back()
+                    .expect("same close suffix"),
+            );
+        }
+        retained.downs.reverse();
+    }
+
+    /// Restore the original close's DOWNs using their original queue credit.
+    /// Every other producer reserves around these outstanding physical seats.
+    ///
+    /// # Panics
+    /// Panics if the original queue, suffix or admitted capacity was lost.
+    #[doc(hidden)]
+    pub fn restore_trace_monitor_down_suffix(
+        &mut self,
+        retained: &mut PreparedPortTraceMonitorDownRetention,
+    ) {
+        assert!(Arc::ptr_eq(
+            &retained.credits,
+            &self.pending_monitor_down_credits
+        ));
+        assert_eq!(retained.reserved_count, retained.downs.len());
+        assert!(
+            self.pending_monitor_downs.capacity() - self.pending_monitor_downs.len()
+                >= retained.downs.len()
+        );
+        retained.release_credit();
+        self.pending_monitor_downs.extend(retained.downs.drain(..));
     }
 
     /// Capture the original pending-DOWN suffix boundary before owner close.
@@ -7325,16 +7479,68 @@ mod tests {
                 &port,
                 PortMonitor {
                     mref: mref.clone(),
-                    observer,
+                    observer: observer.clone(),
                     name: None,
                 },
             )
             .expect("local monitor identities");
         let receipt = PortOwnerExitReceipt::new(Arc::clone(table.data_notify()));
         receipt.bind_target(table.data_notify());
+        let mut retained = table
+            .prepare_trace_monitor_down_retention(&port)
+            .expect("original close suffix storage");
         let checkpoint = table.monitor_down_checkpoint();
         table.close_port(&port, &handle).expect("local port");
-        table.fence_owner_exit_downs(checkpoint, &receipt);
+        table.withdraw_trace_monitor_down_suffix(checkpoint, &mut retained);
+        retained.fence_owner_exit(&receipt);
+        assert_eq!(
+            table.pending_monitor_down_credits.load(Ordering::Acquire),
+            1
+        );
+        let original_capacity = table.pending_monitor_downs.capacity();
+        let mut later_refs = Vec::new();
+        // Consume all physically free seats and admit one further immediate
+        // DOWN while the original close suffix still owns its queue credit.
+        for index in 0..original_capacity {
+            let later = make_ref(
+                &table,
+                100 + u32::try_from(index).expect("fixture queue coordinate"),
+            );
+            table
+                .prepare_port_monitor_noproc(
+                    observer.clone(),
+                    later.clone(),
+                    PortDownObject::Handle(port.clone()),
+                )
+                .expect("later immediate DOWN admission")
+                .commit();
+            later_refs.push(later);
+        }
+        assert!(table.pending_monitor_downs.capacity() - table.pending_monitor_downs.len() >= 1);
+        let capacity = table.pending_monitor_downs.capacity();
+        table.restore_trace_monitor_down_suffix(&mut retained);
+        assert_eq!(
+            table.pending_monitor_downs.capacity(),
+            capacity,
+            "restoration never allocates"
+        );
+        assert_eq!(
+            table.pending_monitor_down_credits.load(Ordering::Acquire),
+            0
+        );
+        retained
+            .retire()
+            .expect("empty original suffix source retirement");
+        // The immediate notifications retain their own refs and order; the
+        // original close DOWN still retains its original owner-exit fence.
+        for expected in later_refs {
+            let down = table
+                .guard_monitor_downs()
+                .commit_front()
+                .expect("later immediate DOWN");
+            assert_eq!(down.mref, expected);
+            down.retire().expect("immediate DOWN retirement");
+        }
         receipt.settle();
         assert!(receipt.is_settled());
         assert_eq!(table.is_port_open(&port), Ok(false));

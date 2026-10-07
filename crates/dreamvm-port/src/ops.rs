@@ -195,6 +195,13 @@ impl SelectedCommittedPortExit {
 }
 
 impl PreparedOwnedPortExit<'_> {
+    /// Borrow the same table and canonical exit reason for trace preadmission.
+    /// The caller leaves the original Port live until this close commits.
+    #[doc(hidden)]
+    pub fn trace_source(&mut self) -> (&mut PortTable, &dreamvm_term::OwnedTerm) {
+        (self.close.table_for_traces(), &self.reason)
+    }
+
     /// Prepare owner-exit recipients without mutating the actual link graph.
     /// The dying subject is excluded, as in OTP io.c's broken-link signal.
     #[doc(hidden)]
