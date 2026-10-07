@@ -86097,6 +86097,94 @@ mod tests {
                         })
                         .unwrap();
                 }
+                if let Some(sibling) = retained {
+                    // The completed writer remains an original inventory root
+                    // while its inline destination allocation can still retry.
+                    let roots = Box::new([writer, sibling]);
+                    let failure = match owner
+                        .collect_stopped_with_fault(roots.clone(), RelocationFaultPoint::BeforeSwap)
+                    {
+                        Err(failure) => failure,
+                        Ok(_) => {
+                            panic!("finalized roots must encounter the armed relocation fault")
+                        }
+                    };
+                    assert_eq!(failure.roots.as_ref(), roots.as_ref());
+                    assert_eq!(
+                        active_writable_state(&failure.owner, writer),
+                        (Some(1), 1, false, false, expected_charge, bytes.clone())
+                    );
+                    let collected =
+                        failure
+                            .owner
+                            .collect_stopped(failure.roots)
+                            .unwrap_or_else(|failure| {
+                                panic!("completed source retry: {:?}", failure.rejection)
+                            });
+                    owner = collected.owner;
+                    let writer = collected.roots[0];
+                    let sibling = collected.roots[1];
+                    assert_eq!(
+                        active_writable_state(&owner, writer),
+                        (Some(1), 1, false, false, expected_charge, bytes.clone())
+                    );
+                    let plan = owner
+                        .with_term_ref(&domain.lease, writer, |term| {
+                            let source = term.prepare_binary_match_source().unwrap().unwrap();
+                            PreparedTermBuildPlan::build(0, |builder, _| {
+                                let value = builder.binary_match_value(
+                                    &source,
+                                    &PreparedResidentBinaryMatchValue::Binary {
+                                        bit_start: 0,
+                                        bit_len: source.bit_end(),
+                                    },
+                                )?;
+                                builder.select_result(value)
+                            })
+                            .unwrap()
+                        })
+                        .unwrap()
+                        .prepare_same_vm_process_term_build(
+                            |_atom| -> Result<AtomIndex, core::convert::Infallible> {
+                                unreachable!()
+                            },
+                            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    let commit = owner
+                        .install_prepared_term_build(
+                            &domain.lease,
+                            Box::new([writer, sibling]),
+                            RegionSetFragmentInstallVHeapBase::default(),
+                            plan,
+                        )
+                        .unwrap();
+                    let roots = commit
+                        .rewritten_existing_roots
+                        .unwrap_or_else(|| Box::new([writer, sibling]));
+                    owner
+                        .with_term_ref(&domain.lease, commit.exported_root, |term| {
+                            let source = term.prepare_binary_match_source().unwrap().unwrap();
+                            let PreparedResidentBinaryMatchBacking::Inline(payload) =
+                                &source.backing
+                            else {
+                                panic!("the completed small destination must use inline storage");
+                            };
+                            assert_eq!(payload.bytes, bytes);
+                            assert_eq!(source.bit_end(), bits);
+                        })
+                        .unwrap();
+                    owner
+                        .with_term_ref(&domain.lease, roots[1], |term| {
+                            term.with_tuple_element(0, |value| {
+                                assert_eq!(value.as_small(), Some(37))
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap();
+                }
                 owner.close();
             }
         }

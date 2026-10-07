@@ -85204,6 +85204,69 @@ mod tests {
             Err(WritableConstructionSettlementFailure::StaleRequest)
         );
         assert_eq!(process.fcalls, original_fcalls - 2);
+
+        // Completed puts retain a distinct scalar continuation. Refusal must
+        // keep its source inventory and debit until destination publication.
+        let holder = process.resident_writable_construction.as_mut().unwrap();
+        holder.stage = ResidentWritableConstructionStage::FreshInline;
+        let stale = WritableConstructionSettlementRequest {
+            generation: core::num::NonZeroU64::new(2).unwrap(),
+            resume_ip: request.resume_ip,
+            live: request.live,
+            _thread_bound: core::marker::PhantomData,
+        };
+        assert_eq!(
+            process.finish_fresh_inline_writable_construction(&stale, original_dst),
+            Err(WritableConstructionSettlementFailure::StaleRequest)
+        );
+        assert_eq!(process.ip, original_ip);
+        assert_eq!(process.x_regs[0], original_dst);
+        assert_eq!(process.fcalls, original_fcalls - 2);
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: 1,
+            y_extent: 0,
+        };
+        assert_eq!(
+            process
+                .execution_root_counts(lifecycle, false)
+                .get(InterpreterExecutionRootRole::ResidentWritableConstruction),
+            2
+        );
+        let rewritten = dreamvm_term::execution_word_proof().small(37).unwrap();
+        let mut visits = 0;
+        process.visit_execution_roots_mut(
+            lifecycle,
+            |role, root| {
+                if role == InterpreterExecutionRootRole::ResidentWritableConstruction {
+                    visits += 1;
+                    *root = rewritten;
+                }
+            },
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _, _| {},
+            |_, _, _, _, _, _| {},
+        );
+        assert_eq!(visits, 2);
+        let holder = process.resident_writable_construction.as_ref().unwrap();
+        assert_eq!(holder.roots[0], rewritten);
+        assert_eq!(holder.phase_one_writer, rewritten);
+        assert!(matches!(
+            holder.stage,
+            ResidentWritableConstructionStage::FreshInline
+        ));
+        process
+            .finish_fresh_inline_writable_construction(&request, rewritten)
+            .unwrap();
+        assert!(process.resident_writable_construction.is_none());
+        assert_eq!(process.ip, original_ip + 1);
+        assert_eq!(process.x_regs[0], rewritten);
+        assert_eq!(process.fcalls, original_fcalls - 2);
+        assert_eq!(
+            process.finish_fresh_inline_writable_construction(&request, original_dst),
+            Err(WritableConstructionSettlementFailure::StaleRequest)
+        );
     }
 
     /// Checked-zero activated append reconstructs its immutable owner recipe
