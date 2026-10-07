@@ -43,7 +43,12 @@ remaining bits through the term builder. Small tails copy at most the inline
 binary limit. Larger tails retain the exact immutable binary lease and checked
 bit window, including unaligned windows, without repacking in the scheduler
 slot. Original argument roots remain admitted through publication and detach;
-this does not change ordinary binary extraction's copy policy.
+this does not change ordinary binary extraction's copy policy. The initial
+match-context type query qualifies fun and HAMT arguments through their
+existing typed descriptor projectors before reporting a non-match. It retains
+owner, slot, generation, record, and VM validation. Private map-origin records
+remain invalid as public roots; genuine contexts retain their checked backing
+and cursor normalization.
 
 Binary matching and active-writer tail completion open the existing local
 source reader. Safely published owner geometry remains authoritative; each

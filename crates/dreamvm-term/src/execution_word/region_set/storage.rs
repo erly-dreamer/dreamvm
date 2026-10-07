@@ -12774,6 +12774,24 @@ impl RegionSetTermRef<'_> {
                 .owner
                 .descriptor_reference_in_source(one_based_slot, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            // Detached Fun and HAMT descriptors require typed projection,
+            // even for a non-match answer. Keep their payload validation;
+            // private map-origin descriptors still fail external validation.
+            match qualified.kind {
+                DescriptorRecordKind::ResidentFun => {
+                    self.owner
+                        .project_fun_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(None);
+                }
+                DescriptorRecordKind::HamtMap => {
+                    self.owner
+                        .project_hamt_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(None);
+                }
+                _ => {}
+            }
             let ResidentDescriptorView::MatchContext(context) = self
                 .owner
                 .project_descriptor_in_source(qualified, Some(source))
