@@ -85828,23 +85828,116 @@ mod tests {
         for (bytes, bits, expected_charge) in
             [(Vec::new(), 0, 0), (vec![0x80], 1, 1), (vec![0xa5], 8, 1)]
         {
-            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-            let writer = install_placeholder_writer(
-                &domain,
-                &mut owner,
-                OwnedBitstringBytes::try_from_vec(bytes.clone(), bits).unwrap(),
-                None,
-            );
-            assert_eq!(
-                active_writable_state(&owner, writer),
-                (Some(1), 1, true, true, expected_charge, bytes.clone())
-            );
-            owner.finalize_fresh_writable_binary(writer).unwrap();
-            assert_eq!(
-                active_writable_state(&owner, writer),
-                (Some(1), 1, false, false, expected_charge, bytes)
-            );
-            owner.close();
+            for fitting in [false, true] {
+                let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                let retained = if fitting {
+                    let grown = owner
+                        .grow_stopped_inner(
+                            Some(&domain.lease),
+                            Box::new([]),
+                            B5Growth {
+                                young_capacity: 64,
+                                old_capacity: 0,
+                                cold_capacity: 4,
+                            },
+                            RelocationFaultSelector::default(),
+                        )
+                        .unwrap_or_else(|failure| {
+                            panic!("fresh writer tail reserve: {:?}", failure.rejection)
+                        });
+                    owner = grown.owner;
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let value = builder.small(37)?;
+                        let root = builder.tuple(&[value])?;
+                        builder.select_result(root)
+                    })
+                    .unwrap()
+                    .prepare_same_vm_process_term_build(
+                        |_atom| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    Some(
+                        owner
+                            .install_prepared_term_build(
+                                &domain.lease,
+                                Box::new([]),
+                                RegionSetFragmentInstallVHeapBase::default(),
+                                plan,
+                            )
+                            .unwrap()
+                            .exported_root,
+                    )
+                } else {
+                    None
+                };
+                let writer = if fitting {
+                    let payload = OwnedBitstringBytes::try_from_vec(bytes.clone(), bits).unwrap();
+                    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+                        assert!(roots.is_empty());
+                        let writer = builder.fresh_writable_from_placeholder(&payload)?;
+                        builder.select_result(writer)
+                    })
+                    .unwrap()
+                    .prepare_same_vm_process_term_build(
+                        |_atom| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let before = owner.owner_identity().unwrap();
+                    let commit = match owner.try_install_prepared_term_tail_build(
+                        &domain.lease,
+                        &[],
+                        plan,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    ) {
+                        Ok(Ok(commit)) => commit,
+                        Ok(Err(_)) => {
+                            panic!("the full-extent fresh seed must fit its admitted tail")
+                        }
+                        Err((_, rejection)) => panic!("fresh seed tail rejected: {rejection:?}"),
+                    };
+                    assert!(commit.rewritten_existing_roots.is_none());
+                    assert_eq!(owner.owner_identity().unwrap(), before);
+                    commit.exported_root
+                } else {
+                    install_placeholder_writer(
+                        &domain,
+                        &mut owner,
+                        OwnedBitstringBytes::try_from_vec(bytes.clone(), bits).unwrap(),
+                        None,
+                    )
+                };
+                assert_eq!(
+                    active_writable_state(&owner, writer),
+                    (Some(1), 1, true, true, expected_charge, bytes.clone())
+                );
+                owner.finalize_fresh_writable_binary(writer).unwrap();
+                assert_eq!(
+                    active_writable_state(&owner, writer),
+                    (Some(1), 1, false, false, expected_charge, bytes.clone())
+                );
+                owner
+                    .with_term_ref(&domain.lease, writer, |term| {
+                        assert_eq!(term.bitstring_bit_len().unwrap(), Some(bits));
+                    })
+                    .unwrap();
+                if let Some(root) = retained {
+                    owner
+                        .with_term_ref(&domain.lease, root, |term| {
+                            assert_eq!(term.tuple_arity().unwrap(), Some(1));
+                            term.with_tuple_element(0, |value| {
+                                assert_eq!(value.as_small(), Some(37))
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap();
+                }
+                owner.close();
+            }
         }
 
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
