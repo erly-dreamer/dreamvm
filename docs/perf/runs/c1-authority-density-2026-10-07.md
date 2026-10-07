@@ -71,6 +71,13 @@ records the exact source path, executable binding and diagnostic limits.
 Nominal ticket size is not retained memory on this worker and does not explain
 the historical density difference. Resource acceptance remains open.
 
+The same frozen executable's original parked task also has
+`lexical_semantic_workspace=None`. Its optional pointer occupies eight nominal
+bytes; the absent workspace payload would occupy 616 nominal bytes. This
+worker retains neither that box nor its high-water scratch backing. The
+observation rules out this particular retained workspace as the explanation
+for the historical difference; it does not establish other workers' storage.
+
 ## Replay
 
 Serialize builds and runtimes before replay. Use the ordinary CLI default
