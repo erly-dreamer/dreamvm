@@ -81,3 +81,27 @@ fn debugger_registration_session_and_stale_target_match_otp() {
         "debugger registration must match OTP 29.0.5 +D"
     );
 }
+
+#[test]
+fn debugger_breakpoint_narrowed_line_preserves_original_error_term() {
+    let mut harness = Harness::new();
+    harness.configure_debugger(true);
+    harness
+        .load_fixture(FIXTURE)
+        .expect("attach fixture must load");
+    harness
+        .load_fixture("erl_debugger_breakpoints_test")
+        .expect("instrumented breakpoint fixture must load");
+    let result = harness
+        .run_scheduled_etf(
+            FIXTURE,
+            "breakpoint_probe",
+            &[atom("erl_debugger_breakpoints_test"), integer(36)],
+        )
+        .result
+        .map(portable)
+        .unwrap_or_else(|error| panic!("breakpoint_probe/2 raised: {error}"));
+    // Captured from these committed bytes on OTP 29.0.5 with +D:
+    // breakpoint_probe(erl_debugger_breakpoints_test, 36) returns five true values.
+    assert_eq!(result, Term::Tuple(vec![atom("true"); 5]));
+}

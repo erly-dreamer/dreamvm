@@ -2841,3 +2841,9 @@ windows remain sub binaries; inline imported literals remain heap binaries.
 Match contexts use the checked source projection and OTP's SUB_BITS meaning.
 OTP `erl_map.c::erts_internal_term_type_1` owns the classification precedent;
 map classification remains the existing selected map contract.
+
+Qualified debugger line changes borrow the canonical VM breakpoint set with a
+scoped capacity admission. The existing stateless result is ready before the
+loan begins; insert or removal updates that same set and its actual hot-path
+count without allocation. No reservation registry or second breakpoint owner
+survives the call.

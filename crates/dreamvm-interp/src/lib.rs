@@ -15827,10 +15827,15 @@ struct ResidentBinaryMatchAnswer {
 
 #[derive(Clone)]
 enum ErlDebuggerBreakpointVerdict {
+    Accepted {
+        module: erly_symbols::Atom,
+        line: u32,
+        install: bool,
+    },
     ModuleMissing(erly_symbols::Atom),
     LineRejected {
         unsupported: bool,
-        line: u32,
+        line: i64,
     },
     MatchCount {
         module: erly_symbols::Atom,
@@ -16679,7 +16684,10 @@ impl ErlDebuggerBreakpointVerdict {
     fn is_erl_debugger_verdict(&self) -> bool {
         matches!(
             self,
-            Self::ModuleMissing(_) | Self::LineRejected { .. } | Self::Enumeration(_)
+            Self::Accepted { .. }
+                | Self::ModuleMissing(_)
+                | Self::LineRejected { .. }
+                | Self::Enumeration(_)
         )
     }
 
@@ -16688,6 +16696,15 @@ impl ErlDebuggerBreakpointVerdict {
     }
 
     fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        if matches!(&self, Self::Accepted { .. }) {
+            return PreparedTermBuildPlan::build(0, |builder, roots| {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let result = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(result)
+            });
+        }
         if let Self::MatchCount { count, .. } = &self {
             let count =
                 i64::try_from(*count).map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
@@ -16774,8 +16791,11 @@ impl ErlDebuggerBreakpointVerdict {
                         erly_symbols::Atom::from_utf8(reason.as_bytes())
                             .expect("the debugger rejection is a valid atom"),
                     )?;
-                    let line = builder.small(i64::from(line))?;
+                    let line = builder.small(line)?;
                     builder.tuple(&[reason, line])?
+                }
+                Self::Accepted { .. } => {
+                    unreachable!("the accepted breakpoint returns its ok plan above")
                 }
                 Self::MatchCount { .. } => {
                     unreachable!("the debugger match count returns its scalar plan above")
@@ -70558,37 +70578,69 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let terms = self.proc_ctx.as_deref()?.term_context?;
-            let m_atom = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+            let m_atom = match with_selected_resident_term(terms, self.process.x_regs[0], |value| {
                 value.as_atom().map_err(|_| ())?.ok_or(())
-            })
-            .ok()?;
-            let line = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
-                value
-                    .as_small()
-                    .filter(|line| *line > 0)
-                    .and_then(|line| u32::try_from(line).ok())
-                    .ok_or(())
-            })
-            .ok()?;
-            let flag_ok = with_selected_resident_term(terms, self.process.x_regs[2], |value| {
-                let flag = value.as_atom().map_err(|_| ())?.ok_or(())?;
-                matches!(flag.as_str(), "true" | "false")
-                    .then_some(())
-                    .ok_or(())
-            })
-            .is_ok();
-            if !flag_ok {
-                return None;
-            }
+            }) {
+                Ok(module) => module,
+                Err(()) => {
+                    return Some(Err(self
+                        .process
+                        .request_error_atom_materialization("badarg")
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+            };
+            let (original_line, line) =
+                match with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                    let original = value.as_small().ok_or(())?;
+                    // OTP erl_debugger.c::erl_debugger_breakpoint_3 narrows its
+                    // signed Small to C int before checking positivity.
+                    let line = original as i32;
+                    (line > 0).then_some((original, line as u32)).ok_or(())
+                }) {
+                    Ok(line) => line,
+                    Err(()) => {
+                        return Some(Err(self
+                            .process
+                            .request_error_atom_materialization("badarg")
+                            .unwrap_or_else(
+                                InterpError::ResidentExceptionMaterializationFailed,
+                            )));
+                    }
+                };
+            let install =
+                match with_selected_resident_term(terms, self.process.x_regs[2], |value| {
+                    let flag = value.as_atom().map_err(|_| ())?.ok_or(())?;
+                    match flag.as_str() {
+                        "true" => Ok(true),
+                        "false" => Ok(false),
+                        _ => Err(()),
+                    }
+                }) {
+                    Ok(install) => install,
+                    Err(()) => {
+                        return Some(Err(self
+                            .process
+                            .request_error_atom_materialization("badarg")
+                            .unwrap_or_else(
+                                InterpError::ResidentExceptionMaterializationFailed,
+                            )));
+                    }
+                };
 
             let verdict = match self.debugger_loaded_module(&m_atom) {
                 None => ErlDebuggerBreakpointVerdict::ModuleMissing(m_atom),
                 Some(module) if module.module().breakpoint_lines.contains_line(line) => {
-                    return None;
+                    ErlDebuggerBreakpointVerdict::Accepted {
+                        module: m_atom,
+                        line,
+                        install,
+                    }
                 }
                 Some(module) => ErlDebuggerBreakpointVerdict::LineRejected {
                     unsupported: module.module().line_map.contains_line(line),
-                    line,
+                    line: original_line,
                 },
             };
             Some(
@@ -72230,6 +72282,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 },
             });
         }
+        // The ready result and destination are admitted before registry effects.
+        // Keep the sole registry loan through its allocation-free mutation; a
+        // capacity refusal leaves the original ready holder completely intact.
+        let mut line_breakpoint = if let Some(holder) = self.process.resident_stateless_bif.as_ref()
+            && matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return))
+            && let Some(ErlDebuggerBreakpointVerdict::Accepted { install, .. }) =
+                holder.erl_debugger_breakpoint.as_ref()
+        {
+            let vm = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|context| context.vm_registries)
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            match dreamvm_bif_erlang::debugger::prepare_line_breakpoint(vm, *install) {
+                Ok(prepared) => Some(prepared),
+                Err(_) => {
+                    return Err(InterpError::Yielded {
+                        resume_ip: self.process.ip,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let holder = self
             .process
             .resident_stateless_bif
@@ -72273,7 +72349,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .commit_effect();
                     }
                     if let Some(verdict) = holder.erl_debugger_breakpoint.as_ref() {
-                        verdict.commit();
+                        match verdict {
+                            ErlDebuggerBreakpointVerdict::Accepted {
+                                module,
+                                line,
+                                install,
+                            } => {
+                                line_breakpoint
+                                    .take()
+                                    .expect(
+                                        "an accepted breakpoint retains its admitted registry loan",
+                                    )
+                                    .commit(module.clone(), *line, *install);
+                            }
+                            _ => verdict.commit(),
+                        }
                     }
                     self.process
                         .write_process_word(holder.destination, holder.result)?;
@@ -72378,6 +72468,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
         }));
+        drop(line_breakpoint);
         if let Some(owner) = owner {
             let retained = if matches!(&result, Ok(Ok(DispatchStep::Continue))) {
                 // Ordinary replay retains the move-only owner in cur_module.

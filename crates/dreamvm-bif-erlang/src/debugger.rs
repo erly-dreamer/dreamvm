@@ -196,6 +196,64 @@ pub fn is_line_breakpoint(module: &Atom, line: u32) -> bool {
         .contains(&(module.clone(), line))
 }
 
+/// Scoped capacity admission for one qualified line-breakpoint mutation.
+///
+/// The interpreter admits its original result before acquiring this loan.
+/// Retaining the write guard prevents another insertion from consuming the
+/// reserved capacity. The loan owns no additional registry or term source.
+#[doc(hidden)]
+pub struct PreparedLineBreakpoint<'a> {
+    lines: std::sync::RwLockWriteGuard<'a, std::collections::HashSet<(Atom, u32)>>,
+    count: &'a std::sync::atomic::AtomicUsize,
+    install: bool,
+}
+
+/// Reserve the canonical registry capacity before a retained call commits.
+///
+/// # Errors
+///
+/// Returns allocation refusal without changing installed breakpoints.
+///
+/// # Panics
+///
+/// Panics if the canonical line-breakpoint lock is poisoned.
+#[doc(hidden)]
+pub fn prepare_line_breakpoint(
+    vm: &crate::VmRegistries,
+    install: bool,
+) -> Result<PreparedLineBreakpoint<'_>, std::collections::TryReserveError> {
+    let mut lines = vm
+        .line_breakpoints
+        .write()
+        .expect("debugger registry poisoned");
+    if install {
+        lines.try_reserve(1)?;
+    }
+    Ok(PreparedLineBreakpoint {
+        lines,
+        count: &vm.line_bp_count,
+        install,
+    })
+}
+
+impl PreparedLineBreakpoint<'_> {
+    /// Commit the original qualified mutation without allocating.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the call changes its admitted install flag.
+    pub fn commit(mut self, module: Atom, line: u32, install: bool) {
+        assert_eq!(self.install, install, "one admitted breakpoint intent");
+        if install {
+            if self.lines.insert((module, line)) {
+                self.count.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if self.lines.remove(&(module, line)) {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Install a breakpoint at `(module, line)`. Returns `true` if newly added.
 ///
 /// # Panics

@@ -1007,3 +1007,19 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   Verified by creating a session on such a server, running the exact bare
   `kill-session` the suite runs, and confirming the private server exits while
   the developer's sessions remain.
+
+## Debugger breakpoint line conversion
+
+- **Audit:** does line validation and lookup use OTP's narrowed C `int`, while
+  an unsuccessful line lookup returns the original Small term?
+- **Mechanism:** OTP 29.0.5 `erts/emulator/beam/erl_debugger.c`,
+  `erl_debugger_breakpoint_3`, requires a Small, assigns `signed_val` to `int`,
+  then rejects nonpositive narrowed values. A positive wrapped line searches
+  the actual instrumented line. A missing line reports `{badkey, Line}` with
+  the original argument. A wide Small can therefore arm line 36 after wrapping
+  while a different wide Small remains intact in the error result.
+- **Mitigation:** preserve the original argument for result construction and
+  use its signed 32-bit conversion only for validation and line search. Do not
+  replace Small qualification with arbitrary integer conversion.
+- **Test:** `debugger_breakpoint_narrowed_line_preserves_original_error_term`
+  uses the existing instrumented fixture and pinned OTP with `+D`.

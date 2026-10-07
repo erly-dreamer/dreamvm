@@ -2603,3 +2603,10 @@ the original heap owner admits both roots. Any numeric graph retains the
 ordinary exact or equivalent comparison. The scalar answer allocates no graph
 workspace and changes neither the root holder nor the continuation's scan-work
 charge; it does not enter or replace a retained semantic-pair operation.
+
+Accepted `erl_debugger:breakpoint/3` calls retain the qualified module, line,
+and install flag in the original stateless result holder. Once its result and
+destination are admitted, a scoped loan reserves capacity in the canonical
+line-breakpoint registry before withdrawing that holder. Refusal retains the
+same ready terminal at its original IP. The mutation commits once without
+allocation; the registry loan ends before independent source retirement.

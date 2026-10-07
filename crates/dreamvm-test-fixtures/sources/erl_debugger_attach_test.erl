@@ -19,7 +19,7 @@
 %% Differential oracle: run this module on OTP 29 started with `erl +D`
 %% (debugger support), which is required for erl_debugger:register/1 to work.
 -module(erl_debugger_attach_test).
--export([run/0, registration_probe/0]).
+-export([run/0, registration_probe/0, breakpoint_probe/2]).
 
 run() ->
     Parent = self(),
@@ -86,3 +86,23 @@ registration_badarg(Fun) ->
     try Fun() of _ -> false
     catch error:badarg -> true
     end.
+
+%% OTP narrows a Small line to C int for search, but returns the original
+%% term in a failed line verdict. The supplied fixture remains instrumented.
+breakpoint_probe(Module, Line) ->
+    InvalidModule = registration_badarg(fun() ->
+        erl_debugger:breakpoint([], Line, true)
+    end),
+    NegativeAfterNarrowing = registration_badarg(fun() ->
+        erl_debugger:breakpoint(Module, 2147483648, true)
+    end),
+    InvalidFlag = registration_badarg(fun() ->
+        erl_debugger:breakpoint(Module, Line, invalid)
+    end),
+    WideLine = 4294967296 + Line,
+    Armed = erl_debugger:breakpoint(Module, WideLine, true) =:= ok,
+    ok = erl_debugger:breakpoint(Module, Line, false),
+    WideMissing = 4294967296 + 9999,
+    OriginalError = erl_debugger:breakpoint(Module, WideMissing, true)
+        =:= {error, {badkey, WideMissing}},
+    {InvalidModule, NegativeAfterNarrowing, InvalidFlag, Armed, OriginalError}.
