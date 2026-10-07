@@ -3,6 +3,9 @@
 // one ResidentStore. The surrounding Scheduler owns disjoint interpreter I/O,
 // services, and observations for each exact leased slot.
 
+#[cfg(test)]
+rustler::init!("Elixir.PortedNif.Native");
+
 pub mod affinity;
 #[cfg(feature = "test-observability")]
 pub mod authority_observation;
@@ -7277,6 +7280,44 @@ mod tests {
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
 
+    // The ordinary loaded tracer NIF boundary contains a Rust panic as its
+    // genuine rust_panic outcome. The accepted Home start must still finish.
+    mod start_callback_probe {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        pub(super) static OPEN: AtomicUsize = AtomicUsize::new(0);
+        pub(super) static OUT: AtomicUsize = AtomicUsize::new(0);
+        rustler::atoms! { open, out, trace, ok }
+        #[rustler::nif]
+        fn enabled(
+            _tag: rustler::Atom,
+            _state: rustler::Term<'_>,
+            _subject: rustler::Term<'_>,
+        ) -> rustler::Atom {
+            trace()
+        }
+        #[rustler::nif(name = "trace")]
+        fn emit<'a>(
+            env: rustler::Env<'a>,
+            tag: rustler::Atom,
+            state: rustler::Term<'a>,
+            subject: rustler::Term<'a>,
+            message: rustler::Term<'a>,
+            _options: rustler::Term<'a>,
+        ) -> rustler::NifResult<rustler::Atom> {
+            if tag == open() {
+                OPEN.fetch_add(1, Ordering::SeqCst);
+                panic!("original Open tracer callback failure");
+            }
+            if tag == out() {
+                OUT.fetch_add(1, Ordering::SeqCst);
+            }
+            let observer: rustler::LocalPid = state.decode()?;
+            env.send(&observer, (trace(), subject, tag, message))
+                .map_err(|_| rustler::Error::BadArg)?;
+            Ok(ok())
+        }
+    }
+
     // Both sources enter the real Home FIFO before either reads the Port row.
     // The second probe must observe the first accepted publication, including
     // when the original service actor no longer has a resident body.
@@ -7839,11 +7880,76 @@ mod tests {
                     .unwrap();
                 assert!(displaced.is_none());
             }
-            for (executable, cancelled) in [
-                ("/bin/cat", false),
-                ("/dream-file02-missing-executable", false),
-                ("/bin/cat", true),
+            for (executable, cancelled, callback_incident) in [
+                ("/bin/cat", false, false),
+                ("/dream-file02-missing-executable", false, false),
+                ("/bin/cat", true, false),
+                ("/bin/cat", false, true),
             ] {
+                if callback_incident {
+                    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                        "Elixir.PortedNif.Native",
+                    ))
+                    .unwrap();
+                    let module =
+                        dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+                            .unwrap();
+                    let module = sched.activate_portable_module(Arc::new(module)).unwrap();
+                    let load = sched.atom_table().intern("load").unwrap();
+                    let loader = sched.spawn_activated_module(
+                        module,
+                        EntryPoint {
+                            function: load,
+                            args: Vec::new(),
+                        },
+                        SpawnOpts::default(),
+                    );
+                    let mut loaded = false;
+                    for _ in 0..1000 {
+                        if matches!(sched.run_one(), RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) if pid == &loader)
+                        {
+                            loaded = true;
+                            break;
+                        }
+                    }
+                    assert!(loaded, "genuine Rustler initialization completes");
+                    start_callback_probe::OPEN.store(0, std::sync::atomic::Ordering::SeqCst);
+                    start_callback_probe::OUT.store(0, std::sync::atomic::Ordering::SeqCst);
+                    let state_plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                        let observer = builder.pid(tracer.clone())?;
+                        builder.select_result(observer)
+                    })
+                    .unwrap();
+                    let (state, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                        sched.kernel.state().term_domain_lease(),
+                        state_plan,
+                        |atom: Atom| sched.atom_table().intern(atom.as_str()),
+                    )
+                    .unwrap();
+                    assert!(!incident);
+                    let displaced = {
+                        let mut sessions = registries.trace.write().unwrap();
+                        let reservation = sessions
+                            .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 0)
+                            .unwrap();
+                        sessions
+                            .publish_selected_new_port_trace(
+                                &reservation,
+                                SelectedTraceePublication::Set {
+                                    flags: dreamvm_trace::flags::TRACE_PORTS
+                                        | dreamvm_trace::flags::TRACE_SCHED_PORTS,
+                                    association: SelectedTraceeAssociation::Direct(
+                                        SelectedTraceDestination::Module {
+                                            module: Atom::known("Elixir.PortedNif.Native"),
+                                            state,
+                                        },
+                                    ),
+                                },
+                            )
+                            .unwrap()
+                    };
+                    drop(displaced);
+                }
                 let mut args = Vec::new();
                 for observer in [true, false] {
                     let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
@@ -7964,7 +8070,26 @@ mod tests {
                         "original terminal waits for exact start/Out/Exit receipt"
                     );
                 } else if executable == "/bin/cat" {
-                    assert_eq!(events, ["open", "in", "out", "getting_linked"]);
+                    if callback_incident {
+                        assert_eq!(events, ["in", "out", "getting_linked"]);
+                        assert_eq!(
+                            start_callback_probe::OPEN.load(std::sync::atomic::Ordering::SeqCst),
+                            1
+                        );
+                        assert_eq!(
+                            start_callback_probe::OUT.load(std::sync::atomic::Ordering::SeqCst),
+                            1
+                        );
+                        assert!(
+                            sched
+                                .kernel
+                                .test_pending_port_start_identity(&caller)
+                                .is_none(),
+                            "the original accepted callback/start head has retired"
+                        );
+                    } else {
+                        assert_eq!(events, ["open", "in", "out", "getting_linked"]);
+                    }
                     assert_eq!(
                         result.unwrap(),
                         vec![

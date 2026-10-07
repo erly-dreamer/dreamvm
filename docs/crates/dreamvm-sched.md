@@ -11,7 +11,12 @@ prefix, actual host start and owed Out before returning the completed source.
 Inheritance publishes before callback suspension; PORTS-only Open uses the
 same path without scheduling events. The real BEAM start probe exercises
 success, missing-executable failure, and caller cancellation after actual moving
-collection of the retained result root. Public trace masks remain held.
+collection of the retained result root. A genuine loaded tracer NIF also
+panics on Open; its contained rust_panic callback failure cannot suppress the
+actual host start or owed Out. The same proof checks one Open attempt, one Out,
+exact returned Port, and completed original head retirement. Existing hostile
+owner retirement proofs cover panic payload destruction separately. Public
+trace masks remain held.
 
 An accepted start waiter preadmits its exact Port and original Home endpoint.
 External Port cleanup precedes execution-holder projection. It withdraws the
