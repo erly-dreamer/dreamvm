@@ -736,6 +736,12 @@ Return tracing passes borrowed module and function atom names to the trace
 router. Tail-unwind stack walks and ordinary returns do not allocate temporary
 name strings.
 
+`MakeFun3` replay checks its original environment shape and arity, then uses
+its existing holder validator for instruction, target, destination, module
+owner and argument count. The original holder retains the FunT answer;
+replay does not reconstruct module/function atoms or the creator anchor.
+Initial construction and terminal/root withdrawal remain unchanged.
+
 `MakeFun3` retains the current VM's init-pid provenance anchor, not the pid of
 the process executing the instruction. OTP uses `erts_init_process_id` for
 every local fun in both `NEW_FUN_EXT` and `fun_info(Fun, pid)`. The ETF layer

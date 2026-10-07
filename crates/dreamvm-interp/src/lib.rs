@@ -77184,6 +77184,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if environment_len != env.len() || *arity > u32::from(u8::MAX) {
                 return Err(InterpError::MalformedLexicalOperand);
             }
+            if self.process.resident_stateless_bif.is_some() {
+                // The original holder already retains the qualified FunT answer.
+                // Replay validates that same owner and request before consuming
+                // its terminal; it does not reconstruct creation metadata.
+                return match self.process.validate_resident_stateless_bif_replay(
+                    ResidentBifTarget::MakeFun3,
+                    ResidentStatelessBifSite::Bif,
+                    *dst,
+                    Label::NO_FAIL,
+                    false,
+                    &module.shared(),
+                    env.len(),
+                ) {
+                    Ok(()) => self.finish_resident_stateless_bif_replay(),
+                    Err(error) => Err(error),
+                };
+            }
             let new_uniq = match module.metadata.source_identity {
                 dreamvm_loader::BeamSourceIdentity::RawBeam(_) => Some(module.metadata.md5),
                 dreamvm_loader::BeamSourceIdentity::Synthetic => None,
