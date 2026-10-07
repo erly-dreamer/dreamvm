@@ -1141,9 +1141,6 @@ fn fragment_binary_payload(
                 return Err(FragmentProjectionRejection::MalformedObject);
             }
             let bit_start = payload[2].scalar_payload_bits();
-            if kind == ObjectKind::Binary && !bit_start.is_multiple_of(8) {
-                return Err(FragmentProjectionRejection::MalformedObject);
-            }
             let raw_id = u32::try_from(payload[3].scalar_payload_bits())
                 .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
             if raw_id > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
@@ -1168,9 +1165,6 @@ fn fragment_binary_payload(
                 return Err(FragmentProjectionRejection::MalformedObject);
             }
             let bit_start = payload[2].scalar_payload_bits();
-            if kind == ObjectKind::Binary && !bit_start.is_multiple_of(8) {
-                return Err(FragmentProjectionRejection::MalformedObject);
-            }
             let carrier = match payload[3].decode() {
                 Ok(DecodedFragmentStorageWord::Local(reference))
                     if reference.kind() == FragmentReferenceKind::Boxed =>
@@ -4154,7 +4148,7 @@ mod tests {
             &proof,
             ObjectKind::Binary,
             FragmentObjectShape::Binary,
-            &[BINARY_WINDOW_LEASED, 520, 8, 1],
+            &[BINARY_WINDOW_LEASED, 520, 1, 1],
         )
         .seal()
         .unwrap()
@@ -4172,7 +4166,7 @@ mod tests {
             FragmentBinaryProjection::Leased {
                 kind: ObjectKind::Binary,
                 bit_len: 520,
-                bit_start: 8,
+                bit_start: 1,
                 lease_id,
                 lease_word_offset: 4,
             } if lease_id.get() == 1
@@ -4381,11 +4375,6 @@ mod tests {
                 ObjectKind::Binary,
                 FragmentObjectShape::Binary,
                 vec![BINARY_WINDOW_INLINE, 1, 1_u64 << 63],
-            ),
-            (
-                ObjectKind::Binary,
-                FragmentObjectShape::Binary,
-                vec![BINARY_WINDOW_LEASED, 520, 1, 1],
             ),
             (
                 ObjectKind::Binary,

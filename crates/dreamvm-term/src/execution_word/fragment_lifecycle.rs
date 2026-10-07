@@ -1639,8 +1639,7 @@ fn validate_fragment_binary_window(
         || (owner.is_forced_retained() && bit_start == 0 && bit_len == accessible_bits);
     if end > accessible_bits
         || !small_is_exact_forced
-        || (kind == ObjectKind::Binary
-            && (!bit_start.is_multiple_of(8) || !bit_len.is_multiple_of(8)))
+        || (kind == ObjectKind::Binary && !bit_len.is_multiple_of(8))
     {
         return Err(FragmentBuildRejection::BinaryManifestWindow);
     }

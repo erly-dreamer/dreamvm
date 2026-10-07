@@ -85726,6 +85726,10 @@ mod tests {
                 assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
             })
             .unwrap();
+        let detached = owner
+            .detach_fragment_root_batch(&domain.lease, &[extraction.exported_root])
+            .unwrap();
+        assert_eq!(detached.report.manifest_leases, 1);
         owner.close();
     }
 

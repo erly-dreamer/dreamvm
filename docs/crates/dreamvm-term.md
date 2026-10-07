@@ -73,7 +73,9 @@ ordinary build relocation preserves its slot, while collection rewrites the
 window edge through the canonical compacting map. A view may outlive the
 original public root because that edge keeps the carrier reachable.
 
-Small and unaligned byte-binary extraction keeps the existing copy policy.
+Small byte-binary extraction keeps the existing copy policy. Large BEAM
+match views preserve their backing bit offset through Fragment detachment;
+host retained-range projection separately normalizes unaligned bytes.
 An active writable source uses its pinned immutable portable lease instead of
 aliasing the mutable writer. Portable host recipes without an admitted source
 root continue to publish fresh carrier authority. Context-tail normalization
