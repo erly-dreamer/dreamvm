@@ -305,7 +305,13 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         node.drive_scheduler_boot_once(&mut scheduler)
             .await
             .expect("selected prepared FIFO drive must not error");
-        for ev in peer_out_conn.poll().await.expect("poll outbound peer") {
+        // A drive advances one retained encoding/frame stage. A quiet peer
+        // must not block the next producer turn before that frame exists.
+        for ev in peer_out_conn
+            .poll_with_timeout(Duration::from_millis(10))
+            .await
+            .expect("poll outbound peer")
+        {
             if let erly_erldist_tokio::DistEvent::Message(msg) = ev
                 && matches!(msg.as_ref(), DistMessage::Send { .. })
             {
@@ -315,7 +321,6 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         if got_outbound {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(got_outbound, "the outbound peer must receive DREAM's SEND");
 

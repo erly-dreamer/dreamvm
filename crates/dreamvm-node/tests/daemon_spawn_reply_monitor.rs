@@ -172,9 +172,12 @@ fn spawn_ref(peer_node: &str, id: &[u32]) -> ErlRef {
 
 async fn drive_selected_reply(node: &mut DreamNode, scheduler: &mut Scheduler) {
     for _ in 0..12 {
-        node.drive_scheduler_boot_once(scheduler)
+        // Transport owns the reply frame; the scheduler owns staged child exit.
+        // Use the ordinary drive's timer-aware read while both complete.
+        let _ = scheduler.run_one();
+        node.drive_scheduler_once(scheduler)
             .await
-            .expect("selected daemon drive must advance the spawn reply");
+            .expect("selected daemon drive must advance the spawn reply and child exit");
     }
 }
 
@@ -252,6 +255,10 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
     // a DOP_MONITOR_P_EXIT to the remote watcher (the requester).
     scheduler.terminate_process(&child, ExitReason::Normal);
     drive_selected_reply(&mut node, &mut scheduler).await;
+    assert!(
+        !scheduler.test_contains_resident(&child),
+        "the original child exit must complete before observing its remote DOWN"
+    );
 
     assert!(
         saw_monitor_p_exit(&mut initiator, &request_ref).await,
