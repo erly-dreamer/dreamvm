@@ -816,7 +816,7 @@ instruction, operand, module value, portable image entry, binary command,
 binary segment, operand role, fact kind, and fact-bound shape. Focused tests
 prove that equal source literals retain distinct indices, repeated occurrences
 reuse the exact source root, each zero-environment `FunT` row contributes one
-root, schema 9 rejects before module decoding, and schema 11 preserves the
+root, schemas 9 and 10 reject before module decoding, and schema 11 preserves the
 complete image and every reference to it. Corruption tests cover payload,
 instruction, collection, string, and ETF limits; truncation; unknown primary
 and secondary tags; dangling labels; trailing bytes; hidden atom identities;

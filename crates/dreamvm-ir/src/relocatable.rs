@@ -4827,8 +4827,8 @@ mod tests {
 
         let mut module = simple_module();
         module.name = indexed("erlang", 0);
-        module.functions[0].name = indexed("spawn_link", 1);
-        module.functions[0].arity = 1;
+        module.functions[0].name = indexed("spawn_link", 3);
+        module.functions[0].arity = 3;
         module.instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::NifStart,
@@ -4840,16 +4840,16 @@ mod tests {
         bifs.extend_process_bif_resolver();
         let module_atom = atom("erlang");
         let function_atom = atom("spawn_link");
-        assert_eq!(bifs.lookup_nif_intercept("erlang", "spawn_link", 1), None);
+        assert_eq!(bifs.lookup_nif_intercept("erlang", "spawn_link", 3), None);
         assert_eq!(
-            bifs.resolve_static_bif(&module_atom, &function_atom, 1),
+            bifs.resolve_static_bif(&module_atom, &function_atom, 3),
             None
         );
         let sentinel = bifs
-            .resolve_bif(&module_atom, &function_atom, 1)
-            .expect("spawn_link/1 process sentinel");
+            .resolve_bif(&module_atom, &function_atom, 3)
+            .expect("spawn_link/3 process sentinel");
         assert_eq!(
-            bifs.resolve_nif_intercept(&module_atom, &function_atom, 1),
+            bifs.resolve_nif_intercept(&module_atom, &function_atom, 3),
             Some(sentinel),
         );
 
@@ -4863,7 +4863,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             decoded.instructions[1],
-            Instruction::NifStartBifIntercept { bif, arity: 1 } if bif == sentinel
+            Instruction::NifStartBifIntercept { bif, arity: 3 } if bif == sentinel
         ));
         assert!(bifs.process_bif_index(sentinel).is_some());
         assert_eq!(
@@ -4924,18 +4924,20 @@ mod tests {
     }
 
     #[test]
-    fn prior_relocatable_schema_nine_is_rejected() {
-        let (mut bytes, _) = encoded_simple();
-        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&9_u32.to_le_bytes());
-        assert!(matches!(
-            decode_relocatable_module(
-                &bytes,
-                &NoBifs,
-                BeamSourceIdentity::Synthetic,
-                true,
-                RelocatableDecodeLimits::default(),
-            ),
-            Err(RelocatableCodecError::UnsupportedVersion(9))
-        ));
+    fn prior_relocatable_schemas_are_rejected() {
+        for version in [9_u32, 10_u32] {
+            let (mut bytes, _) = encoded_simple();
+            bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&version.to_le_bytes());
+            assert!(matches!(
+                decode_relocatable_module(
+                    &bytes,
+                    &NoBifs,
+                    BeamSourceIdentity::Synthetic,
+                    true,
+                    RelocatableDecodeLimits::default(),
+                ),
+                Err(RelocatableCodecError::UnsupportedVersion(found)) if found == version
+            ));
+        }
     }
 }
