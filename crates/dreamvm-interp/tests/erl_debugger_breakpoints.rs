@@ -94,12 +94,14 @@ fn breakpoint_enumeration_and_line_verdicts_match_otp() {
         .map(portable)
         .unwrap_or_else(|error| match error {
             dreamvm::VmError::CallError(error) => match *error {
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => panic!(
-                    "probe/1 raised {:?}: {:?}, stacktrace: {:?}",
-                    exception.class,
-                    portable(exception.reason),
-                    portable(exception.stacktrace),
-                ),
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "probe/1 raised {class:?}: {:?}, stacktrace: {:?}",
+                        portable(reason),
+                        portable(stacktrace),
+                    )
+                }
                 error => panic!("probe/1 failed: {error}"),
             },
             error => panic!("probe/1 failed: {error}"),
