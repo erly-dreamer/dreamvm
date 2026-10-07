@@ -47,10 +47,13 @@ suspend scheduler owners; the observation does not invent a blocked state.
 
 The startup cleanup ticket retains its exact child drive gate. Pending seating
 moves the already admitted gate into that ticket before resident publication;
-activation and release qualify the same gate identity. Ready cleanup removal
-follows receiver activation consumption and gate release. Completed cleanup is
-removed only for physical halt close. Ordinary idle bodies retain no separate
-gate owner.
+activation and release qualify the same gate identity. Ordinary BEAM birth
+release removes the released gate binding from the same cleanup ticket. The
+original ticket remains installed for accepted late-close arbitration; gate
+absence permits execution exactly as the released gate does. Ready cleanup
+removal follows receiver activation consumption and gate release. Completed
+cleanup is removed only for physical halt close. Ordinary idle bodies retain
+no separate gate owner.
 
 Pending execution keeps its complete spawn plan in one fallibly admitted cold
 slot. Local BEAM spawn reserves that empty slot before detaching argument roles;

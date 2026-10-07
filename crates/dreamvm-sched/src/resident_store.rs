@@ -2234,8 +2234,8 @@ impl ResidentStore {
     }
 
     /// Restore the existing spawn discovery seat after parent publication.
-    /// The receipt has already released this exact shared gate; no new gate
-    /// or process identity is admitted here.
+    /// Publication releases the exact shared gate retained by the receipt;
+    /// no new gate or process identity is admitted here.
     #[cfg(feature = "beam")]
     pub(crate) fn release_selected_beam_birth(
         &mut self,
@@ -2293,6 +2293,13 @@ impl ResidentStore {
                 body.process.flags.trace_flags = flags;
             }
             gate.release();
+            assert!(
+                body.startup_cleanup
+                    .as_ref()
+                    .expect("the qualified birth retains its cleanup ticket")
+                    .release_drive_gate(gate),
+                "birth publication releases its exact admitted drive gate"
+            );
             if let Some(pending) = pending {
                 self.commit_prepared_pending(pending);
             }
