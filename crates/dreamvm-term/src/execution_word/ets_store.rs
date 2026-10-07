@@ -658,6 +658,27 @@ pub struct ResidentEtsHashKeyCursor {
 }
 
 impl ResidentEtsHashKeyCursor {
+    /// Borrow the current exact key and its immutable object bucket together.
+    ///
+    /// # Errors
+    /// Returns projection refusal without advancing the retained key seat.
+    pub fn current_key_objects(
+        &self,
+    ) -> Result<(OwnedTerm, ResidentEtsObjectCursor), ResidentEtsSetStoreRejection> {
+        let entry = self
+            .cursor
+            .current()
+            .ok_or(ResidentEtsSetStoreRejection::Invariant)?;
+        let key = ets_root_into_owned(entry.key().clone())?;
+        Ok((
+            key,
+            ResidentEtsObjectCursor {
+                objects: entry.value().clone(),
+                next: 0,
+            },
+        ))
+    }
+
     /// Return one independently owned key and whether its bucket has live rows.
     ///
     /// # Errors

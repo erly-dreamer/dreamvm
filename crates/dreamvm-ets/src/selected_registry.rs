@@ -410,7 +410,96 @@ pub enum ResidentEtsRawKeyRejection {
     Projection,
 }
 
+/// Objects belonging to one selected key in the same immutable navigation version.
+#[must_use = "the selected bucket retains its immutable source"]
+pub enum ResidentEtsRawLookupCursor {
+    /// Exact hash bucket, including bag multiplicity.
+    Hash(ResidentEtsObjectCursor),
+    /// Exact ordered node object vector.
+    Ordered(crate::ResidentEtsOrderedObjectCursor),
+}
+
+impl ResidentEtsRawLookupCursor {
+    /// Number of retained objects.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Hash(cursor) => cursor.len(),
+            Self::Ordered(cursor) => cursor.len(),
+        }
+    }
+
+    /// Whether the selected bucket is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Advance one object without observing a newer table version.
+    ///
+    /// # Errors
+    /// Retains the selected object on source projection refusal.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsRawKeyRejection> {
+        match self {
+            Self::Hash(cursor) => cursor.next().map_err(|reason| match reason {
+                dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                    ResidentEtsRawKeyRejection::Allocation
+                }
+                _ => ResidentEtsRawKeyRejection::Projection,
+            }),
+            Self::Ordered(cursor) => Ok(cursor.next()),
+        }
+    }
+}
+
 impl ResidentEtsRawKeyCursor {
+    /// Freeze the current canonical key and its objects from one cursor version.
+    ///
+    /// # Errors
+    /// Refusal preserves the current seat and traversal state.
+    pub fn selected_lookup(
+        &self,
+    ) -> Result<(OwnedTerm, ResidentEtsRawLookupCursor), ResidentEtsRawKeyRejection> {
+        match &self.source {
+            ResidentEtsRawKeySource::Hash(cursor) => cursor
+                .current_key_objects()
+                .map(|(key, objects)| (key, ResidentEtsRawLookupCursor::Hash(objects)))
+                .map_err(|reason| match reason {
+                    dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                        ResidentEtsRawKeyRejection::Allocation
+                    }
+                    _ => ResidentEtsRawKeyRejection::Projection,
+                }),
+            ResidentEtsRawKeySource::Ordered(cursor) => {
+                let objects = cursor
+                    .current_objects()
+                    .ok_or(ResidentEtsRawKeyRejection::Projection)?;
+                let mut probe = cursor
+                    .current_objects()
+                    .ok_or(ResidentEtsRawKeyRejection::Projection)?;
+                let object = probe.next().ok_or(ResidentEtsRawKeyRejection::Projection)?;
+                let path = OwnedTermRolePath::root()
+                    .tuple_field(self.keypos - 1)
+                    .map_err(|_| ResidentEtsRawKeyRejection::Allocation)?;
+                let roles = object
+                    .select_same_backing_roles(Box::new([path]))
+                    .map_err(|failure| match failure.rejection {
+                        dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                            ResidentEtsRawKeyRejection::Allocation
+                        }
+                        _ => ResidentEtsRawKeyRejection::Projection,
+                    })?
+                    .into_roles();
+                let key = roles
+                    .into_iter()
+                    .next()
+                    .ok_or(ResidentEtsRawKeyRejection::Projection)?;
+                Ok((key, ResidentEtsRawLookupCursor::Ordered(objects)))
+            }
+        }
+    }
+
     /// Advance one canonical key seat, retaining deleted-anchor qualification.
     /// `live = false` validates a navigation anchor but is never a returned row.
     ///

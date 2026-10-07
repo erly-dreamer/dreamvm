@@ -2524,3 +2524,11 @@ role and uses the same complete-root detachment transaction. Ownership commit
 retains the original transfer and captured recipient publisher in the admitted
 ETS retirement token, so terminal cleanup and ordinary completion share the
 same postlease notification source.
+
+Selected ETS neighbor lookup keeps the raw version cursor in the original
+operation holder while comparing its inventoried anchor and candidate roots.
+After selecting a live key, its detached canonical key and object cursor come
+from that same immutable bucket or ordered node. Reserved output storage
+advances one object per charged step. The complete key-and-list result uses
+the existing prepared import and postlease retirement; it never performs a
+fresh lookup after navigation.

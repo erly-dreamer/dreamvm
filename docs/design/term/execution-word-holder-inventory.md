@@ -47,6 +47,17 @@ and caller termination consume the same token offlease, publishing the exact
 transfer notification before independently retiring source owners. This token
 contains no process-word root or second table authority.
 
+## Selected ETS neighbor lookup
+
+The original ETS operation holder retains the immutable raw navigation cursor,
+its selected bucket or ordered-node object cursor, and independently owned
+key and object roots. Resident anchor and candidate words occupy the existing
+inventoried key roles until selection. Output reservation precedes cursor
+replacement, and result planning precedes source withdrawal. The prepared
+result uses the existing complete-root import. Cancellation and completion
+retire both cursors through the same postlease cohort, with no fresh table
+snapshot or second result owner.
+
 ## Scope and exhaustiveness
 
 A holder belongs here when it can retain a term across an expression,

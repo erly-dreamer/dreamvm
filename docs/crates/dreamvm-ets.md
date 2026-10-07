@@ -38,6 +38,13 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 
 ## Selected operations
 
+`next_lookup/2` and `prev_lookup/2` retain one immutable navigation version
+through key comparison and object traversal. Their canonical stored key and
+complete object list come from the same bucket or ordered node. Hash tables
+share next/previous backend order; ordered tables use strict numeric term
+ordering and accept absent anchors. Destination refusal retries only the
+prepared import, and the cursor retires through the original postlease cohort.
+
 `rename/2` changes the one current name in table metadata. The registry
 publishes a named-table index change under its existing directory locks,
 revalidating the exact table, original named locator, and caller write access.

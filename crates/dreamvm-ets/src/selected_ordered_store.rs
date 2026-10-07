@@ -392,6 +392,17 @@ impl ResidentEtsOrderedSnapshotCursor {
         Ok(())
     }
 
+    /// Retain the exact object vector of the most recently returned key.
+    #[must_use]
+    pub fn current_objects(&self) -> Option<ResidentEtsOrderedObjectCursor> {
+        self.objects
+            .as_ref()
+            .map(|objects| ResidentEtsOrderedObjectCursor {
+                objects: Arc::clone(objects),
+                next: 0,
+            })
+    }
+
     /// Clone at most one independently owned object and advance.
     ///
     /// # Errors

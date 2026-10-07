@@ -74,6 +74,13 @@ The owner can hand a table to another live local process with
 receives `{'ETS-TRANSFER', Table, PreviousOwner, Gift}`. The table keeps its
 contents and heir settings; the gift can be any BEAM value.
 
+`ets:next_lookup(Table, Key)` and `ets:prev_lookup(Table, Key)` return
+`{NeighborKey, Objects}`, or `'$end_of_table'` when no neighbor remains.
+The key and its objects come from one table version. Ordered sets navigate
+strictly above or below the anchor, even when that anchor is absent. Hash
+tables require an existing or fixed deleted anchor and use the same traversal
+order for both calls.
+
 A caveat worth planning around: a table dies with its owning process. If BEAM
 code owns the table, a Rust reader must handle the table disappearing during a
 restart.

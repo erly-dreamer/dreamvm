@@ -3884,6 +3884,8 @@ pub enum ResidentEtsOperation {
     RawLast,
     RawNext,
     RawPrevious,
+    NextLookup,
+    PreviousLookup,
     SuperUser,
     LookupBinaryInfo,
 }
@@ -4292,6 +4294,15 @@ impl ResidentEtsSetOptionsSource {
 
 fn retire_resident_ets_source_stage(stage: ResidentEtsStage) -> std::thread::Result<()> {
     let results = match stage {
+        ResidentEtsStage::RawLookup {
+            cursor,
+            objects,
+            owned,
+        } => [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cursor))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(objects))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owned))),
+        ],
         ResidentEtsStage::GiveAway { receipt, .. } => {
             let [gift, table] = receipt.retire();
             [gift, table, Ok(())]
@@ -4360,6 +4371,11 @@ enum ResidentEtsStage {
         ordered: bool,
         seen_anchor: bool,
         candidate_live: bool,
+    },
+    RawLookup {
+        cursor: ResidentEtsRawKeyCursor,
+        objects: dreamvm_ets::ResidentEtsRawLookupCursor,
+        owned: Vec<OwnedTerm>,
     },
     RawEnd,
     AllStart {
@@ -20727,6 +20743,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RawNext
                         | ResidentEtsOperation::RawPrevious
+                        | ResidentEtsOperation::NextLookup
+                        | ResidentEtsOperation::PreviousLookup
                         | ResidentEtsOperation::LookupBinaryInfo
                 )
                 .then_some(self.x_regs[1])
@@ -23238,6 +23256,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::RawStart { .. } | ResidentEtsStage::RawKeys { .. } => {
                 Ok(ResidentEtsAction::AdvanceRawKeys)
             }
+            ResidentEtsStage::RawLookup { .. } => Ok(ResidentEtsAction::AdvanceLookup),
             ResidentEtsStage::MatchPatternDetach { .. } => {
                 Ok(ResidentEtsAction::DetachMatchPattern)
             }
@@ -24735,6 +24754,96 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    fn select_ets_raw_lookup(
+        &mut self,
+        request: &ResidentEtsRequest,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request_geometry(request, request.owner.same_dispatch_owner(owner))?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::RawKeys { cursor, .. } = &holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        let (key, objects) = cursor.selected_lookup().map_err(|reason| match reason {
+            ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
+            ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
+        })?;
+        let capacity = objects
+            .len()
+            .checked_add(1)
+            .ok_or(ResidentEtsFailure::Allocation)?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(capacity)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        owned.push(key);
+        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let ResidentEtsStage::RawKeys { cursor, .. } = old else {
+            unreachable!("checked raw stage");
+        };
+        holder.candidate_root = None;
+        holder.stage = ResidentEtsStage::RawLookup {
+            cursor,
+            objects,
+            owned,
+        };
+        Ok(())
+    }
+
+    fn advance_ets_raw_lookup(&mut self) -> Result<bool, ResidentEtsFailure> {
+        if self.fcalls <= 0 {
+            return Ok(false);
+        }
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::RawLookup { objects, owned, .. } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if owned.len() <= objects.len() {
+            if owned.len() >= owned.capacity() {
+                return Err(ResidentEtsFailure::Allocation);
+            }
+            let object = objects
+                .next()
+                .map_err(|reason| match reason {
+                    ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
+                    ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
+                })?
+                .ok_or(ResidentEtsFailure::Projection)?;
+            owned.push(object);
+            self.fcalls = self.fcalls.saturating_sub(1);
+            return Ok(false);
+        }
+        self.fcalls = self.fcalls.saturating_sub(1);
+        let root_count = owned.len();
+        let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            let key = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let mut list = builder.nil()?;
+            for ordinal in (1..root_count).rev() {
+                let object = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                list = builder.cons(object, list)?;
+            }
+            let result = builder.tuple(&[key, list])?;
+            builder.select_result(result)
+        })
+        .map_err(|_| ResidentEtsFailure::Allocation)?;
+        let owned = core::mem::take(owned);
+        self.withdraw_ets_stage_source();
+        self.resident_ets.as_mut().expect("admitted holder").stage =
+            ResidentEtsStage::ResultImport {
+                owned: Some(owned),
+                plan: Some(plan),
+            };
+        Ok(true)
+    }
+
     /// Advance one raw table key from a version-bound cursor. Both the
     /// candidate and final result enter the process only through the
     /// recoverable ETS import action.
@@ -24749,7 +24858,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let cursor = table
                 .begin_raw_keys(matches!(
                     holder.operation,
-                    ResidentEtsOperation::RawLast | ResidentEtsOperation::RawPrevious
+                    ResidentEtsOperation::RawLast
+                        | ResidentEtsOperation::RawPrevious
+                        | ResidentEtsOperation::PreviousLookup
                 ))
                 .map_err(|rejection| match rejection {
                     ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
@@ -24882,7 +24993,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 });
                 holder.stage = if matches!(
                     holder.operation,
-                    ResidentEtsOperation::RawNext | ResidentEtsOperation::RawPrevious
+                    ResidentEtsOperation::RawNext
+                        | ResidentEtsOperation::RawPrevious
+                        | ResidentEtsOperation::NextLookup
+                        | ResidentEtsOperation::PreviousLookup
                 ) && !ordered
                     && !seen_anchor
                 {
@@ -25966,6 +26080,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if matches!(
+            self.resident_ets.as_ref().expect("validated holder").stage,
+            ResidentEtsStage::RawLookup { .. }
+        ) {
+            return self.advance_ets_raw_lookup();
+        }
         if self.fcalls <= 0 {
             return Ok(false);
         }
@@ -67124,6 +67244,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
                 ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
                 ("prev", 2) => (ResidentEtsOperation::RawPrevious, "prev"),
+                ("next_lookup", 2) => (ResidentEtsOperation::NextLookup, "next_lookup"),
+                ("prev_lookup", 2) => (ResidentEtsOperation::PreviousLookup, "prev_lookup"),
                 ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
                 ("internal_delete_all", 2) => {
                     (ResidentEtsOperation::ClearObjects, "internal_delete_all")
@@ -67632,6 +67754,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::RawLast
                                 | ResidentEtsOperation::RawNext
                                 | ResidentEtsOperation::RawPrevious
+                                | ResidentEtsOperation::NextLookup
+                                | ResidentEtsOperation::PreviousLookup
                                 | ResidentEtsOperation::Fixation
                                 | ResidentEtsOperation::LookupBinaryInfo,
                                 dreamvm_ets::AccessMode::Public
@@ -67892,7 +68016,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsOperation::RawLast
                             | ResidentEtsOperation::RawNext
                             | ResidentEtsOperation::RawPrevious
+                            | ResidentEtsOperation::NextLookup
+                            | ResidentEtsOperation::PreviousLookup
                     ) {
+                        if table.ordered().is_some()
+                            && matches!(
+                                operation,
+                                ResidentEtsOperation::NextLookup
+                                    | ResidentEtsOperation::PreviousLookup
+                            )
+                        {
+                            let terminal = with_selected_resident_term(
+                                terms,
+                                self.process.x_regs[1],
+                                |value| {
+                                    value
+                                        .as_atom()
+                                        .map(|atom| {
+                                            atom.is_some_and(|atom| {
+                                                atom.as_str() == "$end_of_table"
+                                            })
+                                        })
+                                        .map_err(|_| ())
+                                },
+                            );
+                            match terminal {
+                                Ok(true) => {
+                                    self.process
+                                        .resident_ets
+                                        .as_mut()
+                                        .expect("admitted holder")
+                                        .stage = ResidentEtsStage::Badarg;
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(_) => {
+                                    return Some(Err(InterpError::EtsSettlementFailed(
+                                        ResidentEtsFailure::Projection,
+                                    )));
+                                }
+                            }
+                        }
                         self.process
                             .resident_ets
                             .as_mut()
@@ -68415,7 +68579,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls;
                     let (selected, anchor_found) = match result {
                         Ok(PreparedLexicalSemanticResult::Ordering(order)) if ordered => {
-                            let wanted = if operation == ResidentEtsOperation::RawPrevious {
+                            let wanted = if matches!(
+                                operation,
+                                ResidentEtsOperation::RawPrevious
+                                    | ResidentEtsOperation::PreviousLookup
+                            ) {
                                 core::cmp::Ordering::Greater
                             } else {
                                 core::cmp::Ordering::Less
@@ -68439,7 +68607,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     let issuing_owner = self.cur_module.owner().dispatch_borrow();
-                    let settled = if selected && candidate_live {
+                    let settled = if selected
+                        && candidate_live
+                        && matches!(
+                            operation,
+                            ResidentEtsOperation::NextLookup | ResidentEtsOperation::PreviousLookup
+                        ) {
+                        self.process.select_ets_raw_lookup(&request, &issuing_owner)
+                    } else if selected && candidate_live {
                         self.process.finish_ets_result_in_dispatch(
                             &request,
                             &issuing_owner,
@@ -68450,6 +68625,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .skip_ets_raw_candidate(&request, &issuing_owner, anchor_found)
                     };
                     if let Err(failure) = settled {
+                        if failure == ResidentEtsFailure::Allocation {
+                            // Selection has not withdrawn the exact candidate or
+                            // advanced its version-bound cursor. Retry at this IP.
+                            self.process.fcalls = 0;
+                            return Some(Err(InterpError::Yielded {
+                                resume_ip: self.process.ip,
+                            }));
+                        }
                         return Some(Err(InterpError::EtsSettlementFailed(failure)));
                     }
                 }
@@ -69211,6 +69394,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::MissingOrderedInsert { .. }
                     | ResidentEtsStage::InsertSources { .. }
                     | ResidentEtsStage::Delete { .. }
+                    | ResidentEtsStage::RawLookup { .. }
                     | ResidentEtsStage::LookupHash { .. }
                     | ResidentEtsStage::LookupOrdered { .. }
                     | ResidentEtsStage::TakeHash { .. }

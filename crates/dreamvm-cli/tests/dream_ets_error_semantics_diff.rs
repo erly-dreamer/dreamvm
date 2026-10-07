@@ -58,6 +58,18 @@ navigation_case(Type) ->
     io:format("navigation_~s|~0p|~0p~n", [Type, Missing, NoNeighbor]),
     true = ets:delete(Table).
 
+hash_sentinel_case() ->
+    Results = lists:map(fun(Type) ->
+        Table = ets:new(ets_hash_sentinel, [Type, public]),
+        true = ets:insert(Table, {'$end_of_table', sentinel}),
+        Next = outcome(fun() -> ets:next_lookup(Table, '$end_of_table') end),
+        Previous = outcome(fun() -> ets:prev_lookup(Table, '$end_of_table') end),
+        true = ets:delete(Table),
+        {Next =:= {value, '$end_of_table'},
+         Previous =:= {value, '$end_of_table'}}
+    end, [set, bag, duplicate_bag]),
+    io:format("hash_sentinel|~0p~n", [Results]).
+
 give_away_case() ->
     Parent = self(),
     Table = ets:new(ets_give_away, [set]),
@@ -105,6 +117,7 @@ main(_) ->
 
     lists:foreach(fun navigation_case/1,
                   [set, bag, duplicate_bag, ordered_set]),
+    hash_sentinel_case(),
 
     MatchSpec = [{{'$1', '_'}, [], ['$1']}],
     io:format("repair_bad_continuation|~0p~n",
@@ -144,6 +157,7 @@ fn ets_bounded_error_semantics_match_otp() {
             "navigation_bag|{{error,badarg},{error,badarg},{error,badarg},{error,badarg}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
             "navigation_duplicate_bag|{{error,badarg},{error,badarg},{error,badarg},{error,badarg}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
             "navigation_ordered_set|{{value,3},{value,1},{value,{3,[{3,three}]}},{value,{1,[{1,one}]}}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
+            "hash_sentinel|[{true,true},{true,true},{true,true}]",
             "repair_bad_continuation|{error,function_clause,{ets,repair_continuation,[bad_continuation,[{{'$1','_'},[],['$1']}]]}}",
             "repair_bad_match_spec|{error,badarg,{ets,match_spec_compile,[bad_match_spec]}}",
         ],
