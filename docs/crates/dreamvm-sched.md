@@ -5393,3 +5393,9 @@ chronology, remaining driver scheduling producers and integrated custom-event
 cancellation evidence still require their paired joins before public masks
 can be admitted. No new trace destination, result channel or replay owner is
 introduced by clock completion.
+
+Mutable peer callbacks qualify PID and local-key routes through the same
+writable resident lookup. A retained prepared closing claim is validated and
+reported as unavailable before body extraction; live peers retain exact
+directory, route and slot qualification through restoration. Read-only
+observations keep their separate existing contract.

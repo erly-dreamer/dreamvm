@@ -2707,6 +2707,23 @@ impl ResidentStore {
         let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return Ok(None);
         };
+        self.writable_address_by_resident_key(key)
+    }
+
+    fn writable_address_by_key(
+        &self,
+        key: &dreamvm_process::LocalPidKey,
+    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        let Some(key) = ResidentKey::from_local_key(&self.identity_domain, key) else {
+            return Ok(None);
+        };
+        self.writable_address_by_resident_key(key)
+    }
+
+    fn writable_address_by_resident_key(
+        &self,
+        key: ResidentKey,
+    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
         };
@@ -3440,20 +3457,6 @@ impl ResidentStore {
         lease.restore_origin()?;
         Ok(Some(value))
     }
-    /// Resolve one exact resident address from a packed local key.
-    fn observe_key(
-        &self,
-        key: &dreamvm_process::LocalPidKey,
-    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        let Some(key) = ResidentKey::from_local_key(&self.identity_domain, key) else {
-            return Err(ResidentSeatError::ForeignPid);
-        };
-        let Some(slot) = self.index.get(&key).copied() else {
-            return Ok(None);
-        };
-        self.current_address(slot).map(Some)
-    }
-
     /// Borrow one validated resident body for the duration of a shared read.
     fn resident_body(&self, address: ResidentAddress) -> &ResidentBody {
         self.arena[address.slot.index()]
@@ -3555,13 +3558,16 @@ impl ResidentStore {
             ),
             1,
         );
-        let Some(mut lease) = self
-            .lease_pid(pid)
+        let Some(address) = self
+            .writable_address(pid)
             .expect("an idle resident callback observes a coherent store")
         else {
             visit(None);
             return;
         };
+        let mut lease = self
+            .lease(address)
+            .expect("an idle resident callback leases its writable resident");
         visit(Some(lease.process_mut()));
         lease
             .restore_origin()
@@ -3575,7 +3581,7 @@ impl ResidentStore {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
         let Some(address) = self
-            .observe_key(key)
+            .writable_address_by_key(key)
             .expect("an idle resident callback observes a coherent store")
         else {
             visit(None);
@@ -8192,7 +8198,8 @@ impl ActiveBeamResidentScope<'_> {
             return;
         }
         let Some(peer) = self
-            .address_by_pid(pid)
+            .store
+            .writable_address(pid)
             .expect("an active BEAM scope observes a coherent store")
         else {
             visit(None);
@@ -8234,7 +8241,8 @@ impl ActiveBeamResidentScope<'_> {
             return;
         }
         let Some(peer) = self
-            .address_by_key(key)
+            .store
+            .writable_address_by_key(key)
             .expect("an active BEAM scope observes a coherent store")
         else {
             visit(None);
