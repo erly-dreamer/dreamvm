@@ -2391,6 +2391,7 @@ impl SelectedOwnedEtfEncodeSession {
 
 #[cfg(test)]
 mod tests {
+    use super::{EncodedEtfChunk, TAG_BINARY_EXT};
     use dreamvm_term::{FragmentBigIntSign, OwnedTerm, OwnedTermBoundedVisitEvent};
     use erly_etf::{BigInt, Sign, Term};
     use erly_symbols::Atom;
@@ -3029,7 +3030,7 @@ mod tests {
                 }
             }
         };
-        assert_eq!(chunks.first().map(Box::as_ref), Some(&[VERSION_BYTE][..]));
+        assert_eq!(chunks.first().map(AsRef::as_ref), Some(&[VERSION_BYTE][..]));
         assert_eq!(chunks.len(), 2, "fallback frames without copying the body");
     }
 
