@@ -11,8 +11,9 @@
 //! name -- with none of the manual listener/accept/poll ceremony.
 //!
 //! It runs fully in-process against an embedded EPMD on an OS-assigned loopback
-//! port, so it needs no external `epmd` and no OTP toolchain, and it is safe to
-//! run in parallel with sibling clusters.
+//! port, so it needs no external `epmd` and is safe to run in parallel with
+//! sibling clusters. Collector fault tests add the pinned OTP library path
+//! for the genuine `erlang:spawn/1` closure wrapper.
 
 use std::path::Path;
 use std::time::Duration;
@@ -249,9 +250,12 @@ async fn sever_and_heal_partitions_one_link_leaving_the_bridge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_messages_never_reach_the_collector() {
     let probe = ProbeLibrary::stage();
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the collector closure uses the pinned erlang spawn/1 wrapper");
+    let config = probe.member_config().library_dir(otp.root().join("lib"));
     let mut cluster = TestCluster::config()
-        .node_with("a", probe.member_config())
-        .node_with("b", probe.member_config())
+        .node_with("a", config.clone())
+        .node_with("b", config)
         .start()
         .await
         .expect("two-node cluster starts");
@@ -276,9 +280,12 @@ async fn dropped_messages_never_reach_the_collector() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reordered_messages_arrive_in_reverse_window_order() {
     let probe = ProbeLibrary::stage();
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the collector closure uses the pinned erlang spawn/1 wrapper");
+    let config = probe.member_config().library_dir(otp.root().join("lib"));
     let mut cluster = TestCluster::config()
-        .node_with("a", probe.member_config())
-        .node_with("b", probe.member_config())
+        .node_with("a", config.clone())
+        .node_with("b", config)
         .start()
         .await
         .expect("two-node cluster starts");
