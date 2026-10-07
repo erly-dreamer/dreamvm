@@ -4,9 +4,12 @@ The original cold Port-start source can retain exact-table reservation,
 armed continuation and accepted callback sources independently of the caller.
 The caller's source-free wait keeps its result in the interpreter inventory.
 Post-Out success or error completion consumes that same inventoried seat;
-remaining owners retire after the active loan. Initial open admission and the
-Home driver still need to construct and advance these stages before this
-start-callback boundary is complete. Public trace masks remain held.
+remaining owners retire after the active loan. Initial scheduling admission
+constructs the original Home source before callbacks and leaves the caller
+with its inventoried result and scalar wait. The Home prefix/start/Out driver,
+trace inheritance publication before callback suspension, PORTS-only Open,
+and accepted owner-exit transfer still need their joins before this boundary
+is complete. Public trace masks remain held.
 
 Fresh small writable-construction completion installs canonical inline output
 under the complete original running-root inventory. Refusal retains the same

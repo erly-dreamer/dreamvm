@@ -2468,6 +2468,19 @@ impl PendingSelectedRootlessTrace {
         }
     }
 
+    fn start_admission_refusal(
+        birth: dreamvm_trace::registry::PreparedSelectedPortTraceBirth,
+        open: Option<PreparedSelectedRelationshipTrace>,
+        entering: Option<PreparedSelectedRelationshipTrace>,
+        call: dreamvm_interp::ResidentPortSettlementRequest,
+        start: PendingSelectedPortStart,
+    ) -> Self {
+        let mut pending = Self::port_birth(birth, open, Some(call));
+        pending.cohorts[1] = entering;
+        pending.port_start = Some(start);
+        pending
+    }
+
     pub(crate) fn needs_trace_lifecycle_progress(&self) -> bool {
         self.lifecycle.is_some()
             || (self.complete
@@ -45363,6 +45376,168 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
                     }
+                }
+                let scheduling_routes = match birth.as_ref() {
+                    Some(admission) => match admission.scheduling_routes() {
+                        Ok(routes) => routes,
+                        Err(_) => {
+                            let mut pending = PendingSelectedRootlessTrace::port_birth(
+                                birth.take().expect("original scheduling birth"),
+                                trace.take(),
+                                Some(pending_request.take().restore_recipe(recipe)),
+                            );
+                            pending.cohorts[1] = link_trace.take();
+                            pending.terminal_incident = built.retirement_incident;
+                            drop(trace_sessions);
+                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                if !scheduling_routes.is_empty() {
+                    let RunningResidentStatelessBuild {
+                        built,
+                        retirement_incident,
+                    } = built;
+                    let resume_ip = pending_request.as_ref().resume_ip();
+                    let mut start = PendingSelectedPortStart {
+                        identity: None,
+                        handle: Some(handle.clone()),
+                        armed: None,
+                        caller: trace_owner.clone(),
+                        resume_ip,
+                        out: None,
+                        linked: link_trace.take(),
+                        routes: scheduling_routes,
+                        error: None,
+                        host_panicked: false,
+                        incident: retirement_incident,
+                    };
+                    let entering = match prepare_selected_port_lifecycle_trace(
+                        self.context.state,
+                        prepared_open.table_for_traces(),
+                        &port,
+                        &start.routes,
+                        SelectedPortLifecycleTrace::Schedule {
+                            entering: true,
+                            location: dreamvm_process::inbox::ResidentPortScheduleWhere::Operation(
+                                erly_symbols::Atom::known("open"),
+                            ),
+                        },
+                        self.tracer_scheduler_id,
+                        self.host_op_router.map(|router| router.senders.as_slice()),
+                    ) {
+                        Ok(event) => event,
+                        Err(()) => {
+                            start.identity = Some(prepared_open.detach());
+                            let pending = PendingSelectedRootlessTrace::start_admission_refusal(
+                                birth.take().expect("original scheduling birth"),
+                                trace.take(),
+                                None,
+                                pending_request.take().restore_recipe(recipe),
+                                start,
+                            );
+                            drop(trace_sessions);
+                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                        }
+                    };
+                    start.out = match prepare_selected_port_lifecycle_trace(
+                        self.context.state,
+                        prepared_open.table_for_traces(),
+                        &port,
+                        &start.routes,
+                        SelectedPortLifecycleTrace::Schedule {
+                            entering: false,
+                            location: dreamvm_process::inbox::ResidentPortScheduleWhere::Operation(
+                                erly_symbols::Atom::known("open"),
+                            ),
+                        },
+                        self.tracer_scheduler_id,
+                        self.host_op_router.map(|router| router.senders.as_slice()),
+                    ) {
+                        Ok(event) => Some(event),
+                        Err(()) => {
+                            start.identity = Some(prepared_open.detach());
+                            let pending = PendingSelectedRootlessTrace::start_admission_refusal(
+                                birth.take().expect("original scheduling birth"),
+                                trace.take(),
+                                Some(entering),
+                                pending_request.take().restore_recipe(recipe),
+                                start,
+                            );
+                            drop(trace_sessions);
+                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                        }
+                    };
+                    let head = match PreparedSelectedPortBirthHead::prepare(
+                        self.port_birth_trace_head.as_deref_mut(),
+                    ) {
+                        Ok(head) => head,
+                        Err(()) => {
+                            start.identity = Some(prepared_open.detach());
+                            let pending = PendingSelectedRootlessTrace::start_admission_refusal(
+                                birth.take().expect("original scheduling birth"),
+                                trace.take(),
+                                Some(entering),
+                                pending_request.take().restore_recipe(recipe),
+                                start,
+                            );
+                            drop(trace_sessions);
+                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                        }
+                    };
+                    if let Err((failure, _built)) = task
+                        .interp
+                        .retain_direct_port_open_result(pending_request.as_ref(), built)
+                    {
+                        start.identity = Some(prepared_open.detach());
+                        let pending = PendingSelectedRootlessTrace::start_admission_refusal(
+                            birth.take().expect("original scheduling birth"),
+                            trace.take(),
+                            Some(entering),
+                            pending_request.take().restore_recipe(recipe),
+                            start,
+                        );
+                        task.pending_resident_materialization.set(Some(
+                            crate::task::PendingResidentMaterialization::RootlessTrace(pending),
+                        ));
+                        drop(trace_sessions);
+                        return Err(failure);
+                    }
+                    start.armed = match task.interp.arm_direct_port_call(pending_request.take()) {
+                        Ok(armed) => Some(armed),
+                        Err((failure, request)) => {
+                            start.identity = Some(prepared_open.detach());
+                            let pending = PendingSelectedRootlessTrace::start_admission_refusal(
+                                birth.take().expect("original scheduling birth"),
+                                trace.take(),
+                                Some(entering),
+                                request.restore_recipe(recipe),
+                                start,
+                            );
+                            task.pending_resident_materialization.set(Some(
+                                crate::task::PendingResidentMaterialization::RootlessTrace(pending),
+                            ));
+                            drop(trace_sessions);
+                            return Err(failure);
+                        }
+                    };
+                    start.identity = Some(prepared_open.detach());
+                    let mut pending = PendingSelectedRootlessTrace::port_birth(
+                        birth.take().expect("original scheduling birth"),
+                        trace.take(),
+                        None,
+                    );
+                    pending.cohorts[1] = Some(entering);
+                    pending.port_start = Some(start);
+                    pending.port_trace_phase = SelectedPortBirthTracePhase::StartPrefix;
+                    drop(trace_sessions);
+                    // Original Home custody begins before the first callback.
+                    // Caller cancellation cannot retire the accepted start.
+                    head.publish(pending);
+                    return Ok(RunningSelectedPortSettlement::RootlessTrace(
+                        PendingSelectedRootlessTrace::start_waiter(resume_ip),
+                    ));
                 }
                 let birth_head = if [trace.as_ref(), link_trace.as_ref()]
                     .into_iter()
