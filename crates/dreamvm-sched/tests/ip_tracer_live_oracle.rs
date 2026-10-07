@@ -65,11 +65,24 @@ fn client_read_term(client: &mut TcpStream) -> Term {
 fn send_trace_streams_to_ip_tracer_client() {
     let runtime = tokio::runtime::Runtime::new().expect("port worker runtime");
     let _entered = runtime.enter();
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
         .expect("parse trace fixture");
     let module: DreamModule = lower(&repr, &bif_table).expect("lower trace fixture");
     let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+    // port_connect/2 is an OTP wrapper over the private internal NIF. Run
+    // those real modules rather than relying on a deleted public duplicate.
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse pinned Port lifecycle dependency");
+        let dependency = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower pinned Port lifecycle dependency");
+        scheduler
+            .activate_portable_module(Arc::new(dependency))
+            .expect("activate pinned Port lifecycle dependency");
+    }
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate fixture");
@@ -87,7 +100,17 @@ fn send_trace_streams_to_ip_tracer_client() {
     let opener = scheduler.spawn_activated_module(Arc::clone(&owner), entry, SpawnOpts::default());
     let result = scheduler
         .run_entry(&opener)
-        .expect("real open_port and owner transfer");
+        .unwrap_or_else(|error| match error {
+            dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "real open_port and owner transfer raises {class:?}: {}, stacktrace: {}",
+                    owned_shape(&reason),
+                    owned_shape(&stacktrace),
+                )
+            }
+            error => panic!("real open_port and owner transfer fails: {error}"),
+        });
     let mut port_result = PortResult::default();
     assert!(result.clone().visit_consuming(&mut port_result).is_ok());
     let port = port_result.0.expect("open returns a canonical port");
