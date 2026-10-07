@@ -56627,6 +56627,49 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ip: usize,
         fcalls: &mut i32,
     ) -> Result<std::cmp::Ordering, InterpError> {
+        let holder = &self.process.resident_lexical_semantic;
+        let clear = holder.identity.is_none()
+            && holder.roots.is_empty()
+            && holder.semantic_root_admission.is_none()
+            && holder.semantics.is_clear()
+            && self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.lexical_semantics.as_ref())
+                .is_some_and(|ctx| {
+                    ctx.workspace.is_clear() && !ctx.workspace.has_instruction_barrier()
+                });
+        let same_vm = self.proc_ctx.as_deref().is_some_and(|context| {
+            self.cur_module
+                .activated_module()
+                .belongs_to_vm(context.services.identity_domain())
+        });
+        if clear
+            && same_vm
+            && let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+        {
+            let module = self.cur_module.activated_module();
+            let left_small =
+                with_lexical_operand(left, self.process, module, terms, |term| match term {
+                    LexicalOperandRef::Resident(term) => Ok(term.as_small()),
+                    LexicalOperandRef::Activated(term) => term
+                        .as_small()
+                        .map_err(|_| InterpError::MalformedLexicalOperand),
+                })?;
+            if let Some(left_small) = left_small {
+                let right_small =
+                    with_lexical_operand(right, self.process, module, terms, |term| match term {
+                        LexicalOperandRef::Resident(term) => Ok(term.as_small()),
+                        LexicalOperandRef::Activated(term) => term
+                            .as_small()
+                            .map_err(|_| InterpError::MalformedLexicalOperand),
+                    })?;
+                if let Some(right_small) = right_small {
+                    charge_lexical_semantic_work(fcalls, 1);
+                    return Ok(left_small.cmp(&right_small));
+                }
+            }
+        }
         match self.selected_semantic_pair(
             left,
             right,

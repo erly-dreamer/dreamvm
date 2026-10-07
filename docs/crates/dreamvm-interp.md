@@ -2577,6 +2577,12 @@ semantic admission only while the original holder and workspace are clear.
 It charges scalar comparison work and leaves the graph read barrier untouched.
 Retained graph operations continue through their original rooted protocol.
 
+Arithmetic ordering of two qualified Small operands uses their signed values
+under the same clear-holder, clear-workspace and activated-VM checks. Both
+original lexical owners qualify before the scalar comparison charges its
+existing work unit. Floats, big integers and compound values retain the
+canonical semantic pair, including numeric coercion and retained retries.
+
 The same clear-state exact-equality probe also observes the peer's qualified
 root class. An Atom or Nil against a different class is a terminal mismatch.
 Congruent classes, graph-backed atoms and other numeric comparisons retain the
