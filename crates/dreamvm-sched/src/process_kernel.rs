@@ -2414,6 +2414,7 @@ enum SelectedPortBirthTracePhase {
     Unpublished,
     Published,
     StartPrefix,
+    StartHost,
     StartOut,
     AwaitStartOut { resume_ip: usize },
     StartComplete,
@@ -74052,12 +74053,80 @@ impl ProcessKernel {
         ));
     }
 
+    /// Drive the original accepted start prefix without borrowing caller roots.
+    /// Callback failures belong to this head and do not cancel the owed start.
+    #[cfg(feature = "beam")]
+    fn drive_selected_port_start_prefix(&mut self, table: &mut dreamvm_port::PortTable) -> bool {
+        if !self
+            .pending_selected_host_relationship
+            .as_ref()
+            .is_some_and(|head| {
+                head.2.first().is_some_and(|source| {
+                    matches!(
+                        source.port_trace_phase,
+                        SelectedPortBirthTracePhase::StartPrefix
+                            | SelectedPortBirthTracePhase::StartHost
+                    )
+                })
+            })
+        {
+            return false;
+        }
+        let mut head = self
+            .pending_selected_host_relationship
+            .take()
+            .expect("same original accepted start head");
+        let source = head.2.first_mut().expect("same original start source");
+        if source.port_trace_phase == SelectedPortBirthTracePhase::StartPrefix {
+            while source.next < source.cohorts.len() {
+                let Some(event) = source.cohorts[source.next].as_mut() else {
+                    source.next += 1;
+                    continue;
+                };
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(
+                        incident,
+                        &mut source
+                            .port_start
+                            .as_mut()
+                            .expect("original accepted start")
+                            .incident,
+                    ),
+                }
+                let event = source.cohorts[source.next]
+                    .take()
+                    .expect("one completed original prefix event");
+                retain_first_panic(
+                    event.retire(),
+                    &mut source
+                        .port_start
+                        .as_mut()
+                        .expect("original accepted start")
+                        .incident,
+                );
+                source.next += 1;
+            }
+            // The prefix is irrevocable. Keep the exact reservation, armed
+            // continuation and original result root while host execution joins.
+            source.port_trace_phase = SelectedPortBirthTracePhase::StartHost;
+        }
+        self.pending_selected_host_relationship = Some(head);
+        true
+    }
+
     /// Drive the exact accepted close before later Home operations can pass it.
     #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_port_close_trace(
         &mut self,
         table: &mut dreamvm_port::PortTable,
     ) -> bool {
+        if self.drive_selected_port_start_prefix(table) {
+            return true;
+        }
         if self
             .pending_selected_host_relationship
             .as_ref()
