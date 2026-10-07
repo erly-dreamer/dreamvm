@@ -54129,6 +54129,8 @@ struct SelectedPortCloseTraceState {
     incident: Option<Box<dyn std::any::Any + Send>>,
     send_closed: Option<PreparedSelectedRelationshipTrace>,
     send_routes: Option<dreamvm_trace::registry::SelectedPortTraceRouteSnapshot>,
+    connect_receive: Option<PreparedSelectedRelationshipTrace>,
+    connect_receive_routes: Option<dreamvm_trace::registry::SelectedPortTraceRouteSnapshot>,
     event: Option<PreparedSelectedRelationshipTrace>,
     routes: Option<dreamvm_trace::registry::SelectedPortTraceRouteSnapshot>,
     retirement: Option<dreamvm_trace::registry::PreparedSelectedPortTraceRetirement>,
@@ -54295,6 +54297,8 @@ impl PreparedSelectedPortCloseTrace {
             incident: None,
             send_closed: None,
             send_routes: None,
+            connect_receive: None,
+            connect_receive_routes: None,
             event: None,
             routes: None,
             retirement: None,
@@ -54370,6 +54374,8 @@ impl PreparedSelectedPortCloseTrace {
             incident: None,
             send_closed: None,
             send_routes: None,
+            connect_receive: None,
+            connect_receive_routes: None,
             event: None,
             routes: None,
             retirement: Some(retirement),
@@ -54497,6 +54503,95 @@ impl PreparedSelectedPortCloseTrace {
             &mut first,
         );
         first.map_or(Ok(()), Err)
+    }
+
+    /// Admit the original BIF connect input before graph publication. OTP's
+    /// non-bang set_port_connected publishes RECEIVE after changing owner,
+    /// unlike the bang branch, which traces before that change.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_connect_receive(
+        &mut self,
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        caller: &DreamPid,
+        target: &DreamPid,
+        scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
+    ) -> Result<(), ()> {
+        let domain = table.identity_domain().clone();
+        let identity =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain).ok_or(())?;
+        self.storage[0].connect_receive_routes = Some(
+            sessions
+                .selected_port_trace_routes(
+                    &identity,
+                    &domain,
+                    dreamvm_trace::registry::SelectedPortTraceClass::Receive,
+                )
+                .map_err(|_| ())?,
+        );
+        let routes = self.storage[0]
+            .connect_receive_routes
+            .as_ref()
+            .expect("original BIF connect RECEIVE routes");
+        if routes.routes().is_empty() {
+            return Ok(());
+        }
+        let caller = caller.clone();
+        let target = target.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _roots| {
+            let caller = builder.pid(caller)?;
+            let tag = builder.atom(erly_symbols::Atom::known("connect"))?;
+            let target = builder.pid(target)?;
+            let payload = builder.tuple(&[tag, target])?;
+            let message = builder.tuple(&[caller, payload])?;
+            builder.select_result(message)
+        })
+        .map_err(|_| ())?;
+        let atoms = state.arc_atom_table();
+        // This unpublished message has only qualified canonical identities.
+        // No graph-bearing driver or tracer owner is part of its build plan.
+        let message = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            state.term_domain_lease(),
+            Vec::new(),
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        ) {
+            Ok((message, incident)) => {
+                if incident {
+                    tracing::error!(target: "dreamvm_sched::port_receive", "connect input build retirement contained an incident");
+                }
+                message
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                drop((owned, plan));
+                return Err(());
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                retirement_incident,
+            }) => {
+                if retirement_incident {
+                    tracing::error!(target: "dreamvm_sched::port_receive", "connect input refusal retirement contained an incident");
+                }
+                return Err(());
+            }
+        };
+        let prepared = prepare_selected_port_lifecycle_trace(
+            state,
+            table,
+            port,
+            routes.routes(),
+            SelectedPortLifecycleTrace::Receive { message: &message },
+            Some(scheduler_id),
+            port_senders,
+        );
+        // Event preparation retains the same immutable message source. The
+        // local scalar-only role is never the final tracer or resource owner.
+        drop(message);
+        self.storage[0].connect_receive = Some(prepared?);
+        Ok(())
     }
 
     /// Admit the exact ACK SEND before the same accepted close executes.
@@ -54655,6 +54750,10 @@ impl PreparedSelectedPortCloseTrace {
                 .as_ref()
                 .is_none_or(|event| !event.needs_postlease())
             && self.storage[0]
+                .connect_receive
+                .as_ref()
+                .is_none_or(|event| !event.needs_postlease())
+            && self.storage[0]
                 .send_closed
                 .as_ref()
                 .is_none_or(|event| !event.needs_postlease())
@@ -54681,6 +54780,7 @@ impl PreparedSelectedPortCloseTrace {
         retain_first_panic(self.finish_name_unregister(), &mut first);
         for event in [
             self.storage[0].unregister_event.take(),
+            self.storage[0].connect_receive.take(),
             self.storage[0].send_closed.take(),
         ]
         .into_iter()
@@ -54737,6 +54837,12 @@ impl PreparedSelectedPortCloseTrace {
         }
         if let Some(event) = source.unregister_event.take() {
             retain_first_panic(event.retire(), &mut first);
+        }
+        if let Some(event) = source.connect_receive.take() {
+            retain_first_panic(event.retire(), &mut first);
+        }
+        if let Some(routes) = source.connect_receive_routes.take() {
+            retain_first_panic(routes.retire(), &mut first);
         }
         if let Some(event) = source.send_closed.take() {
             retain_first_panic(event.retire(), &mut first);
@@ -73088,6 +73194,17 @@ impl ProcessKernel {
                 Ok((_work, incident)) => retain_first_panic(incident, &mut first),
             }
         }
+        if let Some(event) = source.connect_receive.as_mut() {
+            match self.advance_rootless_trace_postlease(table, event) {
+                Err(()) => {
+                    source.incident = first;
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return true;
+                }
+                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+            }
+        }
         if self.advance_port_control_send(table, source).is_err() {
             source.incident = first;
             head.1 = Some(trace);
@@ -73320,6 +73437,8 @@ impl ProcessKernel {
                 incident: None,
                 send_closed: None,
                 send_routes: None,
+                connect_receive: None,
+                connect_receive_routes: None,
                 event: None,
                 routes: None,
                 retirement: None,
@@ -73538,6 +73657,23 @@ impl ProcessKernel {
             peer,
             scheduler_id,
         )?;
+        if trace
+            .prepare_connect_receive(
+                &mut self.state,
+                table,
+                sessions,
+                port,
+                receiver,
+                peer,
+                scheduler_id,
+                self.host_op_router
+                    .as_ref()
+                    .map(|router| router.senders.as_slice()),
+            )
+            .is_err()
+        {
+            return Err(Some(trace));
+        }
         match trace.prepare_connected_send(
             &mut self.state,
             table,

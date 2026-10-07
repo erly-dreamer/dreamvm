@@ -5164,8 +5164,8 @@ The current paired producer covers close, valid bang connect, installed
 control callbacks and original classic UDP flat commands. UDP input uses the
 retained raw driver bytes before caller-tag decoding, including malformed
 framing; retry retains that same prepared source and completed input phase.
-TCP command outputv windows and BIF connect's target-admission boundary remain
-unjoined, so this subset does not activate RECEIVE masks.
+TCP command outputv windows remain unjoined, so this subset does not activate
+RECEIVE masks.
 
 A trap-parked BEAM owner serves an ingested primitive Port connect grant through
 its original signal FIFO. The target can be the same caller waiting on the
@@ -5178,3 +5178,12 @@ route with its original Port sender identity. The destination can remain on a
 sibling while the Port stays on its immutable Home. Prepublication refusal
 retains the same credited delivery FIFO front; accepted arrival owns the
 message even if a subsequent wake observer fails.
+
+BIF port-connect retains its original target grant and graph effect. Its
+accepted header publishes getting_linked when a link was newly installed,
+then RECEIVE `{Caller,{connect,Target}}`, then connected SEND and the original
+completion. This follows OTP's non-bang set_port_connected order; bang input
+continues to precede its owner change. Refusal retires every preadmitted event
+without exposing a RECEIVE for a rejected target. Event timestamp capture is
+still at preparation rather than the actual driver boundary, so timestamp
+acceptance and public Port masks remain open.
