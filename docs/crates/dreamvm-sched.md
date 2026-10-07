@@ -5031,3 +5031,12 @@ An accepted custom driver close retains that original receipt and first incident
 on the same Home head, without a caller result or a second acknowledgement.
 Physical shutdown and the other PORTS lifecycle producers remain paired
 requirements before future-Port masks or direct Port mutation activate.
+
+Original-Home unlink preadmits the actual getting_unlinked event only when its
+prepared graph token removes an existing endpoint. The trace guard covers the
+canonical mutation; original profile callbacks and source retirement run after
+that guard. A custom event retains the same executed completion on the original
+Home cutoff, while refusal retains the exact uneffected unlink request. Repeated
+unlink does not emit an invented event. Pinned OTP io.c port_unlink supplies
+this event law; connected acknowledgements belong to SEND tracing and are not
+fabricated PORTS events.

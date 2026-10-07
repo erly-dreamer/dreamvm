@@ -5588,12 +5588,10 @@ impl Scheduler {
         actor: &DreamPid,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
-        (
-            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
-            Option<Box<dyn std::any::Any + Send>>,
-        ),
+        SelectedPortHomeExitSettlement,
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     > {
+        use crate::process_kernel::retain_first_panic;
         use dreamvm_node_substrate::selected_port_home::{
             SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultSource,
             SelectedPortHomeTerminal,
@@ -5607,19 +5605,74 @@ impl Scheduler {
             )))
         };
         if matches!(&call, Call::Call(ResidentPortCall::Unlink { .. })) {
-            let prepared = match self.io.port_table.prepare_port_unlink(port, actor) {
+            let mut prepared = match self.io.port_table.prepare_port_unlink(port, actor) {
                 Ok(prepared) => prepared,
                 Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
-                Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+                Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
             };
-            let (_, sources) = prepared.commit_contained();
-            let incident = sources.retire().err();
-            return Ok((terminal(Plan::Bool(true)), incident));
+            let vm = Arc::clone(&self.env.vm_registries);
+            let sessions = vm
+                .trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let domain = prepared.table_for_traces().identity_domain().clone();
+            let identity =
+                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
+                    .expect("the original Home unlink qualifies its Port");
+            let mut trace = if prepared.removes_link()
+                && sessions.has_selected_port_trace(&identity, &domain)
+            {
+                match crate::process_kernel::PreparedSelectedPortCloseTrace::prepare_process_event(
+                    self.kernel.state_mut(),
+                    prepared.table_for_traces(),
+                    &sessions,
+                    port,
+                    &Atom::known("getting_unlinked"),
+                    actor,
+                    self.id.0,
+                ) {
+                    Ok(trace) => Some(trace),
+                    Err(source) => {
+                        drop(sessions);
+                        drop(prepared);
+                        if let Some(source) = source
+                            && let Err(incident) = source.retire()
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return Err(call);
+                    }
+                }
+            } else {
+                None
+            };
+            let committed = prepared.commit_canonical();
+            drop(sessions);
+            let (_, sources) = committed.finish_callbacks();
+            let mut incident = sources.retire().err();
+            if let Some(trace) = &mut trace
+                && trace.is_builtin()
+            {
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
+                    }))
+                    .and_then(|result| result),
+                    &mut incident,
+                );
+            }
+            if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
+                retain_first_panic(
+                    trace.take().expect("one builtin unlink event").retire(),
+                    &mut incident,
+                );
+            }
+            return Ok((terminal(Plan::Bool(true)), incident, trace));
         }
         let activity = match self.io.port_table.prepare_port_info_activity(port) {
             Ok(activity) => activity,
             Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
-            Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+            Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
         };
         let plan = match &call {
             Call::InfoInvalidItem => {
@@ -5638,15 +5691,15 @@ impl Scheduler {
                 {
                     Ok(plan) => Plan::Build(plan),
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
-                    Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+                    Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
                 }
             }
             Call::Call(ResidentPortCall::GetData { .. }) => {
                 match self.io.port_table.selected_port_data_plan(port) {
                     Ok(Some(plan)) => Plan::Build(plan),
-                    Ok(None) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+                    Ok(None) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
-                    Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None)),
+                    Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
                 }
             }
             _ => return Err(call),
@@ -5670,7 +5723,7 @@ impl Scheduler {
                 }
             }
         }
-        Ok((terminal(plan), incident))
+        Ok((terminal(plan), incident, None))
     }
 
     #[allow(
@@ -5938,13 +5991,19 @@ impl Scheduler {
                         );
                         self.arm_selected_native_continuation_retry();
                     }
-                    Ok((result, incident)) => {
+                    Ok((result, incident, trace)) => {
                         let result = SelectedPortHomeCompletion {
                             port,
                             resume_ip,
                             result,
                             incident,
                         };
+                        if let Some(trace) = trace {
+                            self.kernel
+                                .retain_selected_port_close_trace(trace, completion, result);
+                            self.arm_selected_native_continuation_retry();
+                            return;
+                        }
                         if let Err(rejected) = completion.send_recovering(
                             dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
                         ) {

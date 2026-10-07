@@ -3035,6 +3035,11 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRo
 
 #[cfg(feature = "beam")]
 enum SelectedPortLifecycleTrace<'a> {
+    Process {
+        operation: &'a erly_symbols::Atom,
+        peer: &'a DreamPid,
+    },
+
     Closed {
         reason: &'a OwnedTerm,
     },
@@ -3063,6 +3068,14 @@ fn prepare_selected_port_lifecycle_trace(
                 dreamvm_trace::flags::ts_type(route.flags),
             );
             match &event {
+                SelectedPortLifecycleTrace::Process { operation, peer } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_process_event(
+                        port.clone(),
+                        (*operation).clone(),
+                        (*peer).clone(),
+                        timestamp,
+                    )
+                }
                 SelectedPortLifecycleTrace::Closed { reason } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_closed(
                         port.clone(),
@@ -53897,6 +53910,77 @@ enum SelectedPortCloseTraceCompletion {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedPortCloseTrace {
+    pub(crate) fn prepare_process_event(
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        operation: &erly_symbols::Atom,
+        peer: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<Self, Option<Self>> {
+        Self::prepare_atomic_event(
+            state,
+            table,
+            sessions,
+            port,
+            SelectedPortLifecycleTrace::Process { operation, peer },
+            scheduler_id,
+        )
+    }
+
+    fn prepare_atomic_event(
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        event: SelectedPortLifecycleTrace<'_>,
+        scheduler_id: u32,
+    ) -> Result<Self, Option<Self>> {
+        let domain = table.identity_domain().clone();
+        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
+            .ok_or(None)?;
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| None)?;
+        storage.push(SelectedPortCloseTraceState {
+            event: None,
+            routes: None,
+            retirement: None,
+            unregister_port: None,
+            links: Vec::new(),
+            downs: None,
+            closed_delivery: None,
+            completion: None,
+        });
+        let mut prepared = Self { storage };
+        match sessions.selected_port_trace_routes(
+            &identity,
+            &domain,
+            dreamvm_trace::registry::SelectedPortTraceClass::Ports,
+        ) {
+            Ok(routes) => prepared.storage[0].routes = Some(routes),
+            Err(_) => return Err(Some(prepared)),
+        }
+        let routes = prepared.storage[0]
+            .routes
+            .as_ref()
+            .expect("original lifecycle route snapshot");
+        if !routes.routes().is_empty() {
+            match prepare_selected_port_lifecycle_trace(
+                state,
+                table,
+                port,
+                routes.routes(),
+                event,
+                Some(scheduler_id),
+            ) {
+                Ok(event) => prepared.storage[0].event = Some(event),
+                Err(()) => return Err(Some(prepared)),
+            }
+        }
+        Ok(prepared)
+    }
+
     pub(crate) fn prepare(
         state: &mut ProcessState,
         table: &mut dreamvm_port::PortTable,
@@ -54005,9 +54089,9 @@ impl PreparedSelectedPortCloseTrace {
         for link in source.links.drain(..) {
             retain_first_panic(kernel.commit_selected_natural_port_exit(link), &mut first);
         }
-        table.restore_trace_monitor_down_suffix(
-            source.downs.as_mut().expect("original retained DOWN seats"),
-        );
+        if let Some(downs) = source.downs.as_mut() {
+            table.restore_trace_monitor_down_suffix(downs);
+        }
         if let Some(delivery) = source.closed_delivery.take() {
             retain_first_panic(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| delivery.commit(table))),

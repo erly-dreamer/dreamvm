@@ -1358,10 +1358,52 @@ pub enum SelectedPortCommandPreparation<'table> {
     IpTracer(PreparedPortIpTracerCommand),
 }
 
-impl PreparedPortUnlink<'_> {
-    /// Commit the admitted unlink while retaining observer sources for retirement.
+/// Original committed unlink observer source, completed outside trace loans.
+#[doc(hidden)]
+pub struct SelectedPortUnlinkCommit {
+    sources: SelectedPortRetirement,
+}
+
+impl SelectedPortUnlinkCommit {
+    /// Attempt the original observer once and retain its incident for retirement.
     #[doc(hidden)]
-    pub fn commit_contained(self) -> (bool, SelectedPortRetirement) {
+    pub fn finish_callbacks(mut self) -> (bool, SelectedPortRetirement) {
+        let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.sources
+                .observer_activity
+                .as_ref()
+                .is_some_and(|activity| activity.activate())
+        }));
+        let captured = match activation {
+            Ok(captured) => captured,
+            Err(incident) => {
+                self.sources.observer_incident = Some(incident);
+                self.sources
+                    .observer_activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.captured_activation())
+            }
+        };
+        (captured, self.sources)
+    }
+}
+
+impl PreparedPortUnlink<'_> {
+    /// Whether this exact preparation will remove an original linked endpoint.
+    #[doc(hidden)]
+    pub fn removes_link(&self) -> bool {
+        self.remove
+    }
+
+    /// Borrow the original table while lifecycle output is preadmitted.
+    #[doc(hidden)]
+    pub fn table_for_traces(&mut self) -> &mut PortTable {
+        &mut *self.table
+    }
+
+    /// Remove only the canonical endpoint while retaining observer ownership.
+    #[doc(hidden)]
+    pub fn commit_canonical(self) -> SelectedPortUnlinkCommit {
         let Self {
             table,
             port_id,
@@ -1369,34 +1411,25 @@ impl PreparedPortUnlink<'_> {
             caller,
             profile_activity,
         } = self;
-        let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            profile_activity
-                .as_ref()
-                .is_some_and(|activity| activity.activate())
-        }));
-        let (captured, observer_incident) = match activation {
-            Ok(captured) => (captured, None),
-            Err(incident) => (
-                profile_activity
-                    .as_ref()
-                    .is_some_and(|activity| activity.captured_activation()),
-                Some(incident),
-            ),
-        };
         if remove {
             let removed = table.id_gen.unlink_selected_port(port_id, &caller);
             debug_assert!(removed, "an admitted unlink removes the original endpoint");
         }
-        (
-            captured,
-            SelectedPortRetirement {
+        SelectedPortUnlinkCommit {
+            sources: SelectedPortRetirement {
                 port_data: None,
                 classic_resource: None,
                 close_incident: None,
-                observer_incident,
+                observer_incident: None,
                 observer_activity: profile_activity,
             },
-        )
+        }
+    }
+
+    /// Commit the admitted unlink while retaining observer sources for retirement.
+    #[doc(hidden)]
+    pub fn commit_contained(self) -> (bool, SelectedPortRetirement) {
+        self.commit_canonical().finish_callbacks()
     }
 
     /// Remove the exact owner link without allocation or failure.
