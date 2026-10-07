@@ -69784,7 +69784,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.pending_dynamic_apply_ready_result = None;
             return;
         }
-        if selected_dynamic_apply_retains_outer(step) {
+        // ETS result preparation can yield at the original apply while its
+        // retired sources still await the postlease tail. Keep the same outer
+        // inputs until that tail runs, just as for its source requests.
+        let ets_retirement_yield = self.process.pending_ets_clear_retirement.is_some()
+            && matches!(step, Ok(DispatchStep::Yield { resume_ip }) if *resume_ip == self.process.ip);
+        if selected_dynamic_apply_retains_outer(step) || ets_retirement_yield {
             self.process.pending_dynamic_apply_ready_result = None;
             self.process.pending_dynamic_apply_replay = true;
         } else if self.process.pending_dynamic_apply_replay {

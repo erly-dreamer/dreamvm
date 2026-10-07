@@ -2186,6 +2186,12 @@ failure cancels the exact request through the existing fatal path. Only a succes
 OTP `lib/stdlib/src/maps.erl`'s `take/2` contract and the missing timer-reference
 branch in `lib/kernel/src/logger_h_common.erl:cancel_repeated_filesync/1`.
 
+Dynamic apply retains its original module, function, and argument roots
+through a same-instruction ETS source-retirement yield. The existing outer
+frame remains authoritative until the postlease tail retires those sources;
+the next slot restores that frame and preserves the ready target result.
+Return preparation does not redispatch an already accepted ETS mutation.
+
 The process-display introspection purpose parses as the existing backtrace
 key, so its execution snapshot retains the same Task qualification and root
 partition. The scheduler owns diagnostic output and the selected response.
