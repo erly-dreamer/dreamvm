@@ -171,3 +171,31 @@ evaluation window. There is no final-expression phase marker or caller stack
 in this capture, so it proves neither a dominant cost nor an isolated timing
 benefit. Further repair needs a specifically attributed semantic consumer;
 another speculative slot-arm cut does not follow from this capture.
+
+## Current success-case budget qualification
+
+The module-load case certifies the prepared-code reference, exact
+`{module, adder}` result and subsequent `adder:add/2` call. Its local
+two-second timeout is a test execution budget, not a public latency contract.
+The public live-source contract still applies one caller deadline across
+scanning, parsing, evaluation and reply; cancellation behavior is unchanged.
+
+A current ordinary default debug executable runs the unchanged decimal binary
+input to completion with a ten-second success-case budget. Temporary monotonic
+phase markers are removed after diagnosis. Serialized cold-VM observations are:
+
+| Run | Scan seconds | Parse seconds | Evaluation seconds | Shared pipeline seconds |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.492 | 0.870 | 2.018 | 3.380 |
+| 2 | 0.498 | 0.888 | 2.065 | 3.451 |
+| 3 | 0.498 | 0.879 | 2.030 | 3.407 |
+
+Every run reaches the original load and callability assertions. The subsequent
+small call retains its original two-second budget. The uninstrumented exact
+nextest case also passes in 8.193 seconds, including the separate compilation
+and both live evaluations. Replay it with `cargo nextest run -p dreamvm-test
+--test inline_source -E 'test(=erlang_load_module_returns_the_module_tuple)'`.
+These observations justify the bounded success-case budget; they establish
+neither a latency improvement nor quiet-host performance acceptance. Cold OTP
+source execution remains a performance gap. Raw diagnostic output and binary
+digests stay outside Git.

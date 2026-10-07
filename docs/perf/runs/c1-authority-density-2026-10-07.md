@@ -78,6 +78,15 @@ worker retains neither that box nor its high-water scratch backing. The
 observation rules out this particular retained workspace as the explanation
 for the historical difference; it does not establish other workers' storage.
 
+A bounded geometry observation binds the same parked Task allocation.
+Independent DWARF reports its size as 33,304 bytes with alignment eight;
+GDB's Rust rendering omits padding and is not a requested-layout measurement.
+The shipped jemalloc `experimental.utilization.query` reports a 45,056-byte
+large extent for that allocation and a 20,480-byte slab containing four regions
+for the cleanup backing. Extent size is not usable allocation size: the
+implementation can include cache-oblivious page padding. Neither observation
+establishes historical allocation geometry or explains the density difference.
+
 ## Replay
 
 Serialize builds and runtimes before replay. Use the ordinary CLI default
