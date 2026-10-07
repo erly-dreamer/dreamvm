@@ -56600,26 +56600,30 @@ impl ProcessKernel {
                 SelectedMailboxPayload::Owned(message),
                 dreamvm_process::InboxMessageTokenPurpose::Reset,
             ),
-            (OwnedMessagePayload::Recipe(recipe), StagedToken::Preserve) => (
-                SelectedMailboxPayload::Build(
-                    recipe
-                        .as_ref()
-                        .clone()
-                        .prepare_plan()
-                        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
-                ),
-                dreamvm_process::InboxMessageTokenPurpose::Preserve,
-            ),
-            (OwnedMessagePayload::Recipe(recipe), StagedToken::Reset) => (
-                SelectedMailboxPayload::Build(
-                    recipe
-                        .as_ref()
-                        .clone()
-                        .prepare_plan()
-                        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?,
-                ),
-                dreamvm_process::InboxMessageTokenPurpose::Reset,
-            ),
+            (OwnedMessagePayload::Recipe(recipe), StagedToken::Preserve) => {
+                let (plan, owned) = recipe
+                    .as_ref()
+                    .clone()
+                    .prepare_plan_with_owned()
+                    .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
+                let payload = match owned {
+                    Some(owned) => SelectedMailboxPayload::BuildOwned { plan, owned },
+                    None => SelectedMailboxPayload::Build(plan),
+                };
+                (payload, dreamvm_process::InboxMessageTokenPurpose::Preserve)
+            }
+            (OwnedMessagePayload::Recipe(recipe), StagedToken::Reset) => {
+                let (plan, owned) = recipe
+                    .as_ref()
+                    .clone()
+                    .prepare_plan_with_owned()
+                    .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
+                let payload = match owned {
+                    Some(owned) => SelectedMailboxPayload::BuildOwned { plan, owned },
+                    None => SelectedMailboxPayload::Build(plan),
+                };
+                (payload, dreamvm_process::InboxMessageTokenPurpose::Reset)
+            }
             (_, StagedToken::Install(_) | StagedToken::InstallEtf(_)) => {
                 return Err(ResidentMailboxPublicationFailure::UnsupportedToken);
             }

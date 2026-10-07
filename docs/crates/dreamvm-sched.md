@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Native message recipes prepare their declared owned input roles before
+destination publication. TTY readiness preserves the original arbitrary
+reader token through the existing complete-root owned build transaction;
+rootless recipes retain the same destination builder. Envelope priority,
+sequence-token purpose, and sender identity remain on that publication.
+
 Scalar Port calls bind the existing global Live row's immutable original home
 before detaching data or exit reasons. The original caller materialization
 seat retains request and roots while the same Home FIFO owns the admitted
