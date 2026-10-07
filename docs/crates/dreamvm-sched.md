@@ -5152,3 +5152,9 @@ The current paired producer covers close, valid bang connect and installed
 control callbacks. It preserves OTP's caller and control-binary input shapes.
 Command outputv windows and BIF connect's target-admission boundary remain
 unjoined, so this subset does not activate RECEIVE masks.
+
+A trap-parked BEAM owner serves an ingested primitive Port connect grant through
+its original signal FIFO. The target can be the same caller waiting on the
+original Home completion. Serving the grant leaves that interpreter parked;
+only the accepted result resumes its existing call. Earlier signals retain
+their order and terminal selection still cancels the original grant.

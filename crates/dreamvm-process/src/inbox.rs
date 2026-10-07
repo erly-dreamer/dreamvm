@@ -15199,6 +15199,19 @@ impl Inbox {
             })
     }
 
+    /// Whether the ingested FIFO owes a primitive Port owner grant.
+    ///
+    /// A process awaiting its own Port call must still serve this grant.
+    /// Scheduler service consumes the original FIFO, including older signals,
+    /// without resuming the parked interpreter or bypassing arrival order.
+    #[doc(hidden)]
+    pub fn has_pending_primitive_port_connect_grant(&self) -> bool {
+        self.signal_count != 0
+            && self
+                .signal_iter()
+                .any(|signal| matches!(signal, Signal::PrimitivePortConnectGrant { .. }))
+    }
+
     /// Take only the ordinary reply for one retained hard-load wait.
     /// Fatal and unrelated signals keep their exact relative arrival order.
     pub(crate) fn take_hard_load_liveness_reply(

@@ -1006,7 +1006,10 @@ impl Scheduler {
                     }
                     if self
                         .kernel
-                        .with_resident(&pid, |process| process.has_pending_system_task_signal())
+                        .with_resident(&pid, |process| {
+                            process.has_pending_system_task_signal()
+                                || process.has_pending_primitive_port_connect_grant()
+                        })
                         .unwrap_or(false)
                     {
                         self.nominate_selected_resident_service(&pid, 0);
@@ -1376,9 +1379,15 @@ impl Scheduler {
                 } else {
                     if self
                         .kernel
-                        .with_resident(pid, |process| process.has_pending_system_task_signal())
+                        .with_resident(pid, |process| {
+                            process.has_pending_system_task_signal()
+                                || process.has_pending_primitive_port_connect_grant()
+                        })
                         .unwrap_or(false)
                     {
+                        // The target of port_connect/2 can be this same parked
+                        // caller. Serve its grant through the original FIFO;
+                        // the accepted Home result alone resumes bytecode.
                         match self.fold_parked_signals(pid) {
                             ParkedFoldOutcome::Drained => {
                                 if self.kernel.resident_has_pending_relationship_trace(pid) {

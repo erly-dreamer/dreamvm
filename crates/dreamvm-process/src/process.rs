@@ -9201,6 +9201,12 @@ impl Process {
         self.inbox.has_system_task_signal()
     }
 
+    /// Whether owner service owes an ordered primitive Port connect grant.
+    #[doc(hidden)]
+    pub fn has_pending_primitive_port_connect_grant(&self) -> bool {
+        self.inbox.has_pending_primitive_port_connect_grant()
+    }
+
     /// Whether a direct kill must preempt selected parked owner service.
     #[doc(hidden)]
     pub fn has_high_priority_signal(&self) -> bool {
