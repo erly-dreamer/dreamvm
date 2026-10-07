@@ -920,3 +920,9 @@ original Fragment's bit length and byte alignment before normalized range
 preparation. Declining follows the original scalar/chunk event stream without
 allocating a normalized range. The default forwards the existing retention
 opt-in, preserving its owner, work-budget and refusal contract.
+
+Active writable append prepares copy-on-write storage whenever the exact
+backing is shared, including tails that fit its current capacity. A fitting
+copy preserves that capacity and the original snapshot; allocation refusal
+leaves the source and tail unpublished. The existing unique-or-prepared
+publication invariant remains mandatory.

@@ -761,10 +761,17 @@ impl BinaryOwnerLease {
             return Err(());
         };
         let needed = usize::try_from(total_bits.div_ceil(8)).map_err(|_| ())?;
-        if needed <= alloc.bytes.len() {
+        if needed <= alloc.bytes.len() && self.active_writable_is_uniquely_owned() {
             return Ok(None);
         }
-        let capacity = grown_writable_bytes(needed);
+        // A retained immutable snapshot requires COW even when the tail fits.
+        // Preserve the existing capacity for that case; only actual growth
+        // selects the ordinary growth policy.
+        let capacity = if needed <= alloc.bytes.len() {
+            alloc.bytes.len()
+        } else {
+            grown_writable_bytes(needed)
+        };
         let mut replacement = WritableBinaryAlloc::try_empty(capacity)?;
         let bytes = Arc::get_mut(&mut replacement.bytes).ok_or(())?;
         copy_bits(bytes, 0, &alloc.bytes, 0, used_bits);
@@ -1272,6 +1279,38 @@ mod tests {
         BinaryStorage::writable(capacity)
             .continue_writable(0, &bytes, bit_len, bit_len)
             .expect("a fresh writable allocation has exact spare capacity")
+    }
+
+    #[test]
+    fn shared_active_append_copies_without_growing_a_fitting_backing() {
+        let mut owner = BinaryOwnerLease::try_active_writable(256).unwrap();
+        assert_eq!(owner.append_active_writable(&[0xa5], 8, None), Ok(0));
+        let snapshot = owner.clone_exact();
+        let old_identity = snapshot.root_identity();
+        let old_capacity = owner.retained_byte_charge();
+        assert!(!owner.active_writable_is_uniquely_owned());
+
+        let replacement = owner
+            .prepare_active_writable_growth(&[0x3c], 8)
+            .unwrap()
+            .expect("a shared fitting backing still needs COW");
+        assert_eq!(replacement.retained_byte_charge(), old_capacity);
+        assert_eq!(owner.accessible_bit_len(), Some(8));
+        assert_eq!(snapshot.storage().as_slice()[0], 0xa5);
+        assert_eq!(
+            owner.append_active_writable(&[0x3c], 8, Some(replacement)),
+            Ok(8)
+        );
+
+        assert_ne!(owner.root_identity(), old_identity);
+        assert_eq!(owner.retained_byte_charge(), old_capacity);
+        assert_eq!(owner.accessible_bit_len(), Some(16));
+        assert_eq!(&owner.storage().as_slice()[..2], &[0xa5, 0x3c]);
+        assert_eq!(snapshot.root_identity(), old_identity);
+        assert_eq!(snapshot.accessible_bit_len(), Some(8));
+        assert_eq!(snapshot.storage().as_slice()[0], 0xa5);
+        owner.validate_active_writable().unwrap();
+        snapshot.validate_active_writable().unwrap();
     }
 
     #[test]
