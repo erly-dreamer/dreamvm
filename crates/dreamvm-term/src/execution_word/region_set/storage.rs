@@ -26706,9 +26706,15 @@ impl RegionSetOwner {
                         payload: Some(TermBuildBinaryPayload::Leased(descriptor)), ..
                     } if descriptor.writable_active
                         && !(roots.is_empty() && plan.nodes.len() == 1
+                            && descriptor.writable_epoch == 1
                             && matches!(node, TermBuildNode::Binary {
-                                kind: ObjectKind::Binary, bit_start: 0, bit_len: 0, ..
-                            }))
+                                kind, bit_start: 0, bit_len, ..
+                            } if descriptor.owner.accessible_bit_len() == Some(*bit_len)
+                                && *kind == if bit_len.is_multiple_of(8) {
+                                    ObjectKind::Binary
+                                } else {
+                                    ObjectKind::BitBinary
+                                }))
                 )
             })
         {

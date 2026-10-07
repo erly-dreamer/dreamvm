@@ -861,3 +861,9 @@ its shared output consumes that result without a third origin search. Attempted
 qualification and lookup work is charged before its result is consumed, including
 refusal. Planning charges precede output scratch admission. No origin index or
 durable receipt is added.
+
+The fitting term-tail writer accepts one rootless, full-extent seeded active
+binary at its original epoch. Its kind matches the bit extent and its lease
+exposes that same extent; aliases and rooted active writers retain the ordinary
+installer. Fitting publication creates only the vacant result and descriptor
+record, without moving or rewriting existing roots.

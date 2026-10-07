@@ -28793,7 +28793,69 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let x_extent = request.live();
         let y_extent = task.interp.initialized_y_root_extent();
+        let mut fresh_pending = None;
         let fitting = (|| {
+            if phase_one.leading_append == LeadingAppend::None {
+                let placeholder = phase_one
+                    .placeholder
+                    .as_ref()
+                    .ok_or(InstallFailure::Fatal(Failure::HeapInstall))?;
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let writer = builder.fresh_writable_from_placeholder(placeholder)?;
+                    builder.select_result(writer)
+                })
+                .map_err(|rejection| match rejection {
+                    dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                        InstallFailure::Retry(Failure::Allocation)
+                    }
+                    _ => InstallFailure::Fatal(Failure::HeapInstall),
+                })?;
+                // Existing sizing and copied-bit charges remain on the same
+                // writable phase-one commit latch. No bounded active precharge
+                // is introduced by this fitting attempt.
+                let atom_table = self.context.state.arc_atom_table();
+                match heap_scope.try_term_tail_build(
+                    self.context.state.term_domain_lease(),
+                    plan,
+                    Vec::new(),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                ) {
+                    Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
+                        return Ok(Some((built, 0, false)));
+                    }
+                    Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending)) => {
+                        fresh_pending = Some(pending);
+                        return Ok(None);
+                    }
+                    Err(failure) => {
+                        let retry = matches!(
+                            &failure,
+                            dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
+                                failure: BuildPreparationFailure::RootScratchAllocationFailure
+                                    | BuildPreparationFailure::Plan(
+                                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation
+                                    ),
+                                ..
+                            } | dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
+                                rejection: dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                                ..
+                            }
+                        );
+                        if let Some(incident) = retire_selected_send_values(failure) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            return Err(InstallFailure::Fatal(Failure::HeapInstall));
+                        }
+                        return Err(if retry {
+                            InstallFailure::Retry(Failure::Allocation)
+                        } else {
+                            InstallFailure::Fatal(Failure::HeapInstall)
+                        });
+                    }
+                }
+            }
             let LeadingAppend::Resident {
                 source_root_ordinal,
                 mode,
@@ -29014,34 +29076,42 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .unwrap_or(Failure::StaleRequest);
                             return RunningWritableConstructionPhaseOne::Fatal(failure);
                         };
-                        let plan =
-                            match dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
-                                if !roots.is_empty() {
-                                    return Err(
+                        let plan = if fresh_pending.is_some() {
+                            None
+                        } else {
+                            Some(
+                                match dreamvm_term::PreparedTermBuildPlan::build(
+                                    0,
+                                    |builder, roots| {
+                                        if !roots.is_empty() {
+                                            return Err(
                                         dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                                     );
-                                }
-                                let writer = match phase_one.leading_append {
-                                    LeadingAppend::None => {
-                                        builder.fresh_writable_from_placeholder(placeholder)?
-                                    }
-                                    LeadingAppend::Activated { mode } => builder
-                                        .active_writable_from_placeholder(placeholder, mode)?,
-                                    LeadingAppend::Resident { .. } => {
-                                        return Err(
+                                        }
+                                        let writer = match phase_one.leading_append {
+                                            LeadingAppend::None => builder
+                                                .fresh_writable_from_placeholder(placeholder)?,
+                                            LeadingAppend::Activated { mode } => builder
+                                                .active_writable_from_placeholder(
+                                                    placeholder,
+                                                    mode,
+                                                )?,
+                                            LeadingAppend::Resident { .. } => {
+                                                return Err(
                                 dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                             );
-                                    }
-                                };
-                                builder.select_result(writer)
-                            }) {
-                                Ok(plan) => plan,
-                                Err(rejection) => {
-                                    let restored =
-                                        task.interp.restore_writable_construction_phase_one(
-                                            request, phase_one,
-                                        );
-                                    return match (rejection, restored) {
+                                            }
+                                        };
+                                        builder.select_result(writer)
+                                    },
+                                ) {
+                                    Ok(plan) => plan,
+                                    Err(rejection) => {
+                                        let restored =
+                                            task.interp.restore_writable_construction_phase_one(
+                                                request, phase_one,
+                                            );
+                                        return match (rejection, restored) {
                                         (
                                             dreamvm_term::RegionSetTermBuildRejection::Allocation,
                                             Ok(()),
@@ -29053,8 +29123,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             RunningWritableConstructionPhaseOne::Fatal(failure)
                                         }
                                     };
-                                }
-                            };
+                                    }
+                                },
+                            )
+                        };
                         let root_map = match root_plan.terminal_term_build_root_map() {
                             Ok(root_map) => root_map,
                             Err(_) => {
@@ -29074,12 +29146,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             root_plan,
                             |term_lease, inventory| {
                                 let mut retained_zero_roots = None;
-                                let prepared = heap_scope.prepare_term_build(
-                                    term_lease,
-                                    plan,
-                                    root_map,
-                                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                                    |admission| {
+                                let build = |admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>| {
                                         let inventory = inventory.admit(admission)?;
                                         let (roots, zero_roots) =
                                             inventory.into_process_region_install_parts();
@@ -29087,9 +29154,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
                                             roots,
                                         )
-                                    },
-                                );
-                                let prepared = match prepared {
+                                    };
+                                let prepared = if let Some(pending) = fresh_pending.take() {
+                                    match heap_scope.prepare_term_tail_build_with_inventory(
+                                        term_lease, pending, build,
+                                    ) {
+                                        Ok(prepared) => prepared,
+                                        Err((pending, failure)) => {
+                                            let retry = matches!(&failure,
+                                                dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                                    BuildPreparationFailure::RootScratchAllocationFailure));
+                                            if let Some(incident) = retire_selected_send_values((pending, failure)) {
+                                                crate::host_attachment::retire_panic_contained(incident);
+                                                return Err(InstallFailure::Fatal(Failure::HeapInstall));
+                                            }
+                                            return Err(if retry {
+                                                InstallFailure::Retry(Failure::Allocation)
+                                            } else {
+                                                InstallFailure::Fatal(Failure::RootInventory)
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    let prepared = heap_scope.prepare_term_build(
+                                        term_lease,
+                                        plan.expect("activated fallback retains its original plan"),
+                                        root_map,
+                                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                        build,
+                                    );
+                                match prepared {
                                     Ok(prepared) => prepared,
                                     Err(BuildPreparationFailure::Inventory(_)) => {
                                         return Err(InstallFailure::Fatal(Failure::RootInventory));
@@ -29107,6 +29201,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     | Err(BuildPreparationFailure::Pins(_)) => {
                                         return Err(InstallFailure::Fatal(Failure::HeapInstall));
                                     }
+                                }
                                 };
                                 let retained_zero_roots = retained_zero_roots.expect(
                                     "fresh writable preparation admitted its complete inventory",

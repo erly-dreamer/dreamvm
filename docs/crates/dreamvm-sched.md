@@ -4928,3 +4928,11 @@ Native-only `ProcessKernel` exposes retained native work separately from
 process runnable membership. It observes the same HostOp cutoff and active
 attachment receive sources used by BEAM composition, with no second readiness
 state. Runtime owners retain their existing bounded wait between retry passes.
+
+Ordinary fresh binary construction tries the existing term-tail writer using
+the original seeded plan and existing sizing and copied-bit charges. A miss
+passes the same prepared receipt into complete-root installation in that
+attempt. Prepublication refusal retires unpublished seed scratch and restores
+the original placeholder through the existing phase-one holder; no put or
+destination publication has occurred. Activated and resident append sources
+retain their existing preparation paths.
