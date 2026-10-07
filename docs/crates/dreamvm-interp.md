@@ -2564,3 +2564,10 @@ its generation-qualified callback holder. Changing the active callback owner
 and IP can retire the generic completed-entry cache, but resuming that same
 fold does not admit another call event or increment call count again. The
 original MFA, caller owner, IP, and tail form remain qualified on re-entry.
+
+Tuple construction resolves Small, Atom and Nil operands under the original
+lexical term lender and same activated-module domain before installing the
+existing stateless holder. Qualified immediate words occupy the same inventoried
+argument slots; the tuple plan and root count remain unchanged. Retained holders
+and unresolved or compound literals keep their original preparation and retry
+path. Destination publication remains the canonical prepared-build commit.

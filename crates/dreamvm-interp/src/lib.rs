@@ -30247,6 +30247,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: ExecutionModuleDispatchBorrow,
         operands: I,
+        immediate: Option<&dyn Fn(&ModuleValue) -> Option<ProcessWord>>,
     ) -> Result<(), InterpError>
     where
         I: ExactSizeIterator<Item = &'operand Operand> + Clone,
@@ -30280,9 +30281,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if arguments.capacity() != operands.len() {
             return Err(ResidentStatelessBifFailure::HolderAllocation.into());
         }
+        // The same scoped resolver is pure across this preparation. Reserve
+        // only coordinates that the holder will actually retain.
         let literal_count = operands
             .clone()
-            .filter(|operand| matches!(operand, Operand::Literal(_)))
+            .filter(|operand| match operand {
+                Operand::Literal(value) => immediate
+                    .and_then(|resolve| resolve(value.as_ref()))
+                    .is_none(),
+                Operand::Register(_) => false,
+            })
             .count();
         let mut activated = Vec::new();
         activated
@@ -30321,6 +30329,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     arguments.push(self.y_stack[self.y_top - 1 - index]);
                 }
                 Operand::Literal(value) => {
+                    if let Some(word) = immediate.and_then(|resolve| resolve(value.as_ref())) {
+                        arguments.push(word);
+                        continue;
+                    }
                     arguments.push(self.nil_word);
                     activated.push(ResidentActivatedOperandCoordinate {
                         owner: ResidentActivatedOperandOwner::Execution,
@@ -30363,6 +30375,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             tail,
             owner,
             operands.iter(),
+            None,
         )
     }
 
@@ -30475,6 +30488,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: ExecutionModuleDispatchBorrow,
         operands: I,
         answer: ResidentDataConstructionAnswer,
+        immediate: Option<&dyn Fn(&ModuleValue) -> Option<ProcessWord>>,
     ) -> Result<(), InterpError>
     where
         I: ExactSizeIterator<Item = &'operand Operand> + Clone,
@@ -30490,6 +30504,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             false,
             owner,
             operands,
+            immediate,
         );
         if matches!(
             &result,
@@ -73606,6 +73621,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 core::iter::empty(),
                 ResidentDataConstructionAnswer::Float { value: d },
+                None,
             )?;
             self.finish_resident_stateless_bif_replay()
         }
@@ -73823,6 +73839,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 operands.into_iter(),
                 ResidentDataConstructionAnswer::Cons,
+                None,
             )?;
             self.finish_resident_stateless_bif_replay()
         }
@@ -73840,6 +73857,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         {
+            // Resolve only original-module immediates under this lexical lender.
+            // The existing holder wins on replay before this resolver is used.
+            let context = self.proc_ctx.as_deref();
+            let module = self.cur_module.activated_module();
+            let terms = context.and_then(|context| {
+                module
+                    .belongs_to_vm(context.services.identity_domain())
+                    .then_some(context.term_context)
+                    .flatten()
+            });
+            let nil = self.process.nil_word;
+            let immediate = |value: &ModuleValue| {
+                let terms = terms?;
+                match value {
+                    ModuleValue::Small(value) => terms.small_word(*value).ok(),
+                    ModuleValue::Atom(locus) => module
+                        .atom(*locus)
+                        .and_then(|atom| terms.atom_word(atom).ok()),
+                    ModuleValue::Nil => Some(nil),
+                    ModuleValue::Image(_) => None,
+                }
+            };
             self.process.prepare_resident_data_construction(
                 *dst,
                 self.cur_module.owner().dispatch_borrow(),
@@ -73847,6 +73886,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ResidentDataConstructionAnswer::Tuple {
                     arity: elements.len(),
                 },
+                Some(&immediate),
             )?;
             self.finish_resident_stateless_bif_replay()
         }
