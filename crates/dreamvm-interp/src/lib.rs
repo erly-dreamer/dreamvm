@@ -48500,23 +48500,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.yielding_bif.is_some()
     }
 
-    /// Observe only source-free state of the original yielding holder at cancellation.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn resident_yielding_cancellation_observation(&self) -> Option<String> {
-        let wrapper = self.yielding_bif.as_ref()?;
-        Some(format!(
-            "generation={} dst={:?} fail={:?} origin={:?} continuation={} semantic_identity={:?} semantic_clear={}",
-            wrapper.roots.wrapper_generation.get(),
-            self.yielding_bif_dst,
-            self.yielding_bif_fail,
-            wrapper.origin.as_ref().map(|origin| origin.bif),
-            wrapper.continuation.is_some(),
-            wrapper.semantic_pair.identity,
-            wrapper.semantic_pair.semantics.is_clear(),
-        ))
-    }
-
     /// Move the continuation body out for one bounded resume while retaining
     /// its canonical root slab in the complete resident inventory.
     #[doc(hidden)]

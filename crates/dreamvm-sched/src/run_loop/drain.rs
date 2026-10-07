@@ -8080,7 +8080,7 @@ impl Scheduler {
     /// Unregisters the channel alias (a late reply then hits a spent alias and
     /// drops silently) and, if the runner is still alive, removes its transient
     /// result route and kills it (`exit(runner, kill)`): an abandoned eval must
-    /// not run forever -- OTP's `erpc` kills the runner on timeout too. Also drops
+    /// not run forever. OTP's `erpc` kills the runner on timeout too. Also drops
     /// any reply sender still in `eval_pending` (a cancel that raced ahead of the
     /// `Eval` op's drain), which closes the caller's reply route.
     fn apply_host_cancel_channel_alias(&mut self, alias: DreamRef) {
@@ -8094,67 +8094,6 @@ impl Scheduler {
             .local_ref_registry_key(&alias)
             .expect("a cancellable eval alias belongs to this VM");
         if let Some(runner) = self.io.eval_runners.remove(&alias_key) {
-            // Temporary attribution of only this cancelled eval's original runner.
-            let closing = self
-                .kernel
-                .residents
-                .resident_has_pending_owner_exit(&runner)
-                .expect("the original eval runner retains qualified terminal custody");
-            let observation = if closing {
-                None
-            } else {
-                self.kernel.with_beam_task(&runner, |task| {
-                    let module = task
-                        .interp
-                        .current_dispatch_module()
-                        .unwrap_or_else(|| task.module.module());
-                    let instruction = module
-                        .instructions
-                        .get(task.interp.ip)
-                        .map(|instruction| format!("{instruction:?}"));
-                    let target = match module.instructions.get(task.interp.ip) {
-                        Some(
-                            dreamvm_ir::Instruction::CallExt { dest, .. }
-                            | dreamvm_ir::Instruction::CallExtOnly { dest, .. },
-                        ) => module
-                            .atom(dest.module)
-                            .zip(module.atom(dest.function))
-                            .map(|(module, function)| {
-                                format!("{}:{}/{}", module.as_str(), function.as_str(), dest.arity)
-                            }),
-                        _ => None,
-                    };
-                    (
-                        target,
-                        task.interp.has_pending_module_activation_retry(),
-                        task.interp.has_retained_load_binary_signal_barrier(),
-                        task.interp.pending_callable_admission_root_count(),
-                        task.interp.has_resident_yielding_bif(),
-                        task.interp.resident_yielding_cancellation_observation(),
-                        module.module_name().as_str().to_owned(),
-                        instruction,
-                        task.interp.ip,
-                        task.pending_resident_materialization
-                            .as_ref()
-                            .map(std::mem::discriminant),
-                        task.interp.has_parked_direct_process_bif_trap(),
-                        task.interp.has_resident_exception(),
-                    )
-                })
-            };
-            let resident = if closing {
-                None
-            } else {
-                self.kernel.with_resident(&runner, |process| {
-                    (
-                        format!("{:?}", process.status),
-                        process.pending_trap.is_some(),
-                    )
-                })
-            };
-            eprintln!(
-                "EVAL_CANCEL_RUNNER alias={alias:?} runner={runner:?} closing={closing} observation={observation:?} resident={resident:?}"
-            );
             // Drop the runner's result route first so its teardown cannot try to
             // deliver a (now-unregistered) reply, then reclaim the slot with an
             // untrappable kill (`ExitReason::Kill` -> `killed`).

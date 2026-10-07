@@ -2187,7 +2187,6 @@ impl Node {
         args: Vec<SelectedEncodeSource>,
         deadline: BlockingDeadline,
     ) -> Result<OwnedTerm, EvalError> {
-        let diagnostic_mfa = (module.clone(), function.clone(), args.len());
         let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = blocking_completion_channel();
@@ -2198,14 +2197,6 @@ impl Node {
                 return Err(EvalError::VmStopped);
             }
             None => {
-                eprintln!(
-                    "BLOCKING_EVAL_TIMEOUT phase=admission module={} function={} arity={} budget={:?} elapsed={:?}",
-                    diagnostic_mfa.0.as_str(),
-                    diagnostic_mfa.1.as_str(),
-                    diagnostic_mfa.2,
-                    deadline.timeout,
-                    deadline.started.elapsed()
-                );
                 cancellation.cancel();
                 return Err(EvalError::Timeout);
             }
@@ -2217,14 +2208,6 @@ impl Node {
                 selected_eval_outcome(completion)
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                eprintln!(
-                    "BLOCKING_EVAL_TIMEOUT phase=completion module={} function={} arity={} budget={:?} elapsed={:?}",
-                    diagnostic_mfa.0.as_str(),
-                    diagnostic_mfa.1.as_str(),
-                    diagnostic_mfa.2,
-                    deadline.timeout,
-                    deadline.started.elapsed()
-                );
                 cancellation.cancel();
                 Err(EvalError::Timeout)
             }
