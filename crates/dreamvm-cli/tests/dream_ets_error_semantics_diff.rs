@@ -58,6 +58,36 @@ navigation_case(Type) ->
     io:format("navigation_~s|~0p|~0p~n", [Type, Missing, NoNeighbor]),
     true = ets:delete(Table).
 
+navigation_objects_case(Type) ->
+    Table = ets:new(ets_navigation_objects, [Type, public]),
+    A = {<<1, 2>>, #{nested => [a | tail]}},
+    B = {second, [x, y]},
+    true = ets:insert(Table, [{1, A}, {1, B}, {1, A},
+                              {3, A}, {3, B}, {3, A}]),
+    First = ets:first(Table),
+    {Key, Objects} = Next = ets:next_lookup(Table, First),
+    Expected = case Type of
+                   bag -> [{Key, A}, {Key, B}];
+                   duplicate_bag -> [{Key, A}, {Key, B}, {Key, A}]
+               end,
+    Checks = {Key =:= ets:next(Table, First),
+              lists:sort(Objects) =:= lists:sort(Expected),
+              ets:prev_lookup(Table, First) =:= Next},
+    io:format("navigation_objects_~s|~0p~n", [Type, Checks]),
+    true = ets:delete(Table).
+
+ordered_navigation_representation_case() ->
+    Table = ets:new(ets_navigation_representation, [ordered_set, public]),
+    A = {<<1, 2>>, #{nested => [a | tail]}},
+    B = {second, [x, y]},
+    true = ets:insert(Table, [{1.0, A}, {3.0, B}]),
+    Checks = {ets:next_lookup(Table, 0) =:= {1.0, [{1.0, A}]},
+              ets:next_lookup(Table, 1) =:= {3.0, [{3.0, B}]},
+              ets:prev_lookup(Table, 4) =:= {3.0, [{3.0, B}]},
+              ets:prev_lookup(Table, 3) =:= {1.0, [{1.0, A}]}},
+    io:format("navigation_numeric_keys|~0p~n", [Checks]),
+    true = ets:delete(Table).
+
 hash_sentinel_case() ->
     Results = lists:map(fun(Type) ->
         Table = ets:new(ets_hash_sentinel, [Type, public]),
@@ -118,6 +148,8 @@ main(_) ->
     lists:foreach(fun navigation_case/1,
                   [set, bag, duplicate_bag, ordered_set]),
     hash_sentinel_case(),
+    lists:foreach(fun navigation_objects_case/1, [bag, duplicate_bag]),
+    ordered_navigation_representation_case(),
 
     MatchSpec = [{{'$1', '_'}, [], ['$1']}],
     io:format("repair_bad_continuation|~0p~n",
@@ -158,6 +190,9 @@ fn ets_bounded_error_semantics_match_otp() {
             "navigation_duplicate_bag|{{error,badarg},{error,badarg},{error,badarg},{error,badarg}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
             "navigation_ordered_set|{{value,3},{value,1},{value,{3,[{3,three}]}},{value,{1,[{1,one}]}}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
             "hash_sentinel|[{true,true},{true,true},{true,true}]",
+            "navigation_objects_bag|{true,true,true}",
+            "navigation_objects_duplicate_bag|{true,true,true}",
+            "navigation_numeric_keys|{true,true,true,true}",
             "repair_bad_continuation|{error,function_clause,{ets,repair_continuation,[bad_continuation,[{{'$1','_'},[],['$1']}]]}}",
             "repair_bad_match_spec|{error,badarg,{ets,match_spec_compile,[bad_match_spec]}}",
         ],
