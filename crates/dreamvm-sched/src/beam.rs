@@ -3437,13 +3437,7 @@ impl Scheduler {
         let runnable =
             self.kernel.has_runnable_resident() || self.has_runnable_on_load_terminal_effect();
 
-        {
-            runnable
-                || self.io.pending_selected_native_apply_result_head.is_some()
-                || self.io.pending_selected_apply_mfa.is_some()
-                || self.io.pending_selected_native_apply_fun.is_some()
-                || self.kernel.selected_host_op_cutoff_active()
-        }
+        runnable || self.selected_native_continuation_pending()
     }
 
     /// Whether this scheduler is currently online per `schedulers_online`.

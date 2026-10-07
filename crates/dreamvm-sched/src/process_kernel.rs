@@ -70514,6 +70514,27 @@ impl ProcessKernel {
         }
     }
 
+    /// Observe retained native receive custody without creating a work latch.
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_rust_host_receive_continuation_pending(&self) -> bool {
+        self.host_attachments
+            .selected_receive_continuation_pending(|pid| {
+                if self
+                    .residents
+                    .resident_has_pending_owner_exit(pid)
+                    .expect("an active host retains qualified terminal custody")
+                {
+                    return false;
+                }
+                self.residents
+                    .with_resident(pid, |process| {
+                        process.resident_native_mailbox_detach_request().is_some()
+                    })
+                    .expect("an active host keeps qualified resident receive custody")
+                    .unwrap_or(false)
+            })
+    }
+
     /// Whether one retained Rust-host send blocks every later HostOp.
     pub(crate) fn selected_host_op_cutoff_active(&self) -> bool {
         self.host_attachments.selected_operation_pending()

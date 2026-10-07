@@ -1309,6 +1309,22 @@ impl HostAttachmentStore {
         })
     }
 
+    /// Observe the original active host's retained pre-callback receive work.
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_receive_continuation_pending(
+        &self,
+        mut has_detach: impl FnMut(&Pid) -> bool,
+    ) -> bool {
+        self.entries.iter().any(|entry| {
+            let HostAttachmentPhase::Active(host) = &entry.phase else {
+                return false;
+            };
+            entry.pending_receive_trace.is_some()
+                || host.has_pending_selected_message()
+                || has_detach(&entry.pid)
+        })
+    }
+
     /// Whether the ordered HostOp lane is blocked by one Rust-host send.
     #[cfg(feature = "beam")]
     pub(crate) fn selected_send_pending(&self) -> bool {

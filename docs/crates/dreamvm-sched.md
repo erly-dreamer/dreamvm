@@ -4916,3 +4916,10 @@ callbacks without republishing the same thread-local owners on each turn.
 Individual slots retain their original process attribution, resident leases,
 source retirement and wake boundaries. The context is non-Send and restores
 previous thread-local installations on drop.
+
+Runtime drivers observe retained Rust-host receive work through the original
+active attachment and process-native mailbox detach session. A bounded detach
+or pre-callback trace pass keeps the existing native continuation retry alive
+until the original callback source is consumed. The public runnable observation
+uses that same continuation predicate, including pending trace-delivered work;
+no separate readiness latch survives the holder.
