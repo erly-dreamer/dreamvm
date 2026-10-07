@@ -2139,6 +2139,12 @@ pub enum SelectedNativeTimerDestination {
     reason = "the original admitted Home source crosses the existing ingress without another allocation"
 )]
 pub enum HostOp {
+    /// Original encoded builtin lifecycle trace at its tracer's Port home.
+    /// This is driver trace output, never a port_command or SEND trace event.
+    #[doc(hidden)]
+    #[cfg(feature = "beam")]
+    SelectedPortTraceFrame(crate::selected_port_trace::SelectedPortTraceFrame),
+
     /// Sole prepared operation serving the original canonical Port home.
     /// The owner retains this same FIFO head while its target grant waits.
     /// The caller retains its interpreter request and argument roots.

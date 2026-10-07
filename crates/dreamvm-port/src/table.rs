@@ -364,7 +364,7 @@ pub struct PreparedSelectedTracePortBatch {
     entries: Vec<PreparedSelectedTracePortBatchEntry>,
 }
 
-enum PreparedSelectedTracePortBatchEntry {
+pub(crate) enum PreparedSelectedTracePortBatchEntry {
     Skipped(DreamPort, Vec<u8>),
     InetUnconnected(DreamPort, u64, Vec<u8>),
     Ip(
@@ -383,6 +383,24 @@ enum PreparedSelectedTracePortBatchEntry {
 }
 
 impl PreparedSelectedTracePortBatchEntry {
+    fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::Os(_, _, write) => write.retire(),
+            Self::Ip(_, _, frame, activity) => {
+                drop(frame);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            }
+            Self::Ram(_, _, payload, activity) => {
+                drop(payload);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            }
+            Self::Skipped(_, payload) | Self::InetUnconnected(_, _, payload) => {
+                drop(payload);
+                Ok(())
+            }
+        }
+    }
+
     fn into_source(self) -> (DreamPort, Vec<u8>) {
         match self {
             Self::Skipped(port, payload) | Self::InetUnconnected(port, _, payload) => {
@@ -404,6 +422,73 @@ pub enum SelectedTracePortBatchError {
     Storage,
 }
 
+/// Actual trace driver publication and independently retained observer incidents.
+/// The caller retires the original refused OS write and incidents after its loan.
+#[doc(hidden)]
+pub struct SelectedTracePortCommitOutcome {
+    pub delivered: bool,
+    pub incidents: [Option<Box<dyn core::any::Any + Send>>; 2],
+    pub(crate) refused: Option<(crate::port::SelectedPortWriteTurn, Vec<u8>)>,
+    pub(crate) activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
+    pub(crate) uncommitted: Option<PreparedSelectedTracePortBatchEntry>,
+}
+
+impl SelectedTracePortCommitOutcome {
+    fn complete(delivered: bool, incident: Option<Box<dyn core::any::Any + Send>>) -> Self {
+        Self {
+            delivered,
+            incidents: [incident, None],
+            refused: None,
+            activity: None,
+            uncommitted: None,
+        }
+    }
+
+    fn uncommitted(entry: PreparedSelectedTracePortBatchEntry) -> Self {
+        let mut outcome = Self::complete(false, None);
+        outcome.uncommitted = Some(entry);
+        outcome
+    }
+
+    /// Retire the exact refused driver source and both incidents independently.
+    /// Returns the first original incident after every source has retired.
+    ///
+    /// # Errors
+    /// Returns the first observer, queue wake, or source retirement incident.
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = self.incidents[0]
+            .take()
+            .or_else(|| self.incidents[1].take());
+        let refused = self.refused.take().and_then(|(turn, payload)| {
+            let first = turn.retire().err();
+            drop(payload);
+            first
+        });
+        let uncommitted = self
+            .uncommitted
+            .take()
+            .and_then(|entry| entry.retire().err());
+        let activity =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.activity.take())))
+                .err();
+        for incident in [self.incidents[1].take(), refused, activity, uncommitted]
+            .into_iter()
+            .flatten()
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 impl PreparedSelectedTracePortBatch {
     /// Commit one route in the frozen session order. `false` means its local
     /// Port closed, belongs to another VM, or the IP driver dropped the frame.
@@ -418,6 +503,31 @@ impl PreparedSelectedTracePortBatch {
     /// Panics if an unconnected inet route now requires a prepared connected
     /// driver effect, violating the retained admission invariant.
     pub fn commit_next_in(&mut self, authority: &mut SelectedTracePortCommit<'_>) -> Option<bool> {
+        let outcome = self.commit_next_contained_in(authority)?;
+        let delivered = outcome.delivered;
+        if let Err(incident) = outcome.retire() {
+            std::panic::resume_unwind(incident);
+        }
+        Some(delivered)
+    }
+
+    /// Commit one route while retaining actual publication and observer incidents.
+    pub fn commit_next_contained(
+        &mut self,
+        table: &mut PortTable,
+    ) -> Option<SelectedTracePortCommitOutcome> {
+        self.commit_next_contained_in(&mut SelectedTracePortCommit { table })
+    }
+
+    /// Commit through the original restricted driver capability without replay.
+    ///
+    /// # Panics
+    /// Panics if an admitted unconnected inet route now requires a connected
+    /// driver effect, violating the retained admission invariant.
+    pub fn commit_next_contained_in(
+        &mut self,
+        authority: &mut SelectedTracePortCommit<'_>,
+    ) -> Option<SelectedTracePortCommitOutcome> {
         let table = &mut *authority.table;
         let entry = self.entries.pop()?;
         let port = match &entry {
@@ -428,41 +538,60 @@ impl PreparedSelectedTracePortBatch {
             | PreparedSelectedTracePortBatchEntry::Os(port, _, _) => port,
         };
         if table.require_local_port(port).is_err() {
-            return Some(false);
+            return Some(SelectedTracePortCommitOutcome::uncommitted(entry));
         }
         match entry {
-            PreparedSelectedTracePortBatchEntry::Skipped(_, _) => Some(false),
-            PreparedSelectedTracePortBatchEntry::InetUnconnected(_, id, _) => {
+            entry @ PreparedSelectedTracePortBatchEntry::Skipped(_, _) => {
+                Some(SelectedTracePortCommitOutcome::uncommitted(entry))
+            }
+            entry @ PreparedSelectedTracePortBatchEntry::InetUnconnected(_, id, _) => {
                 if let Some((driver, _, _)) = table.inet_drivers.get(&id) {
                     assert!(
                         driver.selected_profile_output_is_unconnected(),
                         "connected inet profile output needs a prepared driver effect"
                     );
                 }
-                Some(false)
+                Some(SelectedTracePortCommitOutcome::uncommitted(entry))
             }
-            PreparedSelectedTracePortBatchEntry::Ip(_, id, frame, activity) => {
+            PreparedSelectedTracePortBatchEntry::Ip(port, id, frame, activity) => {
                 let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&id) else {
-                    return Some(false);
+                    return Some(SelectedTracePortCommitOutcome::uncommitted(
+                        PreparedSelectedTracePortBatchEntry::Ip(port, id, frame, activity),
+                    ));
                 };
-                let _ = activity.activate();
-                Some(frame.commit(tracer))
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = activity.activate();
+                }))
+                .err();
+                let mut outcome =
+                    SelectedTracePortCommitOutcome::complete(frame.commit(tracer), incident);
+                outcome.activity = Some(activity);
+                Some(outcome)
             }
-            PreparedSelectedTracePortBatchEntry::Ram(_, id, payload, activity) => {
+            PreparedSelectedTracePortBatchEntry::Ram(port, id, payload, activity) => {
                 if !table.ram_files.contains_key(&id) {
-                    return Some(false);
+                    return Some(SelectedTracePortCommitOutcome::uncommitted(
+                        PreparedSelectedTracePortBatchEntry::Ram(port, id, payload, activity),
+                    ));
                 }
                 // ETF starts with 131, which has no ram_file_drv command arm.
                 // OTP accepts this output signal but sends no reply.
-                let _ = activity.activate();
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = activity.activate();
+                }))
+                .err();
                 table.io_accounting.record_output(payload.len());
-                Some(true)
+                let mut outcome = SelectedTracePortCommitOutcome::complete(true, incident);
+                outcome.activity = Some(activity);
+                Some(outcome)
             }
-            PreparedSelectedTracePortBatchEntry::Os(_, id, write) => {
+            PreparedSelectedTracePortBatchEntry::Os(port, id, write) => {
                 if table.ports.get(&id).is_none_or(|port| port.closed) {
-                    return Some(false);
+                    return Some(SelectedTracePortCommitOutcome::uncommitted(
+                        PreparedSelectedTracePortBatchEntry::Os(port, id, write),
+                    ));
                 }
-                Some(write.commit())
+                Some(write.commit_contained())
             }
         }
     }

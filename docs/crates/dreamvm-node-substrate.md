@@ -460,3 +460,12 @@ without a scheduler or table loan. A retry preserves its original iodata owner,
 decode session and return role at the existing Home FIFO head. The scheduler
 resolves decoder publication effects and opens the original callback only after
 reply notice, payload and activity admission.
+
+Sibling-home built-in Port tracer delivery retains the exact encoded frame,
+original source roles and deferred same-VM reference saves in the existing
+HostOp FIFO. Its captured sender names the canonical tracer home. Ingress
+acceptance transfers custody but does not publish deferred saves; the target
+uses the ordinary prepared trace write authority, and reservation refusal
+retains that same frame at the existing FIFO head. Independent source
+retirement happens after the Port table loan. No process identity substitutes
+for the Port subject, and trace writes do not generate command SEND events.

@@ -765,3 +765,11 @@ receipt. The same graph mutation reports whether it inserts a previously
 absent endpoint; bang connect never grants a link. Observer activation and
 source retirement follow the trace guard. The combined direct consumer uses
 that same receipt and preserves its first callback incident.
+
+The selected trace batch also exposes a contained commit disposition. It keeps
+actual driver queue acceptance separate from activity and receiver wake
+incidents, retaining the original refused OS write and activity source for
+independent retirement after the table loan. The OS send boundary follows the
+pinned Tokio oneshot implementation: VALUE_SENT publication and receiver-close
+qualification precede the receiver Waker. A wake panic therefore retains an
+accepted write; explicit channel refusal rolls back the original queue charge.

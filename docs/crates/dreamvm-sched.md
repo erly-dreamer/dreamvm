@@ -5078,3 +5078,15 @@ Refusal leaves the Port and command source unchanged; accepted callback
 continuation retains the same completed close and never invokes the driver
 again. Other Port SEND, RECEIVE and scheduling producers remain unjoined, so
 this acknowledgement leaf does not admit those masks globally.
+
+Port lifecycle trace preparation qualifies built-in Port destinations through
+the canonical global Live index and captures their original Home sender before
+publication. Sibling-home frames join the original retained postlease trace
+header and target HostOp head. Actual driver queue acceptance controls deferred
+reference saves, independently of observer or receiver wake incidents. This
+transport join does not activate incomplete Port trace masks.
+
+Local Port lifecycle frames use that same postlease header too. Their contained
+write receipts and original event owners retire after the resident loan, with
+actual accepted delivery preserved across observer incidents. Ordinary process
+send trace retirement remains a separate join before complete acceptance.

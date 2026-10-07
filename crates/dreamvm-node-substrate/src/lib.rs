@@ -124,6 +124,8 @@ mod query;
 #[doc(hidden)]
 #[cfg(feature = "beam")]
 pub mod selected_port_home;
+#[cfg(feature = "beam")]
+pub mod selected_port_trace;
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;

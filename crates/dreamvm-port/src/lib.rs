@@ -145,7 +145,7 @@ pub use table::{
     SelectedPortCommandPreparation, SelectedPortConnectCommit, SelectedPortDataPreparation,
     SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
     SelectedPortRemoval, SelectedPortRetirement, SelectedPortShutdown, SelectedTracePortBatchError,
-    SelectedTracePortCommit,
+    SelectedTracePortCommit, SelectedTracePortCommitOutcome,
 };
 pub use table::{
     PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortOwnerExitReceipt,

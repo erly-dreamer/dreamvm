@@ -4139,8 +4139,7 @@ impl Scheduler {
                 dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
                     .expect("the original Home close has qualified its Port");
             if sessions.has_selected_port_trace(&identity, &domain) {
-                match crate::process_kernel::PreparedSelectedPortCloseTrace::prepare(
-                    self.kernel.state_mut(),
+                match self.kernel.prepare_port_close_trace(
                     table,
                     &mut sessions,
                     &port,
@@ -4546,15 +4545,21 @@ impl Scheduler {
                     dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&original, &domain)
                         .expect("prepared original connect qualifies its Port");
                 let trace = if sessions.has_selected_port_trace(&identity, &domain) {
-                    match crate::process_kernel::PreparedSelectedPortCloseTrace::prepare_process_event(
-                        self.kernel.state_mut(), &mut self.io.port_table, &sessions,
-                        &original, &Atom::known("getting_linked"), &new_owner, self.id.0,
+                    match self.kernel.prepare_port_process_trace(
+                        &mut self.io.port_table,
+                        &sessions,
+                        &original,
+                        &Atom::known("getting_linked"),
+                        &new_owner,
+                        self.id.0,
                     ) {
                         Ok(trace) => Some(trace),
                         Err(source) => {
                             drop(sessions);
                             drop(prepared);
-                            if let Some(source) = source && let Err(incident) = source.retire() {
+                            if let Some(source) = source
+                                && let Err(incident) = source.retire()
+                            {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                             return Err(restore());
@@ -5324,8 +5329,7 @@ impl Scheduler {
                         .expect("the original bang close qualifies its Port");
                 let mut trace =
                     if sessions.has_selected_port_trace(&identity, &domain) {
-                        match crate::process_kernel::PreparedSelectedPortCloseTrace::prepare(
-                            self.kernel.state_mut(),
+                        match self.kernel.prepare_port_close_trace(
                             prepared.table_for_traces(),
                             &mut sessions,
                             port,
@@ -5359,9 +5363,9 @@ impl Scheduler {
                         None
                     };
                 let send_refused = trace.as_mut().is_some_and(|trace| {
-                    trace
-                        .prepare_closed_send(
-                            self.kernel.state_mut(),
+                    self.kernel
+                        .prepare_port_closed_send_trace(
+                            trace,
                             prepared.table_for_traces(),
                             &sessions,
                             port,
@@ -5761,8 +5765,7 @@ impl Scheduler {
             let mut trace = if prepared.removes_link()
                 && sessions.has_selected_port_trace(&identity, &domain)
             {
-                match crate::process_kernel::PreparedSelectedPortCloseTrace::prepare_process_event(
-                    self.kernel.state_mut(),
+                match self.kernel.prepare_port_process_trace(
                     prepared.table_for_traces(),
                     &sessions,
                     port,
@@ -5976,6 +5979,77 @@ impl Scheduler {
                 ))
             }
             call => Err(call),
+        }
+    }
+
+    fn apply_original_home_port_trace(
+        &mut self,
+        mut frame: dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame,
+    ) {
+        use dreamvm_port::SelectedTracePortBatchError as Failure;
+        if !frame.domain.same_vm(self.io.port_table.identity_domain())
+            || !self
+                .io
+                .port_table
+                .accepts_original_port_home(&frame.port)
+                .unwrap_or(false)
+        {
+            if let Err(incident) = frame.retire(false) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            panic!("original trace frame requires its exact VM and Port home");
+        }
+        let payload = frame
+            .payload
+            .take()
+            .expect("one original encoded trace payload");
+        let mut payloads = Vec::new();
+        if payloads.try_reserve_exact(1).is_err() {
+            frame.payload = Some(payload);
+            self.kernel.retain_pending_port_trace(frame);
+            self.arm_selected_native_continuation_retry();
+            return;
+        }
+        payloads.push((frame.port.clone(), payload));
+        let mut batch = match self
+            .io
+            .port_table
+            .prepare_selected_trace_port_batch(payloads)
+        {
+            Ok(batch) => batch,
+            Err((failure, mut sources)) => {
+                frame.payload = Some(sources.pop().expect("one original frame source").1);
+                if failure == Failure::Storage {
+                    self.kernel.retain_pending_port_trace(frame);
+                    self.arm_selected_native_continuation_retry();
+                } else if let Err(incident) = frame.retire(false) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return;
+            }
+        };
+        let mut outcome = batch
+            .commit_next_contained(&mut self.io.port_table)
+            .expect("one original trace route commits once");
+        // The table loan ends before source and incident retirement. The actual
+        // accepted queue disposition survives receiver wake incidents.
+        let delivered = outcome.delivered;
+        let activation_incident = outcome.incidents[0].take();
+        let wake_incident = outcome.incidents[1].take();
+        let frame_retirement = frame.retire(delivered);
+        let outcome_retirement = outcome.retire();
+        let batch_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(batch)));
+        for incident in [
+            activation_incident,
+            wake_incident,
+            frame_retirement.err(),
+            outcome_retirement.err(),
+            batch_drop.err(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
         }
     }
 
@@ -6559,6 +6633,7 @@ impl Scheduler {
         };
         match op {
             HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
+            HostOp::SelectedPortTraceFrame(frame) => self.apply_original_home_port_trace(frame),
             HostOp::ClassicDriverFailed {
                 port,
                 reason,

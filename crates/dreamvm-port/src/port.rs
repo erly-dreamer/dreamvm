@@ -294,6 +294,45 @@ pub(crate) struct PreparedSelectedTraceOsWrite {
 }
 
 impl PreparedSelectedTraceOsWrite {
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            start,
+            framed,
+            packet_header_len: _,
+            payload_len: _,
+            order,
+            turn,
+            io_accounting,
+            out_queue_bytes,
+            busy,
+            limits: _,
+            profile_activity,
+        } = self;
+        let PreparedSelectedPortWriteTurn {
+            completed,
+            successor,
+        } = turn;
+        let mut first = None;
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(start))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(completed))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(successor))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(profile_activity))),
+        ] {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        }
+        drop((framed, order, io_accounting, out_queue_bytes, busy));
+        first.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn into_payload(mut self) -> Vec<u8> {
         if self.packet_header_len != 0 {
             let len = self.payload_len;
@@ -303,7 +342,7 @@ impl PreparedSelectedTraceOsWrite {
         self.framed
     }
 
-    pub(crate) fn commit(self) -> bool {
+    pub(crate) fn commit_contained(self) -> crate::table::SelectedTracePortCommitOutcome {
         let Self {
             start,
             framed,
@@ -324,19 +363,41 @@ impl PreparedSelectedTraceOsWrite {
         if !limits.is_disabled() && queued > limits.high {
             busy.store(true, Ordering::Release);
         }
-        if let Some(activity) = &profile_activity {
-            let _ = activity.activate();
-        }
-        if start.send((turn, framed)).is_err() {
+        let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(activity) = &profile_activity {
+                let _ = activity.activate();
+            }
+        }))
+        .err();
+        // Tokio 1.52.3 oneshot::Inner::complete marks VALUE_SENT and checks
+        // receiver closure before invoking its Waker. Catch only this original
+        // send boundary: a wake incident follows accepted publication.
+        let sent =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start.send((turn, framed))));
+        if let Ok(Err(source)) = sent {
             let remaining = out_queue_bytes
                 .fetch_sub(queued_len, Ordering::AcqRel)
                 .saturating_sub(queued_len);
             if !limits.is_disabled() && remaining <= limits.low {
                 busy.store(false, Ordering::Release);
             }
-            return false;
+            // The exact refused turn and bytes remain owned until the table
+            // caller receives this disposition and retires them offloan.
+            return crate::table::SelectedTracePortCommitOutcome {
+                delivered: false,
+                incidents: [activation, None],
+                refused: Some(source),
+                activity: profile_activity,
+                uncommitted: None,
+            };
         }
-        true
+        crate::table::SelectedTracePortCommitOutcome {
+            delivered: true,
+            incidents: [activation, sent.err()],
+            refused: None,
+            activity: profile_activity,
+            uncommitted: None,
+        }
     }
 }
 
@@ -375,7 +436,7 @@ impl PreparedSelectedPortWriteTurn {
     }
 }
 
-struct SelectedPortWriteTurn {
+pub(crate) struct SelectedPortWriteTurn {
     predecessor: Option<oneshot::Receiver<()>>,
     // Dropping this sender releases the next write even on close or failure.
     _completed: oneshot::Sender<()>,
@@ -396,6 +457,29 @@ impl SelectedPortWriteStart {
 }
 
 impl SelectedPortWriteTurn {
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            predecessor,
+            _completed: completed,
+        } = self;
+        let first =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(predecessor))).err();
+        let second =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(completed))).err();
+        match (first, second) {
+            (Some(first), Some(second)) => {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(second)))
+                {
+                    std::mem::forget(secondary);
+                }
+                Err(first)
+            }
+            (Some(first), None) | (None, Some(first)) => Err(first),
+            (None, None) => Ok(()),
+        }
+    }
+
     async fn wait(&mut self) {
         if let Some(predecessor) = self.predecessor.take() {
             let _ = predecessor.await;
@@ -3992,6 +4076,56 @@ mod tests {
             port.is_busy(),
             "queueing 8 bytes past a high watermark of 2 must busy the port"
         );
+    }
+
+    #[test]
+    fn selected_trace_write_retains_accepted_frame_after_receiver_wake_panics() {
+        use std::future::Future;
+        struct PanickingWake;
+        impl std::task::Wake for PanickingWake {
+            fn wake(self: Arc<Self>) {
+                panic!("trace receiver wake");
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                panic!("trace receiver wake");
+            }
+        }
+        let (start, mut receiver) = oneshot::channel();
+        let waker = std::task::Waker::from(Arc::new(PanickingWake));
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(
+            std::pin::Pin::new(&mut receiver)
+                .poll(&mut context)
+                .is_pending()
+        );
+        let queue = Arc::new(AtomicU64::new(0));
+        let write = PreparedSelectedTraceOsWrite {
+            start,
+            framed: vec![131, 97, 7],
+            packet_header_len: 0,
+            payload_len: 3,
+            order: Arc::new(SelectedPortWriteOrder::default()),
+            turn: PreparedSelectedPortWriteTurn::new(),
+            io_accounting: Arc::new(IoAccounting::new()),
+            out_queue_bytes: Arc::clone(&queue),
+            busy: Arc::new(AtomicBool::new(false)),
+            limits: BusyLimits::default(),
+            profile_activity: None,
+        };
+        let outcome = write.commit_contained();
+        assert!(
+            outcome.delivered,
+            "receiver wake follows actual accepted publication"
+        );
+        assert!(outcome.incidents[1].is_some());
+        let (turn, frame) = receiver
+            .try_recv()
+            .expect("the exact frame remains received once");
+        assert_eq!(frame, vec![131, 97, 7]);
+        assert_eq!(queue.load(Ordering::Acquire), 3);
+        assert!(outcome.retire().is_err());
+        drop(turn);
+        assert!(receiver.try_recv().is_err(), "no accepted frame replay");
     }
 
     #[test]

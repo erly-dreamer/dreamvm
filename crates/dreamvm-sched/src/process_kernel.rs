@@ -2192,6 +2192,10 @@ enum PreparedSelectedRelationshipTraceEvent {
     Module(crate::selected_tracer_event::SelectedTracerEvent),
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
+    RoutedPort {
+        sender: dreamvm_node_substrate::HostOpSender,
+        frame: Option<dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame>,
+    },
 }
 
 #[cfg(feature = "beam")]
@@ -2228,10 +2232,15 @@ impl PreparedSelectedRelationshipTrace {
             .expect("relationship trace keeps its preadmitted header")
     }
 
-    fn has_module(&self) -> bool {
-        self.events
-            .iter()
-            .any(|event| matches!(event, PreparedSelectedRelationshipTraceEvent::Module(_)))
+    fn needs_postlease(&self) -> bool {
+        self.events.iter().any(|event| {
+            matches!(
+                event,
+                PreparedSelectedRelationshipTraceEvent::Module(_)
+                    | PreparedSelectedRelationshipTraceEvent::RoutedPort { .. }
+                    | PreparedSelectedRelationshipTraceEvent::Port(_)
+            )
+        })
     }
 
     pub(crate) fn retire(self) -> std::thread::Result<()> {
@@ -2619,6 +2628,7 @@ impl PendingSelectedScheduleTrace {
                 )
             },
             scheduler_id,
+            None,
         )
     }
 }
@@ -2719,6 +2729,7 @@ impl PendingSelectedGcTrace {
                 )
             },
             scheduler_id,
+            None,
         )
     }
 }
@@ -2758,6 +2769,7 @@ fn prepare_selected_relationship_trace(
             )
         },
         scheduler_id,
+        None,
     )
 }
 
@@ -3058,6 +3070,10 @@ enum SelectedPortLifecycleTrace<'a> {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "original event and captured Port home routes retain distinct roles"
+)]
 fn prepare_selected_port_lifecycle_trace(
     state: &mut ProcessState,
     table: &mut dreamvm_port::PortTable,
@@ -3065,6 +3081,7 @@ fn prepare_selected_port_lifecycle_trace(
     routes: &[dreamvm_trace::registry::SelectedPortTraceRoute],
     event: SelectedPortLifecycleTrace<'_>,
     scheduler_id: Option<u32>,
+    port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     prepare_selected_rootless_trace_with_modules(
         state,
@@ -3109,10 +3126,15 @@ fn prepare_selected_port_lifecycle_trace(
             }
         },
         scheduler_id,
+        port_senders,
     )
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "original route recipe and captured home senders retain distinct roles"
+)]
 fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRoute>(
     state: &mut ProcessState,
     mut port_table: Option<&mut dreamvm_port::PortTable>,
@@ -3120,6 +3142,7 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
     routes: &[Route],
     mut recipe: impl FnMut(usize, &Route) -> dreamvm_process::ResidentCallTraceRecipe,
     scheduler_id: Option<u32>,
+    port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_trace::registry::SelectedTraceDestination as Destination;
     let mut header = PreparedSelectedRelationshipTrace::try_empty()?;
@@ -3148,12 +3171,29 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
             ));
             continue;
         }
-        let Some(destination) = selected_builtin_tracer_destination(
-            route.destination(),
-            recipe.selected_tracee(),
-            port_table.as_deref(),
-        )?
-        else {
+        let global_destination;
+        let destination_source = if port_senders.is_some() {
+            global_destination = selected_builtin_port_lifecycle_destination(
+                route.destination(),
+                recipe.selected_tracee(),
+                port_table.as_deref(),
+            )?;
+            let Some(destination) = global_destination.as_ref() else {
+                continue;
+            };
+            destination
+        } else {
+            route.destination()
+        };
+        let Some(destination) = (if port_senders.is_some() {
+            Some(destination_source.clone())
+        } else {
+            selected_builtin_tracer_destination(
+                destination_source,
+                recipe.selected_tracee(),
+                port_table.as_deref(),
+            )?
+        }) else {
             continue;
         };
         match destination {
@@ -3166,12 +3206,39 @@ fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRout
                 ));
             }
             Destination::Port(port) => {
+                let table = port_table.as_deref().ok_or(())?;
+                let home = table.selected_port_home(&port).map_err(|_| ())?.ok_or(())?;
+                let remote_sender = if home != table.original_home() {
+                    Some(
+                        port_senders
+                            .and_then(|senders| senders.get(home))
+                            .ok_or(())?
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
                 let mut event = crate::task::PendingSelectedPortTrace::new(
                     port,
                     recipe.into_selected_port_parts(),
                 );
                 work_charged =
                     work_charged.saturating_add(event.prepare_relationship_before_publication()?);
+                if let Some(sender) = remote_sender {
+                    let frame =
+                        dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame {
+                            port: event.port.clone(),
+                            domain: table.identity_domain().clone(),
+                            payload: event.ready.take(),
+                            encoded: [event.first.take(), event.second.take()],
+                            parts: Some(event.parts),
+                        };
+                    events.push(PreparedSelectedRelationshipTraceEvent::RoutedPort {
+                        sender,
+                        frame: Some(frame),
+                    });
+                    continue;
+                }
                 payloads.push((
                     event.port.clone(),
                     event
@@ -3220,6 +3287,9 @@ fn publish_selected_relationship_trace(
     for event in events {
         match event {
             PreparedSelectedRelationshipTraceEvent::Complete => {}
+            PreparedSelectedRelationshipTraceEvent::RoutedPort { .. } => {
+                unreachable!("sibling lifecycle frames settle through original postlease head")
+            }
             PreparedSelectedRelationshipTraceEvent::Module(_) => {
                 unreachable!("module callbacks settle outside resident ownership")
             }
@@ -37230,6 +37300,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             },
             self.tracer_scheduler_id,
+            None,
         )
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         task.interp
@@ -37569,7 +37640,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some(receipt) = remote.as_mut() {
             receipt.reply_published();
         }
-        let publication = if trace.has_module() {
+        let publication = if trace.needs_postlease() {
             assert!(task.pending_resident_materialization.is_none());
             let (request, reply) = match seq_trace {
                 Some(events) => (Some(events.request), Some(events.reply)),
@@ -38087,7 +38158,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 prepared
             }
         };
-        if trace.has_module() {
+        if trace.needs_postlease() {
             assert!(task.pending_resident_materialization.is_none());
             task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::RootlessTrace(
@@ -44042,6 +44113,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         driver: &driver,
                     },
                     self.tracer_scheduler_id,
+                    self.host_op_router.map(|router| router.senders.as_slice()),
                 ) {
                     Ok(header) => trace_header = Some(header),
                     Err(()) => {
@@ -44067,6 +44139,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         peer: &owner,
                     },
                     self.tracer_scheduler_id,
+                    self.host_op_router.map(|router| router.senders.as_slice()),
                 ) {
                     Ok(header) => link_header = Some(header),
                     Err(()) => {
@@ -44089,7 +44162,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let birth_head = if [trace_header.as_ref(), link_header.as_ref()]
             .into_iter()
             .flatten()
-            .any(|trace| trace.has_module())
+            .any(|trace| trace.needs_postlease())
         {
             match PreparedSelectedPortBirthHead::prepare(self.port_birth_trace_head.as_deref_mut())
             {
@@ -44162,7 +44235,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if [trace_header.as_ref(), link_header.as_ref()]
                         .into_iter()
                         .flatten()
-                        .all(|trace| !trace.has_module())
+                        .all(|trace| !trace.needs_postlease())
                     {
                         for header in [trace_header.take(), link_header.take()]
                             .into_iter()
@@ -44804,6 +44877,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 driver: &driver,
                             },
                             self.tracer_scheduler_id,
+                            self.host_op_router.map(|router| router.senders.as_slice()),
                         ) {
                             Ok(prepared) => trace = Some(prepared),
                             Err(()) => {
@@ -44833,6 +44907,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             peer: &trace_owner,
                         },
                         self.tracer_scheduler_id,
+                        self.host_op_router.map(|router| router.senders.as_slice()),
                     ) {
                         Ok(prepared) => link_trace = Some(prepared),
                         Err(()) => {
@@ -44850,7 +44925,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let birth_head = if [trace.as_ref(), link_trace.as_ref()]
                     .into_iter()
                     .flatten()
-                    .any(|trace| trace.has_module())
+                    .any(|trace| trace.needs_postlease())
                 {
                     match PreparedSelectedPortBirthHead::prepare(
                         self.port_birth_trace_head.as_deref_mut(),
@@ -44999,7 +45074,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if [trace.as_ref(), link_trace.as_ref()]
                     .into_iter()
                     .flatten()
-                    .all(|trace| !trace.has_module())
+                    .all(|trace| !trace.needs_postlease())
                 {
                     for prepared in [trace.take(), link_trace.take()].into_iter().flatten() {
                         retain_first_panic(
@@ -50813,6 +50888,41 @@ fn selected_trace4_endpoint(
 /// event. PID liveness is checked by the existing destination route admission;
 /// Port liveness is checked here against the exact local table.
 #[cfg(feature = "beam")]
+fn selected_builtin_port_lifecycle_destination(
+    destination: &dreamvm_trace::registry::SelectedTraceDestination,
+    tracee: Option<&DreamPid>,
+    table: Option<&dreamvm_port::PortTable>,
+) -> Result<Option<dreamvm_trace::registry::SelectedTraceDestination>, ()> {
+    use dreamvm_trace::registry::SelectedTraceDestination as Destination;
+    let resolved = match destination {
+        Destination::Process(pid) => Some(Destination::Process(pid.clone())),
+        Destination::Port(port) => Some(Destination::Port(port.clone())),
+        Destination::Module { module, state } if module.as_str() == "erl_tracer" => {
+            let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
+            match (pid, port) {
+                (Some(pid), None) if tracee.is_none_or(|tracee| pid != *tracee) => {
+                    Some(Destination::Process(pid))
+                }
+                (None, Some(port)) => Some(Destination::Port(port)),
+                (Some(_), None) | (None, None) => None,
+                (Some(_), Some(_)) => return Err(()),
+            }
+        }
+        Destination::Module { .. } => return Err(()),
+    };
+    if let Some(Destination::Port(port)) = &resolved
+        && table
+            .ok_or(())?
+            .selected_port_home(port)
+            .map_err(|_| ())?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(resolved)
+}
+
+#[cfg(feature = "beam")]
 fn selected_builtin_tracer_destination(
     destination: &dreamvm_trace::registry::SelectedTraceDestination,
     tracee: Option<&DreamPid>,
@@ -54017,6 +54127,10 @@ enum SelectedPortCloseTraceCompletion {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedPortCloseTrace {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original lifecycle and captured home routes retain distinct roles"
+    )]
     pub(crate) fn prepare_process_event(
         state: &mut ProcessState,
         table: &mut dreamvm_port::PortTable,
@@ -54025,6 +54139,7 @@ impl PreparedSelectedPortCloseTrace {
         operation: &erly_symbols::Atom,
         peer: &DreamPid,
         scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<Self, Option<Self>> {
         Self::prepare_atomic_event(
             state,
@@ -54033,6 +54148,7 @@ impl PreparedSelectedPortCloseTrace {
             port,
             SelectedPortLifecycleTrace::Process { operation, peer },
             scheduler_id,
+            port_senders,
         )
     }
 
@@ -54043,6 +54159,7 @@ impl PreparedSelectedPortCloseTrace {
         port: &dreamvm_term::Port,
         event: SelectedPortLifecycleTrace<'_>,
         scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<Self, Option<Self>> {
         let domain = table.identity_domain().clone();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
@@ -54084,6 +54201,7 @@ impl PreparedSelectedPortCloseTrace {
                 routes.routes(),
                 event,
                 Some(scheduler_id),
+                port_senders,
             ) {
                 Ok(event) => prepared.storage[0].event = Some(event),
                 Err(()) => return Err(Some(prepared)),
@@ -54099,6 +54217,7 @@ impl PreparedSelectedPortCloseTrace {
         port: &dreamvm_term::Port,
         reason: &OwnedTerm,
         scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<Self, Option<Self>> {
         let domain = table.identity_domain().clone();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
@@ -54147,6 +54266,7 @@ impl PreparedSelectedPortCloseTrace {
                 routes.routes(),
                 SelectedPortLifecycleTrace::Closed { reason },
                 Some(scheduler_id),
+                port_senders,
             ) {
                 Ok(event) => prepared.storage[0].event = Some(event),
                 Err(()) => return Err(Some(prepared)),
@@ -54171,6 +54291,10 @@ impl PreparedSelectedPortCloseTrace {
     }
 
     /// Admit the exact ACK SEND before the same accepted close executes.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original close ACK sources and captured route remain distinct"
+    )]
     pub(crate) fn prepare_closed_send(
         &mut self,
         state: &mut ProcessState,
@@ -54179,6 +54303,7 @@ impl PreparedSelectedPortCloseTrace {
         port: &dreamvm_term::Port,
         receiver: &DreamPid,
         scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<(), ()> {
         let domain = table.identity_domain().clone();
         let identity =
@@ -54203,6 +54328,7 @@ impl PreparedSelectedPortCloseTrace {
                 routes.routes(),
                 SelectedPortLifecycleTrace::SendClosed { receiver },
                 Some(scheduler_id),
+                port_senders,
             )?);
         }
         Ok(())
@@ -54258,11 +54384,11 @@ impl PreparedSelectedPortCloseTrace {
         self.storage[0]
             .event
             .as_ref()
-            .is_none_or(|event| !event.has_module())
+            .is_none_or(|event| !event.needs_postlease())
             && self.storage[0]
                 .send_closed
                 .as_ref()
-                .is_none_or(|event| !event.has_module())
+                .is_none_or(|event| !event.needs_postlease())
     }
 
     pub(crate) fn publish_builtin(
@@ -54454,6 +54580,12 @@ impl Drop for PendingSelectedHostRelationship {
             #[cfg(feature = "beam")]
             HostOp::SelectedPortHome(request) => {
                 if let Err(incident) = request.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            #[cfg(feature = "beam")]
+            HostOp::SelectedPortTraceFrame(frame) => {
+                if let Err(incident) = frame.retire(false) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
             }
@@ -60448,6 +60580,46 @@ impl ProcessKernel {
                     Err(incident) => retain_first_panic(Err(incident), &mut first),
                 }
             }
+            if let PreparedSelectedRelationshipTraceEvent::RoutedPort { sender, frame } =
+                &mut prepared.events[index]
+            {
+                let operation = HostOp::SelectedPortTraceFrame(
+                    frame.take().expect("one original encoded frame"),
+                );
+                let queued = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sender.send_recovering(operation)
+                }));
+                match queued {
+                    Ok(Ok(())) => {
+                        prepared.cursor += 1;
+                        continue;
+                    }
+                    Ok(Err(rejected)) => {
+                        let HostOp::SelectedPortTraceFrame(source) = rejected.into_op() else {
+                            unreachable!("same original trace frame refused");
+                        };
+                        if port_table
+                            .selected_port_home(&source.port)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                        {
+                            retain_first_panic(source.retire(false), &mut first);
+                            prepared.cursor += 1;
+                            continue;
+                        }
+                        *frame = Some(source);
+                        return Err(());
+                    }
+                    Err(incident) => {
+                        // A queue notification can panic after enqueue. The
+                        // transferred source is never reconstructed or replayed.
+                        retain_first_panic(Err(incident), &mut first);
+                        prepared.cursor += 1;
+                        continue;
+                    }
+                }
+            }
             let event = std::mem::replace(
                 &mut prepared.events[index],
                 PreparedSelectedRelationshipTraceEvent::Complete,
@@ -60455,6 +60627,9 @@ impl ProcessKernel {
             prepared.cursor += 1;
             let settled = match event {
                 PreparedSelectedRelationshipTraceEvent::Complete => Ok(()),
+                PreparedSelectedRelationshipTraceEvent::RoutedPort { .. } => {
+                    unreachable!("routed frames settle before cursor withdrawal")
+                }
                 PreparedSelectedRelationshipTraceEvent::Module(event) => event.retire(),
                 PreparedSelectedRelationshipTraceEvent::Process(delivery) => self
                     .with_resident_owner(|owner| {
@@ -60462,17 +60637,21 @@ impl ProcessKernel {
                     })
                     .map(|_| ()),
                 PreparedSelectedRelationshipTraceEvent::Port(event) => {
-                    let delivered = prepared
+                    let outcome = prepared
                         .ports
                         .as_mut()
                         .expect("admitted port cohort remains owned")
-                        .commit_next(port_table)
+                        .commit_next_contained(port_table)
                         .expect("admitted profile frame owns its port seat");
-                    if delivered {
+                    let delivered = outcome.delivered;
+                    let mut first = outcome.retire().err();
+                    let source_retirement = if delivered {
                         event.finish_after_port_commit()
                     } else {
-                        Ok(())
-                    }
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))
+                    };
+                    retain_first_panic(source_retirement, &mut first);
+                    first.map_or(Ok(()), Err)
                 }
             };
             retain_first_panic(settled, &mut first);
@@ -72423,6 +72602,96 @@ impl ProcessKernel {
         );
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_close_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &mut dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        reason: &OwnedTerm,
+        scheduler_id: u32,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        PreparedSelectedPortCloseTrace::prepare(
+            &mut self.state,
+            table,
+            sessions,
+            port,
+            reason,
+            scheduler_id,
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        )
+    }
+
+    /// Preserve this exact trace frame at the existing HostOp FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_port_trace(
+        &mut self,
+        frame: dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship::from_operation(Some(
+                HostOp::SelectedPortTraceFrame(frame),
+            )));
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same original close header borrows its preadmitted route"
+    )]
+    pub(crate) fn prepare_port_closed_send_trace(
+        &mut self,
+        trace: &mut PreparedSelectedPortCloseTrace,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        receiver: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<(), ()> {
+        trace.prepare_closed_send(
+            &mut self.state,
+            table,
+            sessions,
+            port,
+            receiver,
+            scheduler_id,
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original Port lifecycle input roles retain distinct qualification"
+    )]
+    pub(crate) fn prepare_port_process_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        operation: &erly_symbols::Atom,
+        peer: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        PreparedSelectedPortCloseTrace::prepare_process_event(
+            &mut self.state,
+            table,
+            sessions,
+            port,
+            operation,
+            peer,
+            scheduler_id,
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        )
+    }
+
     /// Preserve the sole original Port operation at the existing FIFO head.
     #[cfg(feature = "beam")]
     pub(crate) fn retain_pending_port_home(
@@ -78265,7 +78534,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             let target_trace_deferred = prepared_target_trace
                 .as_ref()
-                .is_some_and(|trace| trace.has_module());
+                .is_some_and(|trace| trace.needs_postlease());
             #[cfg(feature = "beam")]
             if target_trace_deferred
                 && self
