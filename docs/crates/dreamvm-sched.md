@@ -476,6 +476,17 @@ replays after an observer or source retirement incident. This join does not
 activate additional trace masks or establish timestamp parity for the existing
 prebuilt lifecycle events.
 
+Accepted traced Close, Exit and bang-close operations retain their original
+committed close source in the existing Home header. Closed and exact name
+removal precede the original link and monitor notification release. The header
+then attempts the original stop callback and independently retires its sources
+before SENDclosed and the credited acknowledgement. Untraced operations retain
+their existing direct path. The same cold source field holds a natural EOF and
+its displaced drivers; no callback or source owner is reconstructed on retry.
+Cancellation finishes the retained physical close and exact name cleanup after
+loans. This custody checkpoint does not correct the prebuilt lifecycle event
+timestamps or complete connect scheduling, so public masks remain held.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler

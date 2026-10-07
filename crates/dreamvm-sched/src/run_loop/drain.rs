@@ -4188,11 +4188,13 @@ impl Scheduler {
                 deliveries.take().expect("original complete link cohort"),
             );
         }
-        committed.finish_close_callbacks(&handle);
-        let (mut closed, reason, replaced_reason) = committed.into_parts();
-        if let Some(trace) = &mut trace {
-            trace.retain_closing_name_route(&mut closed);
+        if let Some(source) = trace.as_mut() {
+            source.retain_committed_close(committed, handle);
+            return Ok((terminal(), None, trace));
         }
+        committed.finish_close_callbacks(&handle);
+        let (closed, reason, replaced_reason) = committed.into_parts();
+
         let mut first = None;
         macro_rules! contain {
             ($result:expr) => {
@@ -4205,29 +4207,15 @@ impl Scheduler {
                 }
             };
         }
-        if let Some(trace) = &mut trace
-            && trace.is_builtin()
-        {
-            contain!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
-                ))
-                .and_then(|result| result)
-            );
-        }
-        if trace.is_none() {
-            contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || {
-                    let _ = self.kernel.services.unregister_port(&port);
-                }
-            )));
-        }
+
+        contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || {
+                let _ = self.kernel.services.unregister_port(&port);
+            }
+        )));
+
         contain!(closed.retire_port_data());
-        if let Some(trace) = &mut trace
-            && trace.is_builtin()
-        {
-            contain!(trace.publish_notifications(&mut self.kernel, &mut self.io.port_table));
-        }
+
         if let Some(deliveries) = deliveries {
             for delivery in deliveries {
                 contain!(self.kernel.commit_selected_natural_port_exit(delivery));
@@ -4239,10 +4227,8 @@ impl Scheduler {
         contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || drop(replaced_reason)
         )));
-        if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
-            contain!(trace.take().expect("one builtin close trace").retire());
-        }
-        Ok((terminal(), first, trace))
+
+        Ok((terminal(), first, None))
     }
 
     /// Settle the original classic driver independently of its command caller.
@@ -5655,40 +5641,25 @@ impl Scheduler {
                         std::mem::take(&mut deliveries),
                     );
                 }
+                if let Some(source) = trace.as_mut() {
+                    source.retain_bang_close(closed, normal, handle);
+                    let incident =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).err();
+                    return Ok((terminal(), incident, trace));
+                }
                 let _profiled = closed.finish_close_callbacks(&handle, &normal);
-                if let Some(trace) = &mut trace {
-                    trace.retain_closing_name_route(&mut closed);
-                }
-                let mut trace_incident = None;
-                if let Some(trace) = &mut trace
-                    && trace.is_builtin()
-                {
-                    retain_first_panic(
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
-                        }))
-                        .and_then(|result| result),
-                        &mut trace_incident,
-                    );
-                }
-                let mut incident = trace_incident;
-                if trace.is_none() {
-                    retain_first_panic(
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _ = self.kernel.services.unregister_port(port);
-                        })),
-                        &mut incident,
-                    );
-                }
+
+                let mut incident = None;
+
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = self.kernel.services.unregister_port(port);
+                    })),
+                    &mut incident,
+                );
+
                 retain_first_panic(closed.retire_port_data(), &mut incident);
-                if let Some(trace) = &mut trace
-                    && trace.is_builtin()
-                {
-                    retain_first_panic(
-                        trace.publish_notifications(&mut self.kernel, &mut self.io.port_table),
-                        &mut incident,
-                    );
-                }
+
                 for delivery in deliveries {
                     retain_first_panic(
                         self.kernel.commit_selected_natural_port_exit(delivery),
@@ -5699,13 +5670,8 @@ impl Scheduler {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
                     &mut incident,
                 );
-                if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
-                    retain_first_panic(
-                        trace.take().expect("one builtin bang close trace").retire(),
-                        &mut incident,
-                    );
-                }
-                Ok((terminal(), incident, trace))
+
+                Ok((terminal(), incident, None))
             }
             Bang::BadSignal => unreachable!("malformed bang selects badsig above"),
         }
