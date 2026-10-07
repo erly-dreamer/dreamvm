@@ -47,7 +47,12 @@ Behavior follows the OTP version pinned in `mise.toml`.
 `member/2` and subtraction use exact `=:=` equality, while the
 key-search family uses numeric-equivalent `==`. A key-search match
 returns the original tuple or its OTP wrapper; a miss returns
-`false`. Invalid key positions raise `badarg`.
+`false`. Key positions must be positive integers within pinned 64-bit
+OTP's small-integer range, at most `2^59 - 1`. DREAM's wider immediate
+integer representation does not widen this guard. Larger integers, zero,
+and non-integers raise `badarg` before scanning the list. Admission uses
+the original qualified scalar projection and retains the existing seeded
+continuation and error mapping.
 
 `reverse/1` checks its short-list clause before entering the
 `reverse/2` continuation. `reverse/2` preserves its supplied tail

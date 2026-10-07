@@ -14,7 +14,7 @@
 //! the owner's numeric-equivalent equality relation. Verified against OTP 28.3:
 //! `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
-use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, TermNumber};
+use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall};
 
 use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
 use dreamvm_error::{
@@ -22,9 +22,6 @@ use dreamvm_error::{
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::RegionSetTermProjectionRejection;
-
-use num_bigint::Sign;
-use num_traits::ToPrimitive;
 
 // ---------------------------------------------------------------------------
 // lists:member/2 -- OTP BIF (C implementation)
@@ -165,6 +162,9 @@ impl YieldingBifContinuation for MemberContinuation {
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `lists:keyfind/3` admission.
+///
+/// The position must be a positive integer at most `2^59 - 1`; otherwise the
+/// call raises `badarg` before searching the list.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keyfind",
@@ -323,6 +323,9 @@ impl YieldingBifContinuation for KeyContinuation {
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `lists:keysearch/3` admission.
+///
+/// The position must be a positive integer at most `2^59 - 1`; otherwise the
+/// call raises `badarg` before searching the list.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keysearch",
@@ -345,6 +348,9 @@ const KEYSEARCH_CELLS_PER_SLICE: usize = 10 * KEYSEARCH_REDUCTIONS_PER_SLICE as 
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `lists:keymember/3` admission.
+///
+/// The position must be a positive integer at most `2^59 - 1`; otherwise the
+/// call raises `badarg` before searching the list.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keymember",
@@ -359,6 +365,10 @@ pub fn bif_keymember_3_selected<'call>(
     selected_key_admission(call, args, KeyOutcome::Boolean)
 }
 
+// OTP 29.0.5 erl_term.h uses a signed 60-bit small payload on 64-bit BEAM.
+// DREAM's wider small representation does not widen this public BIF guard.
+const OTP_KEY_POSITION_MAX: i64 = (1_i64 << 59) - 1;
+
 const KEYMEMBER_REDUCTIONS_PER_SLICE: u32 = 4_000;
 const KEYMEMBER_CELLS_PER_SLICE: usize = 10 * KEYMEMBER_REDUCTIONS_PER_SLICE as usize;
 
@@ -367,16 +377,13 @@ fn selected_key_admission<'call>(
     args: BifArgs<'call>,
     outcome: KeyOutcome,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let position = match args.with_term_ref(1, |position| position.as_number()) {
-        Ok(Ok(Some(TermNumber::Integer(position)))) if position.sign() == Sign::Plus => {
-            position.to_usize().unwrap_or(usize::MAX)
-        }
-        Ok(Ok(_)) => return selected_raise(call, ExceptionSpec::Badarg),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation))
-        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+    let position = match args.with_term_ref(1, |position| position.as_small()) {
+        Ok(Some(position)) if (1..=OTP_KEY_POSITION_MAX).contains(&position) => position as usize,
+        Ok(_) => return selected_raise(call, ExceptionSpec::Badarg),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
             return selected_raise(call, ExceptionSpec::SystemLimit);
         }
-        Ok(Err(_)) | Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
+        Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
     };
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_key(position, outcome))
 }
