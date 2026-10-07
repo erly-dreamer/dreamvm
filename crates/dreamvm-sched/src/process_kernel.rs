@@ -2499,12 +2499,12 @@ impl PendingSelectedRootlessTrace {
             })),
             &mut first,
         );
-        retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(std::mem::take(&mut self.route_sources))
-            })),
-            &mut first,
-        );
+        for route in std::mem::take(&mut self.route_sources) {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route.destination))),
+                &mut first,
+            );
+        }
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(self.relationship_call.take());
@@ -61600,11 +61600,14 @@ impl ProcessKernel {
             if let Some(birth) = pending.port_birth.take() {
                 retain_first_panic(birth.retire(), &mut first);
             }
-            let sources = std::mem::take(&mut pending.route_sources);
-            retain_first_panic(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sources))),
-                &mut first,
-            );
+            for route in std::mem::take(&mut pending.route_sources) {
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(route.destination)
+                    })),
+                    &mut first,
+                );
+            }
             pending.retired = true;
         }
         if pending.complete && pending.relationship.is_none() && pending.retired {
