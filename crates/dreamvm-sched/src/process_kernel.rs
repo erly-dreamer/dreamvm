@@ -54365,6 +54365,7 @@ struct SelectedPortControlSchedule {
     message: Option<OwnedTerm>,
     routes: dreamvm_trace::registry::SelectedPortTraceRouteSnapshot,
     event: Option<PreparedSelectedRelationshipTrace>,
+    out_event: Option<PreparedSelectedRelationshipTrace>,
     phase: SelectedPortControlSchedulePhase,
     scheduler_id: u32,
 }
@@ -54383,7 +54384,10 @@ enum SelectedPortControlSchedulePhase {
 impl SelectedPortControlSchedule {
     fn retire(mut self) -> std::thread::Result<()> {
         let mut first = None;
-        if let Some(event) = self.event.take() {
+        for event in [self.event.take(), self.out_event.take()]
+            .into_iter()
+            .flatten()
+        {
             retain_first_panic(event.retire(), &mut first);
         }
         retain_first_panic(self.routes.retire(), &mut first);
@@ -55046,6 +55050,39 @@ impl PreparedSelectedPortCloseTrace {
     ) {
         assert!(self.storage[0].connected_delivery.is_none());
         self.storage[0].connected_delivery = Some(delivery);
+    }
+
+    pub(crate) fn has_queued_schedule(&self) -> bool {
+        self.storage[0].control_schedule.is_some()
+    }
+
+    pub(crate) fn discard_unaccepted_connect_events(&mut self) -> std::thread::Result<()> {
+        let source = &mut self.storage[0];
+        let mut first = None;
+        for event in [
+            source.event.take(),
+            source.connect_receive.take(),
+            source.send_closed.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            retain_first_panic(event.retire(), &mut first);
+        }
+        for routes in [
+            source.routes.take(),
+            source.connect_receive_routes.take(),
+            source.send_routes.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            retain_first_panic(routes.retire(), &mut first);
+        }
+        if let Some(delivery) = source.connected_delivery.take() {
+            retain_first_panic(delivery.retire(), &mut first);
+        }
+        first.map_or(Ok(()), Err)
     }
 
     pub(crate) fn discard_connect_link_event(&mut self) -> std::thread::Result<()> {
@@ -74553,12 +74590,18 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn finish_port_receive_input(
         &mut self,
-        input: PreparedSelectedPortCloseTrace,
+        mut input: PreparedSelectedPortCloseTrace,
     ) -> std::thread::Result<()> {
         if let Some(head) = self.pending_selected_host_relationship.as_mut()
             && matches!(head.0, Some(HostOp::SelectedPortHome(_)))
         {
             if head.1.is_none() {
+                if let Some(HostOp::SelectedPortHome(request)) = head.0.as_ref()
+                    && let dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::ConnectAwait { prepared, .. } = &request.call
+                {
+                    assert!(prepared.port() == &request.port, "same original grant Port");
+                    input.storage[0].connect = Some((request.port.clone(), prepared.target().clone()));
+                }
                 head.1 = Some(input);
                 return Ok(());
             }
@@ -74614,6 +74657,17 @@ impl ProcessKernel {
         message: &OwnedTerm,
         scheduler_id: u32,
     ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        self.prepare_port_queued_input(table, port, Some(message), scheduler_id)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_queued_input(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        port: &dreamvm_term::Port,
+        message: Option<&OwnedTerm>,
+        scheduler_id: u32,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
         let vm = self.vm_registries.as_ref().map(Arc::clone).ok_or(None)?;
         let sessions = vm
             .trace
@@ -74643,12 +74697,42 @@ impl ProcessKernel {
         };
         prepared.storage[0].control_schedule = Some(SelectedPortControlSchedule {
             port: port.clone(),
-            message: Some(message.clone()),
+            message: message.cloned(),
             routes,
             event: None,
+            out_event: None,
             phase,
             scheduler_id,
         });
+        // Both callbacks retain their original destination/role credits before
+        // the operation. Clock completion waits for each actual emission.
+        let schedule = prepared.storage[0]
+            .control_schedule
+            .as_mut()
+            .expect("original queued descriptor");
+        if !schedule.routes.routes().is_empty() {
+            for entering in [true, false] {
+                let event = match prepare_selected_port_lifecycle_trace(
+                    &mut self.state,
+                    table,
+                    port,
+                    schedule.routes.routes(),
+                    SelectedPortLifecycleTrace::Schedule { entering },
+                    Some(scheduler_id),
+                    self.host_op_router
+                        .as_ref()
+                        .map(|router| router.senders.as_slice()),
+                ) {
+                    Ok(event) => event,
+                    Err(()) => return Err(Some(prepared)),
+                };
+                if entering {
+                    schedule.event = Some(event);
+                } else {
+                    schedule.out_event = Some(event);
+                }
+            }
+        }
         Ok(prepared)
     }
 
@@ -74672,21 +74756,28 @@ impl ProcessKernel {
                     schedule.phase = Phase::Complete;
                     return Ok(true);
                 }
-                if schedule.event.is_none() {
-                    schedule.event = Some(prepare_selected_port_lifecycle_trace(
-                        &mut self.state,
-                        table,
-                        &schedule.port,
-                        schedule.routes.routes(),
-                        SelectedPortLifecycleTrace::Schedule {
-                            entering: schedule.phase == Phase::In,
-                        },
-                        Some(schedule.scheduler_id),
-                        self.host_op_router
-                            .as_ref()
-                            .map(|router| router.senders.as_slice()),
-                    )?);
+                if schedule.phase == Phase::Out {
+                    // kill_port deletes its trace refs before the Closed ACK.
+                    // A dead Port therefore has no queued scheduling Out.
+                    if table
+                        .selected_port_home(&schedule.port)
+                        .map_err(|_| ())?
+                        .is_none()
+                    {
+                        schedule.phase = Phase::Complete;
+                        if let Some(event) = schedule.out_event.take() {
+                            retain_first_panic(event.retire(), &mut source.incident);
+                        }
+                        return Ok(true);
+                    }
+                    if schedule.event.is_none() {
+                        schedule.event = schedule.out_event.take();
+                    }
                 }
+                assert!(
+                    schedule.event.is_some(),
+                    "original queued event credits precede the effect"
+                );
                 if let Some(event) = schedule.event.as_mut() {
                     let (_, incident) = self.advance_rootless_trace_postlease(table, event)?;
                     retain_first_panic(incident, &mut source.incident);
@@ -74704,6 +74795,11 @@ impl ProcessKernel {
                 Ok(false)
             }
             Phase::Receive => {
+                // Non-bang connect emits RECEIVE only after its owner effect.
+                // Its queued input descriptor therefore carries no message.
+                if schedule.message.is_none() {
+                    return Ok(true);
+                }
                 if source.event.is_none() {
                     let routes = source
                         .routes
@@ -74766,7 +74862,22 @@ impl ProcessKernel {
                 input.storage[0].input = None;
                 Some(input)
             }
-            (None, trace) => trace,
+            (None, trace) => trace.map(|mut trace| {
+                // A target grant keeps this same header while awaiting its
+                // actual outcome. It has no second input/header withdrawal.
+                if trace.storage[0]
+                    .input
+                    .as_ref()
+                    .is_some_and(|(_, ready)| *ready)
+                {
+                    trace.storage[0].input = None;
+                    if let Some(schedule) = trace.storage[0].control_schedule.as_mut() {
+                        assert!(schedule.phase == SelectedPortControlSchedulePhase::Ready);
+                        schedule.phase = SelectedPortControlSchedulePhase::Out;
+                    }
+                }
+                trace
+            }),
         }
     }
 

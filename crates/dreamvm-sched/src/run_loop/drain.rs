@@ -4456,8 +4456,23 @@ impl Scheduler {
         Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
     ) {
         use crate::process_kernel::retain_first_panic;
+        // A suspended grant can retain an earlier scheduling-input incident.
+        // Move it into the same result before appending later driver/retirement incidents.
+        incident =
+            crate::process_kernel::ProcessKernel::port_receive_input_incident(&mut trace, incident);
         if !accepted {
-            if let Some(trace) = trace.take() {
+            if trace
+                .as_ref()
+                .is_some_and(|trace| trace.has_queued_schedule())
+            {
+                retain_first_panic(
+                    trace
+                        .as_mut()
+                        .expect("original grant header")
+                        .discard_unaccepted_connect_events(),
+                    &mut incident,
+                );
+            } else if let Some(trace) = trace.take() {
                 retain_first_panic(trace.retire(), &mut incident);
             }
         } else {
@@ -6527,7 +6542,16 @@ impl Scheduler {
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) {
-        let mut input = self.kernel.take_ready_port_receive_input(&request.port);
+        // ConnectAwait retains the original grant and lifecycle in that SAME
+        // head. Its final consumer withdraws the complete header exactly once.
+        let mut input = if matches!(
+            &request.call,
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::ConnectAwait { .. }
+        ) {
+            None
+        } else {
+            self.kernel.take_ready_port_receive_input(&request.port)
+        };
         if input.is_none() {
             let prepared = self.prepare_original_home_port_receive(&request).and_then(|input| {
                 if matches!(&request.call, dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::Control { .. })
@@ -6619,7 +6643,21 @@ impl Scheduler {
                 .trace
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(request.call, Call::Control { .. }) {
+            if matches!(request.call, Call::Call(ResidentPortCall::Connect { .. })) {
+                sessions.has_selected_port_schedule_trace(
+                    &identity,
+                    self.io.port_table.identity_domain(),
+                )
+            } else if matches!(
+                request.call,
+                Call::Control { .. }
+                    | Call::Call(ResidentPortCall::Close { .. } | ResidentPortCall::Exit { .. })
+                    | Call::Bang {
+                        operation: Bang::Close { .. },
+                        ..
+                    }
+                    | Call::BangConnect { .. }
+            ) {
                 sessions.has_selected_port_control_trace(
                     &identity,
                     self.io.port_table.identity_domain(),
@@ -6633,6 +6671,18 @@ impl Scheduler {
         };
         if !has_trace {
             return Ok(None);
+        }
+        if let Call::Call(ResidentPortCall::Connect { new_owner, .. }) = &request.call {
+            if new_owner
+                .local_parts(self.io.port_table.identity_domain())
+                .is_none()
+            {
+                return Ok(None);
+            }
+            return self
+                .kernel
+                .prepare_port_queued_input(&mut self.io.port_table, &request.port, None, self.id.0)
+                .map(Some);
         }
         let (caller, input) = match &request.call {
             Call::Call(ResidentPortCall::Close { .. }) => {
@@ -6790,7 +6840,16 @@ impl Scheduler {
                 return Err(None);
             }
         };
-        let prepared = if matches!(request.call, Call::Control { .. }) {
+        let prepared = if matches!(
+            request.call,
+            Call::Control { .. }
+                | Call::Call(ResidentPortCall::Close { .. } | ResidentPortCall::Exit { .. })
+                | Call::Bang {
+                    operation: Bang::Close { .. },
+                    ..
+                }
+                | Call::BangConnect { .. }
+        ) {
             self.kernel.prepare_port_control_input(
                 &mut self.io.port_table,
                 &request.port,

@@ -2716,6 +2716,27 @@ impl SessionMap {
         })
     }
 
+    /// Observe scheduling flags on the same qualified Port identity.
+    ///
+    /// # Panics
+    /// Panics if the identity belongs to another VM.
+    #[must_use]
+    pub fn has_selected_port_schedule_trace(
+        &self,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> bool {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "same original Port trace VM"
+        );
+        self.0.values().any(|row| {
+            row.selected_port_tracees
+                .get(identity.port())
+                .is_some_and(|(flags, _, _)| flags & crate::flags::TRACE_SCHED_PORTS != 0)
+        })
+    }
+
     /// Borrow the accepted control-input tracing classes without upgrading owners.
     ///
     /// # Panics

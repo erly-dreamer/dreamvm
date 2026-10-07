@@ -5237,23 +5237,30 @@ without exposing a RECEIVE for a rejected target. Default clocks complete on
 the admitted route at emission. Deferred graph-event chronology and public
 Port masks remain open.
 
-Queued Port control scheduling retains the original input and both canonical
-route snapshots in the same cold Home header before the callback effect.
-The header constructs `in` at its input phase, then constructs RECEIVE after
-`in` settles. Only the Ready phase permits the original request to execute.
+Queued Port control, close and connect scheduling retain the original input
+and both admitted event tokens in the same cold Home header before the
+callback effect. The header emits `in` at its input phase, then RECEIVE after
+`in` settles when that input has a preeffect RECEIVE. Non-bang connect instead
+keeps a schedule-only input; its RECEIVE remains after the accepted owner
+effect. Only the Ready phase permits the original request to execute.
 An effect refusal retains that same Ready input; an accepted result moves
-the descriptor into its existing completion header. The header constructs
-`out` after the operation, response tracing and original caller completion.
-Each default route selects its timestamp at emission, after original route
-admission. Construction refusal retains the exact
-phase and source, including an already executed result, without replaying
-the operation. Independent source retirement follows owner loans.
+the descriptor into its existing completion header. A surviving Port emits
+its admitted `out` after response tracing and the original ACK or caller
+completion. Actual termination instead discards its unused Out token: OTP's
+`kill_port` deletes all trace refs before the Closed ACK, and subsequent
+`trace_sched_ports_where` has no ref to visit. Default clock completion occurs
+only at an emitted event. Destination or callback refusal retains the same
+phase and source without replaying the operation. Independent source
+retirement follows owner loans.
 
-This queued-control subset uses OTP's integer-zero scheduling location.
-It does not activate `running_ports`. Close and connect still need their
-internal builtin notification paths joined before scheduling can delay the
-original ACK or DOWN. Driver start, ready callbacks, flush and command
-vectors remain unjoined scheduling producers. Existing preadmitted Port
+These queued Home callbacks use OTP's integer-zero scheduling location.
+They do not activate `running_ports`. The original ConnectAwait header keeps
+its target grant and completed input until the actual outcome. A rejected
+grant retires its unexecuted lifecycle events while retaining the admitted
+Out and original badarg reply. Driver start, ready callbacks, actual flush
+callbacks and command vectors remain unjoined scheduling producers. The
+stop callback itself has no scheduling wrapper in OTP's `terminate_port`,
+so this boundary does not fabricate stop events. Existing preadmitted Port
 lifecycle and response recipes also require actual-boundary timestamp
 qualification before full timestamped lifecycle acceptance is established.
 
