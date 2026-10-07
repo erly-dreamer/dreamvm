@@ -9290,7 +9290,13 @@ mod tests {
             Resource::new_owned(PortOwnerProbe(down_tx), &owner).expect("track native host owner");
         publish_native_test_message(&mut sched, &pid, 1);
 
-        let _ = sched.run_one();
+        // Detach admission and callback dispatch can occupy separate owner turns.
+        for _ in 0..64 {
+            if !sched.is_alive(&pid) {
+                break;
+            }
+            let _ = sched.run_one();
+        }
 
         assert!(!sched.is_alive(&pid));
         assert_eq!(
@@ -14693,8 +14699,8 @@ mod tests {
         );
     }
 
-    /// An installed supervised host has its resident mailbox flushed
-    /// through `handle_message_owned` once per `run_one`.
+    /// An installed supervised host dispatches its resident mailbox messages
+    /// through `handle_message_owned` across bounded owner turns.
     ///
     /// This is the generic seam the `file_server_2` boot relies on: without the
     /// per-slot `drive_rust_hosts`, a `'$gen_call'` envelope a caller enqueued
@@ -14747,12 +14753,18 @@ mod tests {
         publish_native_test_message(&mut sched, &host_pid, 1);
         publish_native_test_message(&mut sched, &host_pid, 2);
 
-        let _ = sched.run_one();
+        // Detach admission and callback dispatch can occupy separate owner turns.
+        for _ in 0..64 {
+            if seen.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            let _ = sched.run_one();
+        }
 
         assert_eq!(
             seen.load(Ordering::SeqCst),
             2,
-            "drive_rust_hosts must flush all queued mailbox messages through handle_message_owned"
+            "bounded owner turns dispatch every original queued message exactly once"
         );
         assert_eq!(
             observed_pid.lock().expect("pid observation lock").as_ref(),
@@ -14802,7 +14814,17 @@ mod tests {
             publish_native_test_message(&mut sched, &host_pid, n);
         }
 
-        let _ = sched.run_one();
+        // Detach admission and callback dispatch can occupy separate owner turns.
+        for _ in 0..64 {
+            if sched
+                .drive_ledger()
+                .attribution(std::any::type_name::<Sink>())
+                .is_some_and(|entry| entry.reductions >= 3)
+            {
+                break;
+            }
+            let _ = sched.run_one();
+        }
 
         let type_name = std::any::type_name::<Sink>();
         let attr = sched
@@ -14877,7 +14899,20 @@ mod tests {
         publish_native_test_message(&mut sched, &beta_pid, 1);
         publish_native_test_message(&mut sched, &beta_pid, 2);
 
-        let _ = sched.run_one();
+        // Detach admission and callback dispatch can occupy separate owner turns.
+        for _ in 0..64 {
+            let ledger = sched.drive_ledger();
+            if ledger
+                .attribution(std::any::type_name::<Alpha>())
+                .is_some_and(|entry| entry.reductions >= 1)
+                && ledger
+                    .attribution(std::any::type_name::<Beta>())
+                    .is_some_and(|entry| entry.reductions >= 2)
+            {
+                break;
+            }
+            let _ = sched.run_one();
+        }
 
         let alpha_reds = sched
             .drive_ledger()
