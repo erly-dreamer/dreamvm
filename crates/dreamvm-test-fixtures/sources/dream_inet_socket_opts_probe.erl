@@ -96,8 +96,6 @@ tcp_outputv_trace(Controller) ->
                               [binary, {active, false}], 2000),
     {ok, A} = gen_tcp:accept(L, 2000),
     try
-        Controller ! {tcp_outputv_ready, C},
-        receive tcp_outputv_go -> ok after 2000 -> error(trace_admission_timeout) end,
         Backing = binary:copy(<<16#5a>>, 1024),
         Aligned = binary:part(Backing, 7, 300),
         Shifted = <<1:1, Backing/binary, 0:7>>,
@@ -107,6 +105,10 @@ tcp_outputv_trace(Controller) ->
         %% it and includes small leased leaves eligible for driver packing.
         Short = [1, <<2,3>>, Aligned, Unaligned, 4],
         Packed = lists:duplicate(20, [5, Small, <<6>>, <<>>]),
+        %% Construct inputs before test trace admission pins code publication.
+        %% Actual callbacks still begin only after the controller's go signal.
+        Controller ! {tcp_outputv_ready, C},
+        receive tcp_outputv_go -> ok after 2000 -> error(trace_admission_timeout) end,
         ok = gen_tcp:send(C, Short),
         ok = gen_tcp:send(C, Packed),
         Expected = iolist_to_binary([Short, Packed]),
