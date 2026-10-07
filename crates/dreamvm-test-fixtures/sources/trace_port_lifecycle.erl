@@ -1,7 +1,7 @@
 %% Pinned-OTP future-Port default inheritance and original birth/close events.
 %% tcp_inet is an actual pinned driver, without a child executable or network I/O.
 -module(trace_port_lifecycle).
--export([run/0]).
+-export([run/0, start_probe/2]).
 
 run() ->
     Me = self(),
@@ -36,3 +36,16 @@ run() ->
     {Default =:= {flags, [ports]}, Flags =:= {flags, [ports]},
      Tracer =:= {tracer, Me}, Open, Closed, Cleared =:= {flags, []},
      ControlSend}.
+
+%% The private Home proof configures tracing before spawning this real caller.
+%% Its result remains live until the test supplies the original close request.
+start_probe(Observer, Executable) ->
+    try erlang:open_port({spawn_executable, Executable}, [binary]) of
+        Port ->
+            Observer ! {start_done, self(), Port},
+            receive
+                port_start_close -> true = erlang:port_close(Port)
+            end
+    catch
+        error:Reason -> Observer ! {start_failed, self(), Reason}
+    end.
