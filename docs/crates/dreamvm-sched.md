@@ -5187,3 +5187,23 @@ continues to precede its owner change. Refusal retires every preadmitted event
 without exposing a RECEIVE for a rejected target. Event timestamp capture is
 still at preparation rather than the actual driver boundary, so timestamp
 acceptance and public Port masks remain open.
+
+Queued Port control scheduling retains the original input and both canonical
+route snapshots in the same cold Home header before the callback effect.
+The header constructs `in` at its input phase, then constructs RECEIVE after
+`in` settles. Only the Ready phase permits the original request to execute.
+An effect refusal retains that same Ready input; an accepted result moves
+the descriptor into its existing completion header. The header constructs
+`out` after the operation and response tracing, before publishing the sole
+caller completion. Each boundary selects its timestamp during construction,
+not during initial route admission. Construction refusal retains the exact
+phase and source, including an already executed result, without replaying
+the operation. Independent source retirement follows owner loans.
+
+This queued-control subset uses OTP's integer-zero scheduling location.
+It does not activate `running_ports`. Close and connect still need their
+internal builtin notification paths joined before scheduling can delay the
+original ACK or DOWN. Driver start, ready callbacks, flush and command
+vectors remain unjoined scheduling producers. Existing preadmitted Port
+lifecycle and response recipes also require actual-boundary timestamp
+qualification before full timestamped lifecycle acceptance is established.

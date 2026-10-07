@@ -3160,6 +3160,7 @@ impl PendingSelectedPortTrace {
                 | dreamvm_process::inbox::ResidentTracePortParts::GarbageCollection { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortProcessEvent { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortNameEvent { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortSchedule { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortSendConnected { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortSendClosed { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { .. }
@@ -3364,6 +3365,12 @@ impl PendingSelectedPortTrace {
                 ..
             }
             | Parts::PortNameEvent {
+                tracee,
+                timestamp,
+                operation,
+                ..
+            }
+            | Parts::PortSchedule {
                 tracee,
                 timestamp,
                 operation,
@@ -3592,6 +3599,7 @@ impl PendingSelectedPortTrace {
             }
             Parts::PortProcessEvent { .. }
             | Parts::PortNameEvent { .. }
+            | Parts::PortSchedule { .. }
             | Parts::PortSendConnected { .. }
             | Parts::PortSendClosed { .. }
             | Parts::PortOpen { .. }
@@ -3608,6 +3616,15 @@ impl PendingSelectedPortTrace {
         match &self.parts {
             Parts::PortProcessEvent { peer, .. } => {
                 push_port_trace_scalar(&mut segments, Event::Pid(peer.clone()))?
+            }
+            Parts::PortSchedule { location, .. } => {
+                let location = match location {
+                    dreamvm_process::inbox::ResidentPortScheduleWhere::Operation(operation) => {
+                        Event::Atom(operation.clone())
+                    }
+                    dreamvm_process::inbox::ResidentPortScheduleWhere::Queued => Event::Small(0),
+                };
+                push_port_trace_scalar(&mut segments, location)?;
             }
             Parts::PortNameEvent { name, .. } => {
                 push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?

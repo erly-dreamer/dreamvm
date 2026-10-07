@@ -1293,8 +1293,22 @@ pub enum ResidentRelationshipTraceTarget {
     Owned(OwnedTerm),
 }
 
+/// Exact scheduler observation at a Port callback boundary.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum ResidentPortScheduleWhere {
+    /// Immediate driver callback or driver start/flush operation.
+    Operation(erly_symbols::Atom),
+    /// The actual queued Port task execution boundary (`0` in OTP).
+    Queued,
+}
+
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
+    PortSchedule {
+        operation: erly_symbols::Atom,
+        location: ResidentPortScheduleWhere,
+    },
     PortSendMessage {
         receiver: dreamvm_term::Pid,
         message: OwnedTerm,
@@ -1373,6 +1387,10 @@ enum ResidentCallTraceRecipeKind {
 
 #[derive(Clone, Debug)]
 enum ResidentCallTraceShape {
+    PortSchedule {
+        operation: erly_symbols::Atom,
+        location: ResidentPortScheduleWhere,
+    },
     PortSendMessage {
         receiver: dreamvm_term::Pid,
     },
@@ -1535,6 +1553,13 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Port, in | out, Where}` with an optional timestamp.
+    PortSchedule {
+        tracee: dreamvm_term::Port,
+        operation: erly_symbols::Atom,
+        location: ResidentPortScheduleWhere,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// `{trace, Port, send, Message, Receiver}` with the exact authored message.
     PortSendMessage {
         tracee: dreamvm_term::Port,
@@ -2540,6 +2565,20 @@ impl ResidentCallTraceRecipe {
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
         match self.kind {
+            ResidentCallTraceRecipeKind::PortSchedule {
+                operation,
+                location,
+            } => {
+                let ResidentTraceIdentity::Port(tracee) = self.tracee else {
+                    unreachable!("Port scheduling retains its exact subject");
+                };
+                ResidentTracePortParts::PortSchedule {
+                    tracee,
+                    operation,
+                    location,
+                    timestamp: self.timestamp,
+                }
+            }
             ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer } => {
                 let ResidentTraceIdentity::Port(tracee) = self.tracee else {
                     unreachable!("port event constructors retain port identities")
@@ -2743,6 +2782,24 @@ impl ResidentCallTraceRecipe {
             tracee: ResidentTraceIdentity::Port(port),
             timestamp,
             kind: ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer },
+        }
+    }
+
+    /// Retain the actual Port scheduler entry/exit observation without graph roles.
+    #[doc(hidden)]
+    pub fn port_schedule(
+        port: dreamvm_term::Port,
+        operation: erly_symbols::Atom,
+        location: ResidentPortScheduleWhere,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee: ResidentTraceIdentity::Port(port),
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::PortSchedule {
+                operation,
+                location,
+            },
         }
     }
 
@@ -3062,6 +3119,13 @@ impl ResidentCallTraceRecipe {
         let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
         let shape = match &self.kind {
+            ResidentCallTraceRecipeKind::PortSchedule {
+                operation,
+                location,
+            } => ResidentCallTraceShape::PortSchedule {
+                operation: operation.clone(),
+                location: location.clone(),
+            },
             ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer } => {
                 ResidentCallTraceShape::PortProcessEvent {
                     operation: operation.clone(),
@@ -3206,7 +3270,8 @@ impl ResidentCallTraceRecipe {
             };
             let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
                 ResidentCallTraceShape::PortProcessEvent { operation, .. }
-                | ResidentCallTraceShape::PortNameEvent { operation, .. } => operation.as_str(),
+                | ResidentCallTraceShape::PortNameEvent { operation, .. }
+                | ResidentCallTraceShape::PortSchedule { operation, .. } => operation.as_str(),
                 ResidentCallTraceShape::PortSendConnected { .. }
                 | ResidentCallTraceShape::PortSendClosed { .. }
                 | ResidentCallTraceShape::PortSendMessage { .. } => "send",
@@ -3253,6 +3318,12 @@ impl ResidentCallTraceRecipe {
                 ResidentCallTraceShape::PortProcessEvent { peer, .. } => {
                     builder.pid(peer.clone())?
                 }
+                ResidentCallTraceShape::PortSchedule { location, .. } => match location {
+                    ResidentPortScheduleWhere::Operation(operation) => {
+                        builder.atom(operation.clone())?
+                    }
+                    ResidentPortScheduleWhere::Queued => builder.small(0)?,
+                },
                 ResidentCallTraceShape::PortNameEvent { name, .. } => builder.atom(name.clone())?,
                 ResidentCallTraceShape::PortSendConnected { .. } => {
                     let connected = builder.atom(erly_symbols::Atom::known("connected"))?;
@@ -3481,6 +3552,16 @@ impl ResidentCallTraceRecipe {
             ResidentCallTraceShape::PortProcessEvent { operation, peer } => {
                 debug_assert!(roots.is_empty());
                 ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer }
+            }
+            ResidentCallTraceShape::PortSchedule {
+                operation,
+                location,
+            } => {
+                assert!(roots.is_empty(), "Port scheduling retains no graph role");
+                ResidentCallTraceRecipeKind::PortSchedule {
+                    operation,
+                    location,
+                }
             }
             ResidentCallTraceShape::PortNameEvent { operation, name } => {
                 debug_assert!(roots.is_empty());

@@ -2716,6 +2716,29 @@ impl SessionMap {
         })
     }
 
+    /// Borrow the accepted control-input tracing classes without upgrading owners.
+    ///
+    /// # Panics
+    /// Panics if the exact identity belongs to another VM.
+    #[doc(hidden)]
+    pub fn has_selected_port_control_trace(
+        &self,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> bool {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "same original Port trace VM"
+        );
+        self.0.values().any(|row| {
+            row.selected_port_tracees
+                .get(identity.port())
+                .is_some_and(|(flags, _, _)| {
+                    flags & (crate::flags::TRACE_RECEIVE | crate::flags::TRACE_SCHED_PORTS) != 0
+                })
+        })
+    }
+
     /// Observe any original Port association under its actual registry guard.
     /// This does not infer membership from an aggregate event mask.
     ///

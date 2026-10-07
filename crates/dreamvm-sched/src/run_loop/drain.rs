@@ -6443,8 +6443,17 @@ impl Scheduler {
                 .trace
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sessions
-                .has_selected_port_receive_trace(&identity, self.io.port_table.identity_domain())
+            if matches!(request.call, Call::Control { .. }) {
+                sessions.has_selected_port_control_trace(
+                    &identity,
+                    self.io.port_table.identity_domain(),
+                )
+            } else {
+                sessions.has_selected_port_receive_trace(
+                    &identity,
+                    self.io.port_table.identity_domain(),
+                )
+            }
         };
         if !has_trace {
             return Ok(None);
@@ -6580,12 +6589,21 @@ impl Scheduler {
                 return Err(None);
             }
         };
-        let prepared = self.kernel.prepare_port_receive_input(
-            &mut self.io.port_table,
-            &request.port,
-            &message,
-            self.id.0,
-        );
+        let prepared = if matches!(request.call, Call::Control { .. }) {
+            self.kernel.prepare_port_control_input(
+                &mut self.io.port_table,
+                &request.port,
+                &message,
+                self.id.0,
+            )
+        } else {
+            self.kernel.prepare_port_receive_input(
+                &mut self.io.port_table,
+                &request.port,
+                &message,
+                self.id.0,
+            )
+        };
         if let Err(incident) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(message)))
         {

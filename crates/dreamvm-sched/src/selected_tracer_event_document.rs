@@ -254,6 +254,9 @@ impl SelectedTracerEventDocumentSession {
     /// loaded NIF generation omits the corresponding optional callback.
     pub(crate) fn event_kind(&self) -> (&'static str, &'static str) {
         match &self.parts {
+            ResidentTracePortParts::PortSchedule { .. } => {
+                ("enabled_running_ports", "trace_running_ports")
+            }
             ResidentTracePortParts::PortProcessEvent { .. }
             | ResidentTracePortParts::PortNameEvent { .. }
             | ResidentTracePortParts::PortOpen { .. }
@@ -356,6 +359,20 @@ impl SelectedTracerEventDocumentSession {
                 peer,
                 ..
             } => (operation.as_str(), port(tracee)?, pid(peer), None, None),
+            ResidentTracePortParts::PortSchedule {
+                tracee,
+                operation,
+                location,
+                ..
+            } => {
+                let location = match location {
+                    dreamvm_process::inbox::ResidentPortScheduleWhere::Operation(operation) => {
+                        named_atom(operation)
+                    }
+                    dreamvm_process::inbox::ResidentPortScheduleWhere::Queued => integer(0),
+                };
+                (operation.as_str(), port(tracee)?, location, None, None)
+            }
             ResidentTracePortParts::PortNameEvent {
                 tracee,
                 operation,
