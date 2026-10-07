@@ -57,9 +57,10 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// (stdout, exit_code) for a command. A signal-killed process reports code -1.
+/// Captured output and exit code. A signal-killed process reports code -1.
 struct Run {
     stdout: String,
+    stderr: String,
     code: i32,
 }
 
@@ -71,6 +72,7 @@ fn run_otp_escript(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
         .expect("spawn OTP escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         code: out.status.code().unwrap_or(-1),
     }
 }
@@ -87,6 +89,7 @@ fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
         .expect("spawn dreamvm escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         code: out.status.code().unwrap_or(-1),
     }
 }
@@ -98,8 +101,9 @@ fn assert_escript_matches(otp_root: &Path, label: &str, script: &Path, args: &[&
     assert_eq!(
         dream.stdout, otp.stdout,
         "[{label}] stdout diverged: dream={:?} otp={:?}\n\
-         (DREAM stdout must carry ONLY the script's output -- no `dreamvm daemon:` lines)",
-        dream.stdout, otp.stdout
+         (DREAM stdout must carry ONLY the script's output -- no `dreamvm daemon:` lines)\n\
+         dream exit={} stderr={:?}; otp exit={} stderr={:?}",
+        dream.stdout, otp.stdout, dream.code, dream.stderr, otp.code, otp.stderr
     );
     assert_eq!(
         dream.code, otp.code,
