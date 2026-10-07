@@ -500,8 +500,9 @@ fn kernel_process_accepts_a_self_registered_child() {
 /// This pins the no-TTY boot contract: `whereis(user)` returns a live pid
 /// after the boot directive runs.
 ///
-/// No erlc required: `dreamvm_user_io.beam` is an embedded fixture
-/// pre-loaded by `Scheduler::new`, so the test runs without a toolchain.
+/// No erlc required: `dreamvm_user_io.beam` and the pinned OTP `lists.beam`
+/// dependency are committed fixtures. The scheduler embeds the I/O module;
+/// this test activates `lists` before the boot directive.
 ///
 /// OTP source authority:
 ///   `lib/kernel/src/user_sup.erl::start_user/3` -- calls the module, then
@@ -512,7 +513,10 @@ fn kernel_process_accepts_a_self_registered_child() {
 fn dreamvm_user_io_kernel_process_registers_user() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
-    // No code path needed: dreamvm_user_io is pre-loaded by Scheduler::new.
+    // default_opts/0 uses the genuine OTP lists:keystore/4 wrapper.
+    preload_otp_lists(&mut sched);
+
+    // Both current modules are admitted before the kernelProcess directive.
     let script = make_script(vec![BootInstruction::KernelProcess(CsKernelProcessEntry {
         name: atom("user"),
         module: atom("dreamvm_user_io"),
