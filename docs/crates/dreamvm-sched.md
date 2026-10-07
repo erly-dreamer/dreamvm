@@ -5159,7 +5159,12 @@ postlease preparation builds `{Port,{control,Binary}}`, independently of the
 caller result representation. Recoverable destination refusal retains the same
 prepared plan and sources. Event preparation refusal retains the completed
 message and original reply, without invoking the driver again. SEND callbacks
-settle before scheduling Out and the original completion. The generic message
+settle before the original callback reply. The same Home header retains queued
+scheduling Out after that reply is consumed, blocking later Home operations
+until Out and the remaining sources retire. Out refusal cannot replay the
+accepted response, and later incidents retire independently of that result.
+This follows the queued control callback's reply before scheduler finalization
+in pinned OTP; it makes no driver timestamp parity claim. The generic message
 carrier retains arbitrary canonical graphs through the existing mailbox and IP
 trace delivery paths. Actual driver output remains a separate producer boundary;
 supported drivers have no call callback, so successful call responses are not

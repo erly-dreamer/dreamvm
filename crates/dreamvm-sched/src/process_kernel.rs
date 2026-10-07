@@ -73256,9 +73256,17 @@ impl ProcessKernel {
             .pending_selected_host_relationship
             .as_ref()
             .is_none_or(|head| {
-                head.1
-                    .as_ref()
-                    .is_none_or(|trace| trace.storage[0].completion.is_none())
+                head.1.as_ref().is_none_or(|trace| {
+                    let source = &trace.storage[0];
+                    source.completion.is_none()
+                        && !source.control_schedule.as_ref().is_some_and(|schedule| {
+                            matches!(
+                                schedule.phase,
+                                SelectedPortControlSchedulePhase::Out
+                                    | SelectedPortControlSchedulePhase::Complete
+                            )
+                        })
+                })
             })
         {
             return false;
@@ -73284,61 +73292,72 @@ impl ProcessKernel {
         if let Some(incident) = source.incident.take() {
             retain_first_panic(Err(incident), &mut first);
         }
-        if let Some(event) = source.event.as_mut() {
-            match self.advance_rootless_trace_postlease(table, event) {
-                Err(()) => {
-                    source.incident = first;
-                    head.1 = Some(trace);
-                    self.pending_selected_host_relationship = Some(head);
-                    return true;
+        if source.completion.is_some() {
+            if let Some(event) = source.event.as_mut() {
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        source.incident = first;
+                        head.1 = Some(trace);
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(incident, &mut first),
                 }
-                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+            }
+            retain_first_panic(trace.finish_name_unregister(), &mut first);
+            let source = &mut trace.storage[0];
+            if let Some(event) = source.unregister_event.as_mut() {
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        source.incident = first;
+                        head.1 = Some(trace);
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+                }
+            }
+            if let Some(event) = source.connect_receive.as_mut() {
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        source.incident = first;
+                        head.1 = Some(trace);
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+                }
+            }
+            if self.advance_port_control_send(table, source).is_err() {
+                source.incident = first;
+                head.1 = Some(trace);
+                self.pending_selected_host_relationship = Some(head);
+                return true;
+            }
+            if let Some(incident) = source.incident.take() {
+                retain_first_panic(Err(incident), &mut first);
+            }
+            if let Some(event) = source.send_closed.as_mut() {
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        source.incident = first;
+                        head.1 = Some(trace);
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+                }
+            }
+            if source.control_schedule.is_some() {
+                let completion = source
+                    .completion
+                    .take()
+                    .expect("one original callback reply");
+                retain_first_panic(trace.publish_notifications(self, table), &mut first);
+                Self::finish_selected_port_home_completion(completion, first.take());
             }
         }
-        retain_first_panic(trace.finish_name_unregister(), &mut first);
         let source = &mut trace.storage[0];
-        if let Some(event) = source.unregister_event.as_mut() {
-            match self.advance_rootless_trace_postlease(table, event) {
-                Err(()) => {
-                    source.incident = first;
-                    head.1 = Some(trace);
-                    self.pending_selected_host_relationship = Some(head);
-                    return true;
-                }
-                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
-            }
-        }
-        if let Some(event) = source.connect_receive.as_mut() {
-            match self.advance_rootless_trace_postlease(table, event) {
-                Err(()) => {
-                    source.incident = first;
-                    head.1 = Some(trace);
-                    self.pending_selected_host_relationship = Some(head);
-                    return true;
-                }
-                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
-            }
-        }
-        if self.advance_port_control_send(table, source).is_err() {
-            source.incident = first;
-            head.1 = Some(trace);
-            self.pending_selected_host_relationship = Some(head);
-            return true;
-        }
-        if let Some(incident) = source.incident.take() {
-            retain_first_panic(Err(incident), &mut first);
-        }
-        if let Some(event) = source.send_closed.as_mut() {
-            match self.advance_rootless_trace_postlease(table, event) {
-                Err(()) => {
-                    source.incident = first;
-                    head.1 = Some(trace);
-                    self.pending_selected_host_relationship = Some(head);
-                    return true;
-                }
-                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
-            }
-        }
         match self.advance_port_control_schedule(table, source) {
             Ok(true) => {}
             Ok(false) | Err(()) => {
@@ -73357,12 +73376,24 @@ impl ProcessKernel {
         if let Some(incident) = source.incident.take() {
             retain_first_panic(Err(incident), &mut first);
         }
-        let completion = source
-            .completion
-            .take()
-            .expect("one original executed completion");
+        let completion = source.completion.take();
         retain_first_panic(trace.publish_notifications(self, table), &mut first);
         retain_first_panic(trace.retire(), &mut first);
+        if let Some(completion) = completion {
+            Self::finish_selected_port_home_completion(completion, first);
+        } else if let Some(incident) = first {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        true
+    }
+
+    // The original callback reply can be consumed before queued scheduling Out.
+    // Later Out incidents retire independently after the accepted result.
+    #[cfg(feature = "beam")]
+    fn finish_selected_port_home_completion(
+        completion: SelectedPortCloseTraceCompletion,
+        mut first: Option<crate::host_attachment::HostPanic>,
+    ) {
         match completion {
             SelectedPortCloseTraceCompletion::Caller(destination, mut completion) => {
                 if let Some(incident) = first {
@@ -73418,7 +73449,6 @@ impl ProcessKernel {
                 }
             }
         }
-        true
     }
 
     /// Withdraw the retained relationship at the current HostOp FIFO head.
