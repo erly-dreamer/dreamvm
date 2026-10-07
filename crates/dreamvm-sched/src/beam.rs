@@ -7814,6 +7814,24 @@ mod tests {
             // The trace transaction ends before ordinary wrapper autoload.
             // The installed association owns its routes independently.
             tcp_admission.retire().unwrap();
+            // Inject one genuine registration at the exact postlease Admission
+            // seam of the first real BIF command. Sending before go would be
+            // drained before Admission and would not exercise this exclusion.
+            let earlier_name = Atom::known("tcp_command_earlier_arrival");
+            crate::process_kernel::TEST_PORT_COMMAND_PRIOR_ARRIVAL.with(|arrival| {
+                assert!(
+                    arrival
+                        .borrow_mut()
+                        .replace((
+                            tcp_actor.clone(),
+                            dreamvm_node_substrate::HostOp::Register {
+                                name: earlier_name.clone(),
+                                pid: tracer.clone(),
+                            },
+                        ))
+                        .is_none()
+                );
+            });
             let go = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
                 let value = builder.atom(Atom::known("tcp_outputv_go"))?;
                 builder.select_result(value)
@@ -7825,6 +7843,7 @@ mod tests {
                 .unwrap();
             let mut commands = Vec::new();
             let mut command_schedule = Vec::new();
+            let mut callback_order = Vec::new();
             let mut done = false;
             for _ in 0..20_000 {
                 let _ = sched.run_one();
@@ -7835,11 +7854,26 @@ mod tests {
                     } else {
                         if let erly_etf::Term::Tuple(fields) = &envelope {
                             if fields.len() == 4 {
+                                if matches!(&fields[2], erly_etf::Term::Atom(operation)
+                                    if operation.as_str() == "in" || operation.as_str() == "out")
+                                {
+                                    let location = match fields[3] {
+                                        erly_etf::Term::Integer(0)
+                                        | erly_etf::Term::SmallInteger(0) => {
+                                            erly_etf::Term::Integer(0)
+                                        }
+                                        _ => fields[3].clone(),
+                                    };
+                                    callback_order.push((fields[2].clone(), location));
+                                }
                                 if fields[3] == erly_etf::Term::Atom(Atom::known("command"))
                                     && matches!(&fields[2], erly_etf::Term::Atom(operation)
                                         if operation.as_str() == "in" || operation.as_str() == "out")
                                 {
-                                    assert_eq!(fields[0], erly_etf::Term::Atom(Atom::known("trace")));
+                                    assert_eq!(
+                                        fields[0],
+                                        erly_etf::Term::Atom(Atom::known("trace"))
+                                    );
                                     assert_eq!(fields[1], erly_etf::Term::Port(tcp_port.to_erly()));
                                     command_schedule.push(fields[2].clone());
                                 }
@@ -7859,6 +7893,10 @@ mod tests {
                                                     input[0],
                                                     erly_etf::Term::Pid(tcp_actor.to_erly())
                                                 );
+                                                callback_order.push((
+                                                    erly_etf::Term::Atom(Atom::known("receive")),
+                                                    erly_etf::Term::Atom(Atom::known("command")),
+                                                ));
                                                 commands.push(observe(message));
                                             }
                                         }
@@ -7880,11 +7918,43 @@ mod tests {
                 vec![
                     erly_etf::Term::Atom(Atom::known("in")),
                     erly_etf::Term::Atom(Atom::known("out")),
-                    erly_etf::Term::Atom(Atom::known("in")),
-                    erly_etf::Term::Atom(Atom::known("out")),
                 ],
-                "both original same-Home BIF commands execute immediate callbacks once"
+                "the unblocked second same-Home BIF command executes immediate callbacks once"
             );
+            crate::process_kernel::TEST_PORT_COMMAND_PRIOR_ARRIVAL.with(|arrival| {
+                assert!(
+                    arrival.borrow().is_none(),
+                    "the real first command consumed the exact seam"
+                );
+            });
+            let registered_name = sched.atom_table().intern(earlier_name.as_str()).unwrap();
+            assert_eq!(
+                sched.kernel.services.whereis_name(&registered_name),
+                Some(RegName::Pid(tracer.clone())),
+                "the older original HostOp publishes before the queued command completes"
+            );
+            let command_positions: Vec<_> = callback_order
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (operation, _))| {
+                    (operation == &erly_etf::Term::Atom(Atom::known("receive"))).then_some(index)
+                })
+                .collect();
+            assert_eq!(command_positions.len(), 2);
+            for (position, location) in command_positions.into_iter().zip([
+                erly_etf::Term::Integer(0),
+                erly_etf::Term::Atom(Atom::known("command")),
+            ]) {
+                assert!(position > 0 && position + 1 < callback_order.len());
+                assert_eq!(
+                    callback_order[position - 1],
+                    (erly_etf::Term::Atom(Atom::known("in")), location.clone())
+                );
+                assert_eq!(
+                    callback_order[position + 1],
+                    (erly_etf::Term::Atom(Atom::known("out")), location)
+                );
+            }
             // RECEIVE also observes wrapper control callbacks. Command events
             // are exactly the messages with retained binary-vector leaves.
             assert_eq!(

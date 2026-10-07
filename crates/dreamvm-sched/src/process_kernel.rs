@@ -21,6 +21,13 @@ thread_local! {
     pub(crate) static TEST_LOCAL_SPAWN_REVOKED_PROOFS: Cell<usize> = const { Cell::new(0) };
 }
 
+// One test-owned arrival enters the genuine channel after the original real
+// command Admission exists. It adds no runtime field or alternative result.
+#[cfg(all(test, feature = "beam"))]
+thread_local! {
+    pub(crate) static TEST_PORT_COMMAND_PRIOR_ARRIVAL: std::cell::RefCell<Option<(DreamPid, HostOp)>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(all(test, feature = "beam", feature = "fault-inject"))]
 thread_local! {
     static TEST_SCHEDULE_TRACE_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
@@ -76907,6 +76914,37 @@ impl ProcessKernel {
         if !eligible {
             return None;
         }
+        #[cfg(test)]
+        let original_test_source = TEST_PORT_COMMAND_PRIOR_ARRIVAL.with(|arrival| {
+            if !arrival
+                .borrow()
+                .as_ref()
+                .is_some_and(|(actor, _)| actor == pid)
+            {
+                return None;
+            }
+            let (_, operation) = arrival.borrow_mut().take().unwrap();
+            let original = self
+                .with_beam_task_mut(pid, |task| {
+                    let Some(Purpose::PortHome(pending)) =
+                        task.pending_resident_materialization.as_ref()
+                    else {
+                        panic!("real command purpose remains admitted");
+                    };
+                    let Phase::Admission(source) = &pending.phase else {
+                        panic!("earlier arrival is injected before effect acceptance");
+                    };
+                    let Call::CommandSource { data, .. } = &source.call else {
+                        panic!("the original real BIF owns its command source");
+                    };
+                    (source.port.clone(), source.resume_ip, data.clone())
+                })
+                .unwrap();
+            self.captured_host_op_sender()
+                .send_recovering(operation)
+                .expect("one genuine earlier source enters original Home ingress");
+            Some(original)
+        });
         let gate = self.selected_ingress_gate.clone();
         let source = gate.with_open(|| {
             // An accepted earlier arrival becomes the SAME existing head.
@@ -76918,6 +76956,31 @@ impl ProcessKernel {
                 self.pending_selected_host_relationship = Some(
                     PendingSelectedHostRelationship::from_operation(Some(earlier)),
                 );
+                #[cfg(test)]
+                if let Some((port, resume_ip, data)) = &original_test_source {
+                    self.with_beam_task_mut(pid, |task| {
+                        let Some(Purpose::PortHome(pending)) =
+                            task.pending_resident_materialization.as_ref()
+                        else {
+                            panic!("earlier arrival preserves the original command purpose");
+                        };
+                        assert!(pending.validates(&task.interp));
+                        let Phase::Admission(source) = &pending.phase else {
+                            panic!("earlier arrival must leave the original command unexecuted");
+                        };
+                        let Call::CommandSource { data: retained, .. } = &source.call else {
+                            panic!("earlier arrival preserves the original command shape");
+                        };
+                        assert_eq!(&source.port, port);
+                        assert_eq!(source.resume_ip, *resume_ip);
+                        assert!(retained.has_same_retained_root(data));
+                        assert_eq!(
+                            source.command_execution,
+                            SelectedPortCommandExecution::Queued
+                        );
+                    })
+                    .unwrap();
+                }
                 return None;
             }
             self.with_beam_task_mut(pid, |task| {

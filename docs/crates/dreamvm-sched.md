@@ -5290,6 +5290,12 @@ OTP `erts_port_output` checks actual busy/task/EXEC flags and attempts the
 Port callback lock. The same-Home admission here borrows DREAM's original
 owner and ordered ingress; exact immediate/queued trace behavior still
 requires the affected real-BEAM proof before public mask acceptance.
+The existing private Home proof uses its real TCP BIF actor to inject one
+original registration at test-only postlease Admission. The earlier source
+becomes the same Home head; the original command keeps its qualified request
+and exact retained data root in Admission, then queues without effect replay.
+Its callback events use zero, while the next unobstructed real command uses
+`command`. This seam has no production state, callback or result authority.
 Current command producers reject force as `notsup` before input admission,
 so they do not enter the synchronous episode. This preserves the current
 capability refusal rather than treating FORCE as an OTP queueing flag.
