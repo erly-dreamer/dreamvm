@@ -346,15 +346,20 @@ An exhausted ordinary term-build descriptor directory selects checked power-of-t
 capacity on that replacement. The existing typed-record reserve backs the new
 vacant slots, so subsequent fitting fun builds append without moving retained
 roots. The scheduler precharge includes those new slots and record bytes.
-Resident stopped growth, collection and build replacement back their existing
-vacant descriptor slots with a checked tail sized for the largest admitted
-record. This leaves the chosen word and slot capacities unchanged. Native
-allocation and scheduler precharge include those bytes; logical BEAM heap and
+Resident stopped growth, minor collection and build replacement back their
+existing vacant descriptor slots with a checked tail sized for the largest
+admitted record. This leaves the chosen word and slot capacities unchanged.
+Native allocation and scheduler precharge include those bytes; logical BEAM heap and
 binary limits do not. Fresh and detached owners retain their exact layout,
 and hibernate keeps only its initialized records.
 Sparse-live full collection preserves admitted young and cold capacities
-while retiring old-space capacity. Hibernate compacts those capacities to
-live lengths, and fully dead full collection leaves only the owner header.
+while retiring old-space capacity. Its compacted record section preserves only
+already unused record bytes; garbage removal does not replenish new worst-case
+byte credit for every newly vacant descriptor slot. Later typed appends still
+qualify their actual byte-tail fit and retain the original source through a
+complete-root growth transaction on a miss. This keeps sparse full collection
+from allocating a larger record reserve merely because live records died.
+Hibernate compacts those capacities to live lengths, and fully dead full collection leaves only the owner header.
 Requested-byte accounting includes the retained reserve separately from
 shared binary backing. The collection-mode fixture proves these actual
 floors and balanced B5 allocations and shared leases after owner death.

@@ -44589,6 +44589,13 @@ impl RegionSetOwner {
             .then_some(replacement_descriptor);
         let reserve = if mode == B5CollectionMode::Hibernate || descriptor_for_layout.is_none() {
             0
+        } else if mode == B5CollectionMode::Full {
+            // Garbage removal does not admit new typed-record byte credits.
+            // Preserve the original unused tail without replenishing every
+            // newly vacant descriptor slot at the largest possible record
+            // size. A later byte-tail miss retains its original source and
+            // uses the existing complete-root build/growth transaction.
+            source.unused_record_reserve()?
         } else {
             B5LayoutPlan::resident_record_reserve(
                 replacement_descriptor,
