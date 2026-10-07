@@ -8466,17 +8466,46 @@ mod tests {
     }
 
     fn take_test_port_messages(table: &mut PortTable) -> Vec<(DreamPort, DreamPid, PortMessage)> {
-        {
-            let mut guard = table
-                .guard_port_deliveries()
-                .expect("test port-delivery staging");
-            let mut messages = Vec::new();
-            while let Some(delivery) = guard.commit_front() {
-                let (port, owner, _binary_mode, _owner_linked, message) = delivery.into_parts();
+        table
+            .stage_selected_port_deliveries()
+            .expect("test port-delivery staging");
+        let mut messages = Vec::new();
+        loop {
+            let Some(mut delivery) = table.take_selected_port_delivery_front() else {
+                break;
+            };
+            if delivery.is_read_episode() {
+                loop {
+                    let live = table
+                        .prepare_selected_read_episode(&mut delivery)
+                        .expect("prepare original test read");
+                    if !live {
+                        delivery
+                            .retire()
+                            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+                        break;
+                    }
+                    let (port, owner, _, _, message) = delivery.parts();
+                    if !matches!(message, PortMessage::ReadProgress) {
+                        messages.push((
+                            port.clone(),
+                            owner.clone(),
+                            message.clone_delivery().expect("actual prepared output"),
+                        ));
+                    }
+                    if !delivery.advance_read_episode() {
+                        delivery
+                            .retire_completed()
+                            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+                        break;
+                    }
+                }
+            } else {
+                let (port, owner, _, _, message) = delivery.into_parts();
                 messages.push((port, owner, message));
             }
-            messages
         }
+        messages
     }
 
     fn take_test_busy_suspends(table: &mut PortTable) -> Vec<(DreamPid, DreamPort)> {
@@ -10716,7 +10745,13 @@ mod tests {
         let (closed_port, closed_owner, data) = closed.into_parts();
         assert_eq!(closed_port, port);
         assert_eq!(closed_owner, owner);
-        assert!(data.is_none());
+        assert!(data.as_ref().is_none(), "no opaque port data was installed");
+        assert!(
+            data.is_some(),
+            "the withdrawn IP driver remains owned until retirement"
+        );
+        data.retire()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         assert!(table.is_empty());
     }
 

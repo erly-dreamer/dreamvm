@@ -462,7 +462,17 @@ mod selected_tests {
         let (closed_port, closed_owner, port_data) = closed.into_parts();
         assert_eq!(closed_port, port);
         assert_eq!(closed_owner, owner);
-        assert!(port_data.is_none());
+        assert!(
+            port_data.as_ref().is_none(),
+            "no opaque port data was installed"
+        );
+        assert!(
+            port_data.is_some(),
+            "the original driver survives canonical withdrawal"
+        );
+        port_data
+            .retire()
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         assert_eq!(
             reason.as_portable_atom().map(erly_symbols::Atom::as_str),
             Some("killed")

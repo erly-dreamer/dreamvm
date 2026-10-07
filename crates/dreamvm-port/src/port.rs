@@ -3475,15 +3475,23 @@ mod tests {
         )
         .expect("spawn merged line-mode child");
 
-        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
-        let lines: Vec<(Vec<u8>, bool)> = port
-            .drain_messages()
-            .into_iter()
-            .filter_map(|message| match message {
-                PortMessage::LineData { bytes, eol } => Some((bytes, eol)),
-                _ => None,
-            })
-            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let mut lines = Vec::new();
+        while std::time::Instant::now() < deadline && lines.len() < 2 {
+            lines.extend(
+                port.drain_messages()
+                    .into_iter()
+                    .filter_map(|message| match message {
+                        PortMessage::LineData { bytes, eol } => Some((bytes, eol)),
+                        _ => None,
+                    }),
+            );
+            if lines.len() < 2 {
+                handle.block_on(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await
+                });
+            }
+        }
         assert_eq!(
             lines,
             vec![(b"stdout".to_vec(), true), (b"stderr".to_vec(), true)],
