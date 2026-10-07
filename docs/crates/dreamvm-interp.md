@@ -2571,3 +2571,8 @@ existing stateless holder. Qualified immediate words occupy the same inventoried
 argument slots; the tuple plan and root count remain unchanged. Retained holders
 and unresolved or compound literals keep their original preparation and retry
 path. Destination publication remains the canonical prepared-build commit.
+
+Exact equality of qualified Small, Atom and Nil operands bypasses graph
+semantic admission only while the original holder and workspace are clear.
+It charges scalar comparison work and leaves the graph read barrier untouched.
+Retained graph operations continue through their original rooted protocol.

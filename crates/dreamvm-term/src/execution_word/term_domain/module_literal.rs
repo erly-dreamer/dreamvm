@@ -794,6 +794,22 @@ impl ActivatedModuleLiteralTermRef<'_> {
         lexical_push_float(self, builder, bits, flags).map_err(map_semantic_projection_rejection)
     }
 
+    /// Borrow the canonical identity of a direct activated atom operand.
+    ///
+    /// Compound literal roles and child coordinates return `None`; they retain
+    /// their ordinary semantic projection path.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn direct_atom(&self) -> Option<&Atom> {
+        match (&self.source, self.coordinate) {
+            (
+                ActivatedModuleLiteralTermSource::Atom(atom),
+                ActivatedModuleLiteralTermCoordinate::Root,
+            ) => Some(atom.atom()),
+            _ => None,
+        }
+    }
+
     /// Compare one atom with a borrowed canonical spelling.
     ///
     /// # Errors

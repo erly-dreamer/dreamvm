@@ -867,3 +867,6 @@ binary at its original epoch. Its kind matches the bit extent and its lease
 exposes that same extent; aliases and rooted active writers retain the ordinary
 installer. Fitting publication creates only the vacant result and descriptor
 record, without moving or rewriting existing roots.
+
+Activated direct atom observation borrows canonical identity from the exact
+activated operand. Compound roles retain ordinary semantic projection.

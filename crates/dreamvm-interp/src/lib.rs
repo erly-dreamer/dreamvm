@@ -56526,6 +56526,41 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fcalls: &mut i32,
         purpose: PreparedLexicalSemanticPurpose,
     ) -> Result<bool, InterpError> {
+        if purpose == PreparedLexicalSemanticPurpose::ExactEquality {
+            let holder = &self.process.resident_lexical_semantic;
+            let clear = holder.identity.is_none()
+                && holder.roots.is_empty()
+                && holder.semantic_root_admission.is_none()
+                && holder.semantics.is_clear()
+                && self
+                    .proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.lexical_semantics.as_ref())
+                    .is_some_and(|ctx| {
+                        ctx.workspace.is_clear() && !ctx.workspace.has_instruction_barrier()
+                    });
+            let same_vm = self.proc_ctx.as_deref().is_some_and(|context| {
+                self.cur_module
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+            });
+            if clear
+                && same_vm
+                && let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+            {
+                let module = self.cur_module.activated_module();
+                let left = with_lexical_operand(left, self.process, module, terms, |term| {
+                    term.exact_immediate()
+                })?;
+                let right = with_lexical_operand(right, self.process, module, terms, |term| {
+                    term.exact_immediate()
+                })?;
+                if let (Some(left), Some(right)) = (left, right) {
+                    charge_lexical_semantic_work(fcalls, 1);
+                    return Ok(left == right);
+                }
+            }
+        }
         match self.selected_semantic_pair(left, right, ip, fcalls, purpose)? {
             PreparedLexicalSemanticResult::Equality(equal) => Ok(equal),
             _ => Err(InterpError::LexicalSemanticFailure(
@@ -78894,7 +78929,43 @@ fn classify_resident_lexical_capacity_reservation(
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum LexicalExactImmediate {
+    Small(i64),
+    Atom(erly_symbols::Atom),
+    Nil,
+}
+
 impl LexicalOperandRef<'_> {
+    fn exact_immediate(&self) -> Result<Option<LexicalExactImmediate>, InterpError> {
+        let result = match self {
+            Self::Resident(term) => {
+                if let Some(value) = term.as_small() {
+                    return Ok(Some(LexicalExactImmediate::Small(value)));
+                }
+                if term.is_nil() {
+                    return Ok(Some(LexicalExactImmediate::Nil));
+                }
+                term.as_atom()
+                    .map(|atom| atom.map(LexicalExactImmediate::Atom))
+            }
+            Self::Activated(term) => {
+                if let Some(atom) = term.direct_atom() {
+                    return Ok(Some(LexicalExactImmediate::Atom(atom.clone())));
+                }
+                match term.class() {
+                    Ok(LexicalTermClass::Nil) => return Ok(Some(LexicalExactImmediate::Nil)),
+                    Ok(LexicalTermClass::Integer) => term
+                        .as_small()
+                        .map(|value| value.map(LexicalExactImmediate::Small)),
+                    Ok(_) => return Ok(None),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        result.map_err(|_| InterpError::MalformedLexicalOperand)
+    }
+
     fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
         match self {
             Self::Resident(term) => term.tuple_arity(),
