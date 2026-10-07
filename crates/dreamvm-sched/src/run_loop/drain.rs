@@ -5683,6 +5683,161 @@ impl Scheduler {
         clippy::result_large_err,
         reason = "retry preserves the original command source without allocation"
     )]
+    fn settle_original_home_flat_command(
+        &mut self,
+        port: &DreamPort,
+        call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall as Call, SelectedPortHomeResult as ResultSource,
+            SelectedPortHomeTerminal,
+        };
+        use dreamvm_port::{
+            ResidentPortCallError as Error, ResidentPortSettlementPlan as Plan,
+            SelectedFlatPortCommandDriver as Driver,
+        };
+        let Call::FlatCommandPreparing {
+            driver,
+            bytes,
+            policy,
+            return_role,
+            source,
+        } = call
+        else {
+            return Err(call);
+        };
+        let retry = |driver, bytes, source| Call::FlatCommandPreparing {
+            driver,
+            bytes,
+            policy,
+            return_role,
+            source,
+        };
+        let terminal = |plan: Result<Plan, Error>| {
+            ResultSource::Call(plan.map(|plan| {
+                SelectedPortHomeTerminal::try_new(plan).unwrap_or_else(|_| {
+                    unreachable!("a completed flat command has no deferred table effect")
+                })
+            }))
+        };
+        let mut incident = None;
+        let plan = match driver {
+            Driver::Os(mut commands) => {
+                let mut prepared = commands.pop().expect("one admitted original OS command");
+                assert!(commands.is_empty(), "one original command source seat");
+                let future = prepared.take_trap();
+                let suspended = prepared.suspended();
+                let plan = Ok(Plan::Write {
+                    outcome: dreamvm_port::SelectedPortWriteOutcome::Command(
+                        dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future),
+                    ),
+                    suspended,
+                    return_role,
+                });
+                let sources = prepared.commit(&mut self.io.port_table);
+                crate::process_kernel::retain_first_panic(sources.retire(), &mut incident);
+                plan
+            }
+            Driver::Ram => {
+                let committed = match self.io.port_table.execute_flat_ram_command(port, &bytes) {
+                    Ok(committed) => committed,
+                    Err(dreamvm_port::ResidentPortCommandError::Badarg) => {
+                        return Self::retire_flat_command_result(
+                            terminal(Err(Error::Badarg)),
+                            bytes,
+                            source,
+                            incident,
+                        );
+                    }
+                    Err(dreamvm_port::ResidentPortCommandError::Notsup) => {
+                        return Self::retire_flat_command_result(
+                            terminal(Err(Error::Notsup)),
+                            bytes,
+                            source,
+                            incident,
+                        );
+                    }
+                    Err(dreamvm_port::ResidentPortCommandError::SystemLimit) => {
+                        return Err(retry(Driver::Ram, bytes, source));
+                    }
+                };
+                let plan = Ok(Plan::Bool(true));
+                crate::process_kernel::retain_first_panic(committed.retire(), &mut incident);
+                plan
+            }
+            Driver::Ip => {
+                let mut owned = Vec::new();
+                if owned.try_reserve_exact(bytes.len()).is_err() {
+                    return Err(retry(Driver::Ip, bytes, source));
+                }
+                owned.extend_from_slice(&bytes);
+                let prepared = match self
+                    .io
+                    .port_table
+                    .prepare_port_command_owned(port, owned, policy)
+                {
+                    Ok(dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared)) => {
+                        prepared
+                    }
+                    Err(dreamvm_port::ResidentPortCommandError::SystemLimit) => {
+                        return Err(retry(Driver::Ip, bytes, source));
+                    }
+                    Err(_) => {
+                        return Self::retire_flat_command_result(
+                            terminal(Err(Error::Badarg)),
+                            bytes,
+                            source,
+                            incident,
+                        );
+                    }
+                    Ok(_) => unreachable!("original Home retains the exact IP callback kind"),
+                };
+                let plan = Ok(Plan::Bool(true));
+                let (_, sources) = prepared.commit(&mut self.io.port_table);
+                crate::process_kernel::retain_first_panic(sources.retire(), &mut incident);
+                plan
+            }
+        };
+        Self::retire_flat_command_result(terminal(plan), bytes, source, incident)
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "the caller returns its original Home request without reallocating it"
+    )]
+    fn retire_flat_command_result(
+        result: dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+        bytes: Vec<u8>,
+        source: OwnedTerm,
+        mut incident: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<
+        (
+            dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
+    > {
+        crate::process_kernel::retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bytes))),
+            &mut incident,
+        );
+        crate::process_kernel::retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+            &mut incident,
+        );
+        Ok((result, incident))
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original command source without another owner"
+    )]
     fn settle_original_home_port_command(
         &mut self,
         port: &DreamPort,
@@ -5755,6 +5910,14 @@ impl Scheduler {
                     Ok(route) => route.is_some(),
                     Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
                 };
+                if !classic
+                    && !self
+                        .io
+                        .port_table
+                        .selected_flat_command_callback_available(port)
+                {
+                    return Ok(retire_source(terminal(Err(Error::Badarg)), data));
+                }
                 // The table selects actual UDP flat or TCP outputv grammar
                 // from the same canonical source. Other drivers remain flat.
                 let decoded = if classic {
@@ -5848,30 +6011,45 @@ impl Scheduler {
                         (preparation, return_role, data)
                     }
                     Ok(None) => {
-                        // The original admitted actor attributes this callback,
-                        // even though its Home executes outside a resident slot.
-                        // Native trap admission must not take an off-VM fallback.
                         let _attribution = super::ProcessSlotAttributionGuard::install(
                             &self.async_bif_vm_state,
                             caller.clone(),
                         );
-                        let result = dreamvm_port::invoke_resident_port_call(
-                            dreamvm_port::ResidentPortCall::Command {
-                                port: port.clone(),
-                                data: decoded,
-                                policy,
-                                return_role,
-                            },
-                            &mut self.io.port_table,
-                            None,
-                        );
-                        if matches!(&result, Err(Error::SystemLimit)) {
-                            return Err(restore(data));
-                        }
-                        return Ok(retire_source(terminal(result), data));
+                        let driver = match self
+                            .io
+                            .port_table
+                            .prepare_flat_port_command(port, &decoded, policy)
+                        {
+                            Ok(Some(driver)) => driver,
+                            Ok(None) => {
+                                return Ok(retire_source(terminal(Ok(Plan::Bool(false))), data));
+                            }
+                            Err(dreamvm_port::ResidentPortCommandError::SystemLimit) => {
+                                return Err(restore(data));
+                            }
+                            Err(dreamvm_port::ResidentPortCommandError::Notsup) => {
+                                return Ok(retire_source(terminal(Err(Error::Notsup)), data));
+                            }
+                            Err(dreamvm_port::ResidentPortCommandError::Badarg) => {
+                                return Ok(retire_source(terminal(Err(Error::Badarg)), data));
+                            }
+                        };
+                        // Restore the SAME pre-effect input even without tracing.
+                        // The next Home turn admits RECEIVE, then executes this
+                        // exact dormant worker or original flat driver bytes.
+                        return Err(Call::FlatCommandPreparing {
+                            driver,
+                            bytes: decoded,
+                            policy,
+                            return_role,
+                            source: data,
+                        });
                     }
                     Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
                 }
+            }
+            call @ Call::FlatCommandPreparing { .. } => {
+                return self.settle_original_home_flat_command(port, call);
             }
             Call::DatagramPreparing {
                 preparation,
@@ -6505,6 +6683,12 @@ impl Scheduler {
                 }
                 (connected.clone(), Input::Connect(new_owner.clone()))
             }
+            Call::FlatCommandPreparing { bytes, .. } => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len()).map_err(|_| None)?;
+                copy.extend_from_slice(bytes);
+                (request.completion.pid().clone(), Input::FlatCommand(copy))
+            }
             Call::DatagramPreparing { preparation, .. } => {
                 if let Some((_bytes, windows)) = preparation.outputv_receive_command() {
                     let mut vector = Vec::new();
@@ -6882,6 +7066,7 @@ impl Scheduler {
             }
             call @ (SelectedPortHomeCall::CommandSource { .. }
             | SelectedPortHomeCall::BangCommandSource { .. }
+            | SelectedPortHomeCall::FlatCommandPreparing { .. }
             | SelectedPortHomeCall::DatagramPreparing { .. }) => {
                 match self.settle_original_home_port_command(&port, completion.pid(), call) {
                     Err(call) => {

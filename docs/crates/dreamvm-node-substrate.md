@@ -1,5 +1,13 @@
 # dreamvm-node-substrate
 
+The original Home command request retains flat callback bytes, its arbitrary
+owned iodata source and the actual admitted driver through RECEIVE refusal.
+The OS source seat owns the original dormant worker and single busy snapshot;
+RAM/IP tags qualify actual installed callbacks without decoding their input
+before RECEIVE. Cancellation independently retires those original sources.
+No replacement command or separate result owner is reconstructed on replay.
+
+
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-node-substrate` connects native host code to the VM-owned process

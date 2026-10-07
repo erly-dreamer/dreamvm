@@ -1258,6 +1258,97 @@ pub struct PreparedPortCommand<'table> {
     write: crate::port::PreparedSelectedPortWrite,
 }
 
+/// Original dormant OS command after its table borrow is released.
+#[doc(hidden)]
+#[must_use = "the original command must commit once or retire after loans"]
+pub struct PreparedOwnedPortCommand {
+    port: DreamPort,
+    attributed: Option<DreamPid>,
+    suspended: bool,
+    write: crate::port::PreparedSelectedPortWrite,
+}
+
+impl PreparedOwnedPortCommand {
+    /// Borrow the original full Port identity retained by this command.
+    #[must_use]
+    pub fn port(&self) -> &DreamPort {
+        &self.port
+    }
+
+    /// Withdraw the original completion before releasing its dormant worker.
+    ///
+    /// # Panics
+    /// Panics if the original completion was already withdrawn.
+    pub fn take_trap(&mut self) -> dreamvm_error::TrapFuture {
+        self.write.take_trap()
+    }
+
+    /// Preserve the single original busy snapshot.
+    #[must_use]
+    pub fn suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Release the original admitted worker against its unchanged Home table.
+    pub fn commit(self, table: &mut PortTable) -> SelectedPortRetirement {
+        let Self {
+            port,
+            attributed,
+            suspended,
+            write,
+        } = self;
+        if suspended && let Some(pid) = attributed {
+            table.record_busy_suspend(pid, port);
+        }
+        write.commit()
+    }
+
+    /// Retire the dormant original command outside table and resident loans.
+    ///
+    /// # Errors
+    /// Returns the original contained source-retirement incident.
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            port: _,
+            attributed: _,
+            suspended: _,
+            write,
+        } = self;
+        write.retire()
+    }
+}
+
+/// Actual installed flat output callback, retained on its original Home request.
+#[doc(hidden)]
+#[must_use = "the admitted flat callback must execute or retire"]
+pub enum SelectedFlatPortCommandDriver {
+    /// One operation-admitted cold source seat, never an inline dormant worker.
+    Os(Vec<PreparedOwnedPortCommand>),
+    /// Original RAM driver input; decode follows RECEIVE.
+    Ram,
+    /// Original IP tracer input; frame decode follows RECEIVE.
+    Ip,
+}
+
+impl SelectedFlatPortCommandDriver {
+    /// Retire an unexecuted callback outside all runtime loans.
+    ///
+    /// # Errors
+    /// Returns the original OS preparation's contained retirement incident.
+    pub fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::Os(mut commands) => {
+                let mut incident = None;
+                for command in commands.drain(..) {
+                    PortTable::retain_first_incident(&mut incident, command.retire());
+                }
+                incident.map_or(Ok(()), Err)
+            }
+            Self::Ram | Self::Ip => Ok(()),
+        }
+    }
+}
+
 /// Borrowing selected RAM-file command with every reply allocation complete.
 #[doc(hidden)]
 #[must_use = "a prepared RAM-file port command must commit or release its table borrow"]
@@ -1282,22 +1373,53 @@ pub struct PreparedPortIpTracerCommand {
 }
 
 impl PreparedPortIpTracerCommand {
-    /// Run the callback after the caller's `true` terminal installs.
-    /// Returns whether its activity captured a runnable-port edge.
-    pub fn commit(self, table: &mut PortTable) -> bool {
+    /// Return the exact unexecuted frame and observer outside its caller's loans.
+    pub fn into_retirement(self) -> SelectedPortRetirement {
+        let Self {
+            frame,
+            profile_activity,
+            port_id: _,
+            payload_len: _,
+        } = self;
+        SelectedPortRetirement::callback_sources(Some(frame), profile_activity, None, None)
+    }
+
+    /// Run observer and actual output independently; return all retired sources.
+    ///
+    /// The caller retires the returned owner after its table and heap loans end.
+    #[doc(hidden)]
+    pub fn commit(self, table: &mut PortTable) -> (bool, SelectedPortRetirement) {
         let Self {
             port_id,
             frame,
             profile_activity,
             payload_len,
         } = self;
-        let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&port_id) else {
-            return false;
+        if !table.ip_tracers.contains_key(&port_id) {
+            return (
+                false,
+                SelectedPortRetirement::callback_sources(Some(frame), profile_activity, None, None),
+            );
+        }
+        let activation =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| profile_activity.activate()));
+        let (captured, incident) = match activation {
+            Ok(captured) => (captured, None),
+            Err(incident) => (profile_activity.captured_activation(), Some(incident)),
         };
-        let captured = profile_activity.activate();
-        let _ = frame.commit(tracer);
-        table.io_accounting.record_output(payload_len);
-        captured
+        let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (tracer, _, _, _) = table
+                .ip_tracers
+                .get_mut(&port_id)
+                .expect("the original prepared IP row remains installed");
+            let _ = frame.commit(tracer);
+            table.io_accounting.record_output(payload_len);
+        }))
+        .err();
+        (
+            captured,
+            SelectedPortRetirement::callback_sources(None, profile_activity, incident, callback),
+        )
     }
 }
 
@@ -1591,19 +1713,30 @@ pub fn selected_inet_bind_reply(
 }
 
 impl PreparedPortRamCommand<'_, '_> {
+    /// Release unpublished byte-only RAM scratch and retain its observer source.
+    pub fn into_retirement(self) -> SelectedPortRetirement {
+        let Self {
+            table: _,
+            port_id: _,
+            command: _,
+            profile_activity,
+            io_accounting: _,
+            pending_messages: _,
+            payload_len: _,
+        } = self;
+        SelectedPortRetirement::callback_sources(None, profile_activity, None, None)
+    }
+
     /// Lend only trace publication while preserving the prepared file state.
     pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
         SelectedTracePortCommit { table: self.table }
     }
 
-    /// Commit the already-reserved file mutation, reply, and accounting edge.
-    /// Returns whether the callback captured a runnable-port profile edge.
+    /// Run observer and actual mutation independently; return all retired sources.
     ///
-    /// # Panics
-    ///
-    /// Panics if the retained command guard loses its exact RAM driver,
-    /// violating the prepared table-borrow invariant.
-    pub fn commit(self) -> bool {
+    /// The caller retires the returned owner after its table and heap loans end.
+    #[doc(hidden)]
+    pub fn commit(self) -> (bool, SelectedPortRetirement) {
         let Self {
             table,
             port_id,
@@ -1613,21 +1746,69 @@ impl PreparedPortRamCommand<'_, '_> {
             pending_messages,
             payload_len,
         } = self;
-        let captured = profile_activity.activate();
-        io_accounting.record_output(payload_len);
-        if let Some(command) = command {
-            let (file, _, _) = table
-                .ram_files
-                .get_mut(&port_id)
-                .expect("the command guard retains its exact RAM driver");
-            command.commit(file);
-            pending_messages.fetch_add(1, Ordering::Relaxed);
-        }
-        captured
+        let activation =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| profile_activity.activate()));
+        let (captured, incident) = match activation {
+            Ok(captured) => (captured, None),
+            Err(incident) => (profile_activity.captured_activation(), Some(incident)),
+        };
+        let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            io_accounting.record_output(payload_len);
+            if let Some(command) = command {
+                let (file, _, _) = table
+                    .ram_files
+                    .get_mut(&port_id)
+                    .expect("original prepared RAM driver remains installed");
+                command.commit(file);
+                pending_messages.fetch_add(1, Ordering::Relaxed);
+            }
+        }))
+        .err();
+        (
+            captured,
+            SelectedPortRetirement::callback_sources(None, profile_activity, incident, callback),
+        )
     }
 }
 
 impl PreparedPortCommand<'_> {
+    /// Release the table loan while retaining the original unexecuted command.
+    pub fn into_retirement(self) -> SelectedPortRetirement {
+        let Self {
+            table: _,
+            port: _,
+            attributed: _,
+            suspended: _,
+            write,
+        } = self;
+        SelectedPortRetirement {
+            driver_retirement: Some(SelectedPortDriverRetirement::DormantCommand(write)),
+            closing_name_route: None,
+            port_data: None,
+            classic_resource: None,
+            close_incident: None,
+            observer_incident: None,
+            observer_activity: None,
+        }
+    }
+
+    /// Move the original dormant write and busy snapshot out of its table loan.
+    pub fn into_owned(self) -> PreparedOwnedPortCommand {
+        let Self {
+            table: _,
+            port,
+            attributed,
+            suspended,
+            write,
+        } = self;
+        PreparedOwnedPortCommand {
+            port,
+            attributed,
+            suspended,
+            write,
+        }
+    }
+
     /// Lend only trace publication before releasing the dormant worker.
     pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
         SelectedTracePortCommit { table: self.table }
@@ -1653,7 +1834,7 @@ impl PreparedPortCommand<'_> {
     }
 
     /// Publish table accounting and release the already-admitted host worker.
-    pub fn commit(self) {
+    pub fn commit(self) -> SelectedPortRetirement {
         let Self {
             table,
             port,
@@ -1661,13 +1842,13 @@ impl PreparedPortCommand<'_> {
             suspended,
             write,
         } = self;
-        if suspended && let Some(pid) = attributed {
-            table.record_busy_suspend(pid, port);
+        PreparedOwnedPortCommand {
+            port,
+            attributed,
+            suspended,
+            write,
         }
-        // The private worker can complete as soon as its start latch opens.
-        // Publish the already-reserved scheduler event first so a fast worker
-        // cannot wake the caller before the matching busy observation exists.
-        write.commit();
+        .commit(table)
     }
 }
 
@@ -2106,7 +2287,7 @@ pub struct SelectedClosedPort {
     observer_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
-/// Immutable sources displaced by one completed canonical port close.
+/// Original sources retired after one canonical port operation.
 /// This carrier has no execution coordinates or resumption authority.
 #[doc(hidden)]
 #[must_use = "displaced port sources must retire outside table and heap loans"]
@@ -2131,11 +2312,19 @@ enum SelectedPortDriverRetirement {
     Ram(RamFilePort),
     Inet(InetDriverPort),
     Ip(IpTracerPort, String),
+    IpCommandFrame(crate::ip_tracer::PreparedEncodedIpTrace),
+    RefusedCommandStart(crate::port::SelectedPortWriteStart),
+    DormantCommand(crate::port::PreparedSelectedPortWrite),
 }
 
 impl SelectedPortDriverRetirement {
     fn retire(self) -> std::thread::Result<()> {
         match self {
+            Self::RefusedCommandStart(source) => source.retire(),
+            Self::DormantCommand(source) => source.retire(),
+            Self::IpCommandFrame(frame) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(frame)))
+            }
             Self::Os(port) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port))),
             Self::Ram(port) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
@@ -2157,6 +2346,40 @@ impl SelectedPortDriverRetirement {
 }
 
 impl SelectedPortRetirement {
+    pub(crate) fn write_sources(
+        refused: Option<crate::port::SelectedPortWriteStart>,
+        activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
+        activation: Option<Box<dyn std::any::Any + Send>>,
+        wake: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Self {
+        Self {
+            driver_retirement: refused.map(SelectedPortDriverRetirement::RefusedCommandStart),
+            closing_name_route: None,
+            port_data: None,
+            classic_resource: None,
+            close_incident: wake,
+            observer_incident: activation,
+            observer_activity: activity,
+        }
+    }
+
+    fn callback_sources(
+        frame: Option<crate::ip_tracer::PreparedEncodedIpTrace>,
+        activity: Arc<crate::profile_activity::PortActivityToken>,
+        activation: Option<Box<dyn std::any::Any + Send>>,
+        callback: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Self {
+        Self {
+            driver_retirement: frame.map(SelectedPortDriverRetirement::IpCommandFrame),
+            closing_name_route: None,
+            port_data: None,
+            classic_resource: None,
+            close_incident: callback,
+            observer_incident: activation,
+            observer_activity: Some(activity),
+        }
+    }
+
     /// Borrow the old opaque port-data source for inspection.
     #[must_use]
     pub fn as_ref(&self) -> Option<&OwnedTerm> {
@@ -5599,6 +5822,75 @@ impl PortTable {
         })
     }
 
+    /// Qualify a genuine flat output callback before traversing original iodata.
+    /// Linked inet rows have no such callback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_flat_command_callback_available(&self, port: &DreamPort) -> bool {
+        let Ok(id) = self.require_local_port(port) else {
+            return false;
+        };
+        self.ports.contains_key(&id)
+            || self.ram_files.contains_key(&id)
+            || self.ip_tracers.contains_key(&id)
+    }
+
+    /// Admit the original flat command without entering its output callback.
+    /// RAM/IP driver decoding remains after RECEIVE. OS preserves its original
+    /// busy snapshot and dormant worker; `None` is the nosuspend busy result.
+    ///
+    /// # Errors
+    /// Returns typed refusal before any driver effect. The caller retains the
+    /// original flat bytes and arbitrary owned input for retry.
+    ///
+    /// # Panics
+    /// Panics if the exact OS-only admission returns a different driver kind.
+    #[doc(hidden)]
+    pub fn prepare_flat_port_command(
+        &mut self,
+        port: &DreamPort,
+        bytes: &[u8],
+        policy: crate::ResidentPortCommandPolicy,
+    ) -> Result<Option<SelectedFlatPortCommandDriver>, crate::ResidentPortCommandError> {
+        use crate::ResidentPortCommandError as Error;
+        let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if policy.force {
+            return Err(Error::Notsup);
+        }
+        if self.ram_files.contains_key(&id) {
+            return Ok(Some(SelectedFlatPortCommandDriver::Ram));
+        }
+        if self.ip_tracers.contains_key(&id) {
+            return Ok(Some(SelectedFlatPortCommandDriver::Ip));
+        }
+        let Some(port_object) = self.ports.get(&id) else {
+            return Err(Error::Badarg);
+        };
+        let already_busy = port_object.selected_busy_snapshot();
+        if policy.nosuspend && already_busy {
+            return Ok(None);
+        }
+        let mut commands = Vec::new();
+        commands
+            .try_reserve_exact(1)
+            .map_err(|_| Error::SystemLimit)?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| Error::SystemLimit)?;
+        owned.extend_from_slice(bytes);
+        match self.prepare_os_command_with_busy_snapshot(port, owned, already_busy)? {
+            SelectedPortCommandPreparation::Busy => Ok(None),
+            SelectedPortCommandPreparation::Prepared(command) => {
+                commands.push(command.into_owned());
+                Ok(Some(SelectedFlatPortCommandDriver::Os(commands)))
+            }
+            SelectedPortCommandPreparation::IpTracer(_) => {
+                unreachable!("the exact Home table admitted an OS command")
+            }
+        }
+    }
+
     /// Prepare one selected command without queue, driver, or accounting work.
     ///
     /// OS workers wait on a private start latch until the lexical trap and
@@ -5648,6 +5940,18 @@ impl PortTable {
         if policy.nosuspend && already_busy {
             return Ok(SelectedPortCommandPreparation::Busy);
         }
+        self.prepare_os_command_with_busy_snapshot(port, data, already_busy)
+    }
+
+    fn prepare_os_command_with_busy_snapshot(
+        &mut self,
+        port: &DreamPort,
+        data: Vec<u8>,
+        already_busy: bool,
+    ) -> Result<SelectedPortCommandPreparation<'_>, crate::ResidentPortCommandError> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortCommandError::Badarg)?;
         let attributed = dreamvm_resources::async_bif::current_pid();
         if already_busy {
             self.reserve_selected_busy_suspend(attributed.is_some())
@@ -5731,6 +6035,24 @@ impl PortTable {
             pending_messages,
             payload_len: data.len(),
         }))
+    }
+
+    /// Execute the original RAM output body after its RECEIVE event settles.
+    ///
+    /// # Errors
+    /// Storage refusal leaves file state unchanged; callback incidents are
+    /// returned separately after this one accepted driver attempt.
+    #[doc(hidden)]
+    pub fn execute_flat_ram_command(
+        &mut self,
+        port: &DreamPort,
+        bytes: &[u8],
+    ) -> Result<SelectedPortRetirement, crate::ResidentPortCommandError> {
+        let Some(prepared) = self.prepare_ram_file_command(port, bytes)? else {
+            return Err(crate::ResidentPortCommandError::Badarg);
+        };
+        let (_, sources) = prepared.commit();
+        Ok(sources)
     }
 
     /// Admit raw TCP shutdown at the exact original canonical Live row.
@@ -7600,7 +7922,10 @@ mod tests {
         );
         assert_eq!(first_io.totals(), (0, 0));
         assert_eq!(second_io.totals(), (0, 0));
-        prepared.commit();
+        let (_, sources) = prepared.commit();
+        sources
+            .retire()
+            .expect("original callback sources retire after the table loan");
         assert_eq!(first_io.totals(), (0, 0));
         assert_eq!(second_io.totals(), (0, command.len() as u64));
         assert_eq!(second.pending_messages.load(Ordering::Relaxed), 1);
@@ -7634,7 +7959,10 @@ mod tests {
                 0
             );
             if commit_command {
-                prepared.commit();
+                let (_, sources) = prepared.commit();
+                sources
+                    .retire()
+                    .expect("original callback sources retire after the table loan");
                 assert_eq!(accounting.totals().1, baseline + 3 + command.len() as u64);
                 assert_eq!(table.pending_messages.load(Ordering::Relaxed), 1);
                 assert_eq!(table.ram_files.values().next().unwrap().0.pending_len(), 1);
@@ -7680,7 +8008,11 @@ mod tests {
             .prepare_ram_file_command(&port, &command)
             .expect("prepare command again")
             .expect("RAM driver");
-        assert!(prepared.commit());
+        let (captured, sources) = prepared.commit();
+        assert!(captured);
+        sources
+            .retire()
+            .expect("callback sources retire after the table loan");
         let active = table.selected_port_profile_front().expect("active edge");
         assert_eq!(active.port, port);
         assert!(active.active);
@@ -10122,7 +10454,11 @@ mod tests {
         else {
             panic!("live IP tracer accepts arbitrary direct command bytes");
         };
-        assert!(prepared.commit(&mut table));
+        let (captured, sources) = prepared.commit(&mut table);
+        assert!(captured);
+        sources
+            .retire()
+            .expect("callback sources retire after the table loan");
         let active = table
             .selected_port_profile_front()
             .expect("output active edge");

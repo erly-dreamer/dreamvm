@@ -24307,7 +24307,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             seq_trace,
                         ) {
                             crate::host_attachment::retire_panic_contained(incident);
-                            drop((prepared, return_message));
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                    prepared.into_retirement(),
+                                ),
+                            );
+                            drop(return_message);
                             let failure = task
                                 .interp
                                 .abort_selected_send(&request)
@@ -24315,7 +24320,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .unwrap_or(Failure::Publication);
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
-                        prepared.commit();
+                        let (_, sources) = prepared.commit();
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::PortSources(sources),
+                        );
                         if let Some(source) = return_message {
                             retain_first_panic(
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -24449,7 +24457,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             self.commit_prepared_selected_send_traces(ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
-                            drop((prepared, return_message));
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                    prepared.into_retirement(),
+                                ),
+                            );
+                            drop(return_message);
                             let failure = task
                                 .interp
                                 .abort_selected_send(&request)
@@ -24457,7 +24470,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .unwrap_or(Failure::Publication);
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
-                        let profiled = prepared.commit(port_table);
+                        let (profiled, sources) = prepared.commit(port_table);
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::PortSources(sources),
+                        );
                         if let Some(source) = return_message {
                             retain_first_panic(
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -24492,7 +24508,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let future = prepared.take_return_trap(return_value);
                         let caller = self.process().pid.clone();
                         if !self.install_pending_trap(&caller, future) {
-                            drop((prepared, ordinary, seq_trace));
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                    prepared.into_retirement(),
+                                ),
+                            );
+                            drop((ordinary, seq_trace));
                             let failure = task
                                 .interp
                                 .abort_selected_send(&request)
@@ -24510,7 +24531,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 Err(incident),
                                 &mut containment.terminal.holder_drop_panic,
                             );
-                            drop(prepared);
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                    prepared.into_retirement(),
+                                ),
+                            );
+
                             let completion = crate::run_loop::PendingActiveBeamCompletion::new(
                                 self.process().pid.clone(),
                                 OwnedTerm::portable_small(0)
@@ -24527,7 +24553,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 crate::task::PendingResidentSendOutcome::BeamYield,
                             );
                         }
-                        prepared.commit();
+                        let sources = prepared.commit();
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::PortSources(sources),
+                        );
                         drop(containment);
                         RunningResidentSendSettlement::Installed(
                             crate::task::PendingResidentSendOutcome::BeamYield,
@@ -45479,6 +45508,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let armed = match task.interp.arm_direct_port_call(request) {
                         Ok(armed) => armed,
                         Err((failure, request)) => {
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                    prepared.into_retirement(),
+                                ),
+                            );
                             if let Err(payload) = request.retire() {
                                 crate::host_attachment::retire_panic_contained(payload);
                             }
@@ -45498,7 +45532,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if let Some(event) = inactive {
                         profile_events.push(event);
                     }
-                    let port_profiled = prepared.commit();
+                    let (port_profiled, sources) = prepared.commit();
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::PortSources(sources),
+                    );
                     let active =
                         dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
                             vm,
@@ -45563,6 +45600,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let armed = match task.interp.arm_direct_port_call(request) {
                             Ok(armed) => armed,
                             Err((failure, request)) => {
+                                task.interp.retain_resident_code_mutation_retirement(
+                                    dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                        prepared.into_retirement(),
+                                    ),
+                                );
                                 if let Err(payload) = request.retire() {
                                     crate::host_attachment::retire_panic_contained(payload);
                                 }
@@ -45582,7 +45624,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if let Some(event) = inactive {
                             profile_events.push(event);
                         }
-                        let port_profiled = prepared.commit(port_table);
+                        let (port_profiled, sources) = prepared.commit(port_table);
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::PortSources(sources),
+                        );
                         let active =
                             dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
                                 vm,
@@ -45608,6 +45653,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let armed = match task.interp.arm_direct_port_call(request) {
                             Ok(armed) => armed,
                             Err((failure, request)) => {
+                                task.interp.retain_resident_code_mutation_retirement(
+                                    dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                        prepared.into_retirement(),
+                                    ),
+                                );
                                 if let Err(payload) = request.retire() {
                                     crate::host_attachment::retire_panic_contained(payload);
                                 }
@@ -45616,6 +45666,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                         let caller = self.process().pid.clone();
                         if !self.install_pending_trap(&caller, future) {
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
+                                    prepared.into_retirement(),
+                                ),
+                            );
                             let retired = task.interp.abort_direct_port_call(armed);
                             if let Err(payload) = retired {
                                 crate::host_attachment::retire_panic_contained(payload);
@@ -45623,7 +45678,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(ResidentStatelessBifFailure::TerminalInstall);
                         }
                         task.interp.finish_direct_port_trap(armed);
-                        prepared.commit();
+                        let sources = prepared.commit();
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::PortSources(sources),
+                        );
                         return Ok(RunningSelectedPortSettlement::TrapInstalled);
                     }
                 }

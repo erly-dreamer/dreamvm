@@ -246,8 +246,61 @@ impl PreparedSelectedPortWrite {
         })
     }
 
+    /// Independently retire the original dormant worker and observer sources.
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            future,
+            start,
+            profile_activity,
+            order,
+            turn,
+            io_accounting: _,
+            out_queue_bytes: _,
+            busy: _,
+            limits: _,
+            queued_len: _,
+            payload_len: _,
+            already_busy: _,
+        } = self;
+        let mut first = None;
+        let mut retain = |result: std::thread::Result<()>| {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        };
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(future),
+        )));
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(start),
+        )));
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(profile_activity),
+        )));
+        let PreparedSelectedPortWriteTurn {
+            completed,
+            successor,
+        } = turn;
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(completed),
+        )));
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(successor),
+        )));
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(order),
+        )));
+        first.map_or(Ok(()), Err)
+    }
+
     /// Publish queue/accounting state and release the already-admitted worker.
-    pub(crate) fn commit(mut self) {
+    pub(crate) fn commit(mut self) -> crate::table::SelectedPortRetirement {
         debug_assert!(self.future.is_none());
         self.io_accounting.record_output(self.payload_len);
         if !self.already_busy {
@@ -262,16 +315,44 @@ impl PreparedSelectedPortWrite {
         let start = self
             .start
             .take()
-            .expect("one prepared selected write releases its worker once");
-        if let Some(activity) = &self.profile_activity {
-            let _ = activity.activate();
-        }
+            .expect("one admitted write has one original start latch");
+        let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(activity) = &self.profile_activity {
+                let _ = activity.activate();
+            }
+        }))
+        .err();
         let turn = if self.already_busy {
             SelectedPortWriteStart::Deferred(self.turn, self.order)
         } else {
             SelectedPortWriteStart::Admitted(self.turn.commit(&self.order))
         };
-        let _ = start.send(turn);
+        // Tokio's VALUE_SENT publication precedes receiver wake. An observer
+        // incident cannot prevent this original driver attempt; a wake incident
+        // cannot turn accepted publication back into a replayable command.
+        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start.send(turn)));
+        let (refused, wake) = match sent {
+            Ok(Ok(())) => (None, None),
+            Err(incident) => (None, Some(incident)),
+            Ok(Err(source)) => {
+                if !self.already_busy {
+                    let remaining = self
+                        .out_queue_bytes
+                        .fetch_sub(self.queued_len, Ordering::AcqRel)
+                        .saturating_sub(self.queued_len);
+                    if !self.limits.is_disabled() && remaining <= self.limits.low {
+                        self.busy.store(false, Ordering::Release);
+                    }
+                }
+                (Some(source), None)
+            }
+        };
+        crate::table::SelectedPortRetirement::write_sources(
+            refused,
+            self.profile_activity.take(),
+            activation,
+            wake,
+        )
     }
 }
 
@@ -436,11 +517,11 @@ impl PreparedSelectedTraceOsWrite {
 /// commands to the same OS port. Only the short tail swap takes the mutex;
 /// descriptor I/O happens after the predecessor has completed.
 #[derive(Default)]
-struct SelectedPortWriteOrder {
+pub(crate) struct SelectedPortWriteOrder {
     tail: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
-struct PreparedSelectedPortWriteTurn {
+pub(crate) struct PreparedSelectedPortWriteTurn {
     completed: oneshot::Sender<()>,
     successor: oneshot::Receiver<()>,
 }
@@ -473,12 +554,48 @@ pub(crate) struct SelectedPortWriteTurn {
     _completed: oneshot::Sender<()>,
 }
 
-enum SelectedPortWriteStart {
+pub(crate) enum SelectedPortWriteStart {
     Admitted(SelectedPortWriteTurn),
     Deferred(PreparedSelectedPortWriteTurn, Arc<SelectedPortWriteOrder>),
 }
 
 impl SelectedPortWriteStart {
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::Admitted(turn) => turn.retire(),
+            Self::Deferred(turn, order) => {
+                let PreparedSelectedPortWriteTurn {
+                    completed,
+                    successor,
+                } = turn;
+                let mut first = None;
+                let mut retain = |result: std::thread::Result<()>| {
+                    if let Err(incident) = result {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else if let Err(secondary) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(incident)
+                            }))
+                        {
+                            std::mem::forget(secondary);
+                        }
+                    }
+                };
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(completed),
+                )));
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(successor),
+                )));
+                retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || drop(order),
+                )));
+                first.map_or(Ok(()), Err)
+            }
+        }
+    }
+
     fn after_busy(self) -> SelectedPortWriteTurn {
         match self {
             Self::Admitted(turn) => turn,

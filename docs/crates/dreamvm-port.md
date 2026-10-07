@@ -1,5 +1,18 @@
 # `dreamvm-port`
 
+Flat command admission preserves the original OS busy snapshot and dormant
+worker when releasing the preparation's table loan. The owned command remains
+in one operation-admitted cold source seat through its Home input callback;
+`nosuspend` refusal admits no RECEIVE event. RAM and IP driver decoding stays
+after RECEIVE, preserving the callback's original failure ordering. Observer
+activation is contained independently from the accepted RAM/IP body and OS
+start-latch publication, so an observer incident cannot discard that body.
+The same existing retirement carrier retains the original observer, refused
+start or unpublished dormant worker until table and resident loans end. No
+additional inline retirement fields or event queue are introduced.
+Linked inet rows without an output callback remain incapable targets.
+
+
 The original shared Live index retains each original full Port and its actual
 PID link cohort. Birth seeds its admitted owner endpoint. Prepared port_connect
 adds the new endpoint without removing old links; bang connect changes only

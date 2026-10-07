@@ -296,6 +296,14 @@ pub enum SelectedPortHomeCall {
         policy: ResidentPortCommandPolicy,
         return_role: ResidentPortReturnRole,
     },
+    /// Exact flat callback bytes and arbitrary input retained through RECEIVE.
+    FlatCommandPreparing {
+        driver: dreamvm_port::SelectedFlatPortCommandDriver,
+        bytes: Vec<u8>,
+        policy: ResidentPortCommandPolicy,
+        return_role: ResidentPortReturnRole,
+        source: OwnedTerm,
+    },
     /// The same original home FIFO head retains its classic caller-tag decode source.
     DatagramPreparing {
         preparation: ClassicDatagramPreparation,
@@ -329,6 +337,13 @@ impl SelectedPortHomeCall {
             | Self::BangCommandSource { .. }
             | Self::DatagramPreparing { .. }
             | Self::BangConnect { .. } => true,
+            Self::FlatCommandPreparing { driver, .. } => match driver {
+                dreamvm_port::SelectedFlatPortCommandDriver::Os(commands) => {
+                    commands.len() == 1 && commands[0].port() == port
+                }
+                dreamvm_port::SelectedFlatPortCommandDriver::Ram
+                | dreamvm_port::SelectedFlatPortCommandDriver::Ip => true,
+            },
             Self::ConnectAwait { prepared, .. } => prepared.port() == port,
             Self::Call(call) => match call {
                 ResidentPortCall::Command { port: original, .. }
@@ -363,6 +378,31 @@ impl SelectedPortHomeCall {
             Self::BangConnect { .. } => Ok(()),
             Self::CommandSource { data, .. } | Self::BangCommandSource { data, .. } => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data)))
+            }
+            Self::FlatCommandPreparing {
+                driver,
+                bytes,
+                source,
+                ..
+            } => {
+                let mut first = driver.retire().err();
+                for result in [
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bytes))),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                ] {
+                    if let Err(incident) = result {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else if let Err(secondary) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(incident)
+                            }))
+                        {
+                            std::mem::forget(secondary);
+                        }
+                    }
+                }
+                first.map_or(Ok(()), Err)
             }
             Self::DatagramPreparing {
                 preparation,

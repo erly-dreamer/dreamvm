@@ -1,5 +1,14 @@
 # dreamvm-sched
 
+Ordinary OS, RAM and IP flat commands restore their exact prepared input to
+the same original Home FIFO request before RECEIVE. Its callback settles before
+the dormant OS worker starts or the RAM/IP driver body parses the retained
+bytes. RAM/IP preparation refusal restores that same phase without repeating
+RECEIVE; accepted completion owns the original result and first incident.
+Incapable driver rows and busy `nosuspend` commands admit no fabricated event.
+Public masks remain held pending the remaining trace producer acceptance.
+
+
 Natural Port output SEND admission retains the original delivery FIFO source
 and its prepared canonical recipient arrival in the existing cold Home event
 header. One canonical output graph supplies both notification and arrival.
