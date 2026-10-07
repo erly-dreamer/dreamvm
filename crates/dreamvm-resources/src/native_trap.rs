@@ -530,12 +530,11 @@ where
         }
         // The original source/result is durable before any external wake or
         // caught-payload destructor can panic.
-        if let Some(incident) = incident {
-            if let Err(secondary) =
+        if let Some(incident) = incident
+            && let Err(secondary) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-            {
-                std::mem::forget(secondary);
-            }
+        {
+            std::mem::forget(secondary);
         }
         wake.wake();
     };
