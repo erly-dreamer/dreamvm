@@ -22542,8 +22542,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> RunningResidentSendSettlement {
         pending = match pending {
             crate::task::PendingResidentSend::ClassicDatagram(pending) => {
-                return self
-                    .settle_running_classic_datagram_send(task, heap_scope, port_table, pending);
+                return self.settle_running_classic_datagram_send(task, heap_scope, pending);
             }
             crate::task::PendingResidentSend::Retired(outcome) => {
                 return RunningResidentSendSettlement::Installed(outcome);
@@ -22834,11 +22833,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             })
         {
-            if let Err(incident) = Self::commit_selected_send_prefix_before_callback(
-                &mut self.context,
-                Some(port_table),
-                &mut ordinary,
-            ) {
+            if let Err(incident) =
+                Self::commit_selected_send_prefix_before_callback(&mut self.context, &mut ordinary)
+            {
                 task.interp.retain_resident_code_mutation_retirement(
                     dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
                 );
@@ -23280,7 +23277,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn settle_rust_host_selected_send_in(
         context: &mut ResidentCallbackContext<'_, '_>,
-        mut port_table: Option<&mut dreamvm_port::PortTable>,
+        port_table: Option<&mut dreamvm_port::PortTable>,
         vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
         sender: &DreamPid,
         pending: crate::task::PendingResidentSend,
@@ -23480,7 +23477,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     | PendingResidentOrdinarySendTrace::PortBatched(_)
             )
         }) {
-            let Some(table) = port_table.as_deref_mut() else {
+            let Some(table) = port_table else {
                 return RustHostResidentSendSettlement::FatalRetiring {
                     retirement_incident: false,
                     pending: PendingResidentSend::Prepared {
@@ -23544,11 +23541,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             | PendingResidentOrdinarySendTrace::PortBatched(_)
                     )
                 })
-                && let Err(incident) = Self::commit_selected_send_prefix_before_callback(
-                    context,
-                    port_table.as_deref_mut(),
-                    &mut ordinary,
-                )
+                && let Err(incident) =
+                    Self::commit_selected_send_prefix_before_callback(context, &mut ordinary)
             {
                 let pending = PendingResidentSend::Prepared {
                     admission,
@@ -23573,7 +23567,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             });
         }
         if let Err(incident) =
-            Self::commit_prepared_selected_send_traces_in(context, port_table, ordinary, seq_trace)
+            Self::commit_prepared_selected_send_traces_in(context, ordinary, seq_trace)
         {
             if let Some(later) = retire_selected_send_values(payload) {
                 crate::host_attachment::retire_panic_contained(later);
@@ -23664,7 +23658,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_selected_send_prefix_before_callback(
         context: &mut ResidentCallbackContext<'_, '_>,
-        _port_table: Option<&mut dreamvm_port::PortTable>,
         ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
     ) -> std::thread::Result<()> {
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
@@ -23699,21 +23692,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_prepared_selected_send_traces_in(
         context: &mut ResidentCallbackContext<'_, '_>,
-        port_table: Option<&mut dreamvm_port::PortTable>,
-        ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
-        seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
-    ) -> std::thread::Result<()> {
-        Self::commit_prepared_selected_send_traces_with_authority(
-            context,
-            port_table.map(|table| table.trace_commit_authority()),
-            ordinary,
-            seq_trace,
-        )
-    }
-
-    fn commit_prepared_selected_send_traces_with_authority(
-        context: &mut ResidentCallbackContext<'_, '_>,
-        _port_authority: Option<dreamvm_port::SelectedTracePortCommit<'_>>,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     ) -> std::thread::Result<()> {
@@ -23746,16 +23724,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_prepared_selected_send_traces(
         &mut self,
-        port_table: &mut dreamvm_port::PortTable,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     ) -> std::thread::Result<()> {
-        Self::commit_prepared_selected_send_traces_in(
-            &mut self.context,
-            Some(port_table),
-            ordinary,
-            seq_trace,
-        )
+        Self::commit_prepared_selected_send_traces_in(&mut self.context, ordinary, seq_trace)
     }
 
     fn finish_selected_beam_send_after_publication(
@@ -23923,9 +23895,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.process().pid.clone(),
                 self.schedule_directory_generation(),
             );
-            if let Err(incident) =
-                self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
-            {
+            if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
                 retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
             }
             let resume_ip = task.interp.ip;
@@ -24003,9 +23973,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
             };
-            if let Err(incident) =
-                self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
-            {
+            if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
                 crate::host_attachment::retire_panic_contained(incident);
                 drop((command_data, return_message));
                 let failure = task
@@ -24082,9 +24050,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
             };
-            if let Err(incident) =
-                self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
-            {
+            if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
                 crate::host_attachment::retire_panic_contained(incident);
                 drop((delivery, badsig, command_data, return_message));
                 let failure = task
@@ -24177,15 +24143,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     };
                 match port_table.prepare_ram_file_command(&port, &data) {
-                    Ok(Some(mut prepared)) => {
-                        if let Err(incident) =
-                            Self::commit_prepared_selected_send_traces_with_authority(
-                                &mut self.context,
-                                Some(prepared.trace_commit_authority()),
-                                ordinary,
-                                seq_trace,
-                            )
-                        {
+                    Ok(Some(prepared)) => {
+                        if let Err(incident) = Self::commit_prepared_selected_send_traces_in(
+                            &mut self.context,
+                            ordinary,
+                            seq_trace,
+                        ) {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop((prepared, return_message));
                             let failure = task
@@ -24303,8 +24266,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return RunningResidentSendSettlement::Fatal(failure);
                             }
                         };
-                        if let Err(incident) = self
-                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) =
+                            self.commit_prepared_selected_send_traces(ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop(return_message);
@@ -24325,8 +24288,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                     }
                     Ok(dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared)) => {
-                        if let Err(incident) = self
-                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) =
+                            self.commit_prepared_selected_send_traces(ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop((prepared, return_message));
@@ -24381,14 +24344,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
                         task.interp.complete_selected_send_trap(request);
-                        if let Err(incident) =
-                            Self::commit_prepared_selected_send_traces_with_authority(
-                                &mut self.context,
-                                Some(prepared.trace_commit_authority()),
-                                ordinary,
-                                seq_trace,
-                            )
-                        {
+                        if let Err(incident) = Self::commit_prepared_selected_send_traces_in(
+                            &mut self.context,
+                            ordinary,
+                            seq_trace,
+                        ) {
                             retain_first_panic(
                                 Err(incident),
                                 &mut containment.terminal.holder_drop_panic,
@@ -24440,7 +24400,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RunningResidentSendSettlement::Fatal(failure);
                     }
                 };
-                let mut prepared = match port_table.prepare_port_bang_close(&port, &connected) {
+                let prepared = match port_table.prepare_port_bang_close(&port, &connected) {
                     Ok(Some(prepared)) => prepared,
                     Ok(None) => {
                         drop((command_data, return_message));
@@ -24452,8 +24412,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return RunningResidentSendSettlement::Fatal(Failure::Publication);
                             }
                         };
-                        if let Err(incident) = self
-                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) =
+                            self.commit_prepared_selected_send_traces(ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             let failure = task
@@ -24494,11 +24454,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
                     };
-                if let Err(incident) = self.commit_prepared_selected_send_traces(
-                    prepared.table_for_traces(),
-                    ordinary,
-                    seq_trace,
-                ) {
+                if let Err(incident) =
+                    self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                     drop((prepared, command_data, return_message));
                     let failure = task
@@ -24610,7 +24568,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     };
                 if let Err(incident) =
-                    self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                    self.commit_prepared_selected_send_traces(ordinary, seq_trace)
                 {
                     crate::host_attachment::retire_panic_contained(incident);
                     drop((prepared, command_data, return_message));
@@ -24941,11 +24899,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         if needs_callback_loan {
-            if let Err(incident) = Self::commit_selected_send_prefix_before_callback(
-                &mut self.context,
-                Some(port_table),
-                &mut ordinary,
-            ) {
+            if let Err(incident) =
+                Self::commit_selected_send_prefix_before_callback(&mut self.context, &mut ordinary)
+            {
                 task.interp.retain_resident_code_mutation_retirement(
                     dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
                 );
@@ -24984,9 +24940,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .or(local_containment)
             .expect("the exact local or retained containment precedes publication");
 
-        if let Err(incident) =
-            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
-        {
+        if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
             crate::host_attachment::retire_panic_contained(incident);
             let failure =
                 self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
@@ -47241,7 +47195,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        port_table: &mut dreamvm_port::PortTable,
         mut pending: crate::classic_datagram::PendingResidentClassicDatagramSend,
     ) -> RunningResidentSendSettlement {
         let request = pending
@@ -47279,9 +47232,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let ordinary = std::mem::take(&mut pending.ordinary);
         let seq_trace = pending.seq_trace.take();
-        if let Err(incident) =
-            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
-        {
+        if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
             crate::host_attachment::retire_panic_contained(incident);
             task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::Send(
@@ -47328,7 +47279,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        port_table: &mut dreamvm_port::PortTable,
         mut pending: crate::classic_datagram::PendingResidentClassicDatagramSend,
     ) -> RunningResidentSendSettlement {
         if pending.published.is_some() {
@@ -47341,9 +47291,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             SelectedEtfDecodeEffect as Effect, SelectedEtfDecodeEffectResolution as Resolution,
         };
         if pending.preparation.as_ref().is_some_and(Result::is_err) {
-            return self.settle_running_classic_datagram_send_badarg(
-                task, heap_scope, port_table, pending,
-            );
+            return self.settle_running_classic_datagram_send_badarg(task, heap_scope, pending);
         }
         let prepared = pending
             .preparation
@@ -47485,9 +47433,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let ordinary = std::mem::take(&mut pending.ordinary);
         let seq_trace = pending.seq_trace.take();
         pending.prepared_callback = Some(callback);
-        if let Err(incident) =
-            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
-        {
+        if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
             // Prepared callback remains dormant until this exact accepted
             // sender terminal. Trace failure must cancel its latch.
             crate::host_attachment::retire_panic_contained(incident);
@@ -54627,10 +54573,10 @@ impl PreparedSelectedPortCloseTrace {
                     completion.incident.take()
                 }
             });
-        if let Some(incident) = cleanup_incident {
+        if let Some(incident) = source.incident.take() {
             retain_first_panic(Err(incident), &mut first);
         }
-        if let Some(incident) = source.incident.take() {
+        if let Some(incident) = cleanup_incident {
             retain_first_panic(Err(incident), &mut first);
         }
         if let Some(event) = source.event.take() {
