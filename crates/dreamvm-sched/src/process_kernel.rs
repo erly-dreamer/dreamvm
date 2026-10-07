@@ -92747,7 +92747,33 @@ mod tests {
                 ),
                 SelectedInboundMonitorExitPublication::Settled { incident: None, .. }
             ));
-            kernel.drain_native_process_signals(&observer);
+            // Publication first stages the original signal arrival. Fold only
+            // after its exact resident Action has installed that prefix.
+            assert!(matches!(
+                kernel.drain_selected_resident_staging(&observer, None),
+                ResidentStagedDrainOutcome::Drained { .. }
+            ));
+            for _ in 0..64 {
+                if kernel
+                    .with_resident(&observer, |process| {
+                        process.inbox.signal_len() == 0
+                            && process.resident_signal_fold_request().is_none()
+                    })
+                    .unwrap()
+                {
+                    break;
+                }
+                kernel.drain_native_process_signals(&observer);
+            }
+            assert!(
+                kernel
+                    .with_resident(&observer, |process| {
+                        process.inbox.signal_len() == 0
+                            && process.resident_signal_fold_request().is_none()
+                    })
+                    .unwrap(),
+                "the original DOWN fold settles"
+            );
             let message = kernel
                 .test_take_mailbox_message(&observer)
                 .unwrap()
@@ -96589,31 +96615,63 @@ mod tests {
         ));
 
         assert!(kernel.drain_native_process_signals(&host));
+        for _ in 0..64 {
+            if kernel
+                .with_resident(&host, |process| {
+                    process.inbox.signal_len() == 0
+                        && process.resident_signal_fold_request().is_none()
+                })
+                .unwrap()
+            {
+                break;
+            }
+            kernel.drain_native_process_signals(&host);
+        }
+        assert!(
+            kernel
+                .with_resident(&host, |process| {
+                    process.inbox.signal_len() == 0
+                        && process.resident_signal_fold_request().is_none()
+                })
+                .unwrap(),
+            "both original priority signal folds settle"
+        );
 
         let take_message = |kernel: &mut ProcessKernel| {
-            let key = LocalPidKey::validated(kernel.state.identity_domain(), &host).unwrap();
-            let state = &mut kernel.state;
-            let mut lease = kernel.residents.lease_pid(&host).unwrap().unwrap();
-            let taken = lease.with_exact_resident(|resident, mut heap_scope| {
-                let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
-                let mut context = ResidentCallbackContext {
-                    state,
-                    residents: ResidentAccess::Current(resident),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                };
-                ResidentOps::with_callbacks_with_current_heap(
-                    &mut context,
-                    &ResidentCallbackContext::CALLBACKS,
-                    CurrentResident::new(&host, &key),
-                    &terms,
-                    |ops| ops.take_native_mailbox_message_owned(&host),
-                )
-            });
-            lease.finish_parked();
-            taken.unwrap().map(|(message, token)| {
-                drop(token);
-                message
-            })
+            // A native take retains its original candidate across bounded
+            // detach admission. Each retry restores the same resident lease.
+            for attempt in 0..64 {
+                let key = LocalPidKey::validated(kernel.state.identity_domain(), &host).unwrap();
+                let state = &mut kernel.state;
+                let mut lease = kernel.residents.lease_pid(&host).unwrap().unwrap();
+                let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+                    let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                    let mut context = ResidentCallbackContext {
+                        state,
+                        residents: ResidentAccess::Current(resident),
+                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    };
+                    ResidentOps::with_callbacks_with_current_heap(
+                        &mut context,
+                        &ResidentCallbackContext::CALLBACKS,
+                        CurrentResident::new(&host, &key),
+                        &terms,
+                        |ops| ops.take_native_mailbox_message_owned(&host),
+                    )
+                });
+                lease.finish_parked();
+                match taken {
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. })
+                        if attempt < 63 => {}
+                    result => {
+                        return result.unwrap().map(|(message, token)| {
+                            drop(token);
+                            message
+                        });
+                    }
+                }
+            }
+            unreachable!("the final bounded take returns its original outcome")
         };
         for (tag, reason_field, reason) in [("EXIT", 2, 7), ("DOWN", 4, 8)] {
             let message = take_message(&mut kernel).expect("priority delivery arrives first");
