@@ -5148,9 +5148,11 @@ that FIFO head. The completed input phase remains with the same driver request
 through effect-admission retry, so neither input tracing nor an accepted driver
 effect replays. Accepted results move into that same header before the original
 completion publishes; all event, route and input sources retire after loans.
-The current paired producer covers close, valid bang connect and installed
-control callbacks. It preserves OTP's caller and control-binary input shapes.
-Command outputv windows and BIF connect's target-admission boundary remain
+The current paired producer covers close, valid bang connect, installed
+control callbacks and original classic UDP flat commands. UDP input uses the
+retained raw driver bytes before caller-tag decoding, including malformed
+framing; retry retains that same prepared source and completed input phase.
+TCP command outputv windows and BIF connect's target-admission boundary remain
 unjoined, so this subset does not activate RECEIVE masks.
 
 A trap-parked BEAM owner serves an ingested primitive Port connect grant through

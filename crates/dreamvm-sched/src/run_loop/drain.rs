@@ -5816,14 +5816,39 @@ impl Scheduler {
                             Ok(command) => command,
                             Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
                         };
-                        (
-                            ClassicDatagramPreparation::new(
-                                command,
-                                self.io.port_table.identity_domain().clone(),
-                            ),
-                            return_role,
-                            data,
-                        )
+                        let preparation = ClassicDatagramPreparation::new(
+                            command,
+                            self.io.port_table.identity_domain().clone(),
+                        );
+                        // OTP io.c traces flat output before the driver decodes
+                        // its caller envelope, including truncated commands.
+                        // Restore this exact prepared source to the Home head
+                        // so its input callback completes before driver entry.
+                        let needs_input = preparation.flat_receive_command_bytes().is_some() && {
+                            let vm = Arc::clone(&self.env.vm_registries);
+                            let sessions = vm
+                                .trace
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let identity =
+                                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
+                                    port,
+                                    self.io.port_table.identity_domain(),
+                                )
+                                .expect("the original classic table seat qualified this Port");
+                            sessions.has_selected_port_receive_trace(
+                                &identity,
+                                self.io.port_table.identity_domain(),
+                            )
+                        };
+                        if needs_input {
+                            return Err(Call::DatagramPreparing {
+                                preparation,
+                                return_role,
+                                source: data,
+                            });
+                        }
+                        (preparation, return_role, data)
                     }
                     Ok(None) => {
                         // The original admitted actor attributes this callback,
@@ -6364,8 +6389,8 @@ impl Scheduler {
     }
 
     // This is the actual callback-input shape, not the original bang message or
-    // a flattened substitute for an outputv vector. Commands and target-granted
-    // BIF connect retain their separate unjoined callback-admission boundaries.
+    // a flattened substitute for an outputv vector. TCP commands and target-
+    // granted BIF connect retain their separate callback-admission boundaries.
     fn prepare_original_home_port_receive(
         &mut self,
         request: &dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
@@ -6381,6 +6406,7 @@ impl Scheduler {
             Close,
             Connect(DreamPid),
             Control(u32, Vec<u8>),
+            FlatCommand(Vec<u8>),
         }
         if request
             .port
@@ -6463,6 +6489,15 @@ impl Scheduler {
                 }
                 (connected.clone(), Input::Connect(new_owner.clone()))
             }
+            Call::DatagramPreparing { preparation, .. } => {
+                let Some(bytes) = preparation.flat_receive_command_bytes() else {
+                    return Ok(None);
+                };
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len()).map_err(|_| None)?;
+                copy.extend_from_slice(bytes);
+                (request.completion.pid().clone(), Input::FlatCommand(copy))
+            }
             Call::Control { operation, data } => {
                 if !self
                     .io
@@ -6493,6 +6528,11 @@ impl Scheduler {
                     let tag = builder.atom(Atom::known("connect"))?;
                     let owner = builder.pid(owner)?;
                     builder.tuple(&[tag, owner])?
+                }
+                Input::FlatCommand(data) => {
+                    let tag = builder.atom(Atom::known("command"))?;
+                    let data = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(data))?;
+                    builder.tuple(&[tag, data])?
                 }
                 Input::Control(operation, data) => {
                     let tag = builder.atom(Atom::known("control"))?;

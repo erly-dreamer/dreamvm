@@ -4941,6 +4941,13 @@ pub enum ClassicUdpCommandDisposition {
 }
 
 impl PreparedClassicUdpCommand {
+    /// Borrow the exact flat input passed to the UDP driver callback.
+    /// Caller-tag decoding and payload preparation do not replace this source.
+    #[must_use]
+    pub fn receive_command_bytes(&self) -> &[u8] {
+        &self.command
+    }
+
     /// Borrow the original caller tag without creating another owner.
     #[must_use]
     pub fn caller_tag_bytes(&self) -> Option<&[u8]> {

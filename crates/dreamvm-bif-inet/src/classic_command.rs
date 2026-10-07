@@ -40,6 +40,16 @@ impl From<PreparedClassicTcpCommand> for PreparedClassicDriverCommand {
     }
 }
 impl PreparedClassicDriverCommand {
+    /// Borrow an actual flat driver input, excluding TCP's outputv grammar.
+    /// OTP's UDP entry uses packet_inet_command and has no outputv callback.
+    #[must_use]
+    pub fn flat_receive_command_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Udp(command) => Some(command.receive_command_bytes()),
+            Self::Tcp(_) => None,
+        }
+    }
+
     /// Borrow only the original caller-tag bytes.
     #[must_use]
     pub fn caller_tag_bytes(&self) -> Option<&[u8]> {

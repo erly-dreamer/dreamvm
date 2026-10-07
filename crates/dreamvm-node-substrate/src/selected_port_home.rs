@@ -64,6 +64,13 @@ pub struct ClassicDatagramPreparation {
 }
 
 impl ClassicDatagramPreparation {
+    /// Borrow the original flat callback input before any driver effect.
+    /// TCP outputv input requires its actual vector windows instead.
+    #[must_use]
+    pub fn flat_receive_command_bytes(&self) -> Option<&[u8]> {
+        self.command.flat_receive_command_bytes()
+    }
+
     /// Retain one original command and its exact identity domain.
     pub fn new(
         command: impl Into<dreamvm_bif_inet::PreparedClassicDriverCommand>,
