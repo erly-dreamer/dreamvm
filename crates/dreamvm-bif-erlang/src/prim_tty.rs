@@ -701,13 +701,22 @@ impl YieldingBifContinuation for TtyInitContinuation {
         let Ok(state) = Arc::downcast::<ShellState>(resource.clone_any_arc()) else {
             return Self::badarg(context, work);
         };
-        let future = Box::pin(async move {
-            let reply =
-                tokio::task::spawn_blocking(move || selected_tty_init_effect(&state, input_raw))
-                    .await
-                    .unwrap_or(TtyInitReply::HostFailure);
-            dreamvm_error::TrapCompletion::Resume(Box::new(TtyInitResumeRecipe { reply }))
-        });
+        let future = match dreamvm_resources::native_trap::trap_blocking_resume_future_with_source(
+            state,
+            move |state, _| selected_tty_init_effect(state, input_raw),
+            |reply, _state| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+                Box::new(TtyInitResumeRecipe {
+                    reply: reply.unwrap_or(TtyInitReply::HostFailure),
+                })
+            },
+        ) {
+            Ok(future) => future,
+            Err((_error, _state)) => {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: work.max(1),
+                });
+            }
+        };
         Ok(YieldingBifStep::Trap {
             future,
             reductions: work.max(1),
@@ -1025,18 +1034,26 @@ pub fn bif_prim_tty_tty_encoding_selected<'call>(
 /// `prim_tty_nif.c` defines `PRIMITIVE_UTF8_CHECK`, so its Unix NIF calls
 /// `setlocale(LC_CTYPE, "")` and returns `primitive` without inspecting the
 /// argument. OTP's BEAM body then checks LC_ALL/LC_CTYPE/LANG itself.
+/// Host work uses the VM's bounded blocking workers, including when the
+/// calling scheduler is driven without an entered Tokio runtime.
 
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "setlocale", arity = 1, cost = 1)]
 pub fn bif_prim_tty_setlocale_selected<'call>(
-    _call: &mut NativeCall<'call>,
+    call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    NativeOutcome::TrapFuture(Box::pin(async move {
-        let completed = tokio::task::spawn_blocking(crate::wcwidth_ffi::refresh_locale)
-            .await
-            .is_ok();
-        dreamvm_error::TrapCompletion::Resume(Box::new(TtySetLocaleResumeRecipe { completed }))
-    }))
+    match dreamvm_resources::native_trap::trap_blocking_resume_future_with(
+        |_| crate::wcwidth_ffi::refresh_locale(),
+        |_| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+            Box::new(TtySetLocaleResumeRecipe { completed: true })
+        },
+        || -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+            Box::new(TtySetLocaleResumeRecipe { completed: false })
+        },
+    ) {
+        Ok(future) => NativeOutcome::TrapFuture(future),
+        Err(_) => selected_tty_raise(call, ExceptionSpec::SystemLimit),
+    }
 }
 
 struct TtySetLocaleResumeRecipe {
@@ -1471,12 +1488,24 @@ impl TtyWriteContinuation {
             .take()
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
         let pieces = std::mem::take(&mut self.pieces);
-        let future = Box::pin(async move {
-            let reply = tokio::task::spawn_blocking(move || tty_write_effect(&state, &pieces, end))
-                .await
-                .unwrap_or(TtyWriteReply::HostFailure);
-            dreamvm_error::TrapCompletion::Resume(Box::new(TtyWriteResumeRecipe { reply }))
-        });
+        let future = match dreamvm_resources::native_trap::trap_blocking_resume_future_with_source(
+            (state, pieces),
+            move |(state, pieces), _| tty_write_effect(state, pieces, end),
+            |reply, _source| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+                Box::new(TtyWriteResumeRecipe {
+                    reply: reply.unwrap_or(TtyWriteReply::HostFailure),
+                })
+            },
+        ) {
+            Ok(future) => future,
+            Err((_error, (state, pieces))) => {
+                self.state = Some(state);
+                self.pieces = pieces;
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: reductions.max(1),
+                });
+            }
+        };
         Ok(YieldingBifStep::Trap { future, reductions })
     }
 }
@@ -1679,6 +1708,7 @@ impl YieldingBifSeed for TtyReadSeed {
             token: *token,
             count: *count,
             scope: self.scope,
+            prepared: None,
         }))
     }
 }
@@ -1688,6 +1718,35 @@ struct TtyReadContinuation {
     token: YieldingRootId,
     count: YieldingRootId,
     scope: Option<TtySelectScope>,
+    prepared: Option<(Arc<ShellState>, usize, Option<TtySelectArm>)>,
+}
+
+impl TtyReadContinuation {
+    fn submit_prepared(&mut self) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let source = self
+            .prepared
+            .take()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        match dreamvm_resources::native_trap::trap_blocking_resume_future_with_source(
+            source,
+            |(state, n_req, _arm), _| tty_read_effect(state, *n_req),
+            |reply, (_state, _n_req, arm)| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+                Box::new(TtyReadResumeRecipe {
+                    reply: reply.unwrap_or(TtyReadReply::HostFailure),
+                    arm,
+                })
+            },
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err((_error, source)) => {
+                self.prepared = Some(source);
+                Ok(YieldingBifStep::Yielded { reductions: 1 })
+            }
+        }
+    }
 }
 
 impl YieldingBifContinuation for TtyReadContinuation {
@@ -1695,6 +1754,9 @@ impl YieldingBifContinuation for TtyReadContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.prepared.is_some() {
+            return self.submit_prepared();
+        }
         let badarg = |context: &mut YieldingResumeContext<'_>| match context.raise_badarg() {
             Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
             Err(error) => TtyWriteContinuation::retry(error, 0),
@@ -1726,16 +1788,8 @@ impl YieldingBifContinuation for TtyReadContinuation {
             reader_token: token,
             scope,
         });
-        let future = Box::pin(async move {
-            let reply = tokio::task::spawn_blocking(move || tty_read_effect(&state, n_req))
-                .await
-                .unwrap_or(TtyReadReply::HostFailure);
-            dreamvm_error::TrapCompletion::Resume(Box::new(TtyReadResumeRecipe { reply, arm }))
-        });
-        Ok(YieldingBifStep::Trap {
-            future,
-            reductions: 1,
-        })
+        self.prepared = Some((state, n_req, arm));
+        self.submit_prepared()
     }
 }
 
@@ -2279,15 +2333,23 @@ impl YieldingBifContinuation for WcsWidthContinuation {
 
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "setupterm_nif", arity = 0, cost = 1)]
 pub fn bif_prim_tty_setupterm_nif_selected<'call>(
-    _call: &mut NativeCall<'call>,
+    call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    NativeOutcome::TrapFuture(Box::pin(async move {
-        let reply = tokio::task::spawn_blocking(crate::termcap_ffi::setupterm)
-            .await
-            .unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit));
-        dreamvm_error::TrapCompletion::Resume(Box::new(SetuptermResumeRecipe { reply }))
-    }))
+    match dreamvm_resources::native_trap::trap_blocking_resume_future_with(
+        |_| crate::termcap_ffi::setupterm(),
+        |reply| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+            Box::new(SetuptermResumeRecipe { reply })
+        },
+        || -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+            Box::new(SetuptermResumeRecipe {
+                reply: Err(crate::termcap_ffi::TermcapFailure::Limit),
+            })
+        },
+    ) {
+        Ok(future) => NativeOutcome::TrapFuture(future),
+        Err(_) => selected_tty_raise(call, ExceptionSpec::SystemLimit),
+    }
 }
 
 struct SetuptermResumeRecipe {
@@ -2601,29 +2663,40 @@ impl TermcapLookupContinuation {
         let bytes = std::mem::take(&mut self.bytes);
         let params = self.params;
         let param_count = self.param_count;
-        let future = Box::pin(async move {
-            let reply = tokio::task::spawn_blocking(move || match kind {
+        let future = match dreamvm_resources::native_trap::trap_blocking_resume_future_with_source(
+            bytes,
+            move |bytes, _| match kind {
                 TermcapLookupKind::Number => {
-                    crate::termcap_ffi::number(&bytes).map(TermcapLookupReply::Number)
+                    crate::termcap_ffi::number(bytes).map(TermcapLookupReply::Number)
                 }
                 TermcapLookupKind::Flag => {
-                    crate::termcap_ffi::flag(&bytes).map(TermcapLookupReply::Flag)
+                    crate::termcap_ffi::flag(bytes).map(TermcapLookupReply::Flag)
                 }
                 TermcapLookupKind::String => {
-                    crate::termcap_ffi::string(&bytes).map(TermcapLookupReply::String)
+                    crate::termcap_ffi::string(bytes).map(TermcapLookupReply::String)
                 }
                 TermcapLookupKind::Output => {
-                    crate::termcap_ffi::expand(&bytes, &params[..param_count])
+                    crate::termcap_ffi::expand(bytes, &params[..param_count])
                         .map(TermcapLookupReply::Output)
                 }
-            })
-            .await
-            .unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit));
-            dreamvm_error::TrapCompletion::Resume(Box::new(TermcapLookupResumeRecipe {
-                reply: Arc::new(reply),
-                kind,
-            }))
-        });
+            },
+            move |reply, _bytes| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+                Box::new(TermcapLookupResumeRecipe {
+                    reply: Arc::new(
+                        reply.unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit)),
+                    ),
+                    kind,
+                })
+            },
+        ) {
+            Ok(future) => future,
+            Err((_error, bytes)) => {
+                self.bytes = bytes;
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: (work.div_ceil(32) as u32).max(1),
+                });
+            }
+        };
         Ok(YieldingBifStep::Trap {
             future,
             reductions: (work.div_ceil(32) as u32).max(1),
@@ -2750,17 +2823,25 @@ impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
 
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tinfo_nif", arity = 0, cost = 1)]
 pub fn bif_prim_tty_tinfo_nif_selected<'call>(
-    _call: &mut NativeCall<'call>,
+    call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    NativeOutcome::TrapFuture(Box::pin(async move {
-        let reply = tokio::task::spawn_blocking(crate::termcap_ffi::capability_names)
-            .await
-            .unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit));
-        dreamvm_error::TrapCompletion::Resume(Box::new(TinfoResumeRecipe {
-            reply: Arc::new(reply),
-        }))
-    }))
+    match dreamvm_resources::native_trap::trap_blocking_resume_future_with(
+        |_| crate::termcap_ffi::capability_names(),
+        |reply| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+            Box::new(TinfoResumeRecipe {
+                reply: Arc::new(reply),
+            })
+        },
+        || -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+            Box::new(TinfoResumeRecipe {
+                reply: Arc::new(Err(crate::termcap_ffi::TermcapFailure::Limit)),
+            })
+        },
+    ) {
+        Ok(future) => NativeOutcome::TrapFuture(future),
+        Err(_) => selected_tty_raise(call, ExceptionSpec::SystemLimit),
+    }
 }
 
 fn build_termcap_charlist<'build>(

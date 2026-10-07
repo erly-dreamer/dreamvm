@@ -733,3 +733,12 @@ lifetime and live-root decrease law, not a shrink ratio, population budget, RSS 
 allocator-wide floor. The fixed phase observer records the last complete full
 collection before each real receive boundary, including allocation-pressure
 collections during construction.
+
+Actual on-heap full collections check max-heap limits using the precollection
+direct occupancy and the prospective young block rounded through OTP's heap
+size table with the process minimum heap floor. The request includes stopped
+stack words, young and old usage, and the reserved stack/heap words. It does not reuse the destination's growth
+headroom or add a second mailbox-root surcharge. Off-heap exclusion remains
+unchanged. Full geometry still differs for F_HEAP_GROW and unused block space.
+Minor collection retains its current policy; exact unused-space
+and potential old-block geometry remains a separate compatibility question.

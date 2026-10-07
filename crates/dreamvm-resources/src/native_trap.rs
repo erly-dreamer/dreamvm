@@ -467,6 +467,147 @@ fn assert_off_scheduler_slot() {
     );
 }
 
+/// Submit source-bearing work without losing the original input on refusal.
+///
+/// The original operation slot owns the source before submission, during
+/// effect-free refusal, and after the worker stores its result. Only the
+/// worker takes the source temporarily; neither polling nor host work holds
+/// the slot mutex across a syscall. Host panic retains the source for the
+/// original failure recipe. No additional queue or source holder is created.
+///
+/// # Errors
+/// Returns the exact original source on saturation. Permanent worker closure
+/// completes the original failure recipe with that source instead of retrying.
+///
+/// # Panics
+/// Panics without scheduler process attribution or if an accepted worker
+/// violates its original source/result publication contract.
+#[doc(hidden)]
+pub fn trap_blocking_resume_future_with_source<S, T, OP, Build>(
+    source: S,
+    op: OP,
+    build: Build,
+) -> Result<dreamvm_error::TrapFuture, (BlockingSubmitError, S)>
+where
+    S: Send + 'static,
+    T: Send + 'static,
+    OP: FnOnce(&S, CancelToken) -> T + Send + 'static,
+    Build: FnOnce(Option<T>, S) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    assert!(
+        async_bif::owning_pid_attribution().is_some(),
+        "yielding-to-trap admission requires one attributed scheduler process"
+    );
+    let accounting = crate::blocking_pool::current();
+    let cancel = CancelToken::new();
+    let guard = CancelOnDrop::new(cancel.clone());
+    let wake = socket_delivery::waker();
+    let slot = Arc::new(Mutex::new((Some(source), None)));
+    let store = Arc::clone(&slot);
+    let worker_cancel = cancel.clone();
+    let work = move || {
+        if worker_cancel.is_cancelled() {
+            return;
+        }
+        let source = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .take()
+            .expect("one worker takes its original source");
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&source, worker_cancel)));
+        let (reply, incident) = match outcome {
+            Ok(reply) => (Some(reply), None),
+            Err(incident) => (None, Some(incident)),
+        };
+        {
+            let mut slot = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.0 = Some(source);
+            slot.1 = Some(reply);
+        }
+        // The original source/result is durable before any external wake or
+        // caught-payload destructor can panic.
+        if let Some(incident) = incident {
+            if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(secondary);
+            }
+        }
+        wake.wake();
+    };
+    let producer = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let admission = match crate::blocking_pool::admit_tokio(accounting.clone()) {
+                Ok(admission) => admission,
+                Err(_) => {
+                    drop(work);
+                    let source = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                        .take()
+                        .expect("refusal preserves original source");
+                    return Err((BlockingSubmitError::Saturated, source));
+                }
+            };
+            TrapProducer::Tokio(handle.spawn_blocking(move || {
+                let _admission = admission;
+                crate::blocking_pool::run_tracked(accounting.as_deref(), work)
+            }))
+        }
+        Err(_) => match crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, work) {
+            Ok(task) => TrapProducer::Fallback(task),
+            Err(error) => {
+                let source = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .take()
+                    .expect("refused queue never takes original source");
+                match error {
+                    crate::blocking_pool::FallbackSubmitError::Saturated => {
+                        return Err((BlockingSubmitError::Saturated, source));
+                    }
+                    crate::blocking_pool::FallbackSubmitError::Closed => {
+                        // A live VM can fail to create its worker set. Do not
+                        // spin its continuation forever on a permanent refusal.
+                        // Keep the exact source until its original dead recipe.
+                        return Ok(Box::pin(async move {
+                            TrapCompletion::Resume(build(None, source))
+                        }));
+                    }
+                }
+            }
+        },
+    };
+    let mut build = Some(build);
+    Ok(Box::pin(std::future::poll_fn(move |_cx| {
+        let _keep_guard = &guard;
+        let mut state = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reply = match state.1.take() {
+            Some(reply) => reply,
+            None if !producer.is_finished() => return Poll::Pending,
+            None => None,
+        };
+        let source = state
+            .0
+            .take()
+            .expect("finished worker retains its original source");
+        drop(state);
+        Poll::Ready(TrapCompletion::Resume(build
+            .take()
+            .expect("source recipe consumes once")(
+            reply, source
+        )))
+    })))
+}
+
 #[cfg(test)]
 mod resume_tests {
     use super::*;
@@ -483,6 +624,142 @@ mod resume_tests {
     fn test_pid() -> dreamvm_term::Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
         dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    #[tokio::test]
+    async fn source_bearing_refusal_preserves_exact_input_for_retry() {
+        let accounting =
+            Arc::new(crate::blocking_pool::BlockingPoolAccounting::with_unknown_pool_size());
+        let mut credits = Vec::new();
+        while let Ok(credit) = accounting.try_admit_tokio() {
+            credits.push(credit);
+        }
+        crate::blocking_pool::set_current(accounting);
+        async_bif::set_current_pid(test_pid());
+        let input = vec![7_u8, 8, 9];
+        let original = input.as_ptr() as usize;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let attempted = Arc::clone(&runs);
+        let refused = trap_blocking_resume_future_with_source(
+            input,
+            move |input, _| {
+                attempted.fetch_add(1, Ordering::SeqCst);
+                input.len()
+            },
+            |_reply, _input| return_ok(),
+        );
+        let input = match refused {
+            Err((BlockingSubmitError::Saturated, input)) => input,
+            _ => panic!("bounded admission must refuse before running the host effect"),
+        };
+        assert_eq!(input.as_ptr() as usize, original);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        drop(credits);
+        let attempted = Arc::clone(&runs);
+        let future = trap_blocking_resume_future_with_source(
+            input,
+            move |input, _| {
+                attempted.fetch_add(1, Ordering::SeqCst);
+                input.len()
+            },
+            move |reply, input| {
+                assert_eq!(reply, Some(3));
+                assert_eq!(input.as_ptr() as usize, original);
+                return_ok()
+            },
+        )
+        .expect("returned exact source can be resubmitted");
+        async_bif::clear_current_pid();
+        crate::blocking_pool::clear_current();
+        assert!(matches!(
+            await_completion(future).await,
+            TrapCompletion::Resume(_)
+        ));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn source_bearing_fallback_refusal_preserves_exact_input_for_retry() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let accounting =
+            Arc::new(crate::blocking_pool::BlockingPoolAccounting::with_test_fallback_limits(1, 1));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (started, ready) = std::sync::mpsc::channel();
+        let worker_release = Arc::clone(&release);
+        let first = accounting
+            .spawn_fallback(CancelToken::new(), move || {
+                started.send(()).unwrap();
+                let (lock, condition) = &*worker_release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = condition.wait(released).unwrap();
+                }
+            })
+            .unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = accounting
+            .spawn_fallback(CancelToken::new(), || ())
+            .unwrap();
+        crate::blocking_pool::set_current(accounting);
+        async_bif::set_current_pid(test_pid());
+        let input = vec![7_u8, 8, 9];
+        let original = input.as_ptr() as usize;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let attempted = Arc::clone(&runs);
+        let refusal = trap_blocking_resume_future_with_source(
+            input,
+            move |input, _| {
+                attempted.fetch_add(1, Ordering::SeqCst);
+                input.len()
+            },
+            |_reply, _input| return_ok(),
+        );
+        // Release the blocked original worker before any assertion can unwind.
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let input = match refusal {
+            Err((BlockingSubmitError::Saturated, input)) => input,
+            _ => panic!("one busy worker and one queued job must refuse the next input"),
+        };
+        assert_eq!(input.as_ptr() as usize, original);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !first.is_finished() || !second.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "original fallback jobs did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let attempted = Arc::clone(&runs);
+        let mut future = trap_blocking_resume_future_with_source(
+            input,
+            move |input, _| {
+                attempted.fetch_add(1, Ordering::SeqCst);
+                input.len()
+            },
+            move |reply, input| {
+                assert_eq!(reply, Some(3));
+                assert_eq!(input.as_ptr() as usize, original);
+                return_ok()
+            },
+        )
+        .expect("same no-runtime source can be resubmitted");
+        async_bif::clear_current_pid();
+        crate::blocking_pool::clear_current();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(TrapCompletion::Resume(_)) => break,
+                Poll::Ready(_) => panic!("expected original resume recipe"),
+                Poll::Pending => {
+                    assert!(Instant::now() < deadline, "no-runtime retry did not finish");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]

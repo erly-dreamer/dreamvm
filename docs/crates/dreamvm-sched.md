@@ -3515,7 +3515,11 @@ Scheduler cleanup preserves a transient apply or eval route when the retained
 post-effect owns its terminal, physical close completes first, and only then
 does the scheduler apply the effect and expose the exit. A selected public
 exit reason is `normal` or an immutable `OwnedTerm`; it never exports the
-process-internal resident reason root. Application-controller node termination
+process-internal resident reason root. After physical close, an uncaught
+`exit(normal)` reports `RunResult::Exited` with the original owned reason.
+Errors, throws, and abnormal exits retain their exception report. Unused
+stacktrace ownership retires outside resident loans, without replaying the
+accepted terminal or its scheduler post-effect. Application-controller node termination
 uses the frozen close census and final selected reason, and overrides the
 active exit only after the retained post-effect settles. Selected exit tracing
 uses an owned process or IP-port carrier for each ordered session route and
@@ -3677,13 +3681,15 @@ The scheduler and native process owners enforce these optional resilience
 bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
-  configured action requires it. In the default composition, matching OTP's
-  check (young usage plus the prospective new heap block) charges an on-heap
-  mailbox once as live words and once through the structural inbox surrogate;
-  detached off-heap fragments contribute zero. The selected composition keeps
-  both modes in one physical RegionSet representation. After collection it
-  subtracts only graph and binary payload reachable exclusively from the
-  verified message and live sequence-trace-label root range, so ordinary-shared
+  configured action requires it. Actual on-heap full collections charge live
+  direct storage and a prospective young block rounded through OTP's heap table
+  with the process minimum heap floor. This includes queued message graphs;
+  counting their root handles does not measure their occupancy. Minor
+  collection retains its existing surrogate accounting, with the remaining
+  geometry described in the [GC scope](dreamvm-gc.md). The selected composition
+  keeps both mailbox modes in one physical RegionSet representation. After
+  collection it subtracts only graph and binary payload reachable exclusively
+  from the verified message and live sequence-trace-label root range, so ordinary-shared
   graphs remain charged while an off-heap mailbox contributes zero to the
   semantic limit.
 - `max_message_queue_len` terminates the owner with

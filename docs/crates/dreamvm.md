@@ -131,8 +131,11 @@ ETF trees. All three paths share name resolution, exact activated-owner
 lookup, process admission, and result egress.
 
 These low-level methods do not implicitly boot OTP services. The hidden CLI
-entry bridge first runs the canonical kernel I/O bootstrap on the same private
-scheduler, then uses fallible boot-driver admission to install the registered
+entry bridge runs the canonical kernel I/O bootstrap and OTP's
+`os:internal_init_cmd_shell/0` on the same private scheduler. The latter
+publishes the configured or platform-selected shell through the ordinary
+persistent-term authority, as kernel startup does. The bridge then uses
+fallible boot-driver admission to install the registered
 `user` group leader before publishing its entry. Bootstrap failures remain
 facade errors; no separate I/O or process registry is introduced.
 

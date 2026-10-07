@@ -4610,7 +4610,6 @@ async fn run_node(
         &config,
         boot_script_ran,
         &env_tuples,
-        native_dist_owns,
         early_distribution.as_mut(),
     )?;
 
@@ -9207,7 +9206,6 @@ fn run_start_apps(
     config: &VmConfig,
     boot_script_ran: bool,
     env_tuples: &[EnvTuple],
-    is_distributed: bool,
     boot_distribution: Option<&mut DistributionRuntime>,
 ) -> Result<Vec<String>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
@@ -9464,39 +9462,9 @@ fn run_start_apps(
         }));
     }
 
-    // Start the `net_kernel` surrogate when the daemon runs distributed.
-    //
-    // B-DIST background: DREAM withholds `-name`/`-sname` from the OTP init
-    // args so `erl_distribution:start_link/0` returns `ignore` and OTP's real
-    // `net_kernel` gen_server never starts. The consequence is that pure-OTP
-    // code targeting the registered name `net_kernel` directly -- notably
-    // `net_adm:ping/1` -- finds no process and returns `pang` even for live
-    // peers, a BEAM-compat regression.
-    //
-    // `dreamvm_net_kernel:start_link/0` registers under that name and replies
-    // `yes` to the single call OTP peers send (`{is_auth, CallerNode}`). All
-    // other calls and casts are handled with stub responses so no message is
-    // dropped silently.
-    //
-    // Why AFTER dist_ac: the shim must be up before the dist listener binds so
-    // incoming `is_auth` queries from peers that connect immediately can be
-    // answered. It is placed last in the boot-instruction list so that kernel
-    // and any user apps are fully started first, matching OTP's ordering
-    // (kernel.erl brings up the full `net_sup` tree -- auth, net_adm process,
-    // net_kernel -- inside the kernel application start, after kernel_sup starts
-    // all other children).
-    //
-    // OTP references:
-    //   `lib/kernel/src/net_adm.erl:101`    -- `ping/1` sends `{is_auth, node()}`
-    //   `lib/kernel/src/net_kernel.erl:1229` -- `handle_call({is_auth, ...}) -> yes`
-    if is_distributed && !boot_script_ran {
-        instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
-            name: Atom::from_utf8(b"net_kernel").expect("static atom"),
-            module: Atom::from_utf8(b"dreamvm_net_kernel").expect("static atom"),
-            function: Atom::from_utf8(b"start_link").expect("static atom"),
-            args: vec![],
-        }));
-    }
+    // Configured distribution installs its native net_kernel host before
+    // application boot. Reuse that owner: starting the BEAM surrogate here
+    // collides with the registered host and aborts named application startup.
 
     // (Distributed apps are NOT started here -- they are deferred to the
     // post-sync_nodes pass; see the `deferred` split above and
@@ -10327,27 +10295,12 @@ fn install_native_global_host(scheduler: &mut Scheduler) {
     );
 }
 
-/// Install the `net_kernel` query host (K-C C-4c) on the distributed path,
-/// guarded by a no-collide check against the existing `dreamvm_net_kernel` BEAM
-/// shim.
+/// Install the native `net_kernel` query host before distribution admission.
 ///
-/// # No-collide contract
-///
-/// When `is_distributed && !boot_script_ran`, `run_start_apps` already started
-/// `dreamvm_net_kernel:start_link/0` as a `KernelProcess` boot instruction,
-/// which registers `net_kernel`. In that case the Rust host is NOT installed
-/// (the shim answers `{is_auth, ...}` and the host would be a redundant second
-/// process). If `boot_script_ran` (real OTP `.boot`), OTP's real `net_kernel`
-/// gen_server is registered instead. The same guard applies.
-///
-/// On boot paths where neither ran (non-distributed bare-VM, tests with no
-/// kernel), `net_kernel` is unregistered and we install the Rust host.
-///
-/// # Why this point in boot
-///
-/// After node_name is qualified (so we have a valid name to pass) and after
-/// `run_start_apps` (so the BEAM shim is settled if it runs), but still inside
-/// the boot-SIGTERM-watchdog window. One scheduler slot settles the name bind.
+/// Static and dynamic configured distribution call this before boot scripts
+/// and applications run. Existing registered services retain ownership;
+/// application boot reuses this host rather than starting a second process.
+/// One scheduler slot settles the name registration before the listener opens.
 fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str, longnames: bool) {
     use dreamvm_host_runtime::install_net_kernel_host;
     use dreamvm_term::AtomIndex;
@@ -10359,18 +10312,14 @@ fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str
     };
     let name_index = AtomIndex::pack(name.clone(), 0, 0);
 
-    // No-collide guard: if the dreamvm_net_kernel BEAM shim (or OTP's real
-    // net_kernel) already registered the name. The shim is the
-    // authoritative front door for `{is_auth, ...}` on the distributed path.
+    // An existing registered service retains the canonical name.
+    // Composition does not replace it or install a second query owner.
     if scheduler
         .process_services()
         .whereis_name(&name_index)
         .is_some()
     {
-        tracing::info!(
-            "net_kernel already registered (dreamvm_net_kernel shim or OTP); \
-             native net_kernel host not installed"
-        );
+        tracing::info!("net_kernel already registered; native query host not installed");
         return;
     }
 
@@ -18715,7 +18664,7 @@ mod tests {
         let mut sched = test_scheduler();
         let config = dreamvm_config::VmConfig::default();
 
-        let result = run_start_apps(&mut sched, &args, &config, false, &[], false, None);
+        let result = run_start_apps(&mut sched, &args, &config, false, &[], None);
 
         assert!(
             result.is_err(),

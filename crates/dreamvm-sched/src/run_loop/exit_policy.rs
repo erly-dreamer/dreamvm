@@ -726,6 +726,10 @@ impl Scheduler {
         }
         let mut prepared = self.gate_selected_physical_close(prepared)?;
         let completion = prepared.take_active_completion();
+        let normal_exit = prepared
+            .reason()
+            .as_portable_atom()
+            .is_some_and(|atom| atom.as_str() == "normal");
         let mut external_reason =
             (node_down || completion.is_some()).then(|| prepared.take_reason());
         let node_reason = node_down.then(|| {
@@ -766,7 +770,29 @@ impl Scheduler {
         if let Err(payload) = close {
             std::panic::resume_unwind(payload);
         }
-        active_completion
+        active_completion.map(|(result, post_effect)| {
+            let result = match result {
+                Some(RunResult::Exception(
+                    pid,
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                )) if normal_exit && exception.class() == dreamvm_error::Class::Exit => {
+                    let (_, _, reason, stacktrace) = exception.into_parts();
+                    // Physical close is complete. The exact exit reason becomes
+                    // the result; the unused trace retires outside owner loans.
+                    if let Err(incident) = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| drop(stacktrace)),
+                    ) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        tracing::error!(
+                            "normal exit stacktrace retirement contained a panic"
+                        );
+                    }
+                    Some(RunResult::Exited(pid, crate::SchedulerExitReason::Normal, reason))
+                }
+                result => result,
+            };
+            (result, post_effect)
+        })
     }
 
     /// Finish scheduler-owned cleanup for a structurally contained exit.
@@ -887,6 +913,10 @@ impl Scheduler {
         }
         let mut prepared = self.gate_selected_physical_close(prepared)?;
         let completion = prepared.take_active_completion();
+        let normal_exit = prepared
+            .reason()
+            .as_portable_atom()
+            .is_some_and(|atom| atom.as_str() == "normal");
         let mut external_reason =
             (node_down || completion.is_some()).then(|| prepared.take_reason());
         let node_reason = node_down.then(|| {
@@ -927,7 +957,29 @@ impl Scheduler {
         if let Err(payload) = close {
             std::panic::resume_unwind(payload);
         }
-        active_completion
+        active_completion.map(|(result, post_effect)| {
+            let result = match result {
+                Some(RunResult::Exception(
+                    pid,
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                )) if normal_exit && exception.class() == dreamvm_error::Class::Exit => {
+                    let (_, _, reason, stacktrace) = exception.into_parts();
+                    // Physical close is complete. The exact exit reason becomes
+                    // the result; the unused trace retires outside owner loans.
+                    if let Err(incident) = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| drop(stacktrace)),
+                    ) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        tracing::error!(
+                            "normal exit stacktrace retirement contained a panic"
+                        );
+                    }
+                    Some(RunResult::Exited(pid, crate::SchedulerExitReason::Normal, reason))
+                }
+                result => result,
+            };
+            (result, post_effect)
+        })
     }
 
     /// Release canonical table fixations before owner transfer or deletion.

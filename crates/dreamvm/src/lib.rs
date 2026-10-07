@@ -569,7 +569,9 @@ impl SchedulerSeed {
                 )
             }
         };
-        sched.vm_registries().set_debugger_enabled(self.debugger_enabled);
+        sched
+            .vm_registries()
+            .set_debugger_enabled(self.debugger_enabled);
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
         }
@@ -909,7 +911,8 @@ impl Vm {
 
     /// Run a CLI entry with the canonical non-interactive kernel I/O servers.
     ///
-    /// Bootstrap and the entry use one private scheduler. The entry receives
+    /// Bootstrap initializes OTP's command shell and I/O servers on one
+    /// private scheduler. The entry receives
     /// the registered user group leader before publication, so ordinary I/O
     /// requests and children use the same BEAM I/O authority as launcher tools.
     /// Low-level execution methods retain their explicit, unbooted contract.
@@ -1042,11 +1045,21 @@ impl Vm {
             let script = BootScript {
                 name: "kernel_io".into(),
                 version: "1.0".into(),
-                instructions: vec![BootInstruction::Apply(ApplyEntry {
-                    module: erly_symbols::Atom::known("dreamvm_user_io"),
-                    function: erly_symbols::Atom::known("ensure_kernel_io"),
-                    args: vec![],
-                })],
+                instructions: vec![
+                    BootInstruction::Apply(ApplyEntry {
+                        module: erly_symbols::Atom::known("dreamvm_user_io"),
+                        function: erly_symbols::Atom::known("ensure_kernel_io"),
+                        args: vec![],
+                    }),
+                    // kernel:start initializes this before user code. The CLI
+                    // bridge does not start kernel, so run its real initializer
+                    // rather than synthesizing its persistent-term value.
+                    BootInstruction::Apply(ApplyEntry {
+                        module: erly_symbols::Atom::known("os"),
+                        function: erly_symbols::Atom::known("internal_init_cmd_shell"),
+                        args: vec![],
+                    }),
+                ],
             };
             dreamvm_sched::controllers::boot_executor::BootExecutor::new(&mut scheduler)
                 .run(&script)

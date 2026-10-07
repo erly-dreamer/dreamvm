@@ -402,7 +402,9 @@ Before installing the native `file_server_2`, `code_server`,
 `global_name_server`, or `net_kernel` host, the CLI checks the rooted
 `ProcessServices` name registry. Occupancy alone decides the no-collide rule;
 the composition layer neither borrows resident storage nor treats the lookup
-as a liveness proof.
+as a liveness proof. Configured named startup installs the native
+`net_kernel` before application boot. Application startup reuses that
+registration and does not start a second surrogate process.
 
 `--epmd-mode auto` uses an external EPMD when one answers and otherwise starts
 the embedded host at the configured address. `embedded` requires the in-process

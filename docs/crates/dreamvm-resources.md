@@ -9,7 +9,13 @@ Canonical message, reason, inet-control, and process-group carriers are
 ordinary source paths. There is no term-storage composition selector.
 Its runtime-neutral trap coordination may use an entered Tokio handle to launch
 work, but higher layers still supply every future, blocking closure, and
-BEAM-visible result shape.
+BEAM-visible result shape. Source-bearing blocking work uses the same
+operation result slot to retain its input before submission. Saturation
+returns that exact input without host effects; permanent worker closure
+completes the original failure recipe with its conserved source. The worker
+temporarily borrows it and restores input and result before waking its
+original trap. Polling
+never holds the slot mutex while executing host I/O.
 
 The crate has two related jobs:
 

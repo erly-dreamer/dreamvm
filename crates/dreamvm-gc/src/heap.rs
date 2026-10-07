@@ -10172,6 +10172,16 @@ impl ProcessHeap {
     }
 }
 
+/// Round the prospective young block for a full max-heap check.
+///
+/// The caller supplies the stopped stack, precollection young and old usage,
+/// and reserved stack/heap words. This does not select destination capacity.
+#[doc(hidden)]
+#[must_use]
+pub fn full_collection_max_heap_block(words: usize, min_heap_size: usize) -> usize {
+    next_heap_size(words.max(min_heap_size), 0)
+}
+
 /// Find the next heap size equal to or greater than `size`.
 ///
 /// Mirrors OTP's `erts_next_heap_size`:

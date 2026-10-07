@@ -8755,6 +8755,8 @@ impl Scheduler {
                     let gc_peak_cell = std::cell::Cell::new(0usize);
                     let _ = &gc_peak_cell; // (read only under `unsafe-arena`)
 
+                    let full_max_heap_block = std::cell::Cell::new(None);
+
                     let gc_excluded_cell = std::cell::Cell::new(
                         dreamvm_term::RegionSetCollectionExcludedReachability::default(),
                     );
@@ -8830,6 +8832,24 @@ impl Scheduler {
                                 } else {
                                     dreamvm_term::RegionSetCollectionKind::Minor
                                 };
+                                if kind == dreamvm_term::RegionSetCollectionKind::Full
+                                    && gc_snapshot.max_heap_size.is_some()
+                                    && !gc_snapshot.message_queue_data_off_heap
+                                {
+                                    // OTP full collection charges the prospective
+                                    // block alongside precollection live usage.
+                                    // The physical destination's growth headroom
+                                    // does not define this max-heap quantity.
+                                    full_max_heap_block.set(Some(
+                                        dreamvm_gc::full_collection_max_heap_block(
+                                            current_stack_words
+                                                .saturating_add(observation.young_len)
+                                                .saturating_add(observation.old_len)
+                                                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS),
+                                            gc_snapshot.min_heap_size,
+                                        ),
+                                    ));
+                                }
                                 let reserved_young_words = heap_capacity_request
                                     .unwrap_or(0)
                                     .max(
@@ -8956,33 +8976,17 @@ impl Scheduler {
                         // `reached_max_heap_size` returns non-zero iff MAX_HEAP_SIZE_KILL
                         // is set; OTP callers kill the process on a non-zero return.
                         //
-                        // The check runs after every GC, not just full sweeps, and
-                        // OTP's charge has TWO parts. Young usage counts each queued
-                        // `on_heap` message's words exactly once -- attached-fragment
-                        // size or, for a passive receiver whose sender allocated
-                        // directly on its heap
-                        // (`erl_message.c::erts_try_alloc_message_on_heap`), plain
-                        // heap residency (`erl_gc.c::young_gen_usage`). The
-                        // minor/major max-heap blocks then add the PROSPECTIVE new
-                        // heap block on top of that usage (`erl_gc.c` around lines
-                        // 1404-1425 and 1860-1875), so C BEAM kills a mailbox-flooded
-                        // process once roughly TWICE its queued words exceed the
-                        // limit. DREAM's structural inbox walk below is the surrogate
-                        // for that prospective-block term: under `unsafe-arena` the
-                        // mailbox already sits in the receiver's young region (the
-                        // direct-on-heap shape), so usage + walk lands within one
-                        // message of C BEAM's kill point in the mailbox-dominant
-                        // regime (differential-locked by
-                        // `dream_max_heap_size_mailbox_diff`). Removing the walk as a
-                        // "double charge" would silently move the kill point to
-                        // roughly twice C BEAM's. `off_heap` messages live in their
-                        // own fragments, outside young usage
-                        // (`young_gen_usage`'s attached-on-heap-only guard;
-                        // `erl_message.c:667-686`), so they contribute zero: an
-                        // `off_heap` mailbox has no `max_heap_size` backstop at all.
-                        // The register documents the residual gap: with an EMPTY
-                        // mailbox DREAM has no prospective-block surrogate and
-                        // under-kills live-data-heavy processes relative to C BEAM.
+                        // OTP counts on-heap message graphs in young usage, then
+                        // adds the prospective heap block at collection. Actual
+                        // on-heap Full collections below use the stopped pre-GC
+                        // occupancy and stack to round that block with the process
+                        // minimum heap floor, including when the mailbox is empty.
+                        // This does not reproduce every Full geometry detail,
+                        // including F_HEAP_GROW and unused old/young block space.
+                        // Minor retains the existing root-count surcharge, which
+                        // is only a surrogate and does not measure message graphs.
+                        // Off-heap mailbox-only storage remains excluded by the
+                        // selected collection's exact reachability attribution.
 
                         if let Some(limit) = gc_snapshot.max_heap_size {
                             // OTP keeps an `off_heap` mailbox in message
@@ -9029,7 +9033,13 @@ impl Scheduler {
                                                         .saturating_add(post_gc_observation.old_len)
                                                 })
                                                 .unwrap_or(0),
-                                            gc_snapshot.mailbox_root_words,
+                                            if did_gc_cell.get() {
+                                                full_max_heap_block
+                                                    .get()
+                                                    .unwrap_or(gc_snapshot.mailbox_root_words)
+                                            } else {
+                                                gc_snapshot.mailbox_root_words
+                                            },
                                         )
                                     };
                                 let logical_used_words = post_gc

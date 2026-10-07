@@ -1906,7 +1906,8 @@ resource creation and reads the complete options map in bounded slices. It
 applies the pinned raw-mode mask or restores that original mode on a blocking
 worker, then retries only destination installation of the saved reply. A
 nonterminal raw init returns `{error,enotsup}`; a cooked init succeeds. The
-selected `setlocale/1` refreshes libc LC_CTYPE on a worker and returns OTP's
+selected `setlocale/1` refreshes libc LC_CTYPE on the existing VM-accounted
+bounded blocking worker path and returns OTP's
 `primitive` sentinel. The width and printability NIFs serialize their libc
 reads with that refresh, so a later locale change cannot race them.
 Selected `write_nif/2` projects the flat binary iovec in bounded slices,
@@ -2875,3 +2876,17 @@ Public process-BIF resolution uses the same borrowed-name nested MFA index as
 stateless resolution. Qualified local calls consult this original resolver
 without allocating temporary module or function strings on ordinary BEAM
 misses. Private NIF visibility and sentinel slot identity remain unchanged.
+
+The source-free selected TTY locale refresh, terminal-database setup, and
+capability metadata calls admit their blocking producer at the attributed
+call boundary. They use the same bounded native-trap owner with or without
+an entered Tokio runtime. A completed host result rejoins through its
+original resume recipe; saturation or worker closure raises `system_limit`.
+
+Selected TTY initialization, write, read, and terminal-capability lookup
+admit host work through the same bounded native-trap worker authority, with
+or without an entered Tokio runtime. Refusal preserves each continuation's
+original host input for saturation retry. Permanent worker closure completes
+the original host-failure recipe instead of spinning. Read retains its
+already-detached select token in the same cold continuation, so retries neither detach it nor consume input
+again. Completed host work retains the existing destination resume recipes.

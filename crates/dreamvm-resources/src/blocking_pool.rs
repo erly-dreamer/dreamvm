@@ -363,6 +363,15 @@ impl BlockingPoolAccounting {
         self.in_flight.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_fallback_limits(workers: usize, queue: usize) -> Self {
+        let accounting = Self::with_unknown_pool_size();
+        *accounting.fallback.lock().unwrap() = Some(Arc::new(
+            FallbackBlockingPool::new(workers, queue).expect("test fallback worker set"),
+        ));
+        accounting
+    }
+
     /// Reserve one bounded Tokio blocking-pool submission for this VM.
     #[doc(hidden)]
     pub fn try_admit_tokio(self: &Arc<Self>) -> Result<BlockingAdmission, BlockingAdmissionError> {

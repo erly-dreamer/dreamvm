@@ -77,7 +77,8 @@ mod stats;
 pub use heap::test_arm_process_region_term_build_retirement_incident;
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
-    heap_sizes_slice, next_bin_vheap_size, next_bin_vheap_size_with_floor,
+    full_collection_max_heap_block, heap_sizes_slice, next_bin_vheap_size,
+    next_bin_vheap_size_with_floor,
 };
 #[doc(hidden)]
 pub use heap::{

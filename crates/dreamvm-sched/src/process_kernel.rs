@@ -70117,7 +70117,7 @@ impl ProcessKernel {
 
     #[cfg(feature = "beam")]
     pub(crate) fn raw_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
-        self.host_op_sender()
+        self.captured_host_op_sender()
     }
 
     #[cfg(feature = "beam")]
@@ -74430,10 +74430,10 @@ impl ProcessKernel {
             }) == Some(true);
             if transferred {
                 let _ = self.nominate_pending_resident_service(&caller, 0, 0);
-            } else if let Some(source) = completed.take() {
-                if let Err(incident) = source.retire() {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
+            } else if let Some(source) = completed.take()
+                && let Err(incident) = source.retire()
+            {
+                crate::host_attachment::retire_panic_contained(incident);
             }
             return true;
         }

@@ -1209,7 +1209,13 @@ impl BifTable {
             );
             self.process_nif_resolver.insert(key.clone(), sentinel);
             if visibility == BifVisibility::Public {
-                mfa_index_insert(&mut self.process_resolver, module, function, arity, sentinel);
+                mfa_index_insert(
+                    &mut self.process_resolver,
+                    module,
+                    function,
+                    arity,
+                    sentinel,
+                );
             }
             self.process_symbols
                 .push((module.to_string(), function.to_string(), arity));

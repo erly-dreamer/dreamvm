@@ -13966,10 +13966,10 @@ impl Scheduler {
                             }
                         }
                         Err(refused) => {
-                            if let Some(refused) = refused {
-                                if let Err(incident) = refused.retire() {
-                                    crate::host_attachment::retire_panic_contained(incident);
-                                }
+                            if let Some(refused) = refused
+                                && let Err(incident) = refused.retire()
+                            {
+                                crate::host_attachment::retire_panic_contained(incident);
                             }
                             break;
                         }
