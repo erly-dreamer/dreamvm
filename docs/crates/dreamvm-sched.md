@@ -11,6 +11,14 @@ trace inheritance publication before callback suspension, PORTS-only Open,
 and accepted owner-exit transfer still need their joins before this boundary
 is complete. Public trace masks remain held.
 
+An accepted start waiter preadmits its exact Port and original Home endpoint.
+Terminal withdrawal moves that endpoint through the existing callback
+retirement seat into the original classic owner-exit cohort after capacity
+admission. A linked Live snapshot deduplicates against that same endpoint;
+ordinary linked routes retain their Live checks. The original terminal reason
+and receipt follow the Home FIFO behind the accepted start. Actual host and
+Out progression still need their completion join.
+
 Fresh small writable-construction completion installs canonical inline output
 under the complete original running-root inventory. Refusal retains the same
 completed source on its original holder and request. The scheduler restores

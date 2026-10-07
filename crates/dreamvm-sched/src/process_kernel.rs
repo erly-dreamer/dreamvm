@@ -2358,6 +2358,9 @@ pub(crate) struct PendingSelectedRootlessTrace {
     port_call: Option<dreamvm_interp::ResidentPortSettlementRequest>,
     port_trace_phase: SelectedPortBirthTracePhase,
     port_start: Option<PendingSelectedPortStart>,
+    // Preadmitted endpoint of this exact accepted start, moved to the original
+    // terminal link cohort if its caller exits before Live publication.
+    start_exit: Vec<PreparedPortExitEndpoint>,
 }
 
 #[cfg(feature = "beam")]
@@ -2445,10 +2448,11 @@ impl PendingSelectedRootlessTrace {
             port_call: call,
             port_trace_phase: SelectedPortBirthTracePhase::Unpublished,
             port_start: None,
+            start_exit: Vec::new(),
         }
     }
 
-    fn start_waiter(resume_ip: usize) -> Self {
+    fn start_waiter(resume_ip: usize, start_exit: Vec<PreparedPortExitEndpoint>) -> Self {
         Self {
             lifecycle: None,
             cohorts: [None, None, None],
@@ -2466,6 +2470,7 @@ impl PendingSelectedRootlessTrace {
             port_call: None,
             port_trace_phase: SelectedPortBirthTracePhase::AwaitStartOut { resume_ip },
             port_start: None,
+            start_exit,
         }
     }
 
@@ -11875,18 +11880,22 @@ pub(crate) struct PreparedSelectedResidentTerminal {
 #[cfg(feature = "beam")]
 #[derive(Default)]
 struct PreparedClassicPortExitProgress {
-    ports: Option<
-        Vec<(
-            dreamvm_term::Port,
-            Option<dreamvm_port::PortOwnerExitReceipt>,
-        )>,
-    >,
+    ports: Option<Vec<PreparedPortExitEndpoint>>,
     next: usize,
     links_complete: bool,
     monitor_next: usize,
     pending_monitor: bool,
     awaiting: Option<dreamvm_port::PortOwnerExitReceipt>,
     pending: Option<(usize, PreparedPortOwnerExitPending)>,
+}
+
+/// Original link endpoint. Only an accepted start can route while unpublished;
+/// its Home comes from the same exact-table reservation, never a Live lookup.
+#[cfg(feature = "beam")]
+struct PreparedPortExitEndpoint {
+    port: dreamvm_term::Port,
+    receipt: Option<dreamvm_port::PortOwnerExitReceipt>,
+    admitted_home: Option<usize>,
 }
 
 // This terminal purpose retains only the two actual owner-exit operations.
@@ -12313,11 +12322,47 @@ impl PreparedSelectedResidentTerminal {
         };
         if self.prepared.cleanup.classic_exit.ports.is_none() {
             let ports = table.linked_ports_for_owner(self.pid())?;
-            let mut retained = Vec::new();
-            retained
-                .try_reserve_exact(ports.len())
-                .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
-            retained.extend(ports.into_iter().map(|port| (port, None)));
+            let original_start = self
+                .prepared
+                .cleanup
+                .trace_callback_retirement
+                .as_mut()
+                .and_then(crate::task::ResidentMaterializationSeat::as_mut)
+                .and_then(|purpose| match purpose {
+                    crate::task::PendingResidentMaterialization::RootlessTrace(source)
+                        if matches!(
+                            source.port_trace_phase,
+                            SelectedPortBirthTracePhase::AwaitStartOut { .. }
+                        ) =>
+                    {
+                        Some(source)
+                    }
+                    _ => None,
+                });
+            let mut retained = if let Some(source) = original_start {
+                // Admit linked-snapshot extent before withdrawing the original
+                // accepted endpoint. Refusal leaves it in its original seat.
+                source
+                    .start_exit
+                    .try_reserve(ports.len())
+                    .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
+                std::mem::take(&mut source.start_exit)
+            } else {
+                let mut retained = Vec::new();
+                retained
+                    .try_reserve_exact(ports.len())
+                    .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
+                retained
+            };
+            for port in ports {
+                if !retained.iter().any(|endpoint| endpoint.port == port) {
+                    retained.push(PreparedPortExitEndpoint {
+                        port,
+                        receipt: None,
+                        admitted_home: None,
+                    });
+                }
+            }
             self.prepared.cleanup.classic_exit.ports = Some(retained);
         }
         for _ in 0..budget {
@@ -12357,7 +12402,7 @@ impl PreparedSelectedResidentTerminal {
                         self.prepared.cleanup.classic_exit.links_complete = true;
                         continue;
                     };
-                    (port.0.clone(), None, None)
+                    (port.port.clone(), None, port.admitted_home)
                 };
                 self.prepared.cleanup.classic_exit.pending_monitor = monitor_ref.is_some();
                 let Some(home) = (match monitor_home {
@@ -12377,7 +12422,7 @@ impl PreparedSelectedResidentTerminal {
                         .ports
                         .as_mut()
                         .expect("saved original cohort")[next]
-                        .1 = Some(receipt.clone());
+                        .receipt = Some(receipt.clone());
                 }
                 let request = SelectedPortHomeRequest {
             command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
@@ -12409,7 +12454,15 @@ impl PreparedSelectedResidentTerminal {
                 .pending
                 .as_ref()
                 .expect("original exit ingress remains in its prepared terminal");
-            if !self.prepared.cleanup.classic_exit.pending_monitor {
+            let admitted_start = self
+                .prepared
+                .cleanup
+                .classic_exit
+                .ports
+                .as_ref()
+                .and_then(|ports| ports.get(self.prepared.cleanup.classic_exit.next))
+                .is_some_and(|endpoint| endpoint.admitted_home.is_some());
+            if !self.prepared.cleanup.classic_exit.pending_monitor && !admitted_start {
                 match table.selected_port_home(&request.port)? {
                     None => {
                         let (_, request) = self
@@ -13582,7 +13635,7 @@ fn finish_prepared_resident_close(
         // Ordinary fanout paths withdrew these gates before physical close.
         // Shutdown/adopted close consumes any remaining source only here,
         // after the resident seat and all lexical loans have been restored.
-        for (_, receipt) in ports {
+        for PreparedPortExitEndpoint { receipt, .. } in ports {
             if let Some(receipt) = receipt {
                 retain_first_panic(receipt.take_wake_incident(), &mut first);
                 retain_first_panic(
@@ -37892,6 +37945,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 port_call: None,
                                 port_trace_phase: SelectedPortBirthTracePhase::None,
                                 port_start: None,
+                                start_exit: Vec::new(),
                             },
                             trace_arguments,
                             reply_tag,
@@ -37936,6 +37990,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port_call: None,
                         port_trace_phase: SelectedPortBirthTracePhase::None,
                         port_start: None,
+                        start_exit: Vec::new(),
                     },
                 ),
             ));
@@ -38388,6 +38443,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port_call: None,
                         port_trace_phase: SelectedPortBirthTracePhase::None,
                         port_start: None,
+                        start_exit: Vec::new(),
                     },
                 ),
             ));
@@ -38452,6 +38508,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port_call: None,
                         port_trace_phase: SelectedPortBirthTracePhase::None,
                         port_start: None,
+                        start_exit: Vec::new(),
                     },
                 ),
             ));
@@ -45481,27 +45538,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
                     };
-                    let head = match PreparedSelectedPortBirthHead::prepare(
-                        self.port_birth_trace_head.as_deref_mut(),
-                    ) {
-                        Ok(head) => head,
-                        Err(()) => {
-                            start.identity = Some(prepared_open.detach());
-                            let pending = PendingSelectedRootlessTrace::start_admission_refusal(
-                                birth.take().expect("original scheduling birth"),
-                                trace.take(),
-                                Some(entering),
-                                pending_request.take().restore_recipe(recipe),
-                                start,
-                            );
-                            drop(trace_sessions);
-                            report_running_resident_stateless_build_retirement(
-                                retirement_incident,
-                                "direct-port-open-start-admission",
-                            );
-                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
-                        }
-                    };
+                    let mut start_exit = Vec::new();
+                    let head =
+                        match start_exit
+                            .try_reserve_exact(1)
+                            .map_err(|_| ())
+                            .and_then(|()| {
+                                PreparedSelectedPortBirthHead::prepare(
+                                    self.port_birth_trace_head.as_deref_mut(),
+                                )
+                            }) {
+                            Ok(head) => head,
+                            Err(()) => {
+                                start.identity = Some(prepared_open.detach());
+                                let pending = PendingSelectedRootlessTrace::start_admission_refusal(
+                                    birth.take().expect("original scheduling birth"),
+                                    trace.take(),
+                                    Some(entering),
+                                    pending_request.take().restore_recipe(recipe),
+                                    start,
+                                );
+                                drop(trace_sessions);
+                                report_running_resident_stateless_build_retirement(
+                                    retirement_incident,
+                                    "direct-port-open-start-admission",
+                                );
+                                return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                            }
+                        };
                     if let Err((failure, _built)) = task
                         .interp
                         .retain_direct_port_open_result(pending_request.as_ref(), built)
@@ -45546,6 +45610,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(failure);
                         }
                     };
+                    start_exit.push(PreparedPortExitEndpoint {
+                        port: port.clone(),
+                        receipt: None,
+                        admitted_home: Some(prepared_open.table_for_traces().original_home()),
+                    });
                     start.identity = Some(prepared_open.detach());
                     let mut pending = PendingSelectedRootlessTrace::port_birth(
                         birth.take().expect("original scheduling birth"),
@@ -45564,7 +45633,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     // Caller cancellation cannot retire the accepted start.
                     head.publish(pending);
                     return Ok(RunningSelectedPortSettlement::RootlessTrace(
-                        PendingSelectedRootlessTrace::start_waiter(resume_ip),
+                        PendingSelectedRootlessTrace::start_waiter(resume_ip, start_exit),
                     ));
                 }
                 let birth_head = if [trace.as_ref(), link_trace.as_ref()]
@@ -69576,7 +69645,7 @@ impl ProcessKernel {
         );
         #[cfg(feature = "beam")]
         if let Some(ports) = port_down_gates {
-            for (_, receipt) in ports {
+            for PreparedPortExitEndpoint { receipt, .. } in ports {
                 if let Some(receipt) = receipt {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -69688,7 +69757,7 @@ impl ProcessKernel {
         );
         #[cfg(feature = "beam")]
         if let Some(ports) = port_down_gates {
-            for (_, receipt) in ports {
+            for PreparedPortExitEndpoint { receipt, .. } in ports {
                 if let Some(receipt) = receipt {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
