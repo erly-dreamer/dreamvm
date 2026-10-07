@@ -4,6 +4,7 @@
 
 main(_) ->
     tcp_connected(),
+    p("tcp_outputv_geometry", fun tcp_outputv_geometry/0),
     udp(),
     tcp_listen(),
     p("classic_original_home", fun run_home/0),
@@ -56,6 +57,35 @@ tcp_connected() ->
     catch gen_tcp:close(A),
     catch gen_tcp:close(L),
     ok.
+
+tcp_outputv_geometry() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [binary, {active, false}], 2000),
+    {ok, A} = gen_tcp:accept(L, 2000),
+    try
+        %% Runtime backing exceeds the heap-binary limit. Keep both an
+        %% aligned slice and a byte-sized slice with an original bit offset.
+        Backing = binary:copy(<<16#5a>>, 1024),
+        Aligned = binary:part(Backing, 7, 300),
+        Shifted = <<1:1, Backing/binary, 0:7>>,
+        <<_:1, Unaligned:300/binary, _/bitstring>> = Shifted,
+        Small = binary:part(Backing, 19, 80),
+        %% The first command stays below SMALL_WRITE_VEC; the second crosses
+        %% it and includes small leased leaves eligible for driver packing.
+        Short = [1, <<2,3>>, Aligned, Unaligned, 4],
+        Packed = lists:duplicate(20, [5, Small, <<6>>, <<>>]),
+        Expected = iolist_to_binary([Short, Packed]),
+        ok = gen_tcp:send(C, Short),
+        ok = gen_tcp:send(C, Packed),
+        {ok, Received} = gen_tcp:recv(A, byte_size(Expected), 2000),
+        {Received =:= Expected, byte_size(Received)}
+    after
+        gen_tcp:close(C),
+        gen_tcp:close(A),
+        gen_tcp:close(L)
+    end.
 
 udp() ->
     {ok, U} = gen_udp:open(0, [binary, {active, false}, {priority, 2}]),
@@ -210,6 +240,7 @@ p(Tag, F) ->
 %% explicit scheduler option below for the sibling. The differential executes
 %% these same committed bytes and compares only identity-free output.
 run_home() ->
+    {true, 2244} = tcp_outputv_geometry(),
     {ok, Socket} = gen_udp:open(0, [binary, {active, false}]),
     {ok, Receiver} = gen_udp:open(0, [binary, {active, false}]),
     {ok, ReceiverPort} = inet:port(Receiver),
