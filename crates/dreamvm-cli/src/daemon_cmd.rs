@@ -4621,6 +4621,10 @@ async fn run_node(
         early_distribution.as_mut(),
     )?;
 
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("IEX_POSTBOOT apps_done");
+    }
+
     // `user_sup` has now started `user_drv` in the temporary no-shell mode
     // used to keep `-remsh` from trying to connect before DREAM's native
     // distribution loop exists. Remove the implementation-only flag after
@@ -4645,6 +4649,9 @@ async fn run_node(
     // no-TTY server unless an interactive or custom user process already owns
     // it. Each registration is guarded, so this is safe after a boot script.
     register_kernel_io_processes(&mut scheduler, early_distribution.as_mut())?;
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("IEX_POSTBOOT io_done");
+    }
 
     // OTP erl-shim flags: `-s M F [Args...]`, `-run M F [Args...]`, `-eval Expr`.
     // These are executed in source order after boot, before the node enters its
@@ -4758,6 +4765,9 @@ async fn run_node(
         (scheduler, None, ShimSiblings::none())
     };
     let mut scheduler = scheduler;
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("IEX_POSTBOOT shim_done");
+    }
     if let Some(exit_code) = shim_exit {
         // erlang:halt / init:stop was called during -eval/-s/-run dispatch.
         // Exit immediately without entering the idle/serve loop. This is the
@@ -4828,7 +4838,13 @@ async fn run_node(
     // peer (`peer:start(#{connection => standard_io})`, no node name) has no
     // dist dependency, so it stays on the byte-identical synchronous path here.
     if !native_dist_owns && let Some(user_mod) = custom_user_mod(&scheduler) {
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprintln!("IEX_POSTBOOT custom_user_begin");
+        }
         start_custom_user_process(&mut scheduler, &user_mod)?;
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprintln!("IEX_POSTBOOT custom_user_done");
+        }
     }
 
     // Chain A: ensure a live `file_server_2` exists. When OTP's `kernel` booted
