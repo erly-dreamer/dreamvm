@@ -3382,15 +3382,17 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
             .trace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match argument {
-            SelectedSessionArgument::Strong { id, name, weak_id } => {
-                sessions.selected_session_handle(id).filter(|handle| {
-                    handle.identity().name() == &name && handle.identity().weak_id() == weak_id
-                })
+        match selected_retained_monitor_session(
+            call,
+            &sessions,
+            SelectedMonitorSessionSpecifier::Custom(argument),
+        ) {
+            Ok(Some((_, handle))) => handle,
+            Ok(None) => None,
+            Err(error) => {
+                drop(sessions);
+                return selected_monitor_raise(call, selected_monitor_custody_error(error));
             }
-            SelectedSessionArgument::Weak { name, weak_id } => sessions
-                .selected_weak_session_id(&name, weak_id)
-                .and_then(|id| sessions.selected_session_handle(id)),
         }
     };
     let Some(handle) = handle else {

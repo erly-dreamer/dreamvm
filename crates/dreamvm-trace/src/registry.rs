@@ -2146,24 +2146,6 @@ impl SessionMap {
             .upgrade()
     }
 
-    /// Resolve OTP's `{Name, WeakId}` handle against a live selected session.
-    ///
-    /// Weak IDs never change when other sessions are destroyed. A row whose
-    /// last strong handle has retired is invisible even before its queued
-    /// owner cleanup removes it from this map.
-    #[must_use]
-    pub fn selected_weak_session_id(&self, name: &Atom, weak_id: u64) -> Option<u64> {
-        self.0.iter().find_map(|(&id, row)| {
-            let handle = row.selected_session_handle.as_ref()?.upgrade()?;
-            let identity = handle.identity();
-            (id != SESSION_DEFAULT
-                && identity.id() == id
-                && identity.weak_id() == weak_id
-                && identity.name() == name)
-                .then_some(id)
-        })
-    }
-
     /// Identify a weak-handle candidate without acquiring or retiring an owner.
     /// The caller must upgrade and retain that exact handle to qualify liveness.
     #[must_use]

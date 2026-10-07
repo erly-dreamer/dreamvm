@@ -1861,16 +1861,20 @@ On-load and event match sources retain their existing semantic owners; an
 `all` result can import sources from distinct owners in one transaction.
 Rejected destination builds retry the retained snapshot without querying again.
 Loaded private functions and native BIF registrations both establish MFA
-existence. Live port targets currently have no selected tracing association,
-so their flags and tracer queries report the untraced state; `new_ports` has
-the same existing selected setter limitation. Port queries require exact VM
-port liveness rather than a process-wide fallback.
+existence. Live Port and `new_ports` queries read the original canonical
+association or future default, with the untraced state when no row exists.
+Port queries require exact VM port liveness. Port setter activation remains
+held until all lifecycle producers and original Home removal fences compose.
 
 Session-scoped tracing BIFs resolve only live custom sessions. Invalid terms
 and destroyed handles raise `badarg` before they can touch legacy trace state;
 `trace_session_destroy/1` separately recognizes an already-destroyed strong
 handle and returns `false`. Custom-session writes also refuse to lazily insert
 missing registry entries, closing the teardown race at the write boundary.
+The `trace/4` producer qualifies immutable session metadata and admits original
+handle custody before upgrading. Its native cleanup source protects the handle
+through early target or How projection errors, then the yielding seed retains
+the same session through parsing and publication.
 Trace-pattern option lists are validated in full before a registry write:
 unknown entries, improper tails, malformed meta-tracer tuples, and conflicting
 global and breakpoint scopes raise `badarg` on both legacy and custom sessions.
