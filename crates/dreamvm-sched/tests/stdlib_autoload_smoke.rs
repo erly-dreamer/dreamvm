@@ -199,7 +199,17 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
                 return Outcome::Exited(value);
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                return Outcome::Raised(format!("{err:?}"));
+                return Outcome::Raised(match err {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, flags, reason, stacktrace) = exception.into_parts();
+                        format!(
+                            "class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(stacktrace),
+                        )
+                    }
+                    other => format!("{other:?}"),
+                });
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);

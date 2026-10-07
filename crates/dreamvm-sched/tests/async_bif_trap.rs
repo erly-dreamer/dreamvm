@@ -44,6 +44,11 @@ fn scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
 }
 
 fn activate_otp_wrappers(scheduler: &mut Scheduler) {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the pinned OTP paths supply genuine classic inet wrappers");
+    for ebin in otp.ebin_dirs().expect("pinned OTP library paths") {
+        scheduler.code_path_mut().add_pathz(ebin);
+    }
     for fixture in ["otp/erlang", "otp/erts_internal"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse pinned OTP wrappers");
@@ -178,6 +183,13 @@ fn wait_message(scheduler: &mut Scheduler, owner: &dreamvm_term::Pid) -> OwnedTe
     panic!("socket setup did not publish its original reply")
 }
 
+fn assert_classic_port(source: &OwnedTerm) {
+    assert!(matches!(
+        dreamvm_etf::owned_to_etf(source.clone()).expect("project canonical classic Port"),
+        Term::Port(_)
+    ));
+}
+
 fn setup_recv(
     mode: &str,
 ) -> (
@@ -214,12 +226,7 @@ fn setup_recv(
         Some("accepted")
     );
     let socket = accepted.remove(0);
-    assert!(
-        socket
-            .as_resource_ref()
-            .expect("project socket resource")
-            .is_some()
-    );
+    assert_classic_port(&socket);
     for _ in 0..100 {
         if scheduler.test_with_resident(&receiver, |p| p.status.clone())
             == Some(ProcessStatus::TrapWaiting)
@@ -429,12 +436,7 @@ fn setup_listener() -> (Scheduler, Arc<ActivatedExecutionModule>, OwnedTerm, u16
     );
     let port = u16::try_from(reply.remove(0).as_portable_small().expect("port number")).unwrap();
     let listener = reply.remove(0);
-    assert!(
-        listener
-            .as_resource_ref()
-            .expect("listener resource")
-            .is_some()
-    );
+    assert_classic_port(&listener);
     (scheduler, module, listener, port)
 }
 
@@ -460,13 +462,7 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
         reply.remove(0).as_portable_atom().map(Atom::as_str),
         Some("ok")
     );
-    assert!(
-        reply
-            .remove(0)
-            .as_resource_ref()
-            .expect("accepted socket")
-            .is_some()
-    );
+    assert_classic_port(&reply.remove(0));
 }
 
 #[test]
@@ -582,13 +578,7 @@ fn blocking_connect_traps_and_resumes_ok() {
         reply.remove(0).as_portable_atom().map(Atom::as_str),
         Some("ok")
     );
-    assert!(
-        reply
-            .remove(0)
-            .as_resource_ref()
-            .expect("connected socket")
-            .is_some()
-    );
+    assert_classic_port(&reply.remove(0));
     let _peer_socket = peer.join().expect("real peer accepted");
 }
 
