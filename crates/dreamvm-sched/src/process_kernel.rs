@@ -60968,6 +60968,36 @@ impl ProcessKernel {
         target: &DreamPid,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), ()> {
+        self.publish_selected_generated_message(
+            target,
+            plan,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        )
+    }
+
+    /// Publish the original Port message through the destination's stable route.
+    /// Refusal precedes arrival publication and leaves the source FIFO intact.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_selected_port_message(
+        &mut self,
+        target: &DreamPid,
+        port: &dreamvm_term::Port,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), ()> {
+        self.publish_selected_generated_message(
+            target,
+            plan,
+            dreamvm_resources::SelectedMessageFrom::Port(port.clone()),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    fn publish_selected_generated_message(
+        &mut self,
+        target: &DreamPid,
+        plan: PreparedTermBuildPlan,
+        from: dreamvm_resources::SelectedMessageFrom,
+    ) -> Result<(), ()> {
         let Some(route) = self
             .state
             .prepare_resident_delivery_route(target)
@@ -60982,12 +61012,11 @@ impl ProcessKernel {
         )
         .map_err(|_| ())?;
         if retirement_incident {
-            tracing::error!(target: "dreamvm_sched::system_profile",
-                "profile payload build contained an owner-retirement panic");
+            tracing::error!(target: "dreamvm_sched::generated_message",
+                "generated payload build contained an owner-retirement panic");
         }
         let message = match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
-            payload,
-            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+            payload, from,
         ) {
             Ok(message) => message,
             Err(payload) => {

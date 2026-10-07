@@ -5158,3 +5158,9 @@ its original signal FIFO. The target can be the same caller waiting on the
 original Home completion. Serving the grant leaves that interpreter parked;
 only the accepted result resumes its existing call. Earlier signals retain
 their order and terminal selection still cancels the original grant.
+
+A bang-connect acknowledgement publishes through the target's stable arrival
+route with its original Port sender identity. The destination can remain on a
+sibling while the Port stays on its immutable Home. Prepublication refusal
+retains the same credited delivery FIFO front; accepted arrival owns the
+message even if a subsequent wake observer fails.

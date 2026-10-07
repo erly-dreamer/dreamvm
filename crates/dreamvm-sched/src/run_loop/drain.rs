@@ -13683,12 +13683,23 @@ impl Scheduler {
                     Err(_) => break,
                 };
                 let owner = owner.clone();
-                let publication = match self
-                    .kernel
-                    .publish_selected_message_build_plan(&owner, plan, true)
-                {
-                    Ok(publication) => publication,
-                    Err(_) => break,
+                let publication = if matches!(message, PortMessage::Connected) {
+                    if self
+                        .kernel
+                        .publish_selected_port_message(&owner, port, plan)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    None
+                } else {
+                    match self
+                        .kernel
+                        .publish_selected_message_build_plan(&owner, plan, true)
+                    {
+                        Ok(publication) => publication,
+                        Err(_) => break,
+                    }
                 };
                 let delivery = deliveries
                     .commit_front()
