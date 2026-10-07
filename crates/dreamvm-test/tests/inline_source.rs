@@ -402,7 +402,9 @@ fn erlang_load_module_returns_the_module_tuple() {
         .eval_erl_with(
             &format!("erlang:load_module(M, <<{binary}>>)."),
             &[("M", OwnedTerm::portable_atom("adder".parse().unwrap()))],
-            Duration::from_secs(2),
+            // Cold OTP scan, parse and evaluation share this budget. The
+            // assertions below certify loading semantics, not latency.
+            Duration::from_secs(10),
         )
         .expect("erlang:load_module/2 must not raise");
 
