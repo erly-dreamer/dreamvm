@@ -6827,6 +6827,7 @@ impl Scheduler {
                         task.interp.has_retained_load_binary_signal_barrier(),
                         task.interp.pending_callable_admission_root_count(),
                         task.interp.has_resident_yielding_bif(),
+                        task.interp.resident_yielding_cancellation_observation(),
                         module.module_name().as_str().to_owned(),
                         instruction,
                         task.interp.ip,
