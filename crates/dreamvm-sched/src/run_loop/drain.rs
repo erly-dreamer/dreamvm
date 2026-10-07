@@ -13938,6 +13938,32 @@ impl Scheduler {
                 let Some(front) = self.io.port_table.selected_port_delivery_front() else {
                     break;
                 };
+                // The schedule In/Out Home join must surround this original
+                // read episode. No reader rearm follows a mere channel take.
+                let read_progress = matches!(front.parts().4, PortMessage::ReadProgress);
+                if front.is_read_episode() {
+                    self.io
+                        .port_table
+                        .selected_port_delivery_front_mut()
+                        .expect("original callback source")
+                        .begin_read_episode();
+                }
+                if read_progress {
+                    let delivery = self
+                        .io
+                        .port_table
+                        .take_selected_port_delivery_front()
+                        .expect("original framing-only callback");
+                    if let Err(incident) = delivery.retire_completed() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    continue;
+                }
+                let front = self
+                    .io
+                    .port_table
+                    .selected_port_delivery_front()
+                    .expect("original callback front");
                 let (port, _owner, _binary_mode, _owner_linked, message) = front.parts();
                 if matches!(message, PortMessage::Exit) {
                     let port = port.clone();
@@ -13988,12 +14014,21 @@ impl Scheduler {
                 {
                     break;
                 }
+                if self
+                    .io
+                    .port_table
+                    .selected_port_delivery_front_mut()
+                    .expect("original callback output accepted")
+                    .advance_read_episode()
+                {
+                    continue;
+                }
                 let delivery = self
                     .io
                     .port_table
                     .take_selected_port_delivery_front()
                     .expect("the prepared original FIFO front is unchanged");
-                if let Err(incident) = delivery.retire() {
+                if let Err(incident) = delivery.retire_completed() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
             }

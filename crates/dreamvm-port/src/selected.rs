@@ -38,7 +38,7 @@ pub fn prepare_selected_port_message_plan(
     binary_mode: bool,
 ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
     let port = port.clone();
-    let message = message.clone();
+    let message = message.clone_delivery()?;
     PreparedTermBuildPlan::build(0, move |builder, roots| {
         if !roots.is_empty() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -103,7 +103,9 @@ pub fn prepare_selected_port_message_plan(
                 let connected = builder.atom(Atom::known("connected"))?;
                 builder.tuple(&[port, connected])?
             }
-            crate::PortMessage::Exit => {
+            crate::PortMessage::Exit
+            | crate::PortMessage::ReadEpisode(_)
+            | crate::PortMessage::ReadProgress => {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
         };

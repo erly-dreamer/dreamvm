@@ -1,5 +1,13 @@
 # `dreamvm-port`
 
+OS readers retain completed reads in the existing message channel and selected
+FIFO until their original disposition acknowledges rearm. Framing-only progress
+produces no mailbox message; byte accounting belongs to the retained episode
+and commits once. Output cursors advance after destination acceptance.
+The ordinary FIFO consumer handles these sources. The traced multi-output
+consumer, Home scheduling, line allocation refusal and deferred EOF tails
+still need their completion joins before callback scheduling is accepted.
+
 Flat command admission preserves the original OS busy snapshot and dormant
 worker when releasing the preparation's table loan. The owned command remains
 in one operation-admitted cold source seat through its Home input callback;

@@ -3566,8 +3566,42 @@ impl SelectedPortDelivery {
             &self.owner,
             self.binary_mode,
             self.owner_linked,
-            &self.message,
+            self.message.delivery_message(),
         )
+    }
+
+    /// Observe original read progress without withdrawing its FIFO source.
+    #[doc(hidden)]
+    pub fn is_read_episode(&self) -> bool {
+        matches!(self.message, PortMessage::ReadEpisode(_))
+    }
+
+    /// Begin the original callback accounting after input scheduling admits.
+    #[doc(hidden)]
+    pub fn begin_read_episode(&mut self) {
+        if let PortMessage::ReadEpisode(episode) = &mut self.message {
+            episode.begin();
+        }
+    }
+
+    /// Advance only after the current output's destination accepted it.
+    #[doc(hidden)]
+    pub fn advance_read_episode(&mut self) -> bool {
+        if let PortMessage::ReadEpisode(episode) = &mut self.message {
+            episode.advance()
+        } else {
+            false
+        }
+    }
+
+    /// Retire completed callback sources offloan, then permit original rearm.
+    #[doc(hidden)]
+    pub fn retire_completed(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let PortMessage::ReadEpisode(episode) = self.message {
+                episode.complete();
+            }
+        }))
     }
 
     /// Consume the exact source after destination publication is prepared.
@@ -7278,9 +7312,15 @@ impl PortTable {
             let census = port.pending_message_count();
             let mut staged = 0_usize;
             for _ in 0..census {
-                let Ok(message) = port.messages.try_recv() else {
+                let Ok(mut message) = port.messages.try_recv() else {
                     break;
                 };
+                if let PortMessage::ReadEpisode(episode) = &mut message {
+                    episode.bind_accounting(
+                        Arc::clone(&port.bytes_in),
+                        Arc::clone(&self.io_accounting),
+                    );
+                }
                 self.pending_port_deliveries
                     .push_back(SelectedPortDelivery {
                         port: port.id.clone(),
@@ -7329,6 +7369,12 @@ impl PortTable {
     #[must_use]
     pub fn selected_port_delivery_front(&self) -> Option<&SelectedPortDelivery> {
         self.pending_port_deliveries.front()
+    }
+
+    /// Borrow only the original callback source for admitted progress.
+    #[doc(hidden)]
+    pub fn selected_port_delivery_front_mut(&mut self) -> Option<&mut SelectedPortDelivery> {
+        self.pending_port_deliveries.front_mut()
     }
 
     /// Withdraw the same front after its destination publication is accepted.
