@@ -8842,6 +8842,18 @@ pub struct ArmedResidentPortSettlementRequest {
     request: ResidentPortSettlementRequest,
 }
 
+impl ArmedResidentPortSettlementRequest {
+    /// Retire the original armed metadata after its invoking task is gone.
+    /// The task's terminal cleanup owns the original result root and tail credit.
+    ///
+    /// # Errors
+    /// Returns a contained panic payload from the original request owner.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        self.request.retire()
+    }
+}
+
 impl ResidentPortSettlementRequest {
     /// Original instruction coordinate for an exact parked host completion.
     #[doc(hidden)]
@@ -44381,21 +44393,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ArmedResidentPortSettlementRequest,
         ),
     > {
-        if let Err(failure) = self.validate_direct_port_call(&armed.request) {
+        if let Err(failure) = self.validate_direct_port_open_result(&armed) {
             return Err((failure, armed));
-        }
-        let Some(holder) = self.resident_port_source.as_ref() else {
-            return Err((ResidentStatelessBifFailure::StaleRequest, armed));
-        };
-        if holder.resume_ip != armed.request.resume_ip
-            || holder.argument != usize::MAX
-            || holder.source.is_some()
-            || !matches!(
-                holder.detach,
-                Some(ResidentPortSourceStage::PreparedOpenResult(_))
-            )
-        {
-            return Err((ResidentStatelessBifFailure::StaleRequest, armed));
         }
         let mut holder = self
             .resident_port_source
@@ -44405,6 +44404,64 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             unreachable!("qualified original result stage");
         };
         self.commit_direct_port_word(armed, result);
+        Ok(())
+    }
+
+    fn validate_direct_port_open_result(
+        &self,
+        armed: &ArmedResidentPortSettlementRequest,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_port_call(&armed.request)?;
+        let Some(holder) = self.resident_port_source.as_ref() else {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        };
+        if holder.resume_ip != armed.request.resume_ip
+            || holder.argument != usize::MAX
+            || holder.source.is_some()
+            || !matches!(
+                holder.detach,
+                Some(ResidentPortSourceStage::PreparedOpenResult(_))
+            )
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Publish an original host-start error after its scheduling Out completes.
+    /// The preadmitted successful-result root remains installed until the error
+    /// atom resolves, so refusal conserves both the result seat and continuation.
+    ///
+    /// # Errors
+    /// Returns the original continuation on qualification or atom refusal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal conserves the original armed continuation"
+    )]
+    pub fn finish_direct_port_open_error(
+        &mut self,
+        armed: ArmedResidentPortSettlementRequest,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        atom: &dreamvm_term::AtomIndex,
+    ) -> Result<
+        (),
+        (
+            ResidentStatelessBifFailure,
+            ArmedResidentPortSettlementRequest,
+        ),
+    > {
+        if let Err(failure) = self.validate_direct_port_open_result(&armed) {
+            return Err((failure, armed));
+        }
+        let word = match self.prepare_direct_port_atom_return(scope, atom) {
+            Ok(word) => word,
+            Err(failure) => return Err((failure, armed)),
+        };
+        // This holder contains only the exact inventoried result word. Its
+        // original build owners were already retired before the start episode.
+        drop(self.resident_port_source.take());
+        self.commit_direct_port_word(armed, word);
         Ok(())
     }
 

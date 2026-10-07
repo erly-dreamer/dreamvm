@@ -1,5 +1,12 @@
 # dreamvm-interp
 
+Original Port-start result completion validates the same inventoried source
+and armed request before consuming either. Error completion resolves its atom
+through the current term scope first; refusal retains the result seat and
+continuation. Once the invoking task is gone, its original armed metadata
+can retire independently after loans. The task's terminal cleanup retains
+responsibility for its result root and tail credit.
+
 Ordinary fresh binary construction retains phase-one admission and ordered put
 failure precedence. After all puts, the same finalized writer root retains a
 small completed payload while canonical inline destination installation retries.

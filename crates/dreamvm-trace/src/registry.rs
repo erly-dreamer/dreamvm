@@ -2679,6 +2679,48 @@ impl PreparedSelectedPortTraceBirth {
     pub fn routes(&self) -> &[SelectedPortTraceRoute] {
         &self.routes
     }
+    /// Prepare start scheduling routes from the same retained birth changes.
+    /// No live row or mutable future-Port default is reread by this projection.
+    /// # Errors
+    /// Returns allocation refusal before retaining any destination source.
+    #[doc(hidden)]
+    pub fn scheduling_routes(
+        &self,
+    ) -> Result<Vec<SelectedPortTraceRoute>, SelectedTraceePublicationRejection> {
+        let count = self
+            .changes
+            .iter()
+            .filter(|(_, publication)| {
+                matches!(
+                    publication, Some(SelectedTraceePublication::Set { flags, .. })
+                        if flags & crate::flags::TRACE_SCHED_PORTS != 0
+                )
+            })
+            .count();
+        let mut routes = Vec::new();
+        routes
+            .try_reserve_exact(count)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        for (order, (reservation, publication)) in self.changes.iter().enumerate() {
+            let Some(SelectedTraceePublication::Set { flags, association }) = publication else {
+                continue;
+            };
+            if flags & crate::flags::TRACE_SCHED_PORTS == 0 {
+                continue;
+            }
+            if let Some(destination) = association.destination() {
+                routes.push(SelectedPortTraceRoute {
+                    session_id: reservation.session_id,
+                    destination,
+                    flags: *flags,
+                    program: None,
+                    registration_order: order as u64,
+                });
+            }
+        }
+        routes.reverse();
+        Ok(routes)
+    }
     /// Withdraw all original sources for independent postloan retirement.
     #[must_use]
     pub fn into_parts(self) -> SelectedPortTraceBirthParts {

@@ -38,6 +38,12 @@ withdrawal storage before irreversible mutation. Port route snapshots retain
 their exact session pins even when a destination is suppressed, and all pins
 and arbitrary module state retire independently after registry loans.
 
+Start scheduling routes derive from the original prepared birth changes,
+including their retained associations and session reservations. Their complete
+vector capacity is admitted before destinations are retained; no mutable
+future-Port default is reread. Open lifecycle routes remain a distinct event
+selection over that same original birth.
+
 Port send and receive routes retain the original session message program.
 Their consumer must apply that program and the module tracer callback before
 publishing an event. The Port event subject is the original Port, never a PID
