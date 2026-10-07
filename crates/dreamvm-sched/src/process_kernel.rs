@@ -3052,6 +3052,9 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRo
 
 #[cfg(feature = "beam")]
 enum SelectedPortLifecycleTrace<'a> {
+    Receive {
+        message: &'a OwnedTerm,
+    },
     SendClosed {
         receiver: &'a DreamPid,
     },
@@ -3097,6 +3100,13 @@ fn prepare_selected_port_lifecycle_trace(
                 dreamvm_trace::flags::ts_type(route.flags),
             );
             match &event {
+                SelectedPortLifecycleTrace::Receive { message } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_receive(
+                        port.clone(),
+                        (*message).clone(),
+                        timestamp,
+                    )
+                }
                 SelectedPortLifecycleTrace::SendClosed { receiver } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_send_closed(
                         port.clone(),
@@ -54108,6 +54118,7 @@ struct SelectedPortCloseTraceState {
     closed_delivery: Option<dreamvm_port::PreparedPortClosedDelivery>,
     completion: Option<SelectedPortCloseTraceCompletion>,
     connect: Option<(dreamvm_term::Port, DreamPid)>,
+    input: Option<(dreamvm_term::Port, bool)>,
 }
 
 #[cfg(feature = "beam")]
@@ -54232,12 +54243,17 @@ impl PreparedSelectedPortCloseTrace {
             closed_delivery: None,
             completion: None,
             connect: None,
+            input: None,
         });
         let mut prepared = Self { storage };
         match sessions.selected_port_trace_routes(
             &identity,
             &domain,
-            dreamvm_trace::registry::SelectedPortTraceClass::Ports,
+            if matches!(&event, SelectedPortLifecycleTrace::Receive { .. }) {
+                dreamvm_trace::registry::SelectedPortTraceClass::Receive
+            } else {
+                dreamvm_trace::registry::SelectedPortTraceClass::Ports
+            },
         ) {
             Ok(routes) => prepared.storage[0].routes = Some(routes),
             Err(_) => return Err(Some(prepared)),
@@ -54295,6 +54311,7 @@ impl PreparedSelectedPortCloseTrace {
             closed_delivery: None,
             completion: None,
             connect: None,
+            input: None,
         });
         let mut prepared = Self { storage };
         match table.prepare_trace_monitor_down_retention(port) {
@@ -72731,6 +72748,43 @@ impl ProcessKernel {
         if self
             .pending_selected_host_relationship
             .as_ref()
+            .is_some_and(|head| {
+                head.1.as_ref().is_some_and(|trace| {
+                    trace.storage[0]
+                        .input
+                        .as_ref()
+                        .is_some_and(|(_, ready)| !ready)
+                })
+            })
+        {
+            let mut head = self
+                .pending_selected_host_relationship
+                .take()
+                .expect("original input head");
+            let trace = head.1.as_mut().expect("original input header");
+            let source = &mut trace.storage[0];
+            if let Some(event) = source.event.as_mut() {
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(incident, &mut source.incident),
+                }
+            }
+            if let Some(event) = source.event.take() {
+                retain_first_panic(event.retire(), &mut source.incident);
+            }
+            if let Some(routes) = source.routes.take() {
+                retain_first_panic(routes.retire(), &mut source.incident);
+            }
+            source.input.as_mut().expect("same input phase").1 = true;
+            self.pending_selected_host_relationship = Some(head);
+            return true;
+        }
+        if self
+            .pending_selected_host_relationship
+            .as_ref()
             .is_some_and(|head| !head.2.is_empty())
         {
             let mut head = self
@@ -72940,6 +72994,16 @@ impl ProcessKernel {
     pub(crate) fn take_pending_host_relationship(&mut self) -> Option<HostOp> {
         if let Some(head) = self.pending_selected_host_relationship.as_mut()
             && let Some(trace) = head.1.as_ref()
+            && let Some((port, true)) = trace.storage[0].input.as_ref()
+        {
+            let Some(HostOp::SelectedPortHome(request)) = head.0.as_ref() else {
+                return None;
+            };
+            assert!(&request.port == port, "same original input Port");
+            return head.0.take();
+        }
+        if let Some(head) = self.pending_selected_host_relationship.as_mut()
+            && let Some(trace) = head.1.as_ref()
             && trace.storage[0].completion.is_none()
             && let Some((port, target)) = trace.storage[0].connect.as_ref()
         {
@@ -73095,6 +73159,135 @@ impl ProcessKernel {
                 .as_ref()
                 .map(|router| router.senders.as_slice()),
         )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_port_receive_input(
+        &mut self,
+        mut trace: PreparedSelectedPortCloseTrace,
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        trace.storage[0].input = Some((request.port.clone(), false));
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
+            Some(HostOp::SelectedPortHome(request)),
+            Some(trace),
+            Vec::new(),
+        ));
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_ready_port_receive_input(
+        &mut self,
+        port: &dreamvm_term::Port,
+    ) -> Option<PreparedSelectedPortCloseTrace> {
+        let head = self.pending_selected_host_relationship.as_mut()?;
+        let trace = head.1.as_ref()?;
+        let (original, ready) = trace.storage[0].input.as_ref()?;
+        assert!(
+            original == port && *ready && head.0.is_none() && head.2.is_empty(),
+            "exact ready input head"
+        );
+        let mut head = self
+            .pending_selected_host_relationship
+            .take()
+            .expect("same input head");
+        head.1.take()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn port_receive_input_incident(
+        input: &mut Option<PreparedSelectedPortCloseTrace>,
+        later: Option<crate::host_attachment::HostPanic>,
+    ) -> Option<crate::host_attachment::HostPanic> {
+        let mut first = input
+            .as_mut()
+            .and_then(|input| input.storage[0].incident.take());
+        if let Some(later) = later {
+            retain_first_panic(Err(later), &mut first);
+        }
+        first
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn finish_port_receive_input(
+        &mut self,
+        input: PreparedSelectedPortCloseTrace,
+    ) -> std::thread::Result<()> {
+        if let Some(head) = self.pending_selected_host_relationship.as_mut()
+            && matches!(head.0, Some(HostOp::SelectedPortHome(_)))
+        {
+            if head.1.is_none() {
+                head.1 = Some(input);
+                return Ok(());
+            }
+            // A granted ConnectAwait may already carry its own lifecycle event.
+            // Move only this same completed input phase into that original head.
+            let mut input = input;
+            let trace = head.1.as_mut().expect("same grant lifecycle header");
+            assert!(trace.storage[0].input.is_none());
+            trace.storage[0].input = input.storage[0].input.take();
+            let mut first = input.storage[0].incident.take();
+            if let Some(later) = trace.storage[0].incident.take() {
+                retain_first_panic(Err(later), &mut first);
+            }
+            trace.storage[0].incident = first;
+            return input.retire();
+        }
+        input.retire()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_receive_input(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        port: &dreamvm_term::Port,
+        message: &OwnedTerm,
+        scheduler_id: u32,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        let vm = self.vm_registries.as_ref().map(Arc::clone).ok_or(None)?;
+        let sessions = vm
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PreparedSelectedPortCloseTrace::prepare_atomic_event(
+            &mut self.state,
+            table,
+            &sessions,
+            port,
+            SelectedPortLifecycleTrace::Receive { message },
+            scheduler_id,
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        )
+    }
+
+    // The completed input and executed lifecycle share the same cold header.
+    // This is also the admitted slot for the callback's eventual scheduler Out.
+    #[cfg(feature = "beam")]
+    pub(crate) fn join_port_receive_completion(
+        input: Option<PreparedSelectedPortCloseTrace>,
+        trace: Option<PreparedSelectedPortCloseTrace>,
+    ) -> Option<PreparedSelectedPortCloseTrace> {
+        match (input, trace) {
+            (Some(mut input), Some(mut trace)) => {
+                assert!(
+                    input.storage[0]
+                        .input
+                        .as_ref()
+                        .is_some_and(|(_, ready)| *ready)
+                );
+                input.storage[0].input = None;
+                retain_first_panic(input.retire(), &mut trace.storage[0].incident);
+                Some(trace)
+            }
+            (Some(mut input), None) => {
+                input.storage[0].input = None;
+                Some(input)
+            }
+            (None, trace) => trace,
+        }
     }
 
     /// Preserve the sole original Port operation at the existing FIFO head.

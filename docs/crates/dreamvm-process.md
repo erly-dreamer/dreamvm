@@ -2327,3 +2327,9 @@ to the original Port Home FIFO before probing its old association. Ingress
 refusal restores the original box and physical slot without allocating a
 replacement. Accepted transfer settles that slot with the existing receive
 generation and save-pointer laws.
+
+Port RECEIVE recipes retain the exact Port subject and one canonical callback
+message role through the existing trace recipe. Process destinations, Port ETF
+frames and custom tracer documents consume that same role. Optional
+`enabled_receive` and `trace_receive` callbacks fall back to the existing generic
+callbacks; a Port subject never becomes a synthetic process identity.

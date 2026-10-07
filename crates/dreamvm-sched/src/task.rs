@@ -3061,7 +3061,8 @@ impl PendingSelectedPortTrace {
             (ResidentTracePortParts::Spawn { arguments, .. }, 0) => Some(arguments),
             (ResidentTracePortParts::Exit { reason, .. }, 0)
             | (ResidentTracePortParts::PortClosed { reason, .. }, 0) => Some(reason),
-            (ResidentTracePortParts::Receive { message, .. }, 0) => Some(message),
+            (ResidentTracePortParts::Receive { message, .. }, 0)
+            | (ResidentTracePortParts::PortReceive { message, .. }, 0) => Some(message),
             (ResidentTracePortParts::ReturnFrom { value, .. }, 0)
             | (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
             (ResidentTracePortParts::Send { message, .. }, 0) => Some(message),
@@ -3161,6 +3162,7 @@ impl PendingSelectedPortTrace {
                 | dreamvm_process::inbox::ResidentTracePortParts::PortSendClosed { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortClosed { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortReceive { .. }
         ));
         let mut charged = 0usize;
         if let Some(source) = self.role(0) {
@@ -3378,6 +3380,9 @@ impl PendingSelectedPortTrace {
             Parts::PortClosed {
                 tracee, timestamp, ..
             } => (Event::Port(tracee.clone()), *timestamp, 4, "closed"),
+            Parts::PortReceive {
+                tracee, timestamp, ..
+            } => (Event::Port(tracee.clone()), *timestamp, 4, "receive"),
             Parts::GarbageCollection {
                 tracee,
                 timestamp,
@@ -3581,6 +3586,7 @@ impl PendingSelectedPortTrace {
             | Parts::PortSendClosed { .. }
             | Parts::PortOpen { .. }
             | Parts::PortClosed { .. }
+            | Parts::PortReceive { .. }
             | Parts::Spawn { .. }
             | Parts::Relationship { .. }
             | Parts::Name { .. }
@@ -3608,7 +3614,7 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Pid(owner.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Atom(driver_name.clone()))?;
             }
-            Parts::PortClosed { .. } => {
+            Parts::PortClosed { .. } | Parts::PortReceive { .. } => {
                 push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
             }
             Parts::Spawn {

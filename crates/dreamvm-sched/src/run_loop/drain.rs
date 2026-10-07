@@ -6255,6 +6255,256 @@ impl Scheduler {
         &mut self,
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) {
+        let mut input = self.kernel.take_ready_port_receive_input(&request.port);
+        if input.is_none() {
+            match self.prepare_original_home_port_receive(&request) {
+                Ok(Some(trace)) => {
+                    self.kernel.retain_port_receive_input(trace, request);
+                    self.arm_selected_native_continuation_retry();
+                    return;
+                }
+                Ok(None) => {}
+                Err(trace) => {
+                    if let Some(trace) = trace
+                        && let Err(incident) = trace.retire()
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    self.kernel.retain_pending_port_home(request);
+                    self.arm_selected_native_continuation_retry();
+                    return;
+                }
+            }
+        }
+        let effect = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.apply_original_home_port_request_after_input(request, &mut input)
+        }));
+        let mut first = effect.err();
+        if let Some(input) = input {
+            crate::process_kernel::retain_first_panic(
+                self.kernel.finish_port_receive_input(input),
+                &mut first,
+            );
+        }
+        if let Some(incident) = first {
+            std::panic::resume_unwind(incident);
+        }
+    }
+
+    // This is the actual callback-input shape, not the original bang message or
+    // a flattened substitute for an outputv vector. Commands and target-granted
+    // BIF connect retain their separate unjoined callback-admission boundaries.
+    fn prepare_original_home_port_receive(
+        &mut self,
+        request: &dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
+    ) -> Result<
+        Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
+        Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
+    > {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall as Call, SelectedPortHomeDestination,
+        };
+        use dreamvm_port::{ResidentPortBang as Bang, ResidentPortCall};
+        enum Input {
+            Close,
+            Connect(DreamPid),
+            Control(u32, Vec<u8>),
+        }
+        if request
+            .port
+            .local_parts(self.io.port_table.identity_domain())
+            .is_none()
+        {
+            return Ok(None);
+        }
+        if !self
+            .io
+            .port_table
+            .is_port_open(&request.port)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let vm = Arc::clone(&self.env.vm_registries);
+        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
+            &request.port,
+            self.io.port_table.identity_domain(),
+        )
+        .ok_or(None)?;
+        let has_trace = {
+            let sessions = vm
+                .trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .has_selected_port_receive_trace(&identity, self.io.port_table.identity_domain())
+        };
+        if !has_trace {
+            return Ok(None);
+        }
+        let (caller, input) = match &request.call {
+            Call::Call(ResidentPortCall::Close { .. }) => {
+                (request.completion.pid().clone(), Input::Close)
+            }
+            Call::Call(ResidentPortCall::Exit { .. }) => {
+                if let SelectedPortHomeDestination::OwnerExit { subject, .. } = &request.completion
+                    && !self.io.port_table.port_linked_to(&request.port, subject)
+                {
+                    return Ok(None);
+                }
+                (request.completion.pid().clone(), Input::Close)
+            }
+            Call::Bang {
+                operation: Bang::Close { connected },
+                ..
+            } => {
+                if self
+                    .io
+                    .port_table
+                    .owner_snapshot(&request.port)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(connected)
+                {
+                    return Ok(None);
+                }
+                (connected.clone(), Input::Close)
+            }
+            Call::BangConnect {
+                connected,
+                new_owner,
+            } => {
+                if new_owner
+                    .local_parts(self.io.port_table.identity_domain())
+                    .is_none()
+                    || self
+                        .io
+                        .port_table
+                        .owner_snapshot(&request.port)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        != Some(connected)
+                {
+                    return Ok(None);
+                }
+                (connected.clone(), Input::Connect(new_owner.clone()))
+            }
+            Call::Control { operation, data } => {
+                if !self
+                    .io
+                    .port_table
+                    .selected_control_callback_available(&request.port)
+                    .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(data.len()).map_err(|_| None)?;
+                copy.extend_from_slice(data);
+                (
+                    request.completion.pid().clone(),
+                    Input::Control(*operation, copy),
+                )
+            }
+            _ => return Ok(None),
+        };
+        // OTP erl_trace.c trace_port_session_receive builds this message before
+        // calling the driver: {Caller,close}, {Caller,{connect,Pid}}, or
+        // {Caller,{control,{UnsignedCommand,Binary}}}.
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+            let caller = builder.pid(caller)?;
+            let payload = match input {
+                Input::Close => builder.atom(Atom::known("close"))?,
+                Input::Connect(owner) => {
+                    let tag = builder.atom(Atom::known("connect"))?;
+                    let owner = builder.pid(owner)?;
+                    builder.tuple(&[tag, owner])?
+                }
+                Input::Control(operation, data) => {
+                    let tag = builder.atom(Atom::known("control"))?;
+                    let operation = builder.unsigned_integer(u64::from(operation))?;
+                    let data = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(data))?;
+                    let value = builder.tuple(&[operation, data])?;
+                    builder.tuple(&[tag, value])?
+                }
+            };
+            let message = builder.tuple(&[caller, payload])?;
+            builder.select_result(message)
+        })
+        .map_err(|_| None)?;
+        let atoms = self.kernel.state().arc_atom_table();
+        let message = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.kernel.state().term_domain_lease(),
+            Vec::new(),
+            plan,
+            |atom: Atom| atoms.intern(atom.as_str()),
+        ) {
+            Ok((message, retirement_incident)) => {
+                if retirement_incident {
+                    tracing::error!(target: "dreamvm_sched::port_receive", "input build retirement contained an incident");
+                }
+                message
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((owned, plan))))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(None);
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                return Err(None);
+            }
+        };
+        let prepared = self.kernel.prepare_port_receive_input(
+            &mut self.io.port_table,
+            &request.port,
+            &message,
+            self.id.0,
+        );
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(message)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        prepared.map(Some)
+    }
+
+    fn complete_original_home_port_input(
+        &mut self,
+        completion: dreamvm_node_substrate::selected_port_home::SelectedPortHomeDestination,
+        result: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCompletion,
+        input: &mut Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
+        trace: Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
+    ) {
+        let trace =
+            crate::process_kernel::ProcessKernel::join_port_receive_completion(input.take(), trace);
+        if let Some(trace) = trace {
+            self.kernel
+                .retain_selected_port_close_trace(trace, completion, result);
+            self.arm_selected_native_continuation_retry();
+            return;
+        }
+        if let Err(rejected) = completion.send_recovering(
+            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
+        ) {
+            rejected.into_op().reject_process_gone();
+        }
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(completion)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    fn apply_original_home_port_request_after_input(
+        &mut self,
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
+        input: &mut Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
+    ) {
         use dreamvm_node_substrate::selected_port_home::{
             SelectedPortHomeCall, SelectedPortHomeCompletion, SelectedPortHomeDestination,
         };
@@ -6373,13 +6623,12 @@ impl Scheduler {
                             port,
                             resume_ip,
                             result,
-                            incident,
+                            incident:
+                                crate::process_kernel::ProcessKernel::port_receive_input_incident(
+                                    input, incident,
+                                ),
                         };
-                        if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
-                        ) {
-                            rejected.into_op().reject_process_gone();
-                        }
+                        self.complete_original_home_port_input(completion, result, input, None);
                     }
                 }
                 return;
@@ -6407,20 +6656,22 @@ impl Scheduler {
                             port,
                             resume_ip,
                             result,
-                            incident,
+                            incident:
+                                crate::process_kernel::ProcessKernel::port_receive_input_incident(
+                                    input, incident,
+                                ),
                         };
                         if let Some(trace) = trace {
-                            self.kernel
-                                .retain_selected_port_close_trace(trace, completion, result);
+                            self.complete_original_home_port_input(
+                                completion,
+                                result,
+                                input,
+                                Some(trace),
+                            );
                             self.arm_selected_native_continuation_retry();
                             return;
                         }
-                        if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
-                        ) {
-                            rejected.into_op().reject_process_gone();
-                        }
-                        drop(completion);
+                        self.complete_original_home_port_input(completion, result, input, None);
                     }
                 }
                 return;
@@ -6453,20 +6704,22 @@ impl Scheduler {
                             port,
                             resume_ip,
                             result,
-                            incident,
+                            incident:
+                                crate::process_kernel::ProcessKernel::port_receive_input_incident(
+                                    input, incident,
+                                ),
                         };
                         if let Some(trace) = trace {
-                            self.kernel
-                                .retain_selected_port_close_trace(trace, completion, result);
+                            self.complete_original_home_port_input(
+                                completion,
+                                result,
+                                input,
+                                Some(trace),
+                            );
                             self.arm_selected_native_continuation_retry();
                             return;
                         }
-                        if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
-                        ) {
-                            rejected.into_op().reject_process_gone();
-                        }
-                        drop(completion);
+                        self.complete_original_home_port_input(completion, result, input, None);
                     }
                 }
                 return;
@@ -6491,14 +6744,12 @@ impl Scheduler {
                             port,
                             resume_ip,
                             result,
-                            incident,
+                            incident:
+                                crate::process_kernel::ProcessKernel::port_receive_input_incident(
+                                    input, incident,
+                                ),
                         };
-                        if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
-                        ) {
-                            rejected.into_op().reject_process_gone();
-                        }
-                        drop(completion);
+                        self.complete_original_home_port_input(completion, result, input, None);
                     }
                 }
                 return;
@@ -6527,14 +6778,11 @@ impl Scheduler {
                     port,
                     resume_ip,
                     result,
-                    incident,
+                    incident: crate::process_kernel::ProcessKernel::port_receive_input_incident(
+                        input, incident,
+                    ),
                 };
-                if let Err(rejected) = completion.send_recovering(
-                    dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
-                ) {
-                    rejected.into_op().reject_process_gone();
-                }
-                drop(completion);
+                self.complete_original_home_port_input(completion, result, input, None);
                 return;
             }
             call @ (SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Connect {
@@ -6559,20 +6807,22 @@ impl Scheduler {
                             port,
                             resume_ip,
                             result,
-                            incident,
+                            incident:
+                                crate::process_kernel::ProcessKernel::port_receive_input_incident(
+                                    input, incident,
+                                ),
                         };
                         if let Some(trace) = trace {
-                            self.kernel
-                                .retain_selected_port_close_trace(trace, completion, result);
+                            self.complete_original_home_port_input(
+                                completion,
+                                result,
+                                input,
+                                Some(trace),
+                            );
                             self.arm_selected_native_continuation_retry();
                             return;
                         }
-                        if let Err(rejected) = completion.send_recovering(
-                            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
-                        ) {
-                            rejected.into_op().reject_process_gone();
-                        }
-                        drop(completion);
+                        self.complete_original_home_port_input(completion, result, input, None);
                     }
                 }
                 return;
@@ -6635,22 +6885,16 @@ impl Scheduler {
             port,
             resume_ip,
             result,
-            incident,
+            incident: crate::process_kernel::ProcessKernel::port_receive_input_incident(
+                input, incident,
+            ),
         };
         if let Some(trace) = close_trace {
-            self.kernel
-                .retain_selected_port_close_trace(trace, completion, result);
+            self.complete_original_home_port_input(completion, result, input, Some(trace));
             self.arm_selected_native_continuation_retry();
             return;
         }
-        if let Err(rejected) = completion.send_recovering(
-            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(result),
-        ) {
-            rejected.into_op().reject_process_gone();
-        }
-        // These capabilities contain no table or callback source. The sole
-        // executed result has transferred or retired outside owner loans.
-        drop(completion);
+        self.complete_original_home_port_input(completion, result, input, None);
     }
 
     fn apply_host_op(&mut self, op: HostOp) {

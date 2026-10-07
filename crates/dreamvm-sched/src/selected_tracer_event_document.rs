@@ -263,7 +263,8 @@ impl SelectedTracerEventDocumentSession {
                 operation: ResidentSendTraceOperation::Receive,
                 ..
             }
-            | ResidentTracePortParts::Receive { .. } => ("enabled_receive", "trace_receive"),
+            | ResidentTracePortParts::Receive { .. }
+            | ResidentTracePortParts::PortReceive { .. } => ("enabled_receive", "trace_receive"),
             ResidentTracePortParts::Send { .. } => ("enabled_send", "trace_send"),
             ResidentTracePortParts::Call { .. }
             | ResidentTracePortParts::ReturnFrom { .. }
@@ -389,6 +390,9 @@ impl SelectedTracerEventDocumentSession {
             ResidentTracePortParts::PortClosed { tracee, reason, .. } => {
                 ("closed", port(tracee)?, Plan::owned(reason), None, None)
             }
+            ResidentTracePortParts::PortReceive {
+                tracee, message, ..
+            } => ("receive", port(tracee)?, Plan::owned(message), None, None),
             ResidentTracePortParts::Spawn {
                 spawned,
                 tracee,

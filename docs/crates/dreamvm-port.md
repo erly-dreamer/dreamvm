@@ -790,3 +790,8 @@ still charges their retained seats until token withdrawal. Observer notification
 does not retire that route. Accepted Home tracing moves the same token into its
 existing cold header, while physical shutdown keeps it with its original
 retirement sources. All route withdrawal and source destruction follow loans.
+
+The selected control-callback observer qualifies the original Port and borrows
+its actual installed classic, inet or IP driver seat. RECEIVE preparation uses
+this capability before tracing input; it neither invokes control nor admits a
+callback for an OS or RAM port without that driver capability.

@@ -2694,6 +2694,28 @@ impl SessionMap {
             .values()
             .any(|registry| registry.selected_new_port_trace.is_some())
     }
+    /// Observe one accepted event class in the canonical Port associations.
+    /// This borrows flags only and never upgrades or retires a session handle.
+    ///
+    /// # Panics
+    /// Panics if the supplied original identity belongs to a different VM.
+    #[doc(hidden)]
+    pub fn has_selected_port_receive_trace(
+        &self,
+        identity: &SelectedPortTraceIdentity,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> bool {
+        assert!(
+            identity.belongs_to_vm(domain),
+            "same original Port trace VM"
+        );
+        self.0.values().any(|row| {
+            row.selected_port_tracees
+                .get(identity.port())
+                .is_some_and(|(flags, _, _)| flags & crate::flags::TRACE_RECEIVE != 0)
+        })
+    }
+
     /// Observe any original Port association under its actual registry guard.
     /// This does not infer membership from an aggregate event mask.
     ///

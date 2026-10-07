@@ -4537,6 +4537,20 @@ impl PortTable {
             .and_then(|(tracer, _, _, _)| tracer.local_port().ok()))
     }
 
+    /// Observe the actual installed control callback family before RECEIVE.
+    /// No driver operation or reply decoding occurs at this boundary.
+    #[doc(hidden)]
+    pub fn selected_control_callback_available(
+        &self,
+        port: &DreamPort,
+    ) -> Result<bool, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        Ok(self.port_exists(id)
+            && (self.ip_tracers.contains_key(&id)
+                || self.inet_drivers.contains_key(&id)
+                || self.classic_ports.contains_key(&id)))
+    }
+
     /// Prepare the IP tracer's `$p` callback without publishing profile edges.
     ///
     /// `Ok(None)` means this live local Port belongs to a different driver.

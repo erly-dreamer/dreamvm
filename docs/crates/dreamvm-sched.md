@@ -5131,3 +5131,14 @@ producer is joined.
 The direct Port target remains absent from public trace argument parsing until
 its complete lifecycle producers join. The Home request machinery is an
 inactive precursor, with no runtime selector or alternate publication owner.
+
+Port RECEIVE input preparation uses the original unexecuted Home request and
+existing cold trace header. Callback preparation or publication refusal retains
+that FIFO head. The completed input phase remains with the same driver request
+through effect-admission retry, so neither input tracing nor an accepted driver
+effect replays. Accepted results move into that same header before the original
+completion publishes; all event, route and input sources retire after loans.
+The current paired producer covers close, valid bang connect and installed
+control callbacks. It preserves OTP's caller and control-binary input shapes.
+Command outputv windows and BIF connect's target-admission boundary remain
+unjoined, so this subset does not activate RECEIVE masks.
