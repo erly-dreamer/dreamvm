@@ -12314,13 +12314,30 @@ impl PreparedSelectedResidentTerminal {
     pub(crate) fn advance_classic_port_exit(
         &mut self,
         table: &dreamvm_port::PortTable,
-        kernel: &ProcessKernel,
+        kernel: &mut ProcessKernel,
         budget: usize,
     ) -> Result<bool, dreamvm_port::PortIdentityError> {
         use dreamvm_node_substrate::selected_port_home::{
             SelectedPortHomeCall, SelectedPortHomeDestination, SelectedPortHomeRequest,
         };
         if self.prepared.cleanup.classic_exit.ports.is_none() {
+            // External Port cleanup precedes execution-holder projection. Move
+            // the original accepted-start purpose now, while its result word
+            // remains in the Task's ordinary interpreter root inventory.
+            if self.prepared.cleanup.trace_callback_retirement.is_none() {
+                let original = kernel
+                    .with_beam_task_mut(self.pid(), |task| {
+                        let accepted = matches!(task.pending_resident_materialization.as_ref(),
+                        Some(crate::task::PendingResidentMaterialization::RootlessTrace(source))
+                            if !source.start_exit.is_empty() && matches!(source.port_trace_phase,
+                                SelectedPortBirthTracePhase::AwaitStartOut { .. }
+                                    | SelectedPortBirthTracePhase::StartComplete
+                                    | SelectedPortBirthTracePhase::StartFinalizing));
+                        accepted.then(|| task.pending_resident_materialization.withdraw())
+                    })
+                    .flatten();
+                self.prepared.cleanup.trace_callback_retirement = original;
+            }
             let ports = table.linked_ports_for_owner(self.pid())?;
             let original_start = self
                 .prepared
@@ -12333,7 +12350,9 @@ impl PreparedSelectedResidentTerminal {
                         if matches!(
                             source.port_trace_phase,
                             SelectedPortBirthTracePhase::AwaitStartOut { .. }
-                        ) =>
+                                | SelectedPortBirthTracePhase::StartComplete
+                                | SelectedPortBirthTracePhase::StartFinalizing
+                        ) && !source.start_exit.is_empty() =>
                     {
                         Some(source)
                     }

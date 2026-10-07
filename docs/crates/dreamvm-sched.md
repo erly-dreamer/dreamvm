@@ -13,9 +13,12 @@ same path without scheduling events. Real accepted-start cancellation and
 failure evidence remain open. Public trace masks remain held.
 
 An accepted start waiter preadmits its exact Port and original Home endpoint.
-Terminal withdrawal moves that endpoint through the existing callback
-retirement seat into the original classic owner-exit cohort after capacity
-admission. A linked Live snapshot deduplicates against that same endpoint;
+External Port cleanup precedes execution-holder projection. It withdraws the
+original accepted-start purpose into the existing callback retirement seat
+before taking its linked snapshot; the prepared result remains in the Task
+root inventory until ordinary projection. That exact nonempty endpoint survives
+both the waiter and completed-start phases and moves into the original classic
+owner-exit cohort only after capacity admission. A linked Live snapshot deduplicates against that same endpoint;
 ordinary linked routes retain their Live checks. The original terminal reason
 and receipt follow the Home FIFO behind the accepted start and owed Out.
 The complete consumer still requires real accepted-start terminal evidence.

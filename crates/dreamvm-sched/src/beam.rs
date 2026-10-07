@@ -7939,7 +7939,15 @@ mod tests {
                         result.is_none(),
                         "caller death does not fabricate its result"
                     );
-                    assert_eq!(events, ["open", "in", "out", "getting_linked", "closed"]);
+                    assert_eq!(
+                        events,
+                        ["open", "in", "out", "getting_linked", "closed"],
+                        "alive={}, resident={}, owner_exit={}, port_open={}",
+                        sched.is_alive(&caller),
+                        sched.kernel.contains_resident(&caller),
+                        sched.kernel.resident_has_pending_owner_exit(&caller),
+                        sched.io.port_table.is_port_open(&reserved).unwrap()
+                    );
                     assert!(!sched.io.port_table.is_port_open(&reserved).unwrap());
                     assert!(
                         !sched.is_alive(&caller),

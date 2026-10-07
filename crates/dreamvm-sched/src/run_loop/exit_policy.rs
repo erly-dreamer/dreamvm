@@ -673,7 +673,7 @@ impl Scheduler {
             // Keep the exact original Home request in this prepared close on
             // ingress refusal. Earlier accepted endpoints cannot be replayed.
             let classic_ready =
-                prepared.advance_classic_port_exit(&self.io.port_table, &self.kernel, 64);
+                prepared.advance_classic_port_exit(&self.io.port_table, &mut self.kernel, 64);
             let classic_ready = match classic_ready {
                 Ok(ready) => ready,
                 Err(dreamvm_port::PortIdentityError::Storage) => false,
@@ -834,7 +834,7 @@ impl Scheduler {
             // Keep the exact original Home request in this prepared close on
             // ingress refusal. Earlier accepted endpoints cannot be replayed.
             let classic_ready =
-                prepared.advance_classic_port_exit(&self.io.port_table, &self.kernel, 64);
+                prepared.advance_classic_port_exit(&self.io.port_table, &mut self.kernel, 64);
             let classic_ready = match classic_ready {
                 Ok(ready) => ready,
                 Err(dreamvm_port::PortIdentityError::Storage) => false,
