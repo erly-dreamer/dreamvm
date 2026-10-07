@@ -20,6 +20,13 @@ registry guard before the same reserved Port becomes Live. The trace birth
 receipt remains with the scheduler for postlease retirement; the Port table
 retains no trace registry or alternate membership.
 
+Connected acknowledgement admission retains the original pending-delivery
+credit. After the accepted owner effect, the token can move that same credit,
+Port and original owner into the accepted Home trace header. No acknowledgement
+enters the delivery queue until its SEND callback and the original accepted
+header's notification tail settle. Cancellation retires the same unused credit
+after loans; no replacement delivery or queue is constructed.
+
 ## Purpose
 
 `dreamvm-port` implements Erlang ports: the BEAM boundary for child processes,

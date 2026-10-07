@@ -1295,6 +1295,9 @@ pub enum ResidentRelationshipTraceTarget {
 
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
+    PortSendConnected {
+        receiver: dreamvm_term::Pid,
+    },
     PortSendClosed {
         receiver: dreamvm_term::Pid,
     },
@@ -1366,6 +1369,9 @@ enum ResidentCallTraceRecipeKind {
 
 #[derive(Clone, Debug)]
 enum ResidentCallTraceShape {
+    PortSendConnected {
+        receiver: dreamvm_term::Pid,
+    },
     PortSendClosed {
         receiver: dreamvm_term::Pid,
     },
@@ -1522,6 +1528,12 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Port, send, {Port, connected}, Receiver}` with an optional timestamp.
+    PortSendConnected {
+        tracee: dreamvm_term::Port,
+        receiver: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// `{trace, Port, send, closed, Receiver}` with an optional timestamp.
     PortSendClosed {
         tracee: dreamvm_term::Port,
@@ -2536,6 +2548,16 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 }
             }
+            ResidentCallTraceRecipeKind::PortSendConnected { receiver } => {
+                let ResidentTraceIdentity::Port(tracee) = self.tracee else {
+                    unreachable!("Port SEND retains its original subject")
+                };
+                ResidentTracePortParts::PortSendConnected {
+                    tracee,
+                    receiver,
+                    timestamp: self.timestamp,
+                }
+            }
             ResidentCallTraceRecipeKind::PortSendClosed { receiver } => {
                 let ResidentTraceIdentity::Port(tracee) = self.tracee else {
                     unreachable!("Port SEND retains its original subject")
@@ -2711,6 +2733,20 @@ impl ResidentCallTraceRecipe {
             tracee: ResidentTraceIdentity::Port(port),
             timestamp,
             kind: ResidentCallTraceRecipeKind::PortNameEvent { operation, name },
+        }
+    }
+
+    /// Freeze the original connected acknowledgement's Port and receiver.
+    #[doc(hidden)]
+    pub fn port_send_connected(
+        tracee: dreamvm_term::Port,
+        receiver: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee: ResidentTraceIdentity::Port(tracee),
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::PortSendConnected { receiver },
         }
     }
 
@@ -2998,6 +3034,11 @@ impl ResidentCallTraceRecipe {
                     name: name.clone(),
                 }
             }
+            ResidentCallTraceRecipeKind::PortSendConnected { receiver } => {
+                ResidentCallTraceShape::PortSendConnected {
+                    receiver: receiver.clone(),
+                }
+            }
             ResidentCallTraceRecipeKind::PortSendClosed { receiver } => {
                 ResidentCallTraceShape::PortSendClosed {
                     receiver: receiver.clone(),
@@ -3120,7 +3161,8 @@ impl ResidentCallTraceRecipe {
             let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
                 ResidentCallTraceShape::PortProcessEvent { operation, .. }
                 | ResidentCallTraceShape::PortNameEvent { operation, .. } => operation.as_str(),
-                ResidentCallTraceShape::PortSendClosed { .. } => "send",
+                ResidentCallTraceShape::PortSendConnected { .. }
+                | ResidentCallTraceShape::PortSendClosed { .. } => "send",
                 ResidentCallTraceShape::PortOpen { .. } => "open",
                 ResidentCallTraceShape::PortClosed => "closed",
                 ResidentCallTraceShape::PortReceive => "receive",
@@ -3165,6 +3207,10 @@ impl ResidentCallTraceRecipe {
                     builder.pid(peer.clone())?
                 }
                 ResidentCallTraceShape::PortNameEvent { name, .. } => builder.atom(name.clone())?,
+                ResidentCallTraceShape::PortSendConnected { .. } => {
+                    let connected = builder.atom(erly_symbols::Atom::known("connected"))?;
+                    builder.tuple(&[tracee, connected])?
+                }
                 ResidentCallTraceShape::PortSendClosed { .. } => {
                     builder.atom(erly_symbols::Atom::known("closed"))?
                 }
@@ -3243,7 +3289,9 @@ impl ResidentCallTraceRecipe {
                     )?,
                 },
             };
-            let payload = if let ResidentCallTraceShape::PortSendClosed { receiver } = &plan_shape {
+            let payload = if let ResidentCallTraceShape::PortSendConnected { receiver }
+            | ResidentCallTraceShape::PortSendClosed { receiver } = &plan_shape
+            {
                 Some(builder.pid(receiver.clone())?)
             } else if let ResidentCallTraceShape::PortOpen { driver_name, .. } = &plan_shape {
                 Some(builder.atom(driver_name.clone())?)
@@ -3387,6 +3435,10 @@ impl ResidentCallTraceRecipe {
             ResidentCallTraceShape::PortNameEvent { operation, name } => {
                 debug_assert!(roots.is_empty());
                 ResidentCallTraceRecipeKind::PortNameEvent { operation, name }
+            }
+            ResidentCallTraceShape::PortSendConnected { receiver } => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::PortSendConnected { receiver }
             }
             ResidentCallTraceShape::PortSendClosed { receiver } => {
                 debug_assert!(roots.is_empty());

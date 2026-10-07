@@ -3052,6 +3052,9 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRo
 
 #[cfg(feature = "beam")]
 enum SelectedPortLifecycleTrace<'a> {
+    SendConnected {
+        receiver: &'a DreamPid,
+    },
     Receive {
         message: &'a OwnedTerm,
     },
@@ -3104,6 +3107,13 @@ fn prepare_selected_port_lifecycle_trace(
                     dreamvm_process::ResidentCallTraceRecipe::port_receive(
                         port.clone(),
                         (*message).clone(),
+                        timestamp,
+                    )
+                }
+                SelectedPortLifecycleTrace::SendConnected { receiver } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_send_connected(
+                        port.clone(),
+                        (*receiver).clone(),
                         timestamp,
                     )
                 }
@@ -54116,6 +54126,7 @@ struct SelectedPortCloseTraceState {
     links: Vec<dreamvm_process::PreparedResidentPortExitDelivery>,
     downs: Option<dreamvm_port::PreparedPortTraceMonitorDownRetention>,
     closed_delivery: Option<dreamvm_port::PreparedPortClosedDelivery>,
+    connected_delivery: Option<dreamvm_port::PreparedPortConnectedDelivery>,
     completion: Option<SelectedPortCloseTraceCompletion>,
     connect: Option<(dreamvm_term::Port, DreamPid)>,
     input: Option<(dreamvm_term::Port, bool)>,
@@ -54214,6 +54225,28 @@ impl PreparedSelectedPortCloseTrace {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_connected_event(
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        receiver: &DreamPid,
+        scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
+    ) -> Result<Self, Option<Self>> {
+        Self::prepare_atomic_event(
+            state,
+            table,
+            sessions,
+            port,
+            SelectedPortLifecycleTrace::SendConnected { receiver },
+            scheduler_id,
+            port_senders,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_atomic_event(
         state: &mut ProcessState,
         table: &mut dreamvm_port::PortTable,
@@ -54241,6 +54274,7 @@ impl PreparedSelectedPortCloseTrace {
             links: Vec::new(),
             downs: None,
             closed_delivery: None,
+            connected_delivery: None,
             completion: None,
             connect: None,
             input: None,
@@ -54249,10 +54283,15 @@ impl PreparedSelectedPortCloseTrace {
         match sessions.selected_port_trace_routes(
             &identity,
             &domain,
-            if matches!(&event, SelectedPortLifecycleTrace::Receive { .. }) {
-                dreamvm_trace::registry::SelectedPortTraceClass::Receive
-            } else {
-                dreamvm_trace::registry::SelectedPortTraceClass::Ports
+            match &event {
+                SelectedPortLifecycleTrace::Receive { .. } => {
+                    dreamvm_trace::registry::SelectedPortTraceClass::Receive
+                }
+                SelectedPortLifecycleTrace::SendConnected { .. }
+                | SelectedPortLifecycleTrace::SendClosed { .. } => {
+                    dreamvm_trace::registry::SelectedPortTraceClass::Send
+                }
+                _ => dreamvm_trace::registry::SelectedPortTraceClass::Ports,
             },
         ) {
             Ok(routes) => prepared.storage[0].routes = Some(routes),
@@ -54309,6 +54348,7 @@ impl PreparedSelectedPortCloseTrace {
             links: Vec::new(),
             downs: None,
             closed_delivery: None,
+            connected_delivery: None,
             completion: None,
             connect: None,
             input: None,
@@ -54430,6 +54470,49 @@ impl PreparedSelectedPortCloseTrace {
     /// Admit the exact ACK SEND before the same accepted close executes.
     #[allow(
         clippy::too_many_arguments,
+        reason = "original connected ACK sources and captured route remain distinct"
+    )]
+    pub(crate) fn prepare_connected_send(
+        &mut self,
+        state: &mut ProcessState,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        receiver: &DreamPid,
+        scheduler_id: u32,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
+    ) -> Result<(), ()> {
+        let domain = table.identity_domain().clone();
+        let identity =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain).ok_or(())?;
+        let routes = sessions
+            .selected_port_trace_routes(
+                &identity,
+                &domain,
+                dreamvm_trace::registry::SelectedPortTraceClass::Send,
+            )
+            .map_err(|_| ())?;
+        self.storage[0].send_routes = Some(routes);
+        let routes = self.storage[0]
+            .send_routes
+            .as_ref()
+            .expect("original SEND route snapshot");
+        if !routes.routes().is_empty() {
+            self.storage[0].send_closed = Some(prepare_selected_port_lifecycle_trace(
+                state,
+                table,
+                port,
+                routes.routes(),
+                SelectedPortLifecycleTrace::SendConnected { receiver },
+                Some(scheduler_id),
+                port_senders,
+            )?);
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
         reason = "original close ACK sources and captured route remain distinct"
     )]
     pub(crate) fn prepare_closed_send(
@@ -54479,6 +54562,21 @@ impl PreparedSelectedPortCloseTrace {
         self.storage[0].closed_delivery = Some(delivery);
     }
 
+    pub(crate) fn retain_connected_delivery(
+        &mut self,
+        delivery: dreamvm_port::PreparedPortConnectedDelivery,
+    ) {
+        assert!(self.storage[0].connected_delivery.is_none());
+        self.storage[0].connected_delivery = Some(delivery);
+    }
+
+    pub(crate) fn discard_connect_link_event(&mut self) -> std::thread::Result<()> {
+        self.storage[0]
+            .event
+            .take()
+            .map_or(Ok(()), |event| event.retire())
+    }
+
     pub(crate) fn fence_owner_exit_downs(&mut self, receipt: &dreamvm_port::PortOwnerExitReceipt) {
         self.storage[0]
             .downs
@@ -54499,6 +54597,12 @@ impl PreparedSelectedPortCloseTrace {
         }
         if let Some(downs) = source.downs.as_mut() {
             table.restore_trace_monitor_down_suffix(downs);
+        }
+        if let Some(delivery) = source.connected_delivery.take() {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| delivery.commit(table))),
+                &mut first,
+            );
         }
         if let Some(delivery) = source.closed_delivery.take() {
             retain_first_panic(
@@ -54626,6 +54730,9 @@ impl PreparedSelectedPortCloseTrace {
         }
         if let Some(downs) = source.downs {
             retain_first_panic(downs.retire(), &mut first);
+        }
+        if let Some(delivery) = source.connected_delivery {
+            retain_first_panic(delivery.retire(), &mut first);
         }
         if let Some(delivery) = source.closed_delivery {
             retain_first_panic(delivery.retire(), &mut first);
@@ -73126,6 +73233,63 @@ impl ProcessKernel {
             port,
             operation,
             peer,
+            scheduler_id,
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_port_connect_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        peer: &DreamPid,
+        receiver: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        let mut trace = self.prepare_port_process_trace(
+            table,
+            sessions,
+            port,
+            &erly_symbols::Atom::known("getting_linked"),
+            peer,
+            scheduler_id,
+        )?;
+        match trace.prepare_connected_send(
+            &mut self.state,
+            table,
+            sessions,
+            port,
+            receiver,
+            scheduler_id,
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        ) {
+            Ok(()) => Ok(trace),
+            Err(()) => Err(Some(trace)),
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_connected_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        sessions: &dreamvm_trace::registry::SessionMap,
+        port: &dreamvm_term::Port,
+        receiver: &DreamPid,
+        scheduler_id: u32,
+    ) -> Result<PreparedSelectedPortCloseTrace, Option<PreparedSelectedPortCloseTrace>> {
+        PreparedSelectedPortCloseTrace::prepare_connected_event(
+            &mut self.state,
+            table,
+            sessions,
+            port,
+            receiver,
             scheduler_id,
             self.host_op_router
                 .as_ref()

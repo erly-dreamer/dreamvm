@@ -258,7 +258,8 @@ impl SelectedTracerEventDocumentSession {
             | ResidentTracePortParts::PortNameEvent { .. }
             | ResidentTracePortParts::PortOpen { .. }
             | ResidentTracePortParts::PortClosed { .. } => ("enabled_ports", "trace_ports"),
-            ResidentTracePortParts::PortSendClosed { .. } => ("enabled_send", "trace_send"),
+            ResidentTracePortParts::PortSendConnected { .. }
+            | ResidentTracePortParts::PortSendClosed { .. } => ("enabled_send", "trace_send"),
             ResidentTracePortParts::Send {
                 operation: ResidentSendTraceOperation::Receive,
                 ..
@@ -364,6 +365,18 @@ impl SelectedTracerEventDocumentSession {
                 port(tracee)?,
                 named_atom(name),
                 None,
+                None,
+            ),
+            ResidentTracePortParts::PortSendConnected {
+                tracee, receiver, ..
+            } => (
+                "send",
+                port(tracee)?,
+                Plan::Tuple(fields([
+                    port(tracee)?,
+                    named_atom(&erly_symbols::Atom::known("connected")),
+                ])?),
+                Some(pid(receiver)),
                 None,
             ),
             ResidentTracePortParts::PortSendClosed {

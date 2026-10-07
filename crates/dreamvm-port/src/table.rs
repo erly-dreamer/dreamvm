@@ -735,6 +735,48 @@ pub struct PreparedPortConnect {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
+/// Original preadmitted Connected delivery retained until its SEND trace settles.
+#[doc(hidden)]
+#[must_use = "the original acknowledgement must publish or retire its queue credit"]
+pub struct PreparedPortConnectedDelivery {
+    port: DreamPort,
+    owner: DreamPid,
+    credit: PendingPortDeliveryCredit,
+}
+
+impl PreparedPortConnectedDelivery {
+    /// Publish the exact acknowledgement without allocation.
+    ///
+    /// # Panics
+    /// Panics if called against another table or without its original queue seat.
+    pub fn commit(self, table: &mut PortTable) {
+        let Self {
+            port,
+            owner,
+            credit,
+        } = self;
+        credit.consume(table);
+        assert!(table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity());
+        table
+            .pending_port_deliveries
+            .push_back(SelectedPortDelivery {
+                port,
+                owner,
+                binary_mode: false,
+                owner_linked: false,
+                message: PortMessage::Connected,
+            });
+    }
+
+    /// Retire the unchanged acknowledgement and credit after restoring loans.
+    ///
+    /// # Errors
+    /// Returns the original retirement incident.
+    pub fn retire(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+    }
+}
+
 /// One live port-info driver callback retained until its result installs.
 #[doc(hidden)]
 #[must_use = "a prepared port-info callback must commit or release its reservation"]
@@ -950,6 +992,29 @@ impl PreparedPortConnect {
         profiled
     }
 
+    /// Move the original Connected acknowledgement after its owner effect.
+    ///
+    /// # Panics
+    /// Panics if the original target has not accepted or its credit was consumed.
+    #[doc(hidden)]
+    pub fn take_connected_delivery(&mut self) -> Option<PreparedPortConnectedDelivery> {
+        assert!(
+            self.target_profiled.is_some(),
+            "accepted owner effect precedes ACK handoff"
+        );
+        if !std::mem::take(&mut self.deliver_connected) {
+            return None;
+        }
+        Some(PreparedPortConnectedDelivery {
+            port: self.port.clone(),
+            owner: self.old_owner.clone(),
+            credit: self
+                .delivery_credit
+                .take()
+                .expect("original Connected queue credit"),
+        })
+    }
+
     /// Commit a classic bang on the original port home without a target link.
     /// The original token and acknowledgement credit remain retained until
     /// publication and postlease retirement.
@@ -962,6 +1027,24 @@ impl PreparedPortConnect {
         &mut self,
         table: &mut PortTable,
     ) -> dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
+        let Some(committed) = self.commit_bang_canonical(table) else {
+            return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
+        };
+        let outcome = committed.finish_callbacks();
+        self.finish_target_outcome(&outcome);
+        outcome
+    }
+
+    /// Commit only the original bang owner graph under the trace/Live fence.
+    /// The existing receipt retains the same profile callback for offguard finish.
+    ///
+    /// # Panics
+    /// Panics if this is not the original bang or its queue/graph credit was consumed.
+    #[doc(hidden)]
+    pub fn commit_bang_canonical(
+        &mut self,
+        table: &mut PortTable,
+    ) -> Option<SelectedPortConnectCommit> {
         assert!(
             self.deliver_connected,
             "bang retains its original acknowledgement"
@@ -972,32 +1055,23 @@ impl PreparedPortConnect {
             .expect("original bang acknowledgement credit");
         assert!(
             Arc::ptr_eq(&credit.reserved, &table.pending_port_delivery_credits),
-            "original bang executes on its exact table queue"
+            "original bang executes on its exact table queue",
         );
         let Some(ClassicPortSeat::Live { resource, .. }) = table.classic_ports.get(&self.port_id)
         else {
-            return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
+            return None;
         };
         let link = self.link.as_mut().expect("original bang graph credit");
         if !resource.connect_bang_with_graph(&self.new_owner, &self.old_owner, |update| {
             link.commit_target_owner(false, &mut false, update)
         }) {
-            return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
+            return None;
         }
-        let activation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.profile_activity.activate()
-        }));
-        let (profiled, incident) = match activation {
-            Ok(profiled) => (profiled, None),
-            Err(incident) => (self.profile_activity.captured_activation(), Some(incident)),
-        };
-        self.target_profiled = Some(profiled);
-        dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
-            accepted: true,
+        Some(SelectedPortConnectCommit {
             linked: false,
-            profiled,
-            incident,
-        }
+            target_profiled: None,
+            profile_activity: Arc::clone(&self.profile_activity),
+        })
     }
 
     /// Whether this original connect must be served at its proposed target.

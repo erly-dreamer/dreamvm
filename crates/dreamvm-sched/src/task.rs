@@ -3159,6 +3159,7 @@ impl PendingSelectedPortTrace {
                 | dreamvm_process::inbox::ResidentTracePortParts::GarbageCollection { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortProcessEvent { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortNameEvent { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortSendConnected { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortSendClosed { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortClosed { .. }
@@ -3371,7 +3372,10 @@ impl PendingSelectedPortTrace {
                 4,
                 operation.as_str(),
             ),
-            Parts::PortSendClosed {
+            Parts::PortSendConnected {
+                tracee, timestamp, ..
+            }
+            | Parts::PortSendClosed {
                 tracee, timestamp, ..
             } => (Event::Port(tracee.clone()), *timestamp, 5, "send"),
             Parts::PortOpen {
@@ -3583,6 +3587,7 @@ impl PendingSelectedPortTrace {
             }
             Parts::PortProcessEvent { .. }
             | Parts::PortNameEvent { .. }
+            | Parts::PortSendConnected { .. }
             | Parts::PortSendClosed { .. }
             | Parts::PortOpen { .. }
             | Parts::PortClosed { .. }
@@ -3600,6 +3605,17 @@ impl PendingSelectedPortTrace {
             }
             Parts::PortNameEvent { name, .. } => {
                 push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?
+            }
+            Parts::PortSendConnected {
+                tracee, receiver, ..
+            } => {
+                push_port_trace_tuple(&mut segments, 2)?;
+                push_port_trace_scalar(&mut segments, Event::Port(tracee.clone()))?;
+                push_port_trace_scalar(
+                    &mut segments,
+                    Event::Atom(erly_symbols::Atom::known("connected")),
+                )?;
+                push_port_trace_scalar(&mut segments, Event::Pid(receiver.clone()))?;
             }
             Parts::PortSendClosed { receiver, .. } => {
                 push_port_trace_scalar(

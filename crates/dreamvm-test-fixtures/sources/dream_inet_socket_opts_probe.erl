@@ -270,6 +270,13 @@ sibling_home(Parent) ->
         end,
         {connected, Self} = erlang:port_info(ExitSocket, connected),
         Self = self(),
+        true = erlang:port_connect(ExitSocket, Self),
+        ExitSocket ! {Self, {connect, Self}},
+        receive
+            {ExitSocket, connected} -> ok
+        after 5000 -> erlang:error(no_home_connected_ack)
+        end,
+        {connected, Self} = erlang:port_info(ExitSocket, connected),
         Parent ! {checked, self(), true}
     after 5000 -> erlang:error(no_home_ports)
     end.

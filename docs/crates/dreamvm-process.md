@@ -1786,7 +1786,10 @@ no detached graph role; destination preparation and retry recover those same
 scalars. The local mailbox builder, IP encoder and custom `enabled_ports` and
 `trace_ports` callbacks consume the same recipe, with optional timestamps.
 Closed events retain their separate exact owned reason. Process trace subjects
-and PID self-suppression retain their existing behavior.
+and PID self-suppression retain their existing behavior. A connected SEND recipe
+retains the original Port and receiver as scalars and builds the exact nested
+`{Port, connected}` message through the same mailbox, IP and custom send
+callback projections. Prepared-plan refusal recovers those same identities.
 
 The selected `trace_delivered/1` effect is rootless: it contains only the
 caller pid, validated `all` or VM-local pid target, and canonical reference.

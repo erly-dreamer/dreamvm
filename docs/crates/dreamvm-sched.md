@@ -443,6 +443,16 @@ code-server owner, leaving the source and stage in the Task's complete root
 inventory until canonical teardown; guard-free retirement rolls back an
 unfinished load before releasing its mutation permission.
 
+The original Home connect header preadmits getting-linked and connected SEND
+routes before the owner effect. A successful connect emits the exact SEND
+message even when it creates no new link; that case retires only the unused
+getting-linked event. A bang's original Connected delivery credit moves into
+this same accepted header and publishes after its trace callbacks. Refused
+preeffect admission retains the original request. Executed completion,
+callback retry and caller cancellation retain the original source and first
+incident without replaying the owner effect. This producer join does not admit
+additional trace flags or close the remaining driver-output SEND boundaries.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler

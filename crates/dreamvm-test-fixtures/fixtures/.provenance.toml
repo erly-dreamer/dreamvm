@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-07T10:26:44Z"
-git_commit       = "8036923f95257b2e42c7a22f7d496882374da2d7"
+generated_at     = "2026-10-07T11:02:33Z"
+git_commit       = "e99d02a81c7158c7e2612376647c56c2afdf1539"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -91,7 +91,7 @@ dirty_cpu_schedulers_online = "ccac2df5bc839a84e0ecbc9df75b882d7b18979f89d91200a
 discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b7636ca"
 dist_exit_link_drv = "7b8588d84db28ec8c5b525c322ff20b9c596b229cb48881746de597f111f237e"
 dist_monitor_failure_probe = "e23c69e0d43176dde13a39b2a2fbc27fdcb8dfa14353543ef5202251d1bbaa91"
-dream_inet_socket_opts_probe = "53d49683c40ea22dc95cb653b52c47ce498f1658df709552223b23823ac875e4"
+dream_inet_socket_opts_probe = "17b8329bc64d3b32dc126ec8579630dd9ebb45a1ceda4b5f06f21ca1cd6e4acb"
 dream_socket_ip_structured_opts_probe = "2579499609b5843a2ee0638d0ef530d7026095b8d482e282016eb1d426eb0e73"
 dream_socket_option_table_probe = "96a556eeffbde994c38cf3f6337747519a0c23e793d0b27a2038ba6657222254"
 dream_socket_sockaddr_ctype_probe = "8a8992d623a4bfe2cf86012067db1044294b61e50883c423e53b46b5a1592184"

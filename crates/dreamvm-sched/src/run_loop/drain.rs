@@ -4453,27 +4453,39 @@ impl Scheduler {
     fn finish_original_home_port_connect_trace(
         &mut self,
         mut trace: Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
-        linked: bool,
+        accepted: bool,
+        linked: Option<bool>,
         mut incident: Option<Box<dyn std::any::Any + Send>>,
     ) -> (
         Option<Box<dyn std::any::Any + Send>>,
         Option<crate::process_kernel::PreparedSelectedPortCloseTrace>,
     ) {
         use crate::process_kernel::retain_first_panic;
-        if !linked {
+        if !accepted {
             if let Some(trace) = trace.take() {
                 retain_first_panic(trace.retire(), &mut incident);
             }
-        } else if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
-            let mut trace = trace.take().expect("original builtin getting_linked event");
-            retain_first_panic(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
-                }))
-                .and_then(|result| result),
-                &mut incident,
-            );
-            retain_first_panic(trace.retire(), &mut incident);
+        } else {
+            if linked == Some(false)
+                && let Some(trace) = trace.as_mut()
+            {
+                retain_first_panic(trace.discard_connect_link_event(), &mut incident);
+            }
+            if trace.as_ref().is_some_and(|trace| trace.is_builtin()) {
+                let mut trace = trace.take().expect("original builtin getting_linked event");
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        trace.publish_builtin(&mut self.kernel, &mut self.io.port_table)
+                    }))
+                    .and_then(|result| result),
+                    &mut incident,
+                );
+                retain_first_panic(
+                    trace.publish_notifications(&mut self.kernel, &mut self.io.port_table),
+                    &mut incident,
+                );
+                retain_first_panic(trace.retire(), &mut incident);
+            }
         }
         (incident, trace)
     }
@@ -4652,6 +4664,7 @@ impl Scheduler {
     fn settle_original_home_port_connect(
         &mut self,
         port: &DreamPort,
+        caller: &DreamPid,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
         SelectedPortHomeExitSettlement,
@@ -4715,12 +4728,12 @@ impl Scheduler {
                     dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&original, &domain)
                         .expect("prepared original connect qualifies its Port");
                 let trace = if sessions.has_selected_port_trace(&identity, &domain) {
-                    match self.kernel.prepare_port_process_trace(
+                    match self.kernel.prepare_port_connect_trace(
                         &mut self.io.port_table,
                         &sessions,
                         &original,
-                        &Atom::known("getting_linked"),
                         &new_owner,
+                        caller,
                         self.id.0,
                     ) {
                         Ok(trace) => Some(trace),
@@ -4745,7 +4758,8 @@ impl Scheduler {
                             let outcome = committed.finish_callbacks();
                             let (incident, trace) = self.finish_original_home_port_connect_trace(
                                 trace,
-                                outcome.linked,
+                                true,
+                                Some(outcome.linked),
                                 outcome.incident,
                             );
                             return Ok((terminal(), incident, trace));
@@ -4837,8 +4851,51 @@ impl Scheduler {
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
                     Err(_) => return Ok((terminal(), None, None)),
                 };
-                let outcome = prepared.commit_bang_at_home(&mut self.io.port_table);
+                let vm = Arc::clone(&self.env.vm_registries);
+                let sessions = vm
+                    .trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let domain = self.io.port_table.identity_domain().clone();
+                let identity =
+                    dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
+                        .expect("prepared bang retains its original Port");
+                let mut trace = if sessions.has_selected_port_trace(&identity, &domain) {
+                    match self.kernel.prepare_port_connected_trace(
+                        &mut self.io.port_table,
+                        &sessions,
+                        port,
+                        &connected,
+                        self.id.0,
+                    ) {
+                        Ok(trace) => Some(trace),
+                        Err(trace) => {
+                            drop(sessions);
+                            drop(prepared);
+                            if let Some(trace) = trace
+                                && let Err(incident) = trace.retire()
+                            {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            return Err(restore());
+                        }
+                    }
+                } else {
+                    None
+                };
+                let committed = prepared.commit_bang_canonical(&mut self.io.port_table);
+                drop(sessions);
+                let outcome = committed
+                    .map_or_else(Outcome::default, |committed| committed.finish_callbacks());
+                prepared.finish_target_outcome(&outcome);
                 if outcome.accepted {
+                    if let Some(trace) = trace.as_mut() {
+                        trace.retain_connected_delivery(
+                            prepared
+                                .take_connected_delivery()
+                                .expect("accepted bang retains its ACK"),
+                        );
+                    }
                     prepared.finish_target_publication(&mut self.io.port_table);
                 }
                 let mut incident = outcome.incident;
@@ -4851,7 +4908,13 @@ impl Scheduler {
                         crate::host_attachment::retire_panic_contained(later);
                     }
                 }
-                return Ok((terminal(), incident, None));
+                let (incident, trace) = self.finish_original_home_port_connect_trace(
+                    trace,
+                    outcome.accepted,
+                    None,
+                    incident,
+                );
+                return Ok((terminal(), incident, trace));
             }
             call => call,
         };
@@ -4965,7 +5028,7 @@ impl Scheduler {
             }
         }
         let (incident, trace) =
-            self.finish_original_home_port_connect_trace(trace, linked, incident);
+            self.finish_original_home_port_connect_trace(trace, accepted, Some(linked), incident);
         Ok((
             if accepted {
                 terminal()
@@ -5412,13 +5475,13 @@ impl Scheduler {
             } => {
                 let mut executed = self.settle_original_home_port_connect(
                     port,
+                    caller,
                     Call::BangConnect {
                         connected,
                         new_owner,
                     },
                 );
-                if let Ok((_, incident, trace)) = &mut executed {
-                    assert!(trace.is_none(), "bang connect inserts no link endpoint");
+                if let Ok((_, incident, _trace)) = &mut executed {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))),
                         incident,
@@ -6790,7 +6853,7 @@ impl Scheduler {
             })
             | SelectedPortHomeCall::ConnectAwait { .. }
             | SelectedPortHomeCall::BangConnect { .. }) => {
-                match self.settle_original_home_port_connect(&port, call) {
+                match self.settle_original_home_port_connect(&port, completion.pid(), call) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
