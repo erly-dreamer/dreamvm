@@ -7307,6 +7307,7 @@ mod tests {
             .open_port(
                 &dreamvm_port::PortConfig {
                     program: "/bin/cat".into(),
+                    binary_mode: true,
                     ..Default::default()
                 },
                 actor.clone(),
@@ -7424,6 +7425,156 @@ mod tests {
         assert_eq!(
             Pin::new(&mut wait).poll(&mut context),
             Poll::Ready(Outcome::Applied { changed: false })
+        );
+        // The same real OS Port now belongs to the admitted native caller.
+        // Its generation-bound effects channel observes the actual Home result;
+        // no bytecode task or substitute write callback supplies that result.
+        let connect = sched
+            .io
+            .port_table
+            .prepare_port_connect(&port, tracer.clone())
+            .unwrap()
+            .unwrap();
+        assert!(connect.commit(&mut sched.io.port_table).is_ok());
+        let source_plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let nil = builder.nil()?;
+            let a = builder.small(i64::from(b'a'))?;
+            let a_tail = builder.cons(a, nil)?;
+            let l = builder.small(i64::from(b'l'))?;
+            let inner = builder.cons(l, a_tail)?;
+            let binary =
+                builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(b"t\n".to_vec()))?;
+            let binary_tail = builder.cons(binary, nil)?;
+            let inner_tail = builder.cons(inner, binary_tail)?;
+            let f = builder.small(i64::from(b'f'))?;
+            let source = builder.cons(f, inner_tail)?;
+            builder.select_result(source)
+        })
+        .unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            sched.kernel.state().term_domain_lease(),
+            source_plan,
+            |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let caller = dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+            dreamvm_node_substrate::HostOpSender::without_wake_in_domain(reply_tx, domain.clone())
+                .with_pid_directory(sched.kernel.state().pid_directory_handle()),
+            tracer.clone(),
+        )
+        .unwrap();
+        sched.raw_host_op_sender().send_recovering(
+            dreamvm_node_substrate::HostOp::SelectedPortHome(
+                dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                    port: port.clone(), resume_ip: 17,
+                    call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::CommandSource {
+                        data: source,
+                        policy: dreamvm_port::ResidentPortCommandPolicy::default(),
+                        return_role: dreamvm_port::ResidentPortReturnRole::True,
+                    },
+                    completion: caller.into(),
+                },
+            ),
+        ).expect("original flat command Home ingress");
+        let mut completion = None;
+        for _ in 0..64 {
+            let _ = sched.run_one();
+            if let Ok(op) = reply_rx.try_recv() {
+                completion = Some(op);
+                break;
+            }
+        }
+        let dreamvm_node_substrate::HostOp::Resident {
+            subject,
+            op: dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(mut completion),
+            ..
+        } = completion.expect("actual original caller completion")
+        else {
+            panic!("the original command returns only its resident Home completion");
+        };
+        assert_eq!(subject, tracer);
+        assert_eq!(completion.port, port);
+        assert_eq!(completion.resume_ip, 17);
+        assert!(completion.incident.is_none());
+        let dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Call(Ok(
+            ref mut terminal,
+        )) = completion.result
+        else {
+            panic!("actual OS command completes successfully");
+        };
+        let (outcome, suspended, role) = terminal.take_write().unwrap();
+        assert!(!suspended);
+        assert_eq!(role, dreamvm_port::ResidentPortReturnRole::True);
+        let dreamvm_port::SelectedPortWriteOutcome::Command(
+            dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future),
+        ) = outcome
+        else {
+            panic!("the original OS worker owns its real write trap");
+        };
+        let dreamvm_error::TrapCompletion::Resume(recipe) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), future)
+                .await
+                .expect("the original cat write completes");
+        // Physical echo proves the successful write independently of the opaque
+        // destination recipe. Existing BEAM command proofs cover its true return.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(recipe))).is_ok());
+        completion.retire().unwrap();
+        let expected_input = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("trace")),
+            erly_etf::Term::Port(port.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("receive")),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Pid(tracer.to_erly()),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("command")),
+                    erly_etf::Term::Binary(b"flat\n".to_vec()),
+                ]),
+            ]),
+        ]);
+        let expected_echo = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Port(port.to_erly()),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("data")),
+                erly_etf::Term::Binary(b"flat\n".to_vec()),
+            ]),
+        ]);
+        let mut input_seen = false;
+        let mut echo_seen = false;
+        for _ in 0..1000 {
+            let _ = sched.run_one();
+            match sched.test_take_mailbox_message(&tracer) {
+                Ok(Some(message)) => {
+                    let value = dreamvm_etf::owned_to_etf(message).unwrap();
+                    if value == expected_input {
+                        assert!(!input_seen, "the original command emits RECEIVE once");
+                        input_seen = true;
+                    } else {
+                        assert_eq!(value, expected_echo);
+                        assert!(!echo_seen, "the original driver echoes the command once");
+                        assert!(input_seen, "RECEIVE precedes the actual driver output");
+                        echo_seen = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => {}
+                Err(error) => panic!("original flat command observation failed: {error:?}"),
+            }
+            if input_seen && echo_seen {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            input_seen && echo_seen,
+            "the same source reaches RECEIVE and the real cat worker"
+        );
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "one original command completion"
         );
         let receipt =
             dreamvm_port::PortOwnerExitReceipt::new(Arc::clone(sched.io.port_table.data_notify()));
@@ -7722,7 +7873,22 @@ mod tests {
             let short = commands
                 .iter()
                 .find(|event| event.ranges.len() == 3)
-                .expect("short outputv has three genuine windows");
+                .unwrap_or_else(|| {
+                    panic!(
+                        "short outputv has three genuine windows, observed {:?}",
+                        commands
+                            .iter()
+                            .map(|event| event
+                                .ranges
+                                .iter()
+                                .map(|range| (
+                                    range.bytes().len(),
+                                    range.refc_info().map(|info| info.size)
+                                ))
+                                .collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    )
+                });
             let first = short.ranges[0].bytes();
             let header = 2 + usize::from(u16::from_be_bytes([first[0], first[1]]));
             assert_eq!(
