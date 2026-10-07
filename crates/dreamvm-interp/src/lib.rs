@@ -7551,6 +7551,7 @@ impl Drop for ResidentInitNotification {
 }
 
 struct ResidentStatelessBifCohort {
+    retirement_incident: Option<Box<dyn core::any::Any + Send>>,
     retirement: Option<StatelessRetirement>,
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -8058,16 +8059,18 @@ pub enum ResidentStatelessBifStagedTerminal {
     },
 }
 
-struct ResidentStatelessBifCallBackend {
+struct ResidentStatelessBifCallBackend<'call> {
+    retirement_incident: Option<&'call mut Option<Box<dyn core::any::Any + Send>>>,
     retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     terminal: Option<ResidentStatelessBifStagedTerminal>,
     direct_fixed_atoms: bool,
     prepared_fixed_atom: Option<erly_symbols::Atom>,
 }
 
-impl ResidentStatelessBifCallBackend {
+impl<'call> ResidentStatelessBifCallBackend<'call> {
     fn new(direct_fixed_atoms: bool) -> Self {
         Self {
+            retirement_incident: None,
             retained_pins: Vec::new(),
             terminal: None,
             direct_fixed_atoms,
@@ -8075,8 +8078,12 @@ impl ResidentStatelessBifCallBackend {
         }
     }
 
-    fn with_prepared_fixed_atom(prepared_fixed_atom: Option<erly_symbols::Atom>) -> Self {
+    fn with_prepared_fixed_atom(
+        prepared_fixed_atom: Option<erly_symbols::Atom>,
+        retirement_incident: &'call mut Option<Box<dyn core::any::Any + Send>>,
+    ) -> Self {
         Self {
+            retirement_incident: Some(retirement_incident),
             retained_pins: Vec::new(),
             terminal: None,
             direct_fixed_atoms: false,
@@ -8085,7 +8092,22 @@ impl ResidentStatelessBifCallBackend {
     }
 }
 
-impl NativeCallBackend for ResidentStatelessBifCallBackend {
+impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
+    fn retain_retirement_incident(
+        &mut self,
+        incident: Box<dyn core::any::Any + Send>,
+    ) -> Result<(), dreamvm_bif_traits::NativeCallRetirementIncidentRejection> {
+        use dreamvm_bif_traits::NativeCallRetirementIncidentRejection as Rejection;
+        let Some(slot) = self.retirement_incident.as_mut() else {
+            return Err(Rejection::Unsupported(incident));
+        };
+        if slot.is_some() {
+            return Err(Rejection::AlreadyRetained(incident));
+        }
+        **slot = Some(incident);
+        Ok(())
+    }
+
     fn retain_pin(
         &mut self,
         value: RegionSetPinnedTerm,
@@ -30229,6 +30251,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
         admitted.install(ResidentStatelessBifCohort {
+            retirement_incident: None,
             retirement: Some(retirement),
             generation,
             resume_ip,
@@ -42804,8 +42827,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ..
         } = self;
         let holder = resident_stateless_bif
-            .as_ref()
+            .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let holder: &mut ResidentStatelessBifCohort = holder;
         if holder.generation != target.generation
             || holder.terminal.is_some()
             || holder.once_terminal.is_some()
@@ -43064,8 +43088,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled);
 
-        let mut call_backend =
-            ResidentStatelessBifCallBackend::with_prepared_fixed_atom(prepared_fixed_atom);
+        let mut call_backend = ResidentStatelessBifCallBackend::with_prepared_fixed_atom(
+            prepared_fixed_atom,
+            &mut holder.retirement_incident,
+        );
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
         let extra = call.take_extra_reductions();
@@ -81045,6 +81071,59 @@ mod tests {
         assert!(process.take_ets_clear_retirement().is_none());
     }
 
+    static NATIVE_RETIREMENT_IN_SCOPE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static NATIVE_RETIREMENT_PAYLOAD_DROPS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static NATIVE_RETIREMENT_BODY_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct NativeRetirementPayload;
+    impl Drop for NativeRetirementPayload {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            assert!(!NATIVE_RETIREMENT_IN_SCOPE.load(Ordering::SeqCst));
+            NATIVE_RETIREMENT_PAYLOAD_DROPS.fetch_add(1, Ordering::SeqCst);
+            panic!("secondary native incident destructor");
+        }
+    }
+
+    #[dreamvm_bif_macro::bif(
+        module = "native_retirement_probe",
+        name = "accepted",
+        arity = 0,
+        cost = 1,
+        capability = "native-retirement-probe"
+    )]
+    fn accepted_native_retirement_probe<'call>(
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+        use std::sync::atomic::Ordering;
+        struct Owner;
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                std::panic::panic_any(NativeRetirementPayload);
+            }
+        }
+        NATIVE_RETIREMENT_BODY_CALLS.fetch_add(1, Ordering::SeqCst);
+        let outcome = call
+            .return_prepared_atom(args, Atom::known("ok"))
+            .expect("accepted terminal preadmitted");
+        let incident =
+            std::panic::catch_unwind(|| drop(Owner)).expect_err("source retirement panics");
+        match call.retain_retirement_incident(incident) {
+            Ok(()) => {}
+            Err(dreamvm_bif_traits::NativeCallRetirementIncidentRejection::Unsupported(
+                incident,
+            )) => std::panic::resume_unwind(incident),
+            Err(dreamvm_bif_traits::NativeCallRetirementIncidentRejection::AlreadyRetained(
+                incident,
+            )) => contain_inline_owned_drop(incident),
+        }
+        outcome
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
@@ -81095,7 +81174,7 @@ mod tests {
             }
         }
         let atoms = Arc::new(make_atom_table());
-        let bifs = BifTable::new();
+        let bifs = BifTable::with_capabilities(&["native-retirement-probe"]);
         let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
         let domain = activation
             .server
@@ -81267,6 +81346,77 @@ mod tests {
         assert!(process.take_resident_code_mutation_retirement().is_none());
         assert_eq!(process.ip, ip);
         assert_eq!(process.x_regs[0], original);
+        // The actual body backend borrows this original cold cohort. A prior
+        // trace incident remains first without dropping the new payload under loan.
+        for preexisting in [false, true] {
+            NATIVE_RETIREMENT_BODY_CALLS.store(0, Ordering::SeqCst);
+            NATIVE_RETIREMENT_PAYLOAD_DROPS.store(0, Ordering::SeqCst);
+            let request = match process.reserve_resident_stateless_bif(
+                ResidentBifTarget::Stateless(
+                    bifs.lookup("native_retirement_probe", "accepted", 0)
+                        .unwrap(),
+                ),
+                ResidentStatelessBifSite::Bif,
+                Register::X(0),
+                Label::NO_FAIL,
+                false,
+                process.dispatch_module.as_ref().unwrap().dispatch_borrow(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ) {
+                Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+                _ => panic!("original native operation admitted"),
+            };
+            let target = process.prepare_resident_stateless_bif(&request).unwrap();
+            if preexisting {
+                process.retain_resident_code_mutation_retirement(
+                    ResidentCodeMutationRetirement::Incident(Box::new("prior trace incident")),
+                );
+            }
+            let invocation = heap.with_term_scope(|mut scope| {
+                NATIVE_RETIREMENT_IN_SCOPE.store(true, Ordering::SeqCst);
+                let invocation = process
+                    .invoke_resident_stateless_bif(
+                        target,
+                        &mut scope,
+                        &bifs,
+                        Some(Atom::known("ok")),
+                    )
+                    .unwrap();
+                assert_eq!(NATIVE_RETIREMENT_PAYLOAD_DROPS.load(Ordering::SeqCst), 0);
+                NATIVE_RETIREMENT_IN_SCOPE.store(false, Ordering::SeqCst);
+                invocation
+            });
+            assert!(
+                matches!(invocation, ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(ref value), ref retained_pins
+            } if value.as_str() == "ok" && retained_pins.is_empty())
+            );
+            assert_eq!(NATIVE_RETIREMENT_BODY_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(process.ip, ip);
+            assert_eq!(process.x_regs[0], original);
+            process.clear_resident_stateless_bif();
+            let incident = process
+                .take_resident_code_mutation_retirement()
+                .unwrap()
+                .retire()
+                .expect_err("first incident retained");
+            if preexisting {
+                assert_eq!(
+                    incident.downcast_ref::<&'static str>(),
+                    Some(&"prior trace incident")
+                );
+                assert_eq!(NATIVE_RETIREMENT_PAYLOAD_DROPS.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(incident.is::<NativeRetirementPayload>());
+                assert_eq!(NATIVE_RETIREMENT_PAYLOAD_DROPS.load(Ordering::SeqCst), 0);
+                contain_inline_owned_drop(incident);
+                assert_eq!(NATIVE_RETIREMENT_PAYLOAD_DROPS.load(Ordering::SeqCst), 1);
+            }
+            assert!(process.take_resident_code_mutation_retirement().is_none());
+        }
         drop(process.dispatch_module.take());
         assert!(
             record.upgrade().is_none(),

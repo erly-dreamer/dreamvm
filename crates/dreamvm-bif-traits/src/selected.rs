@@ -1860,6 +1860,15 @@ impl<'build> NativeBuild<'_, 'build> {
     }
 }
 
+/// Exact owned refusal of the private retirement-incident handoff.
+#[doc(hidden)]
+pub enum NativeCallRetirementIncidentRejection {
+    /// This backend does not participate in postlease incident containment.
+    Unsupported(Box<dyn core::any::Any + Send>),
+    /// The original first incident is already retained by this backend.
+    AlreadyRetained(Box<dyn core::any::Any + Send>),
+}
+
 /// Erased implementation seam for unpublished return and exception terminals.
 ///
 /// Implementations stage into owner-minted private holders. Publication occurs
@@ -1868,6 +1877,19 @@ impl<'build> NativeBuild<'_, 'build> {
 /// caller can install the mapped exception as the only terminal.
 #[doc(hidden)]
 pub trait NativeCallBackend {
+    /// Retain the first owned retirement incident without changing the terminal.
+    /// A declined handoff returns the exact payload to its original owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unsupported` or `AlreadyRetained` with the unchanged payload.
+    fn retain_retirement_incident(
+        &mut self,
+        incident: Box<dyn core::any::Any + Send>,
+    ) -> Result<(), NativeCallRetirementIncidentRejection> {
+        Err(NativeCallRetirementIncidentRejection::Unsupported(incident))
+    }
+
     /// Retain one already owner-qualified transaction-local pin.
     ///
     /// An error leaves the private pin cohort unchanged.
@@ -1957,6 +1979,24 @@ impl<'call> NativeCall<'call> {
             _invariant: PhantomData,
             _thread_bound: PhantomData,
         }
+    }
+
+    /// Transfer an owned retirement incident after staging an accepted terminal.
+    ///
+    /// This does not replace the return or exception, repeat the body, or unwind
+    /// through its argument lender. The runtime retains the first incident for
+    /// its existing postlease containment boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact incident when this backend declines the handoff or
+    /// already retains one. The caller must independently contain that payload.
+    #[doc(hidden)]
+    pub fn retain_retirement_incident(
+        &mut self,
+        incident: Box<dyn core::any::Any + Send>,
+    ) -> Result<(), NativeCallRetirementIncidentRejection> {
+        self.backend.retain_retirement_incident(incident)
     }
 
     /// Record work beyond the dispatch descriptor's reduction charge.

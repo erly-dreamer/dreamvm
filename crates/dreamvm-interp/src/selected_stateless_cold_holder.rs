@@ -24,6 +24,7 @@ impl ResidentStatelessBifOwner {
         // Exhaustive field classification makes a new owning field require an
         // explicit decision here. Words remain the original lexical seats.
         let ResidentStatelessBifCohort {
+            retirement_incident,
             retirement,
             generation: _,
             resume_ip: _,
@@ -53,7 +54,8 @@ impl ResidentStatelessBifOwner {
             terminal,
             once_terminal,
         } = holder;
-        if !owner.same_owner(lender)
+        if retirement_incident.is_some()
+            || !owner.same_owner(lender)
             || !retirement
                 .as_ref()
                 .is_some_and(|cleanup| cleanup.0.is_empty())
@@ -103,6 +105,7 @@ impl ResidentStatelessBifOwner {
             }
         });
         cleanup.0.push(StatelessSources {
+            retirement_incident: holder.retirement_incident.take(),
             owner: Some(holder.owner),
             init_get_argument: holder.init_get_argument.take(),
             config_fd: holder
@@ -146,6 +149,7 @@ impl core::ops::DerefMut for ResidentStatelessBifOwner {
 /// Preadmitted cleanup backing; no execution seat or resume operation.
 pub struct StatelessRetirement(Vec<StatelessSources>);
 struct StatelessSources {
+    retirement_incident: Option<Box<dyn core::any::Any + Send>>,
     owner: Option<ExecutionModuleDispatchBorrow>,
     init_get_argument: Option<InitGetArgumentAnswer>,
     config_fd: Option<selected_config_fd::ConfigFdCancellation>,
@@ -185,6 +189,9 @@ impl StatelessRetirement {
             };
         }
         for sources in self.0 {
+            if let Some(incident) = sources.retirement_incident {
+                keep!(Err::<(), _>(incident));
+            }
             retire!(sources.owner);
             retire!(sources.init_get_argument);
             if let Some(owner) = sources.config_fd {

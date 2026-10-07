@@ -118,6 +118,13 @@ owner; `NativeOutcome` carries the selected installed terminal, trap future,
 yielding start, or mailbox-await start. This crate never schedules or publishes
 one of those effects itself.
 
+The private `NativeCall` retirement-incident handoff leaves an already staged
+terminal unchanged. The selected stateless backend borrows the original cold
+operation cohort's incident seat and retains its first incident without
+allocation. Unsupported backends and already-retained refusals return the exact
+payload with distinct typed reasons. The producer independently retires every
+detached owner and contains later incidents.
+
 ## BEAM behavior
 
 `BifArgs` holds the exact evaluated argument cohort. `TermRef` equality,

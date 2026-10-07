@@ -125,6 +125,17 @@ Local entry dispatch leaves a bound native entry to its actual NIF instruction
 after label and line metadata. A retained callback therefore issues and resumes
 at one instruction position rather than first issuing at the entry label.
 
+A selected stateless native body can retain its first retirement incident in
+its original cold operation cohort without replacing an already staged terminal.
+The backend borrows that incident seat; it owns no separate collector. Terminal
+retry preserves the same payload, and cold-owner withdrawal moves it into the
+original preadmitted `StatelessSources` allocation. Postlease cleanup independently
+retires all other sources and contains later incidents before reporting the first.
+Existing trace/code incidents remain in their original retirement role. The inline
+`StatelessRetirement` and idle process carrier extents do not change. Primitive
+trace and direct process-BIF backends without an original stateless cohort return
+an exact typed unsupported refusal.
+
 Selected `erlang:demonitor/2` dispatch with a valid `flush` option resolves
 the pinned OTP
 `erts_internal:flush_monitor_messages/3` export before reserving its call
