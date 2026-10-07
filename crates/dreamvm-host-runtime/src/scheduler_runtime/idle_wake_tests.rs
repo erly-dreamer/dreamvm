@@ -66,30 +66,36 @@ fn typed_gen_server_reply_wakes_an_idle_scheduler() {
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     #[cfg(feature = "beam")]
-    let mut scheduler =
+    let scheduler =
         super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
-    let mut scheduler = Scheduler::new();
-    spawn_typed_gen_server(
-        &mut scheduler,
-        atom("delayed_reply"),
-        DelayedReply {
-            entered: entered_tx,
-            release: Arc::clone(&release),
-        },
-        runtime.handle(),
-    )
-    .expect("spawn delayed service");
+    let scheduler = Scheduler::new();
 
     let (park_tx, park_rx) = std::sync::mpsc::channel();
-    let vm = SchedulerRuntime::spawn_inner_with_idle_park(
-        scheduler,
+    let service_release = Arc::clone(&release);
+    let vm = SchedulerRuntime::try_spawn_inner_with_idle_park(
+        vec![scheduler],
         runtime.handle().clone(),
         None,
         crate::process_tier::DEFAULT_THREAD_CEILING,
         LOST_WAKE_BACKSTOP.as_millis() as u64,
         Some(park_tx),
-    );
+        move |scheduler, handle| {
+            spawn_typed_gen_server(
+                scheduler,
+                atom("delayed_reply"),
+                DelayedReply {
+                    entered: entered_tx,
+                    release: service_release,
+                },
+                handle,
+            )
+            .expect("spawn delayed service");
+
+            Ok::<_, std::convert::Infallible>(None)
+        },
+    )
+    .expect("delayed service boots on its scheduler thread");
     park_rx
         .recv_timeout(Duration::from_secs(1))
         .expect("scheduler reaches its initial idle park");

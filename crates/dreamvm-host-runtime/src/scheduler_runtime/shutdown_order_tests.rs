@@ -84,18 +84,18 @@ fn shutdown_settles_runnable_work_before_beginning_service_teardown() {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
     let (module, function) = pending_work_module(&atoms, &bifs);
-    let mut scheduler = Scheduler::new(atoms, bifs);
-    let observer = scheduler
-        .try_test_admit_resident(SpawnOpts::default())
-        .expect("observer resident capacity");
-    scheduler
-        .test_with_resident_mut_rescheduled(&observer, |process| {
-            process.status = ProcessStatus::Waiting;
-        })
-        .expect("observer remains resident");
+    let scheduler = Scheduler::new(atoms, bifs);
     let (spawned_tx, spawned_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-    let mut runtime = SchedulerRuntime::spawn_with_service(scheduler, move |_, _| {
+    let mut runtime = SchedulerRuntime::spawn_with_service(scheduler, move |scheduler, _| {
+        let observer = scheduler
+            .try_test_admit_resident(SpawnOpts::default())
+            .expect("observer resident capacity");
+        scheduler
+            .test_with_resident_mut_rescheduled(&observer, |process| {
+                process.status = ProcessStatus::Waiting;
+            })
+            .expect("observer remains resident");
         Ok::<_, std::convert::Infallible>(BlockingSpawnService {
             module: Some(module),
             function,
