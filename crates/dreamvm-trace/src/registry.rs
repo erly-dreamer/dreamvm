@@ -3129,8 +3129,11 @@ impl SessionMap {
         routes
             .try_reserve_exact(count)
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        let retirement_count = count
+            .checked_mul(2)
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         retired
-            .try_reserve_exact(count)
+            .try_reserve_exact(retirement_count)
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         let count64 = u64::try_from(count)
             .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
@@ -3223,6 +3226,62 @@ impl SessionMap {
             prepared.retired.push(retired);
         }
     }
+    /// Withdraw only this original failed-start inheritance after its owed Out.
+    /// This uses the original birth retirement seats without allocation. A
+    /// destroyed or replaced session is left untouched; its original owners
+    /// already belong to that session's retirement transaction.
+    ///
+    /// # Errors
+    /// Returns revision exhaustion before withdrawing any association.
+    ///
+    /// # Panics
+    /// Panics if the original birth belongs to another VM or was not published.
+    pub fn retire_failed_selected_port_trace_birth(
+        &mut self,
+        prepared: &mut PreparedSelectedPortTraceBirth,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<(), SelectedTraceePublicationRejection> {
+        assert!(prepared.identity.belongs_to_vm(domain));
+        assert!(
+            prepared
+                .changes
+                .iter()
+                .all(|(_, publication)| publication.is_none())
+        );
+        let count = prepared
+            .changes
+            .iter()
+            .filter(|(reservation, _)| {
+                self.0.get(&reservation.session_id).is_some_and(|row| {
+                    selected_tracee_reservation_matches(row, reservation)
+                        && row
+                            .selected_port_tracees
+                            .contains_key(prepared.identity.port())
+                })
+            })
+            .count();
+        let count = u64::try_from(count)
+            .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
+        self.2
+            .checked_add(count)
+            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
+        for (reservation, _) in &prepared.changes {
+            let Some(row) = self.0.get_mut(&reservation.session_id) else {
+                continue;
+            };
+            if !selected_tracee_reservation_matches(row, reservation) {
+                continue;
+            }
+            if let Some((flags, association, _)) =
+                row.selected_port_tracees.remove(prepared.identity.port())
+            {
+                self.2 += 1;
+                prepared.retired.push(Some((flags, association)));
+            }
+        }
+        Ok(())
+    }
+
     /// Freeze original Port routes; callers run the retained message match
     /// program and module tracer callback before actual destination publication.
     ///

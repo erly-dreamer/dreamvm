@@ -44,6 +44,13 @@ vector capacity is admitted before destinations are retained; no mutable
 future-Port default is reread. Open lifecycle routes remain a distinct event
 selection over that same original birth.
 
+Prepared Port birth preadmits retirement storage for publication and failed
+start withdrawal in the same owner. Failed-start cleanup qualifies the exact
+original session, admits revision advancement before mutation, and retains
+withdrawn associations for offguard retirement. The start consumer still needs
+to publish inheritance before callback suspension and pair this cleanup with
+its owed Out before that boundary is complete.
+
 Port send and receive routes retain the original session message program.
 Their consumer must apply that program and the module tracer callback before
 publishing an event. The Port event subject is the original Port, never a PID
