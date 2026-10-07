@@ -696,6 +696,16 @@ and `old_uniq`; the final row supplies the function and label. A wire-decoded
 fun is normalized through the same projection only when its index, callable
 arity, and exact module digest match a raw loaded module.
 
+Ordinary fun-call dispatch qualifies its original register once under the
+lexical term lender. Callable arity is projected first; only a matching arity
+permits rootless metadata projection through that same borrow. Badfun and
+badarity retain their original exception request and argument roots before
+any tail deallocation or callable admission. Selected apply passes its already
+qualified metadata to the same dispatch body after its original argument-list
+and arity checks. Fold callback preflight retains its standalone exception
+projection. Environment copying and code-generation
+qualification remain their original owner transactions.
+
 `AllocateHeap` and `TestHeap` are GC handoff points. Their handlers record the
 live X-register extent and ask `dreamvm-gc` whether the requested heap words fit
 before advancing. On a shortfall in a scheduler slot, the handler yields at its

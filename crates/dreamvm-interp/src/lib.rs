@@ -70280,7 +70280,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 label,
             )
         } else {
-            self.dispatch_selected_call_fun(fun_register, argument_count, label, site, None)
+            self.dispatch_selected_call_fun_with_metadata(
+                fun_register,
+                argument_count,
+                label,
+                site,
+                None,
+                metadata,
+            )
         };
         self.finish_selected_dynamic_apply_outer(&step);
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
@@ -76339,7 +76346,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let arity_usize = *arity as usize;
 
         {
             let fun_index =
@@ -76347,11 +76353,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     opcode: 0,
                     name: "call_fun register coordinate",
                 })?;
-            if let Some(request) =
-                self.selected_call_fun_exception(Register::X(fun_index), arity_usize)?
-            {
-                return Err(request);
-            }
             self.dispatch_selected_call_fun(
                 Register::X(fun_index),
                 *arity,
@@ -76377,7 +76378,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let arity_usize = *arity as usize;
 
         {
             let fun_index =
@@ -76385,11 +76385,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     opcode: 0,
                     name: "call_fun_last register coordinate",
                 })?;
-            if let Some(request) =
-                self.selected_call_fun_exception(Register::X(fun_index), arity_usize)?
-            {
-                return Err(request);
-            }
             self.dispatch_selected_call_fun(
                 Register::X(fun_index),
                 *arity,
@@ -76448,13 +76443,96 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .and_then(|context| context.term_context)
             .ok_or(InterpError::MissingLexicalTermLender)?;
-        let metadata = terms
-            .fun_metadata(fun_word)
-            .map_err(|_| InterpError::MalformedLexicalOperand)?
-            .map_err(|_| InterpError::MalformedLexicalOperand)?
-            .ok_or(InterpError::MalformedLexicalOperand)?;
-        let metadata = resolve_selected_wire_local_fun(
+        let mut qualified = None;
+        terms
+            .with_term_ref(fun_word, &mut |term| {
+                qualified = Some(term.callable_arity().and_then(|callable_arity| {
+                    if callable_arity.and_then(|arity| usize::try_from(arity).ok())
+                        == Some(arity_usize)
+                    {
+                        term.fun_metadata()
+                            .map(|metadata| (callable_arity, metadata))
+                    } else {
+                        Ok((callable_arity, None))
+                    }
+                }));
+            })
+            .map_err(|_| InterpError::MalformedLexicalOperand)?;
+        let (callable_arity, metadata) = qualified
+            .expect("one qualified fun source invokes its lexical reader")
+            .map_err(|_| InterpError::MalformedLexicalOperand)?;
+        let exception = match callable_arity {
+            None => Some(ResidentCallFunExceptionKind::BadFun),
+            Some(arity) if usize::try_from(arity).ok() != Some(arity_usize) => {
+                Some(ResidentCallFunExceptionKind::BadArity)
+            }
+            Some(_) => None,
+        };
+        if let Some(kind) = exception {
+            let retained_fun_register = match fun_register {
+                Register::X(index) if usize::from(index) >= self.process.x_regs.len() => None,
+                register => Some(register),
+            };
+            return Err(self
+                .process
+                .request_call_fun_exception_materialization(
+                    arity_usize,
+                    retained_fun_register,
+                    kind,
+                )
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+        }
+        let metadata = metadata.ok_or(InterpError::MalformedLexicalOperand)?;
+        self.dispatch_selected_call_fun_with_metadata(
+            fun_register,
+            arity,
+            label,
+            site,
+            dealloc,
             metadata.into(),
+        )
+    }
+
+    /// Dispatch one callable from already qualified rootless metadata.
+    ///
+    /// Ordinary fun calls qualify arity and metadata in one source loan;
+    /// selected apply retains its existing badfun and argument-list ordering.
+    fn dispatch_selected_call_fun_with_metadata(
+        &mut self,
+        fun_register: Register,
+        arity: u32,
+        label: &'static str,
+        site: DispatchSite,
+        dealloc: Option<u16>,
+        metadata: SelectedFunDispatchMetadata,
+    ) -> Result<DispatchStep, InterpError> {
+        let arity_usize = arity as usize;
+        let fun_word = match fun_register {
+            Register::X(index) => {
+                let index = usize::from(index);
+                if let Some(word) = self.process.x_regs.get(index) {
+                    *word
+                } else if index < X_REG_COUNT {
+                    self.process.nil_word
+                } else {
+                    return Err(InterpError::RegisterOutOfBounds { reg: fun_register });
+                }
+            }
+            Register::Y(index) => {
+                let index = usize::from(index);
+                if index >= self.process.y_top {
+                    return Err(InterpError::RegisterOutOfBounds { reg: fun_register });
+                }
+                self.process.y_stack[self.process.y_top - 1 - index]
+            }
+        };
+        let terms = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|context| context.term_context)
+            .ok_or(InterpError::MissingLexicalTermLender)?;
+        let metadata = resolve_selected_wire_local_fun(
+            metadata,
             self.cur_module.activated_module(),
             self.process.module_table.as_ref(),
         );
@@ -76675,10 +76753,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        if let Some(request) = self.selected_call_fun_exception(*fun_reg, *arity as usize)? {
-            return Err(request);
-        }
-
         self.dispatch_selected_call_fun(*fun_reg, *arity, "CallFun2", DispatchSite::CallFun, None)
     }
 
@@ -76693,10 +76767,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-
-        if let Some(request) = self.selected_call_fun_exception(*fun_reg, *arity as usize)? {
-            return Err(request);
-        }
 
         self.dispatch_selected_call_fun(
             *fun_reg,
