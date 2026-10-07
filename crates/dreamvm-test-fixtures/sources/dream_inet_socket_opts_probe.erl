@@ -1,6 +1,6 @@
 %% The same socket-option differential driver runs under both escript engines.
 -module(dream_inet_socket_opts_probe).
--export([main/1, run_home/0, sibling_home/1]).
+-export([main/1, run_home/0, sibling_home/1, tcp_outputv_trace/1]).
 
 main(_) ->
     tcp_connected(),
@@ -81,6 +81,38 @@ tcp_outputv_geometry() ->
         ok = gen_tcp:send(C, Packed),
         {ok, Received} = gen_tcp:recv(A, byte_size(Expected), 2000),
         {Received =:= Expected, byte_size(Received)}
+    after
+        gen_tcp:close(C),
+        gen_tcp:close(A),
+        gen_tcp:close(L)
+    end.
+
+%% Test-only entry for the existing private Home RECEIVE association proof.
+%% Socket birth and command wrappers remain genuine loaded BEAM operations.
+tcp_outputv_trace(Controller) ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [binary, {active, false}], 2000),
+    {ok, A} = gen_tcp:accept(L, 2000),
+    try
+        Controller ! {tcp_outputv_ready, C},
+        receive tcp_outputv_go -> ok after 2000 -> error(trace_admission_timeout) end,
+        Backing = binary:copy(<<16#5a>>, 1024),
+        Aligned = binary:part(Backing, 7, 300),
+        Shifted = <<1:1, Backing/binary, 0:7>>,
+        <<_:1, Unaligned:300/binary, _/bitstring>> = Shifted,
+        Small = binary:part(Backing, 19, 80),
+        %% The first command stays below SMALL_WRITE_VEC; the second crosses
+        %% it and includes small leased leaves eligible for driver packing.
+        Short = [1, <<2,3>>, Aligned, Unaligned, 4],
+        Packed = lists:duplicate(20, [5, Small, <<6>>, <<>>]),
+        ok = gen_tcp:send(C, Short),
+        ok = gen_tcp:send(C, Packed),
+        Expected = iolist_to_binary([Short, Packed]),
+        {ok, Expected} = gen_tcp:recv(A, byte_size(Expected), 2000),
+        Controller ! tcp_outputv_done,
+        receive tcp_outputv_stop -> ok after 2000 -> error(trace_observation_timeout) end
     after
         gen_tcp:close(C),
         gen_tcp:close(A),

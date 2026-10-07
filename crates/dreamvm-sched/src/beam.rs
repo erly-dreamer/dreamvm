@@ -7293,7 +7293,9 @@ mod tests {
         use std::pin::Pin;
         use std::task::{Context, Poll, Waker};
 
-        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched = Scheduler::new(AtomTable::default(), bifs);
         sched
             .kernel
             .claim_resident_home()
@@ -7493,6 +7495,286 @@ mod tests {
         admission
             .retire()
             .expect("original code admission retires offloan");
+        // Reuse the actual Home mutation route for a genuine tcp_inet birth.
+        // ETF alone cannot observe retained iov backing, so inspect the same
+        // qualified binary ranges before projecting the envelope shape.
+        {
+            use dreamvm_term::{
+                OwnedTermBoundedVisitEvent as Event, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+                OwnedTermVisitCursorProgress as Progress, Port as DreamPort, RetainedBinaryRange,
+            };
+            use erly_symbols::Atom;
+            #[derive(Default)]
+            struct Geometry {
+                ports: Vec<DreamPort>,
+                ranges: Vec<RetainedBinaryRange>,
+            }
+            impl OwnedTermBoundedVisitor for Geometry {
+                type Error = ();
+                fn wants_retained_binary(&self) -> bool {
+                    true
+                }
+                fn retain_binary(&mut self, range: RetainedBinaryRange) -> Result<bool, ()> {
+                    self.ranges.push(range);
+                    Ok(true)
+                }
+                fn visit(&mut self, event: Event) -> Result<(), ()> {
+                    if let Event::Port(port) = event {
+                        self.ports.push(port);
+                    }
+                    Ok(())
+                }
+            }
+            fn observe(source: OwnedTerm) -> Geometry {
+                let mut cursor = OwnedTermVisitCursor::new(source);
+                let mut result = Geometry::default();
+                loop {
+                    match cursor.resume(&mut result, 64).unwrap() {
+                        Progress::Ready { .. } => return result,
+                        Progress::Pending { .. } => {}
+                        Progress::NeedCapacity { required, .. } => {
+                            cursor.reserve_work_capacity(required).unwrap()
+                        }
+                    }
+                }
+            }
+            fn take(sched: &mut Scheduler, pid: &DreamPid) -> Option<OwnedTerm> {
+                for _ in 0..64 {
+                    match sched.test_take_mailbox_message(pid) {
+                        Ok(value) => return value,
+                        Err(
+                            crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
+                                    ..
+                                },
+                            ),
+                        ) => {}
+                        Err(error) => panic!("original TCP trace observation failed: {error:?}"),
+                    }
+                }
+                panic!("original mailbox detach settles within its bounded turns")
+            }
+            let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+            for path in otp.ebin_dirs().unwrap() {
+                sched.code_path_mut().add_pathz(path);
+            }
+            let wrappers =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                    .unwrap();
+            sched
+                .activate_preloaded_module_batch(vec![wrappers])
+                .unwrap();
+            let fixture = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "dream_inet_socket_opts_probe",
+            ))
+            .unwrap();
+            let fixture_name = sched.atom_table().intern(fixture.name.as_str()).unwrap();
+            let owner = sched
+                .activate_preloaded_module_batch(vec![fixture])
+                .unwrap();
+            let owner = Arc::clone(owner.get(&fixture_name).unwrap());
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.pid(tracer.clone())?;
+                builder.select_result(value)
+            })
+            .unwrap();
+            let (argument, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                sched.kernel.state().term_domain_lease(),
+                plan,
+                |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
+            )
+            .unwrap();
+            assert!(!incident);
+            let function = sched.atom_table().intern("tcp_outputv_trace").unwrap();
+            let tcp_actor = sched.spawn_activated_module(
+                owner,
+                EntryPoint {
+                    function,
+                    args: vec![argument],
+                },
+                SpawnOpts::default(),
+            );
+            let mut ready = None;
+            for _ in 0..20_000 {
+                let _ = sched.run_one();
+                if let Some(message) = take(&mut sched, &tracer) {
+                    ready = Some(message);
+                    break;
+                }
+                sched.park_for_pending_trap(1);
+                tokio::task::yield_now().await;
+            }
+            let ready = ready.expect("genuine connected TCP reports its original Port");
+            let geometry = observe(ready);
+            assert_eq!(geometry.ports.len(), 1);
+            let tcp_port = geometry.ports[0].clone();
+            let tcp_admission: Arc<dyn SelectedTraceAdmissionCohort> =
+                match crate::selected_tracer_callback::admit_selected_trace_transaction(
+                    &sched.env.code_server,
+                    &sched.env.bifs.bif_table,
+                    &sched.env.bifs.process_bif_table,
+                    &domain,
+                )
+                .unwrap()
+                {
+                    crate::selected_tracer_callback::SelectedTracerAdmissionProgress::Admitted(
+                        value,
+                    ) => value,
+                    _ => panic!("actual loaded TCP wrapper cohort admits trace"),
+                };
+            let (ack, mut tcp_wait) = SelectedTraceChangeAck::channel();
+            let source = SelectedTraceChangeRequest {
+                request: YieldingTrace4Request {
+                    purpose: YieldingTrace4Purpose::Ordinary,
+                    session_id: dreamvm_trace::registry::SESSION_DEFAULT,
+                    target: YieldingTraceTarget::Port(tcp_port.clone()),
+                    enable: true,
+                    flags: dreamvm_trace::flags::TRACE_RECEIVE,
+                    destination: Some(YieldingTraceDestination::Process(tracer.clone())),
+                },
+                session: None,
+                admission: Some(Arc::clone(&tcp_admission)),
+                probe: None,
+                ack,
+            };
+            sched
+                .raw_host_op_sender()
+                .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortTraceMutation(
+                    SelectedPortTraceMutation::new(
+                        domain.clone(),
+                        tcp_actor.clone(),
+                        Box::new(Signal::SelectedTraceChange { request: source }),
+                    ),
+                ))
+                .unwrap();
+            for _ in 0..64 {
+                let _ = sched.run_one();
+                if matches!(Pin::new(&mut tcp_wait).poll(&mut context), Poll::Ready(_)) {
+                    break;
+                }
+            }
+            assert_eq!(
+                Pin::new(&mut tcp_wait).poll(&mut context),
+                Poll::Ready(Outcome::Applied { changed: false })
+            );
+            let go = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.atom(Atom::known("tcp_outputv_go"))?;
+                builder.select_result(value)
+            })
+            .unwrap();
+            sched
+                .kernel
+                .publish_selected_message_build_plan(&tcp_actor, go, true)
+                .unwrap();
+            let mut commands = Vec::new();
+            let mut done = false;
+            for _ in 0..20_000 {
+                let _ = sched.run_one();
+                while let Some(message) = take(&mut sched, &tracer) {
+                    if message
+                        .as_portable_atom()
+                        .is_some_and(|atom| atom == &Atom::known("tcp_outputv_done"))
+                    {
+                        done = true;
+                    } else {
+                        let envelope = dreamvm_etf::owned_to_etf(message.clone()).unwrap();
+                        if let erly_etf::Term::Tuple(fields) = &envelope {
+                            if fields.len() == 4 {
+                                if let erly_etf::Term::Tuple(input) = &fields[3] {
+                                    if input.len() == 2 {
+                                        if let erly_etf::Term::Tuple(command) = &input[1] {
+                                            if command.first()
+                                                == Some(&erly_etf::Term::Atom(Atom::known(
+                                                    "command",
+                                                )))
+                                            {
+                                                assert_eq!(
+                                                    fields[1],
+                                                    erly_etf::Term::Port(tcp_port.to_erly())
+                                                );
+                                                assert_eq!(
+                                                    input[0],
+                                                    erly_etf::Term::Pid(tcp_actor.to_erly())
+                                                );
+                                                commands.push(observe(message));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+                sched.park_for_pending_trap(1);
+                tokio::task::yield_now().await;
+            }
+            assert!(done, "both actual TCP callbacks and peer payload settle");
+            // RECEIVE also observes wrapper control callbacks. Command events
+            // are exactly the messages with retained binary-vector leaves.
+            assert_eq!(
+                commands.len(),
+                2,
+                "exact original command inputs publish once"
+            );
+            let short = commands
+                .iter()
+                .find(|event| event.ranges.len() == 3)
+                .expect("short outputv has three genuine windows");
+            let first = short.ranges[0].bytes();
+            let header = 2 + usize::from(u16::from_be_bytes([first[0], first[1]]));
+            assert_eq!(
+                short
+                    .ranges
+                    .iter()
+                    .map(|range| range.bytes().len())
+                    .collect::<Vec<_>>(),
+                vec![header + 3, 300, 301]
+            );
+            assert_eq!(
+                short
+                    .ranges
+                    .iter()
+                    .map(|range| range.refc_info().unwrap().size)
+                    .collect::<Vec<_>>(),
+                vec![header + 304, 1024, header + 304]
+            );
+            assert_eq!(
+                short.ranges[0].refc_info().unwrap().id,
+                short.ranges[2].refc_info().unwrap().id
+            );
+            assert_eq!(short.ranges[1].bytes(), vec![0x5a; 300]);
+            assert_eq!(&short.ranges[2].bytes()[..300], vec![0x5a; 300]);
+            let packed = commands
+                .iter()
+                .find(|event| event.ranges.len() == 1 && event.ranges[0].bytes().len() >= 1640)
+                .expect("packed outputv has one copied window");
+            let bytes = packed.ranges[0].bytes();
+            let header = 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+            assert_eq!(bytes.len(), header + 1640);
+            assert_eq!(packed.ranges[0].refc_info().unwrap().size, bytes.len());
+            let stop = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.atom(Atom::known("tcp_outputv_stop"))?;
+                builder.select_result(value)
+            })
+            .unwrap();
+            sched
+                .kernel
+                .publish_selected_message_build_plan(&tcp_actor, stop, true)
+                .unwrap();
+            for _ in 0..20_000 {
+                let _ = sched.run_one();
+                if !sched.test_contains_resident(&tcp_actor) {
+                    break;
+                }
+                sched.park_for_pending_trap(1);
+                tokio::task::yield_now().await;
+            }
+            assert!(!sched.test_contains_resident(&tcp_actor));
+            tcp_admission.retire().unwrap();
+        }
     }
 
     #[test]
