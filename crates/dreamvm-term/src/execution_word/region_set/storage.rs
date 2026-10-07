@@ -2370,6 +2370,13 @@ impl OwnedBitstringBytes {
         &self.bytes
     }
 
+    /// Whether the canonical ordinary bitstring builder stores this payload inline.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn uses_inline_storage(&self) -> bool {
+        self.bit_len <= BINARY_INLINE_BITS_LIMIT
+    }
+
     /// Return the exact significant bit extent.
     #[doc(hidden)]
     #[must_use]

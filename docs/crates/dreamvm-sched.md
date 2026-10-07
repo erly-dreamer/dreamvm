@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Fresh small writable-construction completion installs canonical inline output
+under the complete original running-root inventory. Refusal retains the same
+completed source on its original holder and request. The scheduler restores
+all rewritten roots before destination publication and holder retirement; the
+phase-one resource admission and ordered put effects are never replayed.
+
 Ordinary OS, RAM and IP flat commands restore their exact prepared input to
 the same original Home FIFO request before RECEIVE. Its callback settles before
 the dormant OS worker starts or the RAM/IP driver body parses the retained

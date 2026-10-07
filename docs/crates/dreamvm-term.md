@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+The ordinary bitstring builder's inline classification is also available to
+its fresh-construction completion producer. A finalized temporary writer may
+remain the original qualified completed source until canonical inline output
+is installed. Its pinned backing and charge remain accounted through normal
+root retirement; an inline result contains no active writer epoch.
+
 BEAM binary-match extraction preserves a qualified large carrier's original
 bit offset and backing, including byte-sized views beginning between bytes.
 The pinned sub-bitstring copy law applies at or below the ordinary inline limit.

@@ -728,10 +728,12 @@ pub(crate) enum RunningWritableConstructionPhaseOne {
     Fatal(dreamvm_interp::WritableConstructionSettlementFailure),
 }
 
-/// Outcome of the non-yielding selected writable put and publication phase.
+/// Outcome of selected puts and their original destination publication phase.
 #[cfg(feature = "beam")]
 pub(crate) enum RunningWritableConstructionPostAppend {
     Installed,
+    /// The original finalized source waits for destination storage.
+    Retry,
     Branched,
     ExceptionRequired,
     Fatal(dreamvm_interp::WritableConstructionSettlementFailure),
@@ -762,6 +764,7 @@ pub(crate) enum RunningWritableConstructionException {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningWritableConstructionSettlement {
     Installed,
+    /// Retain the original construction before phase one or after completed puts.
     RetryPhaseOne(dreamvm_interp::WritableConstructionSettlementRequest),
     RetryException(dreamvm_interp::WritableConstructionSettlementRequest),
     Fatal(dreamvm_interp::InterpError),
@@ -29154,6 +29157,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         match prepared {
             Ok(dreamvm_interp::WritableConstructionPreparation::Ready) => {}
+            Ok(dreamvm_interp::WritableConstructionPreparation::FinalizationReady) => {
+                return RunningWritableConstructionPhaseOne::Installed;
+            }
             Ok(dreamvm_interp::WritableConstructionPreparation::SemanticFailure) => {
                 return RunningWritableConstructionPhaseOne::SemanticFailure;
             }
@@ -29864,13 +29870,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::WritableConstructionSettlementRequest,
     ) -> RunningWritableConstructionPostAppend {
-        let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
-        match task
-            .interp
-            .finish_writable_construction_postappend(&terms, request)
-        {
+        let outcome = {
+            let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+            task.interp
+                .finish_writable_construction_postappend(&terms, request)
+        };
+        match outcome {
             Ok(dreamvm_interp::WritableConstructionPostAppendOutcome::Installed) => {
                 RunningWritableConstructionPostAppend::Installed
+            }
+            Ok(dreamvm_interp::WritableConstructionPostAppendOutcome::FreshInlineReady) => {
+                self.install_running_fresh_inline_writable_construction(task, heap_scope, request)
             }
             Ok(dreamvm_interp::WritableConstructionPostAppendOutcome::Branched) => {
                 RunningWritableConstructionPostAppend::Branched
@@ -29879,6 +29889,97 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 RunningWritableConstructionPostAppend::ExceptionRequired
             }
             Err(failure) => RunningWritableConstructionPostAppend::Fatal(failure),
+        }
+    }
+
+    /// Install ordinary small output from the same finalized construction root.
+    fn install_running_fresh_inline_writable_construction(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::WritableConstructionSettlementRequest,
+    ) -> RunningWritableConstructionPostAppend {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
+        use dreamvm_interp::WritableConstructionSettlementFailure as Failure;
+        let plan = {
+            let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+            task.interp
+                .fresh_inline_writable_construction_plan(&terms, request)
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(Failure::Allocation) => return RunningWritableConstructionPostAppend::Retry,
+            Err(failure) => return RunningWritableConstructionPostAppend::Fatal(failure),
+        };
+        let x_extent = request.live();
+        let y_extent = task.interp.initialized_y_root_extent();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let root_map = match root_plan.terminal_term_build_root_map() {
+            Ok(map) => map,
+            Err(_) => return RunningWritableConstructionPostAppend::Fatal(Failure::RootInventory),
+        };
+        let atom_table = self.context.state.arc_atom_table();
+        let attempt = self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_term_build(
+                    term_lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(BuildFailure::RootScratchAllocationFailure)
+                    | Err(BuildFailure::Plan(
+                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                    )) => return Err(Failure::Allocation),
+                    Err(BuildFailure::Inventory(_)) => return Err(Failure::RootInventory),
+                    Err(
+                        BuildFailure::TermDomain(_) | BuildFailure::Pins(_) | BuildFailure::Plan(_),
+                    ) => {
+                        return Err(Failure::HeapInstall);
+                    }
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .expect("fresh inline completion admits the original writer and all roots");
+                let commit = prepared.build().map_err(|error| match error {
+                    dreamvm_term::RegionSetTermBuildRejection::Allocation => Failure::Allocation,
+                    _ => Failure::HeapInstall,
+                })?;
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                drop(retained_zero_roots);
+                if retirement_incident {
+                    return Err(Failure::HeapInstall);
+                }
+                Ok(built)
+            },
+        );
+        match attempt {
+            Ok(Ok(built)) => {
+                let mut result = heap_scope.nil();
+                built.publish_into(&mut result);
+                match task
+                    .interp
+                    .finish_fresh_inline_writable_construction(request, result)
+                {
+                    Ok(()) => RunningWritableConstructionPostAppend::Installed,
+                    Err(failure) => RunningWritableConstructionPostAppend::Fatal(failure),
+                }
+            }
+            Ok(Err(Failure::Allocation)) => RunningWritableConstructionPostAppend::Retry,
+            Ok(Err(failure)) => RunningWritableConstructionPostAppend::Fatal(failure),
+            Err(_) => RunningWritableConstructionPostAppend::Fatal(Failure::RootInventory),
         }
     }
 
@@ -29962,6 +30063,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         match self.finish_running_writable_construction_postappend(task, heap_scope, &request) {
+            RunningWritableConstructionPostAppend::Retry => {
+                RunningWritableConstructionSettlement::RetryPhaseOne(request)
+            }
             RunningWritableConstructionPostAppend::Installed
             | RunningWritableConstructionPostAppend::Branched => {
                 RunningWritableConstructionSettlement::Installed

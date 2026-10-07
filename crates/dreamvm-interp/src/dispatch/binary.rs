@@ -712,6 +712,12 @@ pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>
     }
     if matches!(
         holder.stage,
+        crate::ResidentWritableConstructionStage::FreshInline
+    ) {
+        return Ok(crate::WritableConstructionPreparation::FinalizationReady);
+    }
+    if matches!(
+        holder.stage,
         crate::ResidentWritableConstructionStage::SizedReady {
             placeholder: Some(_),
             ..
@@ -1287,6 +1293,12 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
     }
     if matches!(
         holder.stage,
+        crate::ResidentWritableConstructionStage::FreshInline
+    ) {
+        return Ok(crate::WritableConstructionPostAppendOutcome::FreshInlineReady);
+    }
+    if matches!(
+        holder.stage,
         crate::ResidentWritableConstructionStage::PreAppendFailure { .. }
             | crate::ResidentWritableConstructionStage::PostAppendFailure { .. }
     ) {
@@ -1532,6 +1544,7 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
             .finish_active_writable_tail(writer, source_bits, tail)
             .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?,
         crate::WritableConstructionFinishDisposition::FreshOrdinary => {
+            let inline = tail.uses_inline_storage();
             if source_bits != 0 {
                 return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
             }
@@ -1541,6 +1554,14 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
             terms
                 .finalize_fresh_writable_binary(writer)
                 .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+            if inline {
+                process
+                    .resident_writable_construction
+                    .as_mut()
+                    .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?
+                    .stage = crate::ResidentWritableConstructionStage::FreshInline;
+                return Ok(crate::WritableConstructionPostAppendOutcome::FreshInlineReady);
+            }
         }
     }
     let holder = process

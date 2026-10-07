@@ -11412,6 +11412,9 @@ enum ResidentWritableConstructionStage {
         finish: WritableConstructionFinishDisposition,
         retirement_incident: bool,
     },
+    /// Ordered puts and writer finalization completed once. The same rooted
+    /// writer retains the small immutable payload until destination installation.
+    FreshInline,
     /// One ordered put rejected after phase one; no put may replay.
     PostAppendFailure {
         failure: ResidentWritableBuildFailure,
@@ -11491,6 +11494,8 @@ pub struct WritableConstructionActivatedSource {
 #[doc(hidden)]
 pub enum WritableConstructionPreparation {
     Ready,
+    /// Phase one and every put already completed; only inline publication remains.
+    FinalizationReady,
     SemanticFailure,
 }
 
@@ -11499,6 +11504,8 @@ pub enum WritableConstructionPreparation {
 #[doc(hidden)]
 pub enum WritableConstructionPostAppendOutcome {
     Installed,
+    /// The original completed source requires canonical inline installation.
+    FreshInlineReady,
     Branched,
     ExceptionRequired,
 }
@@ -39740,6 +39747,95 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &WritableConstructionSettlementRequest,
     ) -> Result<WritableConstructionPostAppendOutcome, WritableConstructionSettlementFailure> {
         dispatch::binary::finish_selected_writable_construction(self, terms, request)
+    }
+
+    /// Prepare canonical inline output from the exact completed writer root.
+    ///
+    /// Storage refusal leaves the finalized source and every operand root in
+    /// the original holder. Neither phase one nor any ordered put is replayed.
+    ///
+    /// # Errors
+    /// Returns an exact request, projection, or scratch-allocation rejection.
+    #[doc(hidden)]
+    pub fn fresh_inline_writable_construction_plan(
+        &self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<dreamvm_term::PreparedTermBuildPlan, WritableConstructionSettlementFailure> {
+        use WritableConstructionSettlementFailure as Failure;
+        let holder = self
+            .resident_writable_construction
+            .as_ref()
+            .ok_or(Failure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+            || !matches!(holder.stage, ResidentWritableConstructionStage::FreshInline)
+        {
+            return Err(Failure::StaleRequest);
+        }
+        let mut projected = None;
+        terms
+            .with_term_ref(holder.phase_one_writer, &mut |term| {
+                projected = Some(term.prepare_binary_match_source());
+            })
+            .map_err(|_| Failure::HeapInstall)?;
+        let source = projected
+            .ok_or(Failure::HeapInstall)?
+            .map_err(|error| match error {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => Failure::Allocation,
+                _ => Failure::HeapInstall,
+            })?
+            .ok_or(Failure::HeapInstall)?;
+        let bits = source.bit_end();
+        dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.binary_match_value(
+                &source,
+                &dreamvm_term::PreparedResidentBinaryMatchValue::Binary {
+                    bit_start: 0,
+                    bit_len: bits,
+                },
+            )?;
+            builder.select_result(value)
+        })
+        .map_err(|error| match error {
+            dreamvm_term::RegionSetTermBuildRejection::Allocation => Failure::Allocation,
+            _ => Failure::HeapInstall,
+        })
+    }
+
+    /// Publish an installed inline output and retire the original construction.
+    ///
+    /// # Errors
+    /// Rejects a stale original site or a non-finalized construction stage.
+    #[doc(hidden)]
+    pub fn finish_fresh_inline_writable_construction(
+        &mut self,
+        request: &WritableConstructionSettlementRequest,
+        result: ProcessWord,
+    ) -> Result<(), WritableConstructionSettlementFailure> {
+        use WritableConstructionSettlementFailure as Failure;
+        let holder = self
+            .resident_writable_construction
+            .as_ref()
+            .ok_or(Failure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+            || !matches!(holder.stage, ResidentWritableConstructionStage::FreshInline)
+        {
+            return Err(Failure::StaleRequest);
+        }
+        let next_ip = self.ip.checked_add(1).ok_or(Failure::PostcommitInvariant)?;
+        let holder = self
+            .resident_writable_construction
+            .take()
+            .ok_or(Failure::StaleRequest)?;
+        *self.prepared_operand_destination_slot(holder.dst) = result;
+        self.ip = next_ip;
+        Ok(())
     }
 
     /// Prepare the exact EEP-54 terminal retained by a failed writable build.

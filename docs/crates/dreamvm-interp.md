@@ -1,5 +1,13 @@
 # dreamvm-interp
 
+Ordinary fresh binary construction retains phase-one admission and ordered put
+failure precedence. After all puts, the same finalized writer root retains a
+small completed payload while canonical inline destination installation retries.
+The original holder inventories that root; retries cannot repeat encoding,
+writer finalization or the copied-bit charge. Append writers and large ordinary
+results retain their existing leased publication law. The inline distinction is
+the pinned ordinary bitstring rule, not a separate driver packing policy.
+
 Classic socket birth retains its parsed dormant plan in the original selected
 port recipe. Its request keeps the exact module, IP and destination coordinates;
 the original argument prefix remains in the ordinary interpreter inventory.
