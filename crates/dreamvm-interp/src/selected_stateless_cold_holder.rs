@@ -151,6 +151,7 @@ impl core::ops::DerefMut for ResidentStatelessBifOwner {
 
 /// Preadmitted cleanup backing; no execution seat or resume operation.
 pub struct StatelessRetirement(Vec<StatelessSources>);
+#[derive(Default)]
 struct StatelessSources {
     trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,
@@ -172,6 +173,24 @@ struct StatelessSources {
     yielding: Option<dreamvm_error::YieldingBifStart>,
 }
 impl StatelessRetirement {
+    // Admit an empty original source before any session upgrade or removal.
+    pub(super) fn try_admit_trace_sources() -> Result<Self, NativeCallBackendRejection> {
+        let mut sources = Vec::new();
+        sources
+            .try_reserve_exact(1)
+            .map_err(|_| NativeCallBackendRejection::Allocation)?;
+        sources.push(StatelessSources::default());
+        Ok(Self(sources))
+    }
+
+    pub(super) fn trace_sources_mut(&mut self) -> TraceSessionSourceSlots<'_> {
+        let source = self.0.first_mut().expect("admitted direct process source");
+        (
+            &mut source.trace_session_retirement,
+            &mut source.retirement_incident,
+        )
+    }
+
     pub(super) fn retire(self) -> std::thread::Result<()> {
         let mut first = None;
         macro_rules! keep {

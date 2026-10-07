@@ -6334,6 +6334,7 @@ enum SelectedTracePatternCompileState {
     Admission,
     AwaitingDetach,
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
+    CancelledDetach(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     Compiling(SelectedTraceMatchCompileWorkspace),
     Ready(Arc<SelectedTraceMatchProgram>),
     Flags {
@@ -6431,7 +6432,6 @@ impl SelectedTracePatternCompileOwner {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     drop(holder.plan.session_handle.take())
                 })),
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(holder))),
             ] {
                 if let Err(incident) = result {
                     if first.is_none() {
@@ -6439,6 +6439,36 @@ impl SelectedTracePatternCompileOwner {
                     } else {
                         contain_inline_owned_drop(incident);
                     }
+                }
+            }
+            let state = core::mem::replace(
+                &mut holder.state,
+                SelectedTracePatternCompileState::Admission,
+            );
+            let result = match state {
+                SelectedTracePatternCompileState::CancelledDetach(detach) => {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| detach.retire()))
+                    {
+                        Ok(result) => result,
+                        Err(incident) => Err(incident),
+                    }
+                }
+                state => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
+            };
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    contain_inline_owned_drop(incident);
+                }
+            }
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(holder)))
+            {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    contain_inline_owned_drop(incident);
                 }
             }
         }
@@ -8134,7 +8164,13 @@ pub enum ResidentStatelessBifStagedTerminal {
     },
 }
 
+type TraceSessionSourceSlots<'a> = (
+    &'a mut Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
+    &'a mut Option<Box<dyn core::any::Any + Send>>,
+);
+
 struct ResidentStatelessBifCallBackend<'call> {
+    direct_retirement: Option<&'call mut Option<ResidentCodeMutationRetirement>>,
     trace_session_retirement:
         Option<&'call mut Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>>,
     retirement_incident: Option<&'call mut Option<Box<dyn core::any::Any + Send>>>,
@@ -8147,6 +8183,7 @@ struct ResidentStatelessBifCallBackend<'call> {
 impl<'call> ResidentStatelessBifCallBackend<'call> {
     fn new(direct_fixed_atoms: bool) -> Self {
         Self {
+            direct_retirement: None,
             trace_session_retirement: None,
             retirement_incident: None,
             retained_pins: Vec::new(),
@@ -8164,6 +8201,7 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
         >,
     ) -> Self {
         Self {
+            direct_retirement: None,
             trace_session_retirement: Some(trace_session_retirement),
             retirement_incident: Some(retirement_incident),
             retained_pins: Vec::new(),
@@ -8174,15 +8212,52 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
     }
 }
 
+impl ResidentStatelessBifCallBackend<'_> {
+    fn direct_trace_sources_mut(&mut self) -> Option<TraceSessionSourceSlots<'_>> {
+        match self.direct_retirement.as_deref_mut()?.as_mut()? {
+            ResidentCodeMutationRetirement::Stateless(sources) => Some(sources.trace_sources_mut()),
+            ResidentCodeMutationRetirement::TraceCleanup(sources) => {
+                Some(sources.stateless.as_mut()?.trace_sources_mut())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
     fn prepare_trace_session_retirements(
         &mut self,
         count: usize,
     ) -> Result<(), NativeCallBackendRejection> {
-        let rows = self
-            .trace_session_retirement
-            .as_mut()
-            .ok_or(NativeCallBackendRejection::Invariant)?;
+        if self.trace_session_retirement.is_none() {
+            let slot = self
+                .direct_retirement
+                .as_deref_mut()
+                .ok_or(NativeCallBackendRejection::Invariant)?;
+            if matches!(&*slot, Some(ResidentCodeMutationRetirement::Stateless(_)))
+                || matches!(&*slot, Some(ResidentCodeMutationRetirement::TraceCleanup(sources)) if sources.stateless.is_some())
+            {
+                return Err(NativeCallBackendRejection::Invariant);
+            }
+            let sources = StatelessRetirement::try_admit_trace_sources()?;
+            // Install before the body can acquire an owner. Unwind therefore
+            // leaves the source in the existing postlease retirement slot.
+            let mut combined = ResidentTraceRetirement::empty();
+            if let Some(previous) = slot.take() {
+                combined.absorb(previous);
+            }
+            combined.absorb(ResidentCodeMutationRetirement::Stateless(sources));
+            *slot = Some(ResidentCodeMutationRetirement::TraceCleanup(combined));
+        }
+        let rows = if self.trace_session_retirement.is_some() {
+            self.trace_session_retirement
+                .as_deref_mut()
+                .expect("existing cohort")
+        } else {
+            self.direct_trace_sources_mut()
+                .ok_or(NativeCallBackendRejection::Invariant)?
+                .0
+        };
         if !rows.is_empty() {
             return Err(NativeCallBackendRejection::Invariant);
         }
@@ -8198,10 +8273,15 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
             std::sync::Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>,
         >,
     ) -> Result<(), NativeCallBackendRejection> {
-        let rows = self
-            .trace_session_retirement
-            .as_mut()
-            .ok_or(NativeCallBackendRejection::Invariant)?;
+        let rows = if self.trace_session_retirement.is_some() {
+            self.trace_session_retirement
+                .as_deref_mut()
+                .expect("existing cohort")
+        } else {
+            self.direct_trace_sources_mut()
+                .ok_or(NativeCallBackendRejection::Invariant)?
+                .0
+        };
         let slot = rows
             .iter_mut()
             .find(|source| source.handle.is_none())
@@ -8214,10 +8294,15 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
         &mut self,
         remove: &mut dyn FnMut() -> Option<dreamvm_trace::registry::TraceRegistry>,
     ) -> Result<(), NativeCallBackendRejection> {
-        let rows = self
-            .trace_session_retirement
-            .as_mut()
-            .ok_or(NativeCallBackendRejection::Invariant)?;
+        let rows = if self.trace_session_retirement.is_some() {
+            self.trace_session_retirement
+                .as_deref_mut()
+                .expect("existing cohort")
+        } else {
+            self.direct_trace_sources_mut()
+                .ok_or(NativeCallBackendRejection::Invariant)?
+                .0
+        };
         let slot = rows
             .iter_mut()
             .find(|source| source.registry.is_none())
@@ -8231,13 +8316,19 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
         incident: Box<dyn core::any::Any + Send>,
     ) -> Result<(), dreamvm_bif_traits::NativeCallRetirementIncidentRejection> {
         use dreamvm_bif_traits::NativeCallRetirementIncidentRejection as Rejection;
-        let Some(slot) = self.retirement_incident.as_mut() else {
+        let slot = if self.retirement_incident.is_some() {
+            self.retirement_incident
+                .as_deref_mut()
+                .expect("existing cohort")
+        } else if let Some((_, slot)) = self.direct_trace_sources_mut() {
+            slot
+        } else {
             return Err(Rejection::Unsupported(incident));
         };
         if slot.is_some() {
             return Err(Rejection::AlreadyRetained(incident));
         }
-        **slot = Some(incident);
+        *slot = Some(incident);
         Ok(())
     }
 
@@ -29880,7 +29971,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Option<ResidentCodeMutationRetirement> {
         self.clear_resident_stateless_bif();
         self.clear_selected_call_trace();
-        self.withdraw_selected_trace_pattern_meta();
+        self.clear_selected_trace_pattern_compile();
         let source = self
             .yielding_bif
             .as_mut()
@@ -40575,29 +40666,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    fn withdraw_selected_trace_pattern_meta(&mut self) {
-        if let Some(admission) = self
-            .selected_trace_pattern_compile
-            .as_mut()
-            .and_then(|holder| holder.plan.meta_admission.take())
-        {
-            self.retain_resident_code_mutation_retirement(
-                ResidentCodeMutationRetirement::TraceAdmission(admission),
-            );
-        }
-        if let Some(tracer) = self
-            .selected_trace_pattern_compile
-            .as_mut()
-            .and_then(|holder| holder.plan.meta_tracer.take())
-        {
-            self.retain_resident_code_mutation_retirement(
-                ResidentCodeMutationRetirement::MetaTracer(tracer),
-            );
-        }
-    }
-
     fn clear_selected_trace_pattern_compile(&mut self) {
-        if let Some(owner) = self.selected_trace_pattern_compile.take() {
+        if let Some(mut owner) = self.selected_trace_pattern_compile.take() {
+            let state = core::mem::replace(
+                &mut owner.state,
+                SelectedTracePatternCompileState::Admission,
+            );
+            owner.state = match state {
+                SelectedTracePatternCompileState::Detaching(detach) => {
+                    SelectedTracePatternCompileState::CancelledDetach(detach.into_cancellation())
+                }
+                state => state,
+            };
             self.retain_resident_code_mutation_retirement(
                 ResidentCodeMutationRetirement::OwnedTracePatternState(
                     OwnedTracePatternStateRetirement::Holder(owner),
@@ -43280,22 +43360,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ResidentStatelessBifFailure,
     > {
         self.validate_direct_process_bif_invocation(call, current_owner)?;
-        let mut call_backend = ResidentStatelessBifCallBackend::new(true);
         let Self {
             x_regs,
             resident_stateless_bif,
             fcalls,
+            resident_code_mutation_retirement,
             ..
         } = self;
-        let arguments = match call.materialized_target {
-            Some(target) => resident_stateless_bif
-                .as_ref()
-                .filter(|holder| holder.generation == target.generation)
-                .map(|holder| holder.arguments.as_ref())
-                .ok_or(ResidentStatelessBifFailure::ForeignOperand)?,
-            None => x_regs
-                .get(..call.argument_count)
-                .ok_or(ResidentStatelessBifFailure::ForeignOperand)?,
+        let (arguments, mut call_backend) = match call.materialized_target {
+            Some(target) => {
+                let holder = resident_stateless_bif
+                    .as_mut()
+                    .filter(|holder| holder.generation == target.generation)
+                    .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+                let holder: &mut ResidentStatelessBifCohort = holder;
+                let mut backend = ResidentStatelessBifCallBackend::with_prepared_fixed_atom(
+                    None,
+                    &mut holder.retirement_incident,
+                    &mut holder.trace_session_retirement,
+                );
+                backend.direct_fixed_atoms = true;
+                (holder.arguments.as_ref(), backend)
+            }
+            None => {
+                let arguments = x_regs
+                    .get(..call.argument_count)
+                    .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+                let mut backend = ResidentStatelessBifCallBackend::new(true);
+                backend.direct_retirement = Some(resident_code_mutation_retirement);
+                (arguments, backend)
+            }
         };
         let transaction = (|| {
             let asynchronous = {
@@ -66226,7 +66320,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .expect("selected trace-pattern holder remains installed");
                 let holder: &mut SelectedTracePatternCompileHolder = holder;
                 match &mut holder.state {
-                    SelectedTracePatternCompileState::Admission
+                    SelectedTracePatternCompileState::CancelledDetach(_)
+                    | SelectedTracePatternCompileState::Admission
                     | SelectedTracePatternCompileState::AwaitingDetach
                     | SelectedTracePatternCompileState::Detaching(_)
                     | SelectedTracePatternCompileState::Flags { .. } => {
@@ -81704,6 +81799,117 @@ mod tests {
             assert_eq!(NATIVE_SESSION_PIN_DROPS.load(Ordering::SeqCst), 2);
             assert!(process.take_resident_code_mutation_retirement().is_none());
         }
+        // The same original trace-pattern holder keeps both its session owner
+        // and independent compiler source until cancellation leaves the loan.
+        let generation = process.next_selected_trace_pattern_generation.unwrap();
+        let mut owner =
+            SelectedTracePatternCompileOwner::try_admit(SelectedTracePatternCompileHolder {
+                generation,
+                resume_ip: ip,
+                plan: SelectedTracePatternPlan {
+                    session_handle: None,
+                    subject: SelectedTracePatternSubject::UnvalidatedCall,
+                    source_index: 1,
+                    source_kind: SelectedTracePatternSourceKind::Compile,
+                    meta_state: None,
+                    meta_admission: None,
+                    meta_module_pending: None,
+                    meta_rejected: false,
+                    meta_tracer: None,
+                    options: Default::default(),
+                    functions: Vec::new(),
+                    preparation: Default::default(),
+                    snapshot_ready: false,
+                    expected_vm_generation: 0,
+                    match_count: 0,
+                    dispatch: SelectedTracePatternDispatch {
+                        site: ModuleInfoDispatchSite::CallExt,
+                        destination_arity: 4,
+                    },
+                },
+                call_cost_paid: false,
+                state: SelectedTracePatternCompileState::Admission,
+            })
+            .unwrap_or_else(|_| panic!("original cold holder admission"));
+        let compiler_source_drops = Arc::new(AtomicUsize::new(0));
+        let resource = dreamvm_term::ResourceRef::from_erased(
+            Arc::new(ResourceDrop {
+                drops: Arc::clone(&compiler_source_drops),
+                in_scope: Arc::clone(&in_scope),
+                guarded: Arc::clone(&guarded),
+            }),
+            "trace_pattern_cancel_source",
+        );
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let resource = builder.resource(resource)?;
+            builder.select_result(resource)
+        })
+        .unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &activation.lease,
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        owner.state =
+            SelectedTracePatternCompileState::Compiling(SelectedTraceMatchCompileWorkspace::new(
+                source,
+                dreamvm_bif_traits::TraceMatchSpecTarget::Call,
+            ));
+        let identity =
+            dreamvm_trace::registry::SelectedTraceSessionIdentity::mint(Atom::known("session"))
+                .unwrap();
+        let reference = dreamvm_term::Ref::external(
+            erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[identity.id() as u32])
+                .unwrap(),
+        );
+        let session_callbacks = Arc::new(AtomicUsize::new(0));
+        let callback_count = Arc::clone(&session_callbacks);
+        let callback_scope = Arc::clone(&in_scope);
+        let handle = dreamvm_trace::registry::SelectedTraceSessionHandle::new(
+            identity,
+            reference,
+            dreamvm_trace::registry::SelectedSessionTracer::Undefined,
+            move |_| {
+                assert!(!callback_scope.load(Ordering::SeqCst));
+                callback_count.fetch_add(1, Ordering::SeqCst);
+                panic!("trace-pattern session retirement incident");
+            },
+        );
+        handle.arm_after_publish();
+        let weak = Arc::downgrade(&handle);
+        let retirement = heap.with_term_scope(|_| {
+            in_scope.store(true, Ordering::SeqCst);
+            owner.plan.session_handle = weak.upgrade();
+            drop(handle);
+            process.selected_trace_pattern_compile = Some(owner);
+            let retirement = process.take_resident_nif_init_cancellation().unwrap();
+            assert!(process.selected_trace_pattern_compile.is_none());
+            assert_eq!(process.ip, ip);
+            assert_eq!(process.x_regs[0], original);
+            assert_eq!(session_callbacks.load(Ordering::SeqCst), 0);
+            assert_eq!(compiler_source_drops.load(Ordering::SeqCst), 0);
+            in_scope.store(false, Ordering::SeqCst);
+            retirement
+        });
+        let incident = retirement
+            .retire()
+            .expect_err("session callback incident is retained");
+        assert_eq!(
+            incident.downcast_ref::<&'static str>(),
+            Some(&"trace-pattern session retirement incident")
+        );
+        contain_inline_owned_drop(incident);
+        assert_eq!(session_callbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            compiler_source_drops.load(Ordering::SeqCst),
+            1,
+            "session panic does not skip the sibling compiler source"
+        );
+        assert!(!guarded.load(Ordering::SeqCst));
+        assert!(weak.upgrade().is_none());
+        assert!(process.take_resident_code_mutation_retirement().is_none());
         drop(process.dispatch_module.take());
         assert!(
             record.upgrade().is_none(),

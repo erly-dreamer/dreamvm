@@ -2653,3 +2653,9 @@ selected call admission before the helper's first opcode. Normal helper return
 restores live X before releasing the bank; exception unwinding discards the
 abandoned bank without overwriting exception arguments. Ordinary source and
 coverage markers do not enter this protocol.
+
+Direct process BIF session queries admit their source storage in the existing
+postlease retirement slot before upgrading a weak session or removing a row.
+Inline BIF sites borrow their original cold cohort instead. Allocation refusal
+precedes owner acquisition, and a body unwind leaves every acquired owner in
+that original retirement carrier rather than a stack-local callback backend.
