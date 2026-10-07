@@ -5984,6 +5984,26 @@ impl<'store> RunLease<'store> {
         Ok(())
     }
 
+    /// Withdraw only the original accepted-start source under this terminal's
+    /// exact closing claim. The interpreter's prepared result remains rooted.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_accepted_port_start_retirement(
+        &mut self,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+    ) -> Option<crate::task::ResidentMaterializationSeat> {
+        self.prevalidate_closing(closing, owner_exit)
+            .expect("accepted start withdrawal retains the original close claim");
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut self.body_mut().execution
+        else {
+            return None;
+        };
+        let accepted = matches!(task.pending_resident_materialization.as_ref(),
+            Some(crate::task::PendingResidentMaterialization::RootlessTrace(source))
+                if source.has_accepted_port_start_endpoint());
+        accepted.then(|| task.pending_resident_materialization.withdraw())
+    }
+
     /// Prevalidate parking after the directory generation entered `Closing`.
     pub(crate) fn prepare_closing_disposition(
         &self,

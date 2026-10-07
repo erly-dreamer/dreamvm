@@ -7919,6 +7919,16 @@ mod tests {
                             let erly_etf::Term::Atom(operation) = &fields[2] else {
                                 panic!("actual trace operation")
                             };
+                            if cancelled && events.len() >= 4 {
+                                if operation.as_str() == "in" {
+                                    assert_eq!(fields[3], erly_etf::Term::SmallInteger(0));
+                                } else if operation.as_str() == "closed" {
+                                    assert_eq!(
+                                        fields[3],
+                                        erly_etf::Term::Atom(Atom::known("normal"))
+                                    );
+                                }
+                            }
                             closed |= operation.as_str() == "closed";
                             events.push(operation.as_str().to_owned());
                         } else {
@@ -7926,7 +7936,7 @@ mod tests {
                             result = Some(fields.clone());
                         }
                     }
-                    if cancelled && closed && !sched.is_alive(&caller)
+                    if cancelled && closed && !sched.kernel.contains_resident(&caller)
                         || !cancelled && result.is_some()
                     {
                         break;
@@ -7941,7 +7951,7 @@ mod tests {
                     );
                     assert_eq!(
                         events,
-                        ["open", "in", "out", "getting_linked", "closed"],
+                        ["open", "in", "out", "getting_linked", "in", "closed"],
                         "alive={}, resident={}, owner_exit={}, port_open={}",
                         sched.is_alive(&caller),
                         sched.kernel.contains_resident(&caller),
@@ -7950,7 +7960,7 @@ mod tests {
                     );
                     assert!(!sched.io.port_table.is_port_open(&reserved).unwrap());
                     assert!(
-                        !sched.is_alive(&caller),
+                        !sched.kernel.contains_resident(&caller),
                         "original terminal waits for exact start/Out/Exit receipt"
                     );
                 } else if executable == "/bin/cat" {
@@ -8096,12 +8106,8 @@ mod tests {
             for path in otp.ebin_dirs().unwrap() {
                 sched.code_path_mut().add_pathz(path);
             }
-            let wrappers =
-                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
-                    .unwrap();
-            sched
-                .activate_preloaded_module_batch(vec![wrappers])
-                .unwrap();
+            // The start proof already activates the same sticky erlang wrapper.
+
             let fixture = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
                 "dream_inet_socket_opts_probe",
             ))

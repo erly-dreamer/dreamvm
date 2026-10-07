@@ -9,8 +9,9 @@ constructs the original Home source before callbacks and leaves the caller
 with its inventoried result and scalar wait. The same Home driver runs the
 prefix, actual host start and owed Out before returning the completed source.
 Inheritance publishes before callback suspension; PORTS-only Open uses the
-same path without scheduling events. Real accepted-start cancellation and
-failure evidence remain open. Public trace masks remain held.
+same path without scheduling events. The real BEAM start probe exercises
+success, missing-executable failure, and caller cancellation after actual moving
+collection of the retained result root. Public trace masks remain held.
 
 An accepted start waiter preadmits its exact Port and original Home endpoint.
 External Port cleanup precedes execution-holder projection. It withdraws the
@@ -18,10 +19,16 @@ original accepted-start purpose into the existing callback retirement seat
 before taking its linked snapshot; the prepared result remains in the Task
 root inventory until ordinary projection. That exact nonempty endpoint survives
 both the waiter and completed-start phases and moves into the original classic
-owner-exit cohort only after capacity admission. A linked Live snapshot deduplicates against that same endpoint;
-ordinary linked routes retain their Live checks. The original terminal reason
+owner-exit cohort only after capacity admission. A linked Live snapshot
+deduplicates against that same endpoint; ordinary linked routes retain their
+Live checks. The original terminal reason
 and receipt follow the Home FIFO behind the accepted start and owed Out.
-The complete consumer still requires real accepted-start terminal evidence.
+Withdrawal uses the exact prepared closing claim. After host start and owed
+Out, completion enters only a locally live caller; a Closing caller retains its
+terminal endpoint while the original Home source retires after loans. The real
+cancellation proof requires normal close and physical caller removal. Pinned
+OTP owner exit also schedules In at integer zero before closed, without Out
+after Port death.
 
 Fresh small writable-construction completion installs canonical inline output
 under the complete original running-root inventory. Refusal retains the same

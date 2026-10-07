@@ -2426,6 +2426,15 @@ enum SelectedPortBirthTracePhase {
 
 #[cfg(feature = "beam")]
 impl PendingSelectedRootlessTrace {
+    pub(crate) fn has_accepted_port_start_endpoint(&self) -> bool {
+        !self.start_exit.is_empty()
+            && matches!(
+                self.port_trace_phase,
+                SelectedPortBirthTracePhase::AwaitStartOut { .. }
+                    | SelectedPortBirthTracePhase::StartComplete
+                    | SelectedPortBirthTracePhase::StartFinalizing
+            )
+    }
     fn port_birth(
         birth: dreamvm_trace::registry::PreparedSelectedPortTraceBirth,
         cohort: Option<PreparedSelectedRelationshipTrace>,
@@ -12325,17 +12334,16 @@ impl PreparedSelectedResidentTerminal {
             // the original accepted-start purpose now, while its result word
             // remains in the Task's ordinary interpreter root inventory.
             if self.prepared.cleanup.trace_callback_retirement.is_none() {
-                let original = kernel
-                    .with_beam_task_mut(self.pid(), |task| {
-                        let accepted = matches!(task.pending_resident_materialization.as_ref(),
-                        Some(crate::task::PendingResidentMaterialization::RootlessTrace(source))
-                            if !source.start_exit.is_empty() && matches!(source.port_trace_phase,
-                                SelectedPortBirthTracePhase::AwaitStartOut { .. }
-                                    | SelectedPortBirthTracePhase::StartComplete
-                                    | SelectedPortBirthTracePhase::StartFinalizing));
-                        accepted.then(|| task.pending_resident_materialization.withdraw())
-                    })
-                    .flatten();
+                let mut lease = kernel
+                    .residents
+                    .lease_selected_closing(&self.closing, self.prepared.cleanup.owner_exit());
+                let closing = lease
+                    .prepare_closing_disposition(&self.closing, self.prepared.cleanup.owner_exit());
+                let original = lease.take_accepted_port_start_retirement(
+                    &self.closing,
+                    self.prepared.cleanup.owner_exit(),
+                );
+                lease.finish_parked_closing(closing);
                 self.prepared.cleanup.trace_callback_retirement = original;
             }
             let ports = table.linked_ports_for_owner(self.pid())?;
@@ -74395,7 +74403,11 @@ impl ProcessKernel {
             let caller = start.caller.clone();
             let resume_ip = start.resume_ip;
             let mut completed = Some(head.2.pop().expect("one completed original start"));
-            let transferred = self.with_beam_task_mut(&caller, |task| {
+            // A closing caller's endpoint already belongs to its original
+            // terminal. Its owed host/Out has completed, but an ordinary Task
+            // lender cannot enter that exact closing directory.
+            let transferred = self.resident_is_alive(&caller)
+                && self.with_beam_task_mut(&caller, |task| {
                 use crate::task::PendingResidentMaterialization as Purpose;
                 let Some(Purpose::RootlessTrace(waiter)) = task.pending_resident_materialization.as_mut() else {
                     return false;
