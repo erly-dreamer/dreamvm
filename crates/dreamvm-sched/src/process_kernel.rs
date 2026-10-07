@@ -53820,10 +53820,23 @@ struct SelectedPortCloseTraceState {
     unregister_port: Option<dreamvm_term::Port>,
     links: Vec<dreamvm_process::PreparedResidentPortExitDelivery>,
     downs: Option<dreamvm_port::PreparedPortTraceMonitorDownRetention>,
-    completion: Option<(
+    completion: Option<SelectedPortCloseTraceCompletion>,
+}
+
+#[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the preadmitted cold header retains the original executed completion without allocating after close"
+)]
+enum SelectedPortCloseTraceCompletion {
+    Caller(
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeDestination,
         dreamvm_node_substrate::selected_port_home::SelectedPortHomeCompletion,
-    )>,
+    ),
+    Driver {
+        incident: Option<Box<dyn std::any::Any + Send>>,
+        receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
+    },
 }
 
 #[cfg(feature = "beam")]
@@ -53998,12 +54011,31 @@ impl PreparedSelectedPortCloseTrace {
         if let Some(downs) = source.downs {
             retain_first_panic(downs.retire(), &mut first);
         }
-        if let Some((destination, completion)) = source.completion {
-            retain_first_panic(completion.retire(), &mut first);
-            retain_first_panic(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(destination))),
-                &mut first,
-            );
+        if let Some(completion) = source.completion {
+            match completion {
+                SelectedPortCloseTraceCompletion::Caller(destination, completion) => {
+                    retain_first_panic(completion.retire(), &mut first);
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(destination)
+                        })),
+                        &mut first,
+                    );
+                }
+                SelectedPortCloseTraceCompletion::Driver { incident, receipt } => {
+                    if let Some(incident) = incident {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receipt))),
+                        &mut first,
+                    );
+                }
+            }
         }
         first.map_or(Ok(()), Err)
     }
@@ -71708,7 +71740,25 @@ impl ProcessKernel {
         completion: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCompletion,
     ) {
         assert!(self.pending_selected_host_relationship.is_none());
-        trace.storage[0].completion = Some((destination, completion));
+        trace.storage[0].completion = Some(SelectedPortCloseTraceCompletion::Caller(
+            destination,
+            completion,
+        ));
+        self.pending_selected_host_relationship =
+            Some(PendingSelectedHostRelationship(None, Some(trace)));
+    }
+
+    /// Retain the accepted driver close behind its original published notice.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_selected_driver_close_trace(
+        &mut self,
+        mut trace: PreparedSelectedPortCloseTrace,
+        incident: Option<Box<dyn std::any::Any + Send>>,
+        receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        trace.storage[0].completion =
+            Some(SelectedPortCloseTraceCompletion::Driver { incident, receipt });
         self.pending_selected_host_relationship =
             Some(PendingSelectedHostRelationship(None, Some(trace)));
     }
@@ -71743,28 +71793,47 @@ impl ProcessKernel {
                 Ok((_work, incident)) => retain_first_panic(incident, &mut first),
             }
         }
-        let (destination, mut completion) = source
+        let completion = source
             .completion
             .take()
             .expect("one original executed completion");
         retain_first_panic(trace.publish_notifications(self, table), &mut first);
         retain_first_panic(trace.retire(), &mut first);
-        if let Some(incident) = first {
-            if completion.incident.is_none() {
-                completion.incident = Some(incident);
-            } else {
-                crate::host_attachment::retire_panic_contained(incident);
+        match completion {
+            SelectedPortCloseTraceCompletion::Caller(destination, mut completion) => {
+                if let Some(incident) = first {
+                    if completion.incident.is_none() {
+                        completion.incident = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                if let Err(rejected) = destination.send_recovering(
+                    dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion),
+                ) {
+                    rejected.into_op().reject_process_gone();
+                }
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(destination)))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
             }
-        }
-        if let Err(rejected) = destination.send_recovering(
-            dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion),
-        ) {
-            rejected.into_op().reject_process_gone();
-        }
-        if let Err(incident) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(destination)))
-        {
-            crate::host_attachment::retire_panic_contained(incident);
+            SelectedPortCloseTraceCompletion::Driver { incident, receipt } => {
+                if let Some(incident) = incident {
+                    if let Some(later) = first.take() {
+                        crate::host_attachment::retire_panic_contained(later);
+                    }
+                    first = Some(incident);
+                }
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receipt))),
+                    &mut first,
+                );
+                if let Some(incident) = first {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
         }
         true
     }

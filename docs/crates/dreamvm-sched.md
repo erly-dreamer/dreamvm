@@ -5012,6 +5012,10 @@ Caller cancellation cannot withdraw this accepted target head or replay close.
 
 Registry sources, route pins and event sources retire independently after all
 registry and table loans. Shutdown of the original head retires its retained
-notifications instead of creating another close. Driver failure, bang close,
-physical shutdown and the other PORTS lifecycle producers remain paired
-requirements before future-Port masks or direct Port mutation activate.
+notifications instead of creating another close. Driver failure uses the same
+close preparation and trace-to-Live fence after its original TCP closed-notice
+receipt has published. Descriptor-only failures retain their existing behavior.
+An accepted custom driver close retains that original receipt and first incident
+on the same Home head, without a caller result or a second acknowledgement.
+Bang close, physical shutdown and the other PORTS lifecycle producers remain
+paired requirements before future-Port masks or direct Port mutation activate.

@@ -4318,36 +4318,17 @@ impl Scheduler {
                 }
             }
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.kernel.retain_pending_classic_driver_failure(
-                port,
-                reason,
-                emit_closed,
-                closed_receipt,
-            );
-            self.arm_selected_native_continuation_retry();
-            return;
-        };
         let Some(close_reason) = reason.clone() else {
             return;
         };
-        let close_reason = OwnedTerm::portable_atom(close_reason);
-        let prepared = match dreamvm_port::prepare_port_exit_owned(
-            port.clone(),
-            close_reason,
-            &mut self.io.port_table,
-        ) {
-            Ok(dreamvm_port::SelectedPortExitPreparation::Live(prepared)) => prepared,
-            Ok(missing @ dreamvm_port::SelectedPortExitPreparation::Missing(_)) => {
-                if let Err(incident) = missing.retire() {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return;
-            }
-            Err(rejection) => {
-                let (_, source) = rejection.into_parts();
+        let operation = dreamvm_port::ResidentPortCall::Exit {
+            port: port.clone(),
+            reason: OwnedTerm::portable_atom(close_reason),
+        };
+        match self.settle_original_home_port_exit(operation, None) {
+            Err(operation) => {
                 if let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(operation)))
                 {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -4358,51 +4339,40 @@ impl Scheduler {
                     closed_receipt,
                 );
                 self.arm_selected_native_continuation_retry();
-                return;
             }
-        };
-        let deliveries = match crate::process_kernel::prepare_selected_port_link_cohort(
-            self.kernel.state(),
-            &prepared,
-            &self.runtime_helper_pid,
-        ) {
-            Ok(deliveries) => deliveries,
-            Err(()) => {
+            Ok((result, incident, trace)) => {
+                // This driver source owns no caller result or acknowledgement.
+                let mut first = incident;
                 if let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared)))
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)))
                 {
-                    crate::host_attachment::retire_panic_contained(incident);
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
-                self.kernel.retain_pending_classic_driver_failure(
-                    port,
-                    reason,
-                    emit_closed,
-                    closed_receipt,
-                );
-                self.arm_selected_native_continuation_retry();
-                return;
+                if let Some(trace) = trace {
+                    self.kernel
+                        .retain_selected_driver_close_trace(trace, first, closed_receipt);
+                    self.arm_selected_native_continuation_retry();
+                } else {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(closed_receipt)
+                        }))
+                    {
+                        if first.is_none() {
+                            first = Some(incident);
+                        } else {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    if let Some(incident) = first {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
             }
-        };
-        let committed = prepared.commit(&handle);
-        let _ = self.kernel.services.unregister_port(&port);
-        for delivery in deliveries {
-            if let Err(incident) = self.kernel.commit_selected_natural_port_exit(delivery) {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-        }
-        let (closed, reason, replaced_reason) = committed.into_parts();
-        if let Err(incident) = closed.retire_port_data() {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-        if let Err(incident) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
-        {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-        if let Err(incident) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason)))
-        {
-            crate::host_attachment::retire_panic_contained(incident);
         }
     }
 
