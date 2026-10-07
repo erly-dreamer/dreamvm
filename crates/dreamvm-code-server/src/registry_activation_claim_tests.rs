@@ -19,11 +19,12 @@ impl BifResolver for NoBifs {
     }
 }
 
-struct FixtureNifs;
+struct FixtureNifs(dreamvm_bif_erlang::BifTable);
 
 impl BifResolver for FixtureNifs {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.resolve_nif_intercept(module, function, arity)
+            .or_else(|| self.0.resolve_bif(module, function, arity))
     }
 
     fn resolve_nif_intercept(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
@@ -197,7 +198,7 @@ fn activated_nif_snapshot_is_ordered_empty_and_generation_bound() {
     static NIF_FIXTURE: &[u8] =
         include_bytes!("../../dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.beam");
 
-    let bifs = FixtureNifs;
+    let bifs = FixtureNifs(dreamvm_bif_erlang::BifTable::new());
     let repr = dreamvm_loader::parse_beam(NIF_FIXTURE).expect("real NIF fixture parses");
     let first_module = Arc::new(dreamvm_ir::lower(&repr, &bifs).expect("real NIF fixture lowers"));
     let first_info = repr.loaded_info();

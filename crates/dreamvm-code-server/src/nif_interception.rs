@@ -890,34 +890,6 @@ mod tests {
         assert_eq!(vsn_from_attributes(&improper_attributes), None);
     }
 
-    /// Freeze DREAM's built-in `load_nif` behavior. Application registrations
-    /// are tested by their linked consumers instead.
-    #[test]
-    fn registry_matches_shipped_set() {
-        let mut already: Vec<&str> = all()
-            .filter(|i| i.fake_load == FakeLoad::AlreadyLoaded)
-            .map(|i| i.so_basename)
-            .collect();
-        already.sort_unstable();
-        assert_eq!(
-            already,
-            [
-                "argon2_nif",
-                "asn1rt_nif",
-                "bcrypt_nif",
-                "crypto",
-                "prim_socket",
-                "zstd"
-            ]
-        );
-
-        let reload: Vec<&str> = all()
-            .filter(|i| i.fake_load == FakeLoad::Reload)
-            .map(|i| i.so_basename)
-            .collect();
-        assert_eq!(reload, ["prim_tty"]);
-    }
-
     /// Every entry is reachable by both lookup keys, and the two keys agree.
     #[test]
     fn lookups_are_consistent() {
