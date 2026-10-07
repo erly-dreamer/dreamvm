@@ -6791,6 +6791,29 @@ impl Scheduler {
             .local_ref_registry_key(&alias)
             .expect("a cancellable eval alias belongs to this VM");
         if let Some(runner) = self.io.eval_runners.remove(&alias_key) {
+            // Temporary attribution of only this cancelled eval's original runner.
+            let closing = self
+                .kernel
+                .residents
+                .resident_has_pending_owner_exit(&runner)
+                .expect("the original eval runner retains qualified terminal custody");
+            let observation = if closing {
+                None
+            } else {
+                self.kernel.with_beam_task(&runner, |task| {
+                    (
+                        task.interp.ip,
+                        task.pending_resident_materialization
+                            .as_ref()
+                            .map(std::mem::discriminant),
+                        task.interp.has_parked_direct_process_bif_trap(),
+                        task.interp.has_resident_exception(),
+                    )
+                })
+            };
+            eprintln!(
+                "EVAL_CANCEL_RUNNER alias={alias:?} runner={runner:?} closing={closing} observation={observation:?}"
+            );
             // Drop the runner's result route first so its teardown cannot try to
             // deliver a (now-unregistered) reply, then reclaim the slot with an
             // untrappable kill (`ExitReason::Kill` -> `killed`).
