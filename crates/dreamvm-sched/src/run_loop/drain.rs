@@ -6812,14 +6812,13 @@ impl Scheduler {
                     let target = match module.instructions.get(task.interp.ip) {
                         Some(
                             dreamvm_ir::Instruction::CallExt { dest, .. }
-                            | dreamvm_ir::Instruction::CallExtOnly { dest, .. }
-                            | dreamvm_ir::Instruction::CallExtLast { dest, .. },
-                        ) => Some(format!(
-                            "{}:{}/{}",
-                            module.atom(dest.module).atom().as_str(),
-                            module.atom(dest.function).atom().as_str(),
-                            dest.arity
-                        )),
+                            | dreamvm_ir::Instruction::CallExtOnly { dest, .. },
+                        ) => module
+                            .atom(dest.module)
+                            .zip(module.atom(dest.function))
+                            .map(|(module, function)| {
+                                format!("{}:{}/{}", module.as_str(), function.as_str(), dest.arity)
+                            }),
                         _ => None,
                     };
                     (
