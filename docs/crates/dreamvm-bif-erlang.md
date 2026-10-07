@@ -547,7 +547,12 @@ accepts repeated `allow_passive_connect`; malformed options carry the `badopt`
 cause. A local watch is a no-op. Remote watches remain solely in the caller's
 `rare.node_monitors`, with one entry per subscription. Queue and deduplication
 capacity are private until the boolean terminal and watch commit; cancellation
-releases that admission. A failed dial enters the selected node-watch fanout,
+releases that admission. The process terminal/effect validator accepts the
+synchronous `true` result paired with the selected node-watch effect, including
+its preadmitted connection or OTP fallback. A valid watch must reach the
+existing settlement rather than become a generic dispatch failure before
+publication (`dist.c::monitor_node`). A failed dial enters the selected
+node-watch fanout,
 which retains its exact destinations through retry and sends no global
 node-down notification for a peer that never connected.
 The passive option preserves the original arguments and enters the activated

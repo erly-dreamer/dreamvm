@@ -2768,6 +2768,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::ExitSignal { .. }
                     | SelectedProcessBifEffect::Monitor { .. }
                     | SelectedProcessBifEffect::Demonitor { .. }
+                    | SelectedProcessBifEffect::MonitorNode { .. }
                     | SelectedProcessBifEffect::SystemTask { .. }
                     | SelectedProcessBifEffect::LocalSpawn(_)
                     | SelectedProcessBifEffect::NativeSpawn(_)
