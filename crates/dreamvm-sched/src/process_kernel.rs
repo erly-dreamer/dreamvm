@@ -51156,6 +51156,132 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         };
         if matches!(
             request.target,
+            dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+        ) {
+            use dreamvm_trace::registry::{
+                SelectedTraceDestination as Destination, SelectedTraceeAssociation as Association,
+                SelectedTraceePublication as Publication,
+                SelectedTraceePublicationRejection as Rejection,
+            };
+            if !matches!(request.purpose, YieldingTrace4Purpose::Ordinary) {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let zero = builder.small(0)?;
+                builder.select_result(zero)
+            })
+            .map_err(|_| YieldingResumeFailure::Build)?;
+            let vm = self
+                .resident
+                .vm_registries
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let admission = self
+                .task
+                .interp
+                .resident_yielding_trace_admission()
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let target = self
+                .task
+                .interp
+                .prepare_resident_yielding_build_target(YieldingBuildTarget::Return)?;
+            let built = self.build_plan(plan, &[])?;
+            let mut target = Some(target);
+            let mut built = Some(built);
+            let mut displaced = None;
+            let mut sessions = vm
+                .trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let reservation = match sessions.reserve_selected_tracee(request.session_id, 0) {
+                Ok(reservation) => reservation,
+                Err(Rejection::Allocation) => return Err(YieldingResumeFailure::Allocation),
+                Err(Rejection::MissingSession) => {
+                    drop(sessions);
+                    self.install_trace_session_badarg()?;
+                    return Ok(YieldingTrace4Settlement::Raised);
+                }
+                Err(Rejection::IdentityExhausted) => {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+            };
+            let port_only =
+                dreamvm_trace::flags::TRACE_PORTS | dreamvm_trace::flags::TRACE_SCHED_PORTS;
+            let mask = request.flags & !port_only;
+            let old = sessions.selected_new_process_trace(request.session_id);
+            let flags = if request.enable {
+                old.map_or(0, |(flags, _)| *flags) | mask
+            } else {
+                old.map_or(0, |(flags, _)| *flags) & !mask
+            };
+            let association = if request.enable {
+                match &request.destination {
+                    Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
+                        Some(Association::Direct(Destination::Process(pid.clone())))
+                    }
+                    Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
+                        Some(Association::Direct(Destination::Port(port.clone())))
+                    }
+                    Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
+                        Some(Association::Direct(Destination::Module {
+                            module: module.clone(),
+                            state: state.clone(),
+                        }))
+                    }
+                    None => sessions
+                        .selected_session_handle(request.session_id)
+                        .map(|handle| Association::Session(Arc::downgrade(&handle))),
+                }
+            } else {
+                old.map(|(_, association)| association.clone())
+            };
+            let mut publication = Some(if flags == 0 {
+                Publication::Remove
+            } else {
+                Publication::Set {
+                    flags,
+                    association: association.ok_or(YieldingResumeFailure::BackendInvariant)?,
+                }
+            });
+            let domain = self.resident.services.identity_domain().clone();
+            let result = admission.with_publication_permission(&domain, &mut || {
+                self.task
+                    .interp
+                    .resident_yielding_build_result_partition(
+                        target.take().expect("one future-process target"),
+                    )
+                    .publish(built.take().expect("one future-process scalar return"));
+                if mask != 0 {
+                    displaced = Some(
+                        sessions
+                            .publish_selected_new_process_trace(
+                                &reservation,
+                                publication.take().expect("one future-process publication"),
+                            )
+                            .unwrap_or_else(|_| {
+                                panic!("reserved session remains locked through publication")
+                            }),
+                    );
+                }
+            });
+            drop(sessions);
+            drop(publication);
+            // The exact request retains its source association through refusal.
+            // Displaced module state retires only after the registry loan ends.
+            drop(displaced);
+            match result {
+                Err(incident) => {
+                    self.task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::Incident(incident),
+                    );
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+                Ok(Err(_)) => return Err(YieldingResumeFailure::TraceProgramGeneration),
+                Ok(Ok(())) => {}
+            }
+            return Ok(YieldingTrace4Settlement::Returned);
+        }
+        if matches!(
+            request.target,
             dreamvm_error::YieldingTraceTarget::DisableAllProcesses
                 | dreamvm_error::YieldingTraceTarget::DisableAll
         ) {
@@ -51219,7 +51345,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
         if !self.task.interp.has_resident_yielding_trace_change() {
             let tracee = match &request.target {
-                dreamvm_error::YieldingTraceTarget::DisableAllProcesses
+                dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                | dreamvm_error::YieldingTraceTarget::DisableAllProcesses
                 | dreamvm_error::YieldingTraceTarget::DisableAll => {
                     unreachable!("process-domain branch precedes target resolution")
                 }

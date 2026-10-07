@@ -2838,6 +2838,30 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     }
+                    // OTP erl_process.h includes send/receive and timestamp modifiers
+                    // in the port domain. Until future-port publication is joined,
+                    // `new` must not silently apply those masks only to processes.
+                    let port_mask = dreamvm_trace::flags::TRACE_SILENT
+                        | dreamvm_trace::flags::TRACE_TS_TYPE_MASK
+                        | dreamvm_trace::flags::TRACE_SCHED_NO
+                        | dreamvm_trace::flags::TRACE_RECEIVE
+                        | dreamvm_trace::flags::TRACE_SEND
+                        | dreamvm_trace::flags::TRACE_PORTS
+                        | dreamvm_trace::flags::TRACE_SCHED_PORTS;
+                    if matches!(
+                        target,
+                        dreamvm_error::YieldingTraceTarget::NewProcesses {
+                            include_ports: true
+                        }
+                    ) && parsed.flags & port_mask != 0
+                    {
+                        self.error = Some(SelectedTrace4Error::Badarg);
+                        return selected_trace4_raise(
+                            context,
+                            SelectedTrace4Error::Badarg,
+                            reductions,
+                        );
+                    }
                     // `cpu_timestamp` is legal only for VM-wide `all`, never
                     // for one exact process (`erl_bif_trace.c::trace`).
                     if parsed.cpu_timestamp {
@@ -3210,8 +3234,16 @@ pub fn bif_erts_internal_trace_3_selected<'call>(
             Ok(Some(dreamvm_error::YieldingTraceTarget::Process(pid)))
         } else {
             term.as_atom().map(|atom| {
-                atom.filter(|atom| atom.as_str() == "all")
-                    .map(|_| dreamvm_error::YieldingTraceTarget::DisableAll)
+                atom.and_then(|atom| match atom.as_str() {
+                    "all" => Some(dreamvm_error::YieldingTraceTarget::DisableAll),
+                    "new" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
+                        include_ports: true,
+                    }),
+                    "new_processes" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
+                        include_ports: false,
+                    }),
+                    _ => None,
+                })
             })
         }
     }) {
@@ -3285,8 +3317,16 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
             Ok(Some(dreamvm_error::YieldingTraceTarget::Process(pid)))
         } else {
             term.as_atom().map(|atom| {
-                atom.filter(|atom| atom.as_str() == "all")
-                    .map(|_| dreamvm_error::YieldingTraceTarget::DisableAll)
+                atom.and_then(|atom| match atom.as_str() {
+                    "all" => Some(dreamvm_error::YieldingTraceTarget::DisableAll),
+                    "new" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
+                        include_ports: true,
+                    }),
+                    "new_processes" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
+                        include_ports: false,
+                    }),
+                    _ => None,
+                })
             })
         }
     }) {
