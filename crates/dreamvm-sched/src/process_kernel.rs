@@ -3052,6 +3052,10 @@ impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRo
 
 #[cfg(feature = "beam")]
 enum SelectedPortLifecycleTrace<'a> {
+    SendMessage {
+        receiver: &'a DreamPid,
+        message: &'a OwnedTerm,
+    },
     SendConnected {
         receiver: &'a DreamPid,
     },
@@ -3106,6 +3110,14 @@ fn prepare_selected_port_lifecycle_trace(
                 SelectedPortLifecycleTrace::Receive { message } => {
                     dreamvm_process::ResidentCallTraceRecipe::port_receive(
                         port.clone(),
+                        (*message).clone(),
+                        timestamp,
+                    )
+                }
+                SelectedPortLifecycleTrace::SendMessage { receiver, message } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_send_message(
+                        port.clone(),
+                        (*receiver).clone(),
                         (*message).clone(),
                         timestamp,
                     )
@@ -54127,9 +54139,27 @@ struct SelectedPortCloseTraceState {
     downs: Option<dreamvm_port::PreparedPortTraceMonitorDownRetention>,
     closed_delivery: Option<dreamvm_port::PreparedPortClosedDelivery>,
     connected_delivery: Option<dreamvm_port::PreparedPortConnectedDelivery>,
+    control_send: Option<SelectedPortControlSend>,
     completion: Option<SelectedPortCloseTraceCompletion>,
     connect: Option<(dreamvm_term::Port, DreamPid)>,
     input: Option<(dreamvm_term::Port, bool)>,
+}
+
+#[cfg(feature = "beam")]
+struct SelectedPortControlSend {
+    port: dreamvm_term::Port,
+    receiver: DreamPid,
+    phase: SelectedPortControlSendPhase,
+}
+
+#[cfg(feature = "beam")]
+enum SelectedPortControlSendPhase {
+    Reply,
+    Building {
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    },
+    Message(OwnedTerm),
 }
 
 #[cfg(feature = "beam")]
@@ -54275,6 +54305,7 @@ impl PreparedSelectedPortCloseTrace {
             downs: None,
             closed_delivery: None,
             connected_delivery: None,
+            control_send: None,
             completion: None,
             connect: None,
             input: None,
@@ -54349,6 +54380,7 @@ impl PreparedSelectedPortCloseTrace {
             downs: None,
             closed_delivery: None,
             connected_delivery: None,
+            control_send: None,
             completion: None,
             connect: None,
             input: None,
@@ -54708,6 +54740,12 @@ impl PreparedSelectedPortCloseTrace {
         }
         if let Some(event) = source.send_closed.take() {
             retain_first_panic(event.retire(), &mut first);
+        }
+        if let Some(control) = source.control_send.take() {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(control))),
+                &mut first,
+            );
         }
         if let Some(routes) = source.send_routes.take() {
             retain_first_panic(routes.retire(), &mut first);
@@ -73050,6 +73088,15 @@ impl ProcessKernel {
                 Ok((_work, incident)) => retain_first_panic(incident, &mut first),
             }
         }
+        if self.advance_port_control_send(table, source).is_err() {
+            source.incident = first;
+            head.1 = Some(trace);
+            self.pending_selected_host_relationship = Some(head);
+            return true;
+        }
+        if let Some(incident) = source.incident.take() {
+            retain_first_panic(Err(incident), &mut first);
+        }
         if let Some(event) = source.send_closed.as_mut() {
             match self.advance_rootless_trace_postlease(table, event) {
                 Err(()) => {
@@ -73212,6 +73259,198 @@ impl ProcessKernel {
             Some(PendingSelectedHostRelationship::from_operation(Some(
                 HostOp::SelectedPortTraceFrame(frame),
             )));
+    }
+
+    /// Capture response SEND routes before the original one-shot driver effect.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_control_send_input(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        port: &dreamvm_term::Port,
+        receiver: &DreamPid,
+        input: Option<PreparedSelectedPortCloseTrace>,
+    ) -> Result<Option<PreparedSelectedPortCloseTrace>, Option<PreparedSelectedPortCloseTrace>>
+    {
+        let domain = table.identity_domain().clone();
+        let Some(identity) =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
+        else {
+            return Ok(input);
+        };
+        let Some(vm) = self.vm_registries.as_ref().map(Arc::clone) else {
+            return Err(input);
+        };
+        let routes = {
+            let sessions = vm
+                .trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.selected_port_trace_routes(
+                &identity,
+                &domain,
+                dreamvm_trace::registry::SelectedPortTraceClass::Send,
+            )
+        };
+        let routes = match routes {
+            Ok(routes) => routes,
+            Err(_) => return Err(input),
+        };
+        if routes.routes().is_empty() {
+            return Ok(input);
+        }
+        let mut trace = if let Some(input) = input {
+            input
+        } else {
+            let mut storage = Vec::new();
+            if storage.try_reserve_exact(1).is_err() {
+                return Err(None);
+            }
+            storage.push(SelectedPortCloseTraceState {
+                incident: None,
+                send_closed: None,
+                send_routes: None,
+                event: None,
+                routes: None,
+                retirement: None,
+                unregister: None,
+                unregister_event: None,
+                closing_name_route: None,
+                links: Vec::new(),
+                downs: None,
+                closed_delivery: None,
+                connected_delivery: None,
+                control_send: None,
+                completion: None,
+                connect: None,
+                input: None,
+            });
+
+            PreparedSelectedPortCloseTrace { storage }
+        };
+        trace.storage[0].send_routes = Some(routes);
+        trace.storage[0].control_send = Some(SelectedPortControlSend {
+            port: port.clone(),
+            receiver: receiver.clone(),
+            phase: SelectedPortControlSendPhase::Reply,
+        });
+        Ok(Some(trace))
+    }
+
+    #[cfg(feature = "beam")]
+    fn advance_port_control_send(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        source: &mut SelectedPortCloseTraceState,
+    ) -> Result<(), ()> {
+        let Some(mut control) = source.control_send.take() else {
+            return Ok(());
+        };
+        if matches!(control.phase, SelectedPortControlSendPhase::Reply) {
+            let Some(SelectedPortCloseTraceCompletion::Caller(_, completion)) =
+                source.completion.as_ref()
+            else {
+                source.control_send = Some(control);
+                return Ok(());
+            };
+            let dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Control {
+                result: Ok(bytes),
+                ..
+            } = &completion.result
+            else {
+                source.control_send = Some(control);
+                return Ok(());
+            };
+            let mut copy = Vec::new();
+            if copy.try_reserve_exact(bytes.len()).is_err() {
+                source.control_send = Some(control);
+                return Err(());
+            }
+            copy.extend_from_slice(bytes);
+            let port = control.port.clone();
+            let plan = match PreparedTermBuildPlan::build(0, move |builder, _| {
+                let port = builder.port(port)?;
+                let tag = builder.atom(erly_symbols::Atom::known("control"))?;
+                let bytes = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(copy))?;
+                let payload = builder.tuple(&[tag, bytes])?;
+                let message = builder.tuple(&[port, payload])?;
+                builder.select_result(message)
+            }) {
+                Ok(plan) => plan,
+                Err(_) => {
+                    source.control_send = Some(control);
+                    return Err(());
+                }
+            };
+            control.phase = SelectedPortControlSendPhase::Building {
+                owned: Vec::new(),
+                plan,
+            };
+        }
+        if let SelectedPortControlSendPhase::Building { owned, plan } = control.phase {
+            let atoms = self.state.arc_atom_table();
+            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.state.term_domain_lease(),
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            ) {
+                Ok((message, incident)) => {
+                    if incident {
+                        tracing::error!(target: "dreamvm_sched::port_send", "response build retirement contained an incident");
+                    }
+                    control.phase = SelectedPortControlSendPhase::Message(message);
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    control.phase = SelectedPortControlSendPhase::Building { owned, plan };
+                    source.control_send = Some(control);
+                    return Err(());
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                }) => {
+                    if retirement_incident {
+                        tracing::error!(target: "dreamvm_sched::port_send", "refused response build retirement contained an incident");
+                    }
+                    // The original reply remains authoritative after the builder retires its scratch.
+                    control.phase = SelectedPortControlSendPhase::Reply;
+                    source.control_send = Some(control);
+                    return Err(());
+                }
+            }
+        }
+        if let SelectedPortControlSendPhase::Message(message) = &control.phase {
+            let event = prepare_selected_port_lifecycle_trace(
+                &mut self.state,
+                table,
+                &control.port,
+                source
+                    .send_routes
+                    .as_ref()
+                    .expect("original response routes")
+                    .routes(),
+                SelectedPortLifecycleTrace::SendMessage {
+                    receiver: &control.receiver,
+                    message,
+                },
+                None,
+                self.host_op_router
+                    .as_ref()
+                    .map(|router| router.senders.as_slice()),
+            );
+            match event {
+                Ok(event) => source.send_closed = Some(event),
+                Err(()) => {
+                    source.control_send = Some(control);
+                    return Err(());
+                }
+            }
+        }
+        // The durable event now owns its exact message; retire the preparation source offloan.
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(control))),
+            &mut source.incident,
+        );
+        Ok(())
     }
 
     #[cfg(feature = "beam")]

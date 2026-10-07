@@ -3062,7 +3062,8 @@ impl PendingSelectedPortTrace {
             (ResidentTracePortParts::Exit { reason, .. }, 0)
             | (ResidentTracePortParts::PortClosed { reason, .. }, 0) => Some(reason),
             (ResidentTracePortParts::Receive { message, .. }, 0)
-            | (ResidentTracePortParts::PortReceive { message, .. }, 0) => Some(message),
+            | (ResidentTracePortParts::PortReceive { message, .. }, 0)
+            | (ResidentTracePortParts::PortSendMessage { message, .. }, 0) => Some(message),
             (ResidentTracePortParts::ReturnFrom { value, .. }, 0)
             | (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
             (ResidentTracePortParts::Send { message, .. }, 0) => Some(message),
@@ -3163,6 +3164,7 @@ impl PendingSelectedPortTrace {
                 | dreamvm_process::inbox::ResidentTracePortParts::PortSendClosed { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortClosed { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortSendMessage { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortReceive { .. }
         ));
         let mut charged = 0usize;
@@ -3372,6 +3374,9 @@ impl PendingSelectedPortTrace {
                 4,
                 operation.as_str(),
             ),
+            Parts::PortSendMessage {
+                tracee, timestamp, ..
+            } => (Event::Port(tracee.clone()), *timestamp, 5, "send"),
             Parts::PortSendConnected {
                 tracee, timestamp, ..
             }
@@ -3591,6 +3596,7 @@ impl PendingSelectedPortTrace {
             | Parts::PortSendClosed { .. }
             | Parts::PortOpen { .. }
             | Parts::PortClosed { .. }
+            | Parts::PortSendMessage { .. }
             | Parts::PortReceive { .. }
             | Parts::Spawn { .. }
             | Parts::Relationship { .. }
@@ -3605,6 +3611,10 @@ impl PendingSelectedPortTrace {
             }
             Parts::PortNameEvent { name, .. } => {
                 push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?
+            }
+            Parts::PortSendMessage { receiver, .. } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                push_port_trace_scalar(&mut segments, Event::Pid(receiver.clone()))?;
             }
             Parts::PortSendConnected {
                 tracee, receiver, ..

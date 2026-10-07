@@ -6354,7 +6354,16 @@ impl Scheduler {
     ) {
         let mut input = self.kernel.take_ready_port_receive_input(&request.port);
         if input.is_none() {
-            match self.prepare_original_home_port_receive(&request) {
+            let prepared = self.prepare_original_home_port_receive(&request).and_then(|input| {
+                if matches!(&request.call, dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::Control { .. })
+                    && self.io.port_table.selected_control_callback_available(&request.port).unwrap_or(false)
+                {
+                    self.kernel.prepare_port_control_send_input(
+                        &mut self.io.port_table, &request.port, request.completion.pid(), input,
+                    )
+                } else { Ok(input) }
+            });
+            match prepared {
                 Ok(Some(trace)) => {
                     self.kernel.retain_port_receive_input(trace, request);
                     self.arm_selected_native_continuation_retry();

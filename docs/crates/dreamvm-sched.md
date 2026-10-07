@@ -5142,6 +5142,18 @@ The direct Port target remains absent from public trace argument parsing until
 its complete lifecycle producers join. The Home request machinery is an
 inactive precursor, with no runtime selector or alternate publication owner.
 
+Control-response SEND captures its route snapshot before the original driver
+callback and retains the accepted raw reply on the same Home header. Its
+postlease preparation builds `{Port,{control,Binary}}`, independently of the
+caller result representation. Recoverable destination refusal retains the same
+prepared plan and sources. Event preparation refusal retains the completed
+message and original reply, without invoking the driver again. SEND callbacks
+settle before scheduling Out and the original completion. The generic message
+carrier retains arbitrary canonical graphs through the existing mailbox and IP
+trace delivery paths. Actual driver output remains a separate producer boundary;
+supported drivers have no call callback, so successful call responses are not
+reachable. This cut does not activate public SEND masks.
+
 Port RECEIVE input preparation uses the original unexecuted Home request and
 existing cold trace header. Callback preparation or publication refusal retains
 that FIFO head. The completed input phase remains with the same driver request
