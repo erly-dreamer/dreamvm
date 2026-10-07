@@ -55476,7 +55476,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_ref()
                     .is_some_and(|holder| {
                         holder.resume_ip == *ip
-                            && holder.site == ResidentStatelessBifSite::NifStartBifIntercept
+                            && (holder.site == ResidentStatelessBifSite::NifStartBifIntercept
+                                || holder.target == ResidentBifTarget::RuntimeDebuggerNotify)
                     })
                 {
                     self.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
