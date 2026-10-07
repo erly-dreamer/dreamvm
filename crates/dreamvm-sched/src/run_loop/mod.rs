@@ -7563,6 +7563,12 @@ impl Scheduler {
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
+                            Ok(crate::process_kernel::RunningSelectedPortSettlement::RootlessTrace(pending)) => {
+                                task.pending_resident_materialization.set(Some(
+                                    PendingResidentMaterialization::RootlessTrace(pending)));
+                                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Yielded(erl_pid));
+                            }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Continue) => {
                                 continue;
                             }

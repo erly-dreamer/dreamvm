@@ -2332,10 +2332,37 @@ pub(crate) struct PendingSelectedRootlessTrace {
     route_sources: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
     retired: bool,
     terminal_incident: Option<crate::host_attachment::HostPanic>,
+    port_birth: Option<dreamvm_trace::registry::PreparedSelectedPortTraceBirth>,
+    port_call: Option<dreamvm_interp::ResidentPortSettlementRequest>,
+    unpublished_port_trace: Option<PreparedSelectedRelationshipTrace>,
 }
 
 #[cfg(feature = "beam")]
 impl PendingSelectedRootlessTrace {
+    fn port_birth(
+        birth: dreamvm_trace::registry::PreparedSelectedPortTraceBirth,
+        cohort: Option<PreparedSelectedRelationshipTrace>,
+        call: Option<dreamvm_interp::ResidentPortSettlementRequest>,
+    ) -> Self {
+        Self {
+            lifecycle: None,
+            cohorts: [cohort, None, None],
+            next: 0,
+            complete: false,
+            relationship: None,
+            relationship_call: None,
+            relationship_result: None,
+            relationship_settled: false,
+            relationship_revoked: false,
+            route_sources: Vec::new(),
+            retired: false,
+            terminal_incident: None,
+            port_birth: Some(birth),
+            port_call: call,
+            unpublished_port_trace: None,
+        }
+    }
+
     pub(crate) fn needs_trace_lifecycle_progress(&self) -> bool {
         self.lifecycle.is_some()
             || (self.complete
@@ -2347,6 +2374,15 @@ impl PendingSelectedRootlessTrace {
 
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
         let mut first = self.terminal_incident.take();
+        if let Some(unpublished) = self.unpublished_port_trace.take() {
+            retain_first_panic(unpublished.retire(), &mut first);
+        }
+        if let Some(birth) = self.port_birth.take() {
+            retain_first_panic(birth.retire(), &mut first);
+        }
+        if let Some(call) = self.port_call.take() {
+            retain_first_panic(call.retire(), &mut first);
+        }
         for cohort in &mut self.cohorts {
             if let Some(cohort) = cohort.take() {
                 retain_first_panic(cohort.retire(), &mut first);
@@ -2564,7 +2600,7 @@ impl PendingSelectedScheduleTrace {
         prepare_selected_rootless_trace_with_modules(
             state,
             Some(port_table),
-            &self.tracee,
+            Some(&self.tracee),
             &self.routes,
             |index, route| {
                 let timestamp = self.timestamps[index];
@@ -2666,7 +2702,7 @@ impl PendingSelectedGcTrace {
         prepare_selected_rootless_trace_with_modules(
             state,
             Some(port_table),
-            &self.tracee,
+            Some(&self.tracee),
             &self.routes,
             |index, _| {
                 dreamvm_process::ResidentCallTraceRecipe::garbage_collection(
@@ -2701,7 +2737,7 @@ fn prepare_selected_relationship_trace(
     prepare_selected_rootless_trace_with_modules(
         state,
         port_table,
-        tracee,
+        Some(tracee),
         routes,
         |_, route| {
             dreamvm_process::ResidentCallTraceRecipe::relationship_event(
@@ -2972,15 +3008,79 @@ fn prepare_selected_spawn_seq_trace(
 }
 
 #[cfg(feature = "beam")]
-fn prepare_selected_rootless_trace_with_modules(
+trait SelectedRootlessTraceRoute {
+    fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination;
+    fn flags(&self) -> u32;
+}
+
+#[cfg(feature = "beam")]
+impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedProcTraceRoute {
+    fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination {
+        &self.destination
+    }
+    fn flags(&self) -> u32 {
+        self.flags
+    }
+}
+
+#[cfg(feature = "beam")]
+impl SelectedRootlessTraceRoute for dreamvm_trace::registry::SelectedPortTraceRoute {
+    fn destination(&self) -> &dreamvm_trace::registry::SelectedTraceDestination {
+        &self.destination
+    }
+    fn flags(&self) -> u32 {
+        self.flags
+    }
+}
+
+#[cfg(feature = "beam")]
+enum SelectedPortLifecycleTrace<'a> {
+    Open {
+        owner: &'a DreamPid,
+        driver: &'a erly_symbols::Atom,
+    },
+}
+
+#[cfg(feature = "beam")]
+fn prepare_selected_port_lifecycle_trace(
+    state: &mut ProcessState,
+    table: &mut dreamvm_port::PortTable,
+    port: &dreamvm_term::Port,
+    routes: &[dreamvm_trace::registry::SelectedPortTraceRoute],
+    event: SelectedPortLifecycleTrace<'_>,
+    scheduler_id: Option<u32>,
+) -> Result<PreparedSelectedRelationshipTrace, ()> {
+    prepare_selected_rootless_trace_with_modules(
+        state,
+        Some(table),
+        None,
+        routes,
+        |_, route| {
+            let timestamp = dreamvm_trace::message::snapshot_timestamp(
+                dreamvm_trace::flags::ts_type(route.flags),
+            );
+            match &event {
+                SelectedPortLifecycleTrace::Open { owner, driver } => {
+                    dreamvm_process::ResidentCallTraceRecipe::port_open(
+                        port.clone(),
+                        (*owner).clone(),
+                        (*driver).clone(),
+                        timestamp,
+                    )
+                }
+            }
+        },
+        scheduler_id,
+    )
+}
+
+#[cfg(feature = "beam")]
+fn prepare_selected_rootless_trace_with_modules<Route: SelectedRootlessTraceRoute>(
     state: &mut ProcessState,
     mut port_table: Option<&mut dreamvm_port::PortTable>,
-    _tracee: &DreamPid,
-    routes: &[dreamvm_trace::registry::SelectedProcTraceRoute],
-    mut recipe: impl FnMut(
-        usize,
-        &dreamvm_trace::registry::SelectedProcTraceRoute,
-    ) -> dreamvm_process::ResidentCallTraceRecipe,
+    _tracee: Option<&DreamPid>,
+    routes: &[Route],
+    mut recipe: impl FnMut(usize, &Route) -> dreamvm_process::ResidentCallTraceRecipe,
     scheduler_id: Option<u32>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_trace::registry::SelectedTraceDestination as Destination;
@@ -2995,7 +3095,7 @@ fn prepare_selected_rootless_trace_with_modules(
         if let Destination::Module {
             module,
             state: source,
-        } = &route.destination
+        } = route.destination()
             && module.as_str() != "erl_tracer"
         {
             let scheduler_id = scheduler_id.ok_or(())?;
@@ -3004,14 +3104,14 @@ fn prepare_selected_rootless_trace_with_modules(
                     module.clone(),
                     source.clone(),
                     recipe.into_selected_port_parts(),
-                    route.flags,
+                    route.flags(),
                     scheduler_id,
                 ),
             ));
             continue;
         }
         let Some(destination) = selected_builtin_tracer_destination(
-            &route.destination,
+            route.destination(),
             recipe.selected_tracee(),
             port_table.as_deref(),
         )?
@@ -3293,6 +3393,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 // allocating after effects or during exact-owner restoration.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedPortSettlement {
+    RootlessTrace(PendingSelectedRootlessTrace),
     PortHome(crate::port_home_operation::PendingResidentPortHome),
     /// Original classic birth moves to postlease admission in the same task.
     ClassicBirth(crate::task::PendingResidentClassicBirth),
@@ -37039,7 +37140,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut trace = prepare_selected_rootless_trace_with_modules(
             self.context.state,
             Some(port_table),
-            &observer,
+            Some(&observer),
             &ordinary_routes,
             |index, route| {
                 let timestamp = dreamvm_trace::message::snapshot_timestamp(
@@ -37405,6 +37506,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 route_sources: Vec::new(),
                                 retired: false,
                                 terminal_incident: None,
+                                port_birth: None,
+                                port_call: None,
+                                unpublished_port_trace: None,
                             },
                             trace_arguments,
                             reply_tag,
@@ -37445,6 +37549,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         route_sources: Vec::new(),
                         retired: false,
                         terminal_incident: None,
+                        port_birth: None,
+                        port_call: None,
+                        unpublished_port_trace: None,
                     },
                 ),
             ));
@@ -37893,6 +38000,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         route_sources: std::mem::take(&mut routes),
                         retired: false,
                         terminal_incident: None,
+                        port_birth: None,
+                        port_call: None,
+                        unpublished_port_trace: None,
                     },
                 ),
             ));
@@ -37953,6 +38063,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         route_sources: std::mem::take(&mut routes),
                         retired: false,
                         terminal_incident: None,
+                        port_birth: None,
+                        port_call: None,
+                        unpublished_port_trace: None,
                     },
                 ),
             ));
@@ -38085,6 +38198,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         if !pending.retired {
             return RunningResidentMaterialization::Retry(pending);
+        }
+        if let Some(call) = pending.port_call.take() {
+            task.interp
+                .park_direct_port_request(call)
+                .expect("effect-free trace refusal retains its exact original Port call");
         }
         // Postlease advancement has already retired every callback/source cohort.
         debug_assert!(pending.cohorts.iter().all(Option::is_none));
@@ -44391,7 +44509,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         },
                     )
                     .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-                let (prepared_open, built) = match terminal {
+                let (mut prepared_open, built) = match terminal {
                     Ok(open) => open,
                     Err(error) => {
                         let reason = error.atom();
@@ -44415,6 +44533,81 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Ok(RunningSelectedPortSettlement::Continue);
                     }
                 };
+                let domain = prepared_open.table_for_traces().identity_domain().clone();
+                let port = prepared_open.port().clone();
+                let trace_owner = self.process().pid.clone();
+                let mut trace_sessions = Some(
+                    vm.trace
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                let mut birth = if trace_sessions
+                    .as_ref()
+                    .expect("original trace guard")
+                    .has_selected_new_port_trace()
+                {
+                    if task.pending_resident_materialization.try_admit().is_err() {
+                        drop(trace_sessions);
+                        return Ok(RunningSelectedPortSettlement::Retry {
+                            request: pending_request.take().restore_recipe(recipe),
+                        });
+                    }
+                    let identity =
+                        dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
+                            .expect("original Port table retains its VM domain");
+                    match trace_sessions
+                        .as_mut()
+                        .expect("original trace guard")
+                        .prepare_selected_port_trace_birth(identity, &domain)
+                    {
+                        Ok(birth) => Some(birth),
+                        Err(_) => {
+                            drop(trace_sessions);
+                            return Ok(RunningSelectedPortSettlement::Retry {
+                                request: pending_request.take().restore_recipe(recipe),
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut trace = None;
+                if let Some(admission) = birth.as_ref() {
+                    if !admission.routes().is_empty() {
+                        let name = prepared_open.trace_driver_name().as_bytes();
+                        let end = name
+                            .iter()
+                            .position(|byte| *byte == 0)
+                            .unwrap_or(name.len())
+                            .min(255);
+                        let driver = erly_symbols::Atom::from_latin1(&name[..end])
+                            .expect("OTP truncates the original Latin1 driver name to an atom");
+                        match prepare_selected_port_lifecycle_trace(
+                            self.context.state,
+                            prepared_open.table_for_traces(),
+                            &port,
+                            admission.routes(),
+                            SelectedPortLifecycleTrace::Open {
+                                owner: &trace_owner,
+                                driver: &driver,
+                            },
+                            self.tracer_scheduler_id,
+                        ) {
+                            Ok(prepared) => trace = Some(prepared),
+                            Err(()) => {
+                                let pending = PendingSelectedRootlessTrace::port_birth(
+                                    birth.take().expect("original birth admission"),
+                                    None,
+                                    Some(pending_request.take().restore_recipe(recipe)),
+                                );
+                                drop(trace_sessions);
+                                return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                            }
+                        }
+                    }
+                } else {
+                    drop(trace_sessions.take());
+                }
                 let RunningResidentStatelessBuild {
                     built,
                     retirement_incident,
@@ -44423,9 +44616,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let armed = match task.interp.arm_direct_port_call(request) {
                     Ok(armed) => armed,
                     Err((failure, request)) => {
-                        if let Err(payload) = request.retire() {
+                        if let Some(birth) = birth.take() {
+                            let mut pending = PendingSelectedRootlessTrace::port_birth(
+                                birth,
+                                None,
+                                Some(request),
+                            );
+                            pending.unpublished_port_trace = trace.take();
+                            task.pending_resident_materialization.set(Some(
+                                crate::task::PendingResidentMaterialization::RootlessTrace(pending),
+                            ));
+                        } else if let Err(payload) = request.retire() {
                             crate::host_attachment::retire_panic_contained(payload);
                         }
+                        drop(trace_sessions);
                         report_running_resident_stateless_build_retirement(
                             retirement_incident,
                             "direct-port-open-failure",
@@ -44433,7 +44637,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(failure);
                     }
                 };
-                let prepared_open = match prepared_open.prepare_host(handle) {
+                let host_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepared_open.prepare_host(handle)
+                }));
+                let host_result = match host_result {
+                    Ok(result) => result,
+                    Err(incident) => {
+                        let Some(birth) = birth.take() else {
+                            std::panic::resume_unwind(incident);
+                        };
+                        let request = task.interp.disarm_direct_port_call(armed);
+                        let mut pending =
+                            PendingSelectedRootlessTrace::port_birth(birth, None, Some(request));
+                        pending.unpublished_port_trace = trace.take();
+                        pending.terminal_incident = Some(incident);
+                        task.pending_resident_materialization.set(Some(
+                            crate::task::PendingResidentMaterialization::RootlessTrace(pending),
+                        ));
+                        drop(trace_sessions);
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "direct-port-open-host-panic",
+                        );
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                };
+                let prepared_open = match host_result {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         let reason = error.atom();
@@ -44447,9 +44676,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let word = match word {
                             Ok(word) => word,
                             Err(failure) => {
-                                if let Err(payload) = task.interp.abort_direct_port_call(armed) {
+                                if let Some(birth) = birth.take() {
+                                    let request = task.interp.disarm_direct_port_call(armed);
+                                    let mut pending = PendingSelectedRootlessTrace::port_birth(
+                                        birth,
+                                        None,
+                                        Some(request),
+                                    );
+                                    pending.unpublished_port_trace = trace.take();
+                                    task.pending_resident_materialization.set(Some(
+                                        crate::task::PendingResidentMaterialization::RootlessTrace(
+                                            pending,
+                                        ),
+                                    ));
+                                } else if let Err(payload) =
+                                    task.interp.abort_direct_port_call(armed)
+                                {
                                     crate::host_attachment::retire_panic_contained(payload);
                                 }
+                                drop(trace_sessions);
                                 report_running_resident_stateless_build_retirement(
                                     retirement_incident,
                                     "direct-port-open-error-failure",
@@ -44458,20 +44703,59 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         };
                         task.interp.finish_direct_port_return_word(armed, word);
+                        drop(trace_sessions);
                         report_running_resident_stateless_build_retirement(
                             retirement_incident,
                             "direct-port-open-error",
                         );
-                        return Ok(RunningSelectedPortSettlement::Continue);
+                        return Ok(match birth {
+                            Some(birth) => {
+                                let mut pending =
+                                    PendingSelectedRootlessTrace::port_birth(birth, None, None);
+                                pending.unpublished_port_trace = trace;
+                                RunningSelectedPortSettlement::RootlessTrace(pending)
+                            }
+                            None => RunningSelectedPortSettlement::Continue,
+                        });
                     }
                 };
+                if let Some(birth) = birth.as_mut() {
+                    prepared_open.commit_with_trace(
+                        trace_sessions.as_mut().expect("same admitted trace guard"),
+                        birth,
+                    );
+                } else {
+                    prepared_open.commit();
+                }
+                drop(trace_sessions);
+                let trace_incident = if trace.as_ref().is_some_and(|trace| !trace.has_module()) {
+                    let prepared = trace.take().expect("one prepared builtin open event");
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        publish_selected_relationship_trace(
+                            &mut self.context,
+                            Some(port_table),
+                            prepared,
+                        )
+                    }))
+                    .and_then(|result| result)
+                    .err()
+                } else {
+                    None
+                };
                 task.interp.finish_direct_port_return_build(armed, built);
-                prepared_open.commit();
                 report_running_resident_stateless_build_retirement(
                     retirement_incident,
                     "direct-port-open",
                 );
-                return Ok(RunningSelectedPortSettlement::Continue);
+                return Ok(match birth {
+                    Some(birth) => {
+                        let mut pending =
+                            PendingSelectedRootlessTrace::port_birth(birth, trace, None);
+                        pending.terminal_incident = trace_incident;
+                        RunningSelectedPortSettlement::RootlessTrace(pending)
+                    }
+                    None => RunningSelectedPortSettlement::Continue,
+                });
             }
             ResidentPortCallRecipe::CommandOwned {
                 target_argument,
@@ -59207,6 +59491,9 @@ impl ProcessKernel {
             }
         })??;
         let mut first = pending.terminal_incident.take();
+        if let Some(unpublished) = pending.unpublished_port_trace.take() {
+            retain_first_panic(unpublished.retire(), &mut first);
+        }
         let mut total_work = 0usize;
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         let mut arguments_ready = first.is_none();
@@ -59271,6 +59558,9 @@ impl ProcessKernel {
             );
         }
         if pending.complete && pending.relationship.is_none() && !pending.retired {
+            if let Some(birth) = pending.port_birth.take() {
+                retain_first_panic(birth.retire(), &mut first);
+            }
             let sources = std::mem::take(&mut pending.route_sources);
             retain_first_panic(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sources))),

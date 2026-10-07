@@ -4971,3 +4971,15 @@ attempt. Prepublication refusal retires unpublished seed scratch and restores
 the original placeholder through the existing phase-one holder; no put or
 destination publication has occurred. Activated and resident append sources
 retain their existing preparation paths.
+
+Ordinary selected Port birth preadmits future-Port trace associations and the
+original Open event before invoking the host constructor. The original trace
+write guard spans association publication and the original global Live commit.
+Built-in event delivery precedes caller result publication. The existing cold
+rootless trace purpose retains custom callback preparation and independent
+postlease retirement of session reservations, displaced sources and any refused
+original call. A refused trace preparation has no host effect to replay.
+
+This consumer checkpoint does not activate future-Port masks. Classic birth,
+original-Home close, cross-Home Port tracer delivery and accepted custom-event
+retirement through caller cancellation require their paired consumers first.

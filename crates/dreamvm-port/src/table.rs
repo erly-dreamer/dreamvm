@@ -1522,6 +1522,26 @@ impl PreparedPortDemonitor<'_> {
 }
 
 impl<'table> PreparedPortOpenIdentity<'table> {
+    /// Borrow the same original table for prepublication trace admission.
+    /// The original unpublished Port must remain unpublished through this loan.
+    #[doc(hidden)]
+    pub fn table_for_traces(&mut self) -> &mut PortTable {
+        &mut *self.table
+    }
+
+    /// Borrow the original driver name before host effects or Live publication.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trace_driver_name(&self) -> &str {
+        match &self.target {
+            crate::ResidentPortOpen::Spawn(config)
+            | crate::ResidentPortOpen::FileDescriptor { config, .. } => config.port_name(),
+            crate::ResidentPortOpen::RamFile { name, .. }
+            | crate::ResidentPortOpen::InetDriver { name, .. }
+            | crate::ResidentPortOpen::IpTracer { name, .. } => name,
+        }
+    }
+
     /// Borrow the fresh VM identity before any host or table-visible effect.
     pub fn port(&self) -> &DreamPort {
         &self.port
@@ -1644,6 +1664,22 @@ impl PreparedPortOpenCommit<'_> {
     /// Panics if the prepared identity is foreign to its table or the fresh
     /// slot is already occupied, violating open-admission invariants.
     pub fn commit(self) -> DreamPort {
+        self.commit_with_inheritance(|| {})
+    }
+
+    /// Commit original trace inheritance before the same Port becomes Live.
+    /// The caller retains the original trace guard from preparation to commit.
+    #[doc(hidden)]
+    pub fn commit_with_trace(
+        self,
+        sessions: &mut dreamvm_trace::registry::SessionMap,
+        birth: &mut dreamvm_trace::registry::PreparedSelectedPortTraceBirth,
+    ) -> DreamPort {
+        let domain = self.table.identity_domain.clone();
+        self.commit_with_inheritance(|| sessions.commit_selected_port_trace_birth(birth, &domain))
+    }
+
+    fn commit_with_inheritance(self, inherit: impl FnOnce()) -> DreamPort {
         let Self {
             table,
             port,
@@ -1677,6 +1713,7 @@ impl PreparedPortOpenCommit<'_> {
                 debug_assert!(displaced.is_none());
             }
         }
+        inherit();
         live_reservation.commit(key, &port, &original_owner);
         port
     }

@@ -14,6 +14,12 @@ the same cohort at its accepted owner-transfer boundary.
 
 Layer: 7
 
+Prepared ordinary Port open lends its original driver name and table before
+host construction. Trace inheritance commits under the caller's retained
+registry guard before the same reserved Port becomes Live. The trace birth
+receipt remains with the scheduler for postlease retirement; the Port table
+retains no trace registry or alternate membership.
+
 ## Purpose
 
 `dreamvm-port` implements Erlang ports: the BEAM boundary for child processes,
