@@ -1,5 +1,12 @@
 # `dreamvm-term`
 
+BEAM binary-match extraction preserves a qualified large carrier's original
+bit offset and backing, including byte-sized views beginning between bytes.
+The pinned sub-bitstring copy law applies at or below the ordinary inline limit.
+Rust retained-range projection separately normalizes byte-sized unaligned
+views; it does not prescribe the resident BEAM match descriptor's geometry.
+Both producers retain the original checked extent and lease qualification.
+
 A qualified binary match position read validates the current cursor, source
 window, and backing lease without copying bytes or retaining or freezing the
 carrier. Ordinary binaries report position zero.

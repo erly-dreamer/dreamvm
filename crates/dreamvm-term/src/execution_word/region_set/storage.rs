@@ -16664,12 +16664,10 @@ impl<'build> TermBuilder<'build> {
             .checked_add(bit_start)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let inline_result = bit_len <= BINARY_INLINE_BITS_LIMIT;
-        let unaligned_binary = bit_len.is_multiple_of(8) && !absolute_start.is_multiple_of(8);
         if matches!(
             source.backing,
             PreparedResidentBinaryMatchBacking::Inline(_)
         ) || inline_result
-            || unaligned_binary
         {
             let byte_len = usize::try_from(bit_len.div_ceil(8))
                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
@@ -16682,38 +16680,6 @@ impl<'build> TermBuilder<'build> {
             }
             bytes.resize(byte_len, 0);
             copy_bits(&mut bytes, 0, source.bytes(), absolute_start, bit_len);
-            if unaligned_binary && !inline_result {
-                let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing
-                else {
-                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                };
-                let owner = descriptor
-                    .owner
-                    .try_repacked_retaining_root(bytes)
-                    .map_err(|failure| match failure {
-                        BinaryOwnerLeaseRepackFailure::Allocation => {
-                            RegionSetTermBuildRejection::Allocation
-                        }
-                        BinaryOwnerLeaseRepackFailure::Owner => {
-                            RegionSetTermBuildRejection::OwnerStorageInvariant
-                        }
-                    })?;
-                let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
-                    BinaryLeaseGeneration::Young,
-                    owner,
-                );
-                self.nodes
-                    .try_reserve(1)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                let node = self.nodes.len();
-                self.nodes.push(TermBuildNode::Binary {
-                    kind: ObjectKind::Binary,
-                    bit_start: 0,
-                    bit_len,
-                    payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
-                });
-                return self.push_value(TermBuildValue::Node(node));
-            }
             return self.bitstring(
                 OwnedBitstringBytes::try_from_vec(bytes, bit_len)
                     .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
@@ -16807,8 +16773,9 @@ impl<'build> TermBuilder<'build> {
     }
 
     /// Stage a match view over an admitted original binary or match context.
-    /// Immutable large aligned windows alias that root's qualified carrier.
-    /// Writable, small, and unaligned extraction uses the pinned copy path.
+    /// Immutable large windows alias that root's qualified carrier, preserving
+    /// their original bit offset. Small extraction uses the pinned copy path.
+    /// Other large sources retain their qualified backing descriptor.
     ///
     /// # Errors
     /// Returns a typed allocation, root, or checked extent rejection.
@@ -16822,14 +16789,7 @@ impl<'build> TermBuilder<'build> {
         let PreparedResidentBinaryMatchValue::Binary { bit_start, bit_len } = value else {
             return self.binary_match_value(source, value);
         };
-        let absolute_start = source
-            .backing_bit_start()
-            .checked_add(*bit_start)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if !source.root_alias_eligible
-            || *bit_len <= BINARY_INLINE_BITS_LIMIT
-            || (bit_len.is_multiple_of(8) && !absolute_start.is_multiple_of(8))
-        {
+        if !source.root_alias_eligible || *bit_len <= BINARY_INLINE_BITS_LIMIT {
             return self.stage_binary_match_range(source, *bit_start, *bit_len);
         }
         self.stage_binary_view(source_root, source, *bit_start, *bit_len)
@@ -85722,6 +85682,50 @@ mod tests {
             tail.replacement_young_binary_words,
             context.replacement_young_binary_words + bytes.len() / BEAM_WORD_BYTES
         );
+        // OTP erl_bits.c retains large sub-bitstrings at the original offset
+        // even when their visible bit count is byte-sized. The Rust retained-
+        // range normalization API remains a separate projection.
+        let extraction_plan = prepare(
+            PreparedTermBuildPlan::build(1, |builder, roots| {
+                let value = builder.binary_match_value_from_root(
+                    roots.get(0).unwrap(),
+                    &tail_source,
+                    &PreparedResidentBinaryMatchValue::Binary {
+                        bit_start: 3,
+                        bit_len: 632,
+                    },
+                )?;
+                builder.select_result(value)
+            })
+            .unwrap(),
+        );
+        let extraction = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([saved_context]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: tail.replacement_young_binary_words,
+                    old_binary_words: tail.replacement_old_binary_words,
+                },
+                extraction_plan,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(extraction.exported_root, |term| {
+                let source = term.prepare_binary_match_source().unwrap().unwrap();
+                let PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor,
+                    bit_start,
+                } = &source.backing
+                else {
+                    panic!("large match keeps its original lease");
+                };
+                assert_eq!(*bit_start, 131);
+                assert_eq!(source.bit_len, 632);
+                assert_eq!(descriptor.owner.storage().refc_info().id, backing_id);
+                assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+            })
+            .unwrap();
         owner.close();
     }
 
