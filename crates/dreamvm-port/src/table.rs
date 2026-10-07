@@ -8,11 +8,10 @@
 //!
 //! ## Owner-exit handling
 //!
-//! When a process exits, `close_ports_for_owner(owner, handle, reason)` must be
-//! called.
-//! The method iterates the table, collects all ports owned by the given
-//! process, closes their port-side streams, and returns the affected port and
-//! owner identities so the scheduler can finish the protocol cleanup.
+//! Process-death signals follow the original Port link cohort to the table's
+//! Home. Connected ownership alone does not grant a link or a close. Accepted
+//! close withdraws that exact Port and retains its displaced sources until
+//! callback completion and retirement outside registry guards.
 //!
 //! The port owner is stored as a [`DreamPid`]. Its canonical BEAM projection
 //! still comes from `erly-symbols`, but the retained wrapper carries the
@@ -1857,6 +1856,7 @@ impl SelectedPortRetirement {
 #[doc(hidden)]
 #[must_use = "physical shutdown callbacks and sources must retire after guards"]
 pub struct SelectedPortShutdown {
+    callbacks_pending: bool,
     live_close_observer: Option<crate::port_id::SelectedPortLiveRetirement>,
     port: DreamPort,
     os_port: Option<Port>,
@@ -1869,33 +1869,50 @@ impl SelectedPortShutdown {
     ///
     /// # Errors
     /// Returns the first callback or source retirement incident.
-    pub fn finish(self) -> std::thread::Result<()> {
-        let Self {
-            port: _,
-            os_port,
-            mut sources,
-            live_close_observer,
-        } = self;
-        if let Some(observer) = live_close_observer {
-            sources.observer_incident = observer.notify().err();
+    pub fn finish(mut self) -> std::thread::Result<()> {
+        let mut first = self.finish_callbacks().err();
+        if let Err(incident) = self.retire() {
+            if first.is_none() {
+                first = Some(incident);
+            } else if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(secondary);
+            }
         }
-        if let Some(resource) = &sources.classic_resource {
-            sources.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                resource.close_with_reason(&normal_owned_down_reason())
-            }))
-            .and_then(|result| result)
-            .err();
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Attempt physical callbacks once, retaining every displaced owner.
+    ///
+    /// # Errors
+    /// Returns the first callback incident after attempting every callback.
+    pub fn finish_callbacks(&mut self) -> std::thread::Result<()> {
+        if !std::mem::take(&mut self.callbacks_pending) {
+            return Ok(());
         }
-        if let Some(mut port) = os_port {
-            sources.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                port.close_on_admitting_runtime()
-            }))
-            .err();
+        if let Some(observer) = self.live_close_observer.take() {
+            self.sources.observer_incident = observer.notify().err();
+        }
+        if let Some(resource) = &self.sources.classic_resource {
+            self.sources.close_incident =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    resource.close_with_reason(&normal_owned_down_reason())
+                }))
+                .and_then(|result| result)
+                .err();
+        }
+        if let Some(mut port) = self.os_port.take() {
+            self.sources.close_incident =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    port.close_on_admitting_runtime()
+                }))
+                .err();
             if let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
             {
-                if sources.close_incident.is_none() {
-                    sources.close_incident = Some(incident);
+                if self.sources.close_incident.is_none() {
+                    self.sources.close_incident = Some(incident);
                 } else if let Err(secondary) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
                 {
@@ -1903,7 +1920,32 @@ impl SelectedPortShutdown {
                 }
             }
         }
-        sources.retire()
+        let mut first = self.sources.observer_incident.take();
+        if let Some(incident) = self.sources.close_incident.take() {
+            if first.is_none() {
+                first = Some(incident);
+            } else if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(secondary);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Retire each original source after physical callbacks and service removal.
+    ///
+    /// # Errors
+    /// Returns the first source retirement incident.
+    ///
+    /// # Panics
+    /// Panics if the original callbacks have not completed.
+    pub fn retire(self) -> std::thread::Result<()> {
+        assert!(
+            !self.callbacks_pending && self.os_port.is_none() && self.live_close_observer.is_none(),
+            "physical shutdown callbacks precede retirement"
+        );
+        self.sources.retire()
     }
 
     /// Exact full Port retained from the original table seat.
@@ -6203,6 +6245,7 @@ impl PortTable {
     ) -> Result<SelectedPortShutdown, PortIdentityError> {
         let key = self.require_local_port(port)?;
         let mut closed = SelectedPortShutdown {
+            callbacks_pending: true,
             live_close_observer: None,
             port: port.clone(),
             os_port: None,
@@ -9637,6 +9680,19 @@ mod tests {
             Arc::clone(&sessions),
         )));
         let mut context = std::task::Context::from_waker(&waker);
+        let live_observers = Arc::new(AtomicUsize::new(0));
+        table.id_generator().bind_selected_port_close_observer({
+            let live_observers = Arc::clone(&live_observers);
+            let sessions = Arc::clone(&sessions);
+            Arc::new(move |_| {
+                assert!(
+                    sessions.try_write().is_ok(),
+                    "Live close observer runs after the original trace guard ends"
+                );
+                live_observers.fetch_add(1, Ordering::SeqCst);
+                std::panic::panic_any("live_observer");
+            })
+        });
         table.bind_selected_port_profile_timestamp(
             Arc::new(|| Some((0, dreamvm_trace::message::TraceTimestampSnapshot::None))),
             Arc::new(|_| {}),
@@ -9661,6 +9717,7 @@ mod tests {
             .commit_canonical(&handle, &normal);
         assert_eq!(table.is_port_open(&failing_port), Ok(false));
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(live_observers.load(Ordering::SeqCst), 0);
         assert!(table.selected_port_profile_front().is_none());
         assert!(
             !closed
@@ -9672,6 +9729,11 @@ mod tests {
         drop(guard);
         assert!(closed.finish_close_callbacks(&handle, &normal));
         assert!(closed.deferred_os_port.is_none());
+        assert_eq!(
+            live_observers.load(Ordering::SeqCst),
+            1,
+            "observer panic cannot skip the physical callback"
+        );
         assert!(closed.finish_close_callbacks(&handle, &normal));
         assert_eq!(
             wakes.load(Ordering::SeqCst),
@@ -9680,6 +9742,11 @@ mod tests {
         );
         assert_eq!(table.is_port_open(&failing_port), Ok(false));
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            live_observers.load(Ordering::SeqCst),
+            1,
+            "Live observer never replays"
+        );
         drop(activation);
         // Canonical withdrawal can leave a data-drain wake permit after the
         // activation waiter has already fired. Consume that completed wake.
@@ -9695,6 +9762,7 @@ mod tests {
             .expect_err("first observer incident retained");
         assert_eq!(incident.downcast_ref::<&str>(), Some(&"activation"));
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(live_observers.load(Ordering::SeqCst), 1);
         for expected in [true, false] {
             let edge = table
                 .selected_port_profile_front()

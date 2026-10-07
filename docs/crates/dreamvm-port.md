@@ -142,11 +142,10 @@ A selected write reserves its possible busy-suspend monitor record before the
 driver can accept bytes, and unlink reserves the owner-link mark before the
 live link changes. Storage rejection therefore leaves both mutations wholly
 unpublished.
-A selected owner close likewise reserves the exact OS and RAM-file identity
-cohorts, result cohort, and monitor-DOWN queue before removing its
-first live port. A storage refusal leaves the process and every port/index
-live; the scheduler retains the already-prepared process terminal and its exact
-pending-index authority until a later retry commits port retirement first. A
+Owner-exit signals retain the exact original link endpoints and Home close
+receipts. Each Home preadmits its own close and monitor-DOWN cohort before
+removing the Port. Refusal preserves the original graph and reason; the
+prepared process terminal waits for those exact accepted close receipts. A
 committed VM halt uses a separate no-DOWN shutdown sweep because no BEAM
 process can observe another notification, but still retires each service and
 opaque-data owner before removing the halted resident.
@@ -298,8 +297,9 @@ The path then moves that buffer into the port writer. Raw and line modes retain
 the allocation unchanged. Packet modes prepend the length header within the
 same vector, growing it only when the flattened buffer has no spare capacity.
 
-When an owner exits, the scheduler closes its ports and releases registrations
-and port data. Explicit close propagates the normal link exit and releases the
+When a linked process exits, the original Port Home applies the link-exit
+semantics and releases registrations and port data if that exit closes the
+Port. Connected ownership alone does not cause a close. Explicit close propagates the normal link exit and releases the
 port-side data descriptor before the command descriptor. It does not kill the
 child; an asynchronous waiter reaps the process after it exits.
 

@@ -122,7 +122,7 @@ fn shutdown_retire_ports(
         } else {
             None
         };
-        let closed = table
+        let mut closed = table
             .shutdown_take_port(&port)
             .expect("shutdown retains the exact original table seat");
         if let Some(retirement) = &mut retirement {
@@ -130,14 +130,20 @@ fn shutdown_retire_ports(
         }
         drop(sessions);
         attempt = 0;
+        let callbacks = closed.finish_callbacks();
         let unregister = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = services.unregister_port(&port);
         }));
-        let sources = closed.finish();
+        let sources = closed.retire();
         let associations = retirement.map_or(Ok(()), |retirement| retirement.retire());
-        for incident in [unregister.err(), sources.err(), associations.err()]
-            .into_iter()
-            .flatten()
+        for incident in [
+            callbacks.err(),
+            unregister.err(),
+            sources.err(),
+            associations.err(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if first.is_none() {
                 first = Some(incident);
