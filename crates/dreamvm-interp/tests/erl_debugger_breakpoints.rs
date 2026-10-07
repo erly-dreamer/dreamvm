@@ -92,7 +92,18 @@ fn breakpoint_enumeration_and_line_verdicts_match_otp() {
         .run_scheduled_etf(FIXTURE, "probe", &[others])
         .result
         .map(portable)
-        .unwrap_or_else(|e| panic!("probe/1 raised: {e}"));
+        .unwrap_or_else(|error| match error {
+            dreamvm::VmError::CallError(error) => match *error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => panic!(
+                    "probe/1 raised {:?}: {:?}, stacktrace: {:?}",
+                    exception.class,
+                    portable(exception.reason),
+                    portable(exception.stacktrace),
+                ),
+                error => panic!("probe/1 failed: {error}"),
+            },
+            error => panic!("probe/1 failed: {error}"),
+        });
 
     let expected = parse_term_notation(OTP_29_0_5_ORACLE).expect("the oracle term parses");
 
