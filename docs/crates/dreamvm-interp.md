@@ -161,6 +161,13 @@ performing cache, import or detach effects. Ordinary stateless BIF cohorts
 retain only an optional pointer for this configuration-specific state. The same
 mutable root visitor, retries and terminal retirement reach the retained call.
 
+Stateless opcode replay validates the original admitted holder's exact site,
+IP, target, destination, failure label, tail mode, module owner and argument
+extent before consuming its terminal. It does not allocate or refill a
+replacement argument array. Fresh calls retain their original fallible argument,
+destination and cold-owner admission; the original request generation and
+terminal are still qualified by the existing settlement and consume validators.
+
 `init:script_name/0` builds the seeded boot path through the selected charlist
 terminal, including normal and tail-call replay. A missing startup seed is a
 typed dispatch refusal; the interpreter does not fabricate a boot filename.

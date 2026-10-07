@@ -30427,6 +30427,39 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn validate_resident_stateless_bif_replay(
+        &self,
+        target: ResidentBifTarget,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+        argument_count: usize,
+    ) -> Result<(), InterpError> {
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.resume_ip == self.ip
+            && holder.target == target
+            && holder.site == site
+            && holder.destination == destination
+            && holder.fail == fail
+            && holder.tail == tail
+            && holder.owner.same_dispatch_owner(owner)
+            && holder.arguments.len() == argument_count
+            && (holder.terminal.is_some()
+                || (matches!(holder.target, ResidentBifTarget::InlineProcessBif(_))
+                    && holder.literals_ready))
+        {
+            Ok(())
+        } else {
+            Err(ResidentStatelessBifFailure::StaleRequest.into())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reserve_resident_stateless_bif(
         &mut self,
         target: ResidentBifTarget,
@@ -30441,22 +30474,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         init_get_argument: Option<InitGetArgumentAnswer>,
     ) -> Result<(), InterpError> {
         let resume_ip = self.ip;
-        if let Some(holder) = self.resident_stateless_bif.as_ref() {
-            if holder.resume_ip == resume_ip
-                && holder.target == target
-                && holder.site == site
-                && holder.destination == destination
-                && holder.fail == fail
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(&owner)
-                && holder.arguments.len() == arguments.len()
-                && (holder.terminal.is_some()
-                    || (matches!(holder.target, ResidentBifTarget::InlineProcessBif(_))
-                        && holder.literals_ready))
-            {
-                return Ok(());
-            }
-            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        if self.resident_stateless_bif.is_some() {
+            return self.validate_resident_stateless_bif_replay(
+                target,
+                site,
+                destination,
+                fail,
+                tail,
+                &owner,
+                arguments.len(),
+            );
         }
         if arguments.capacity() != arguments.len()
             || activated.capacity() != activated.len()
@@ -30540,25 +30567,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         I: ExactSizeIterator<Item = &'operand Operand> + Clone,
     {
         if self.resident_stateless_bif.is_some() {
-            let mut arguments = Vec::new();
-            arguments
-                .try_reserve_exact(operands.len())
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-            if arguments.capacity() != operands.len() {
-                return Err(ResidentStatelessBifFailure::HolderAllocation.into());
-            }
-            arguments.resize(operands.len(), self.nil_word);
-            return self.reserve_resident_stateless_bif(
+            return self.validate_resident_stateless_bif_replay(
                 target,
                 site,
                 destination,
                 fail,
                 tail,
-                owner,
-                arguments,
-                Vec::new(),
-                Vec::new(),
-                None,
+                &owner,
+                operands.len(),
             );
         }
         let mut arguments = Vec::new();
@@ -30875,6 +30891,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), InterpError> {
         if argument_count > self.x_regs.len() {
             return Err(ResidentStatelessBifFailure::ForeignOperand.into());
+        }
+        if self.resident_stateless_bif.is_some() {
+            return self.validate_resident_stateless_bif_replay(
+                target,
+                site,
+                destination,
+                fail,
+                tail,
+                &owner,
+                argument_count,
+            );
         }
         let mut arguments = Vec::new();
         arguments
