@@ -4976,22 +4976,29 @@ Ordinary selected Port birth preadmits future-Port trace associations and the
 original Open event before invoking the host constructor. The original trace
 write guard spans association publication and the original global Live commit.
 Built-in event delivery precedes caller result publication. The existing cold
-rootless trace purpose retains custom callback preparation and independent
-postlease retirement of session reservations, displaced sources and any refused
+rootless trace purpose retains unpublished callback preparation and any refused
 original call. A refused trace preparation has no host effect to replay.
+Accepted custom Open sources move to the same original Home cutoff before
+caller resumption. An exclusive borrow of that vacant head spans admission,
+canonical publication and the source transfer; refusal retains the original
+request or completed classic resource. The head preadmits its cold source seat
+before the host effect. Its postlease driver uses the existing callback and
+publication continuation, then independently retires the original session
+reservations and event owners. Caller cancellation cannot retire an accepted
+custom event.
 
-This consumer checkpoint does not activate future-Port masks. Classic birth,
-original-Home close, cross-Home Port tracer delivery and accepted custom-event
-retirement through caller cancellation require their paired consumers first.
+Future-Port masks remain inactive until the remaining lifecycle producers,
+cross-Home Port tracer delivery and physical shutdown fences are joined.
 
 Classic selected Port birth admits its trace association and Open delivery from
 the completed original resource before Live publication. The same lifecycle
 permit and weak locator closure commit the association before global Live and
 the caller result. The original cold birth receipt retains unpublished trace
-sources on refusal, and retains accepted trace sources through reader activation
-and independent postlease retirement. A refusal reuses the completed resource.
-Future-Port masks remain inactive pending the other original-Home lifecycle
-producers, cross-Home Port tracer delivery and custom callback cancellation.
+sources on refusal. Accepted custom sources transfer to the same original Home
+head before the caller can resume; the original classic purpose still owns
+reader activation and resource retirement. A refusal reuses the completed
+resource. Future-Port masks remain inactive pending the other original-Home
+lifecycle producers and cross-Home Port tracer delivery.
 
 Original-Home close preadmits Closed delivery and association retirement before
 destructive commit. The original trace write guard spans global Live withdrawal
@@ -5008,8 +5015,9 @@ producer reserves around these credits, including immediate noproc monitors
 that can run while the callback parks. Restoration consumes the original credit
 once and cannot allocate. Retirement releases it outside table loans. The
 existing owner-exit receipt qualifies retained DOWNs as well as queued ones.
-Caller cancellation cannot withdraw this accepted target head or replay close. Bang
-close retains its original owner Closed acknowledgement in the same cold header.
+Caller cancellation cannot withdraw this accepted target head or replay close.
+Bang close retains its original owner Closed acknowledgement in the same cold
+header.
 Its existing pending-delivery FIFO credit remains outstanding while the custom
 callback parks. The acknowledgement publishes without growth after trace and
 the retained link/DOWN tail, or retires once with the original head.
@@ -5021,5 +5029,5 @@ close preparation and trace-to-Live fence after its original TCP closed-notice
 receipt has published. Descriptor-only failures retain their existing behavior.
 An accepted custom driver close retains that original receipt and first incident
 on the same Home head, without a caller result or a second acknowledgement.
-Bang close, physical shutdown and the other PORTS lifecycle producers remain
-paired requirements before future-Port masks or direct Port mutation activate.
+Physical shutdown and the other PORTS lifecycle producers remain paired
+requirements before future-Port masks or direct Port mutation activate.

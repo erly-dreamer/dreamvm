@@ -14773,6 +14773,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
     persistent_term_table: Option<&'scope dreamvm_persistent_term::PersistentTermTable>,
     terminal: &'scope mut Option<PreparedBeamTerminal>,
+    port_birth_trace_head: Option<&'scope mut Option<PendingSelectedHostRelationship>>,
 }
 
 #[cfg(feature = "beam")]
@@ -15504,6 +15505,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
+            port_birth_trace_head: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -15691,6 +15693,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
+            port_birth_trace_head: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
@@ -44024,6 +44027,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             drop(trace_sessions.take());
         }
+        let birth_head = if trace_header
+            .as_ref()
+            .is_some_and(|trace| trace.has_module())
+        {
+            match PreparedSelectedPortBirthHead::prepare(self.port_birth_trace_head.as_deref_mut())
+            {
+                Ok(head) => Some(head),
+                Err(()) => {
+                    let mut trace = PendingSelectedRootlessTrace::port_birth(
+                        trace_birth.take().expect("original custom birth admission"),
+                        None,
+                        None,
+                    );
+                    trace.unpublished_port_trace = trace_header.take();
+                    pending.trace = Some(trace);
+                    drop(trace_sessions);
+                    return RunningResidentMaterialization::Retry(pending);
+                }
+            }
+        } else {
+            None
+        };
         let request = pending.request.take().expect("one original classic call");
         let armed = match task.interp.arm_direct_port_call(request) {
             Ok(armed) => armed,
@@ -44109,7 +44134,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } else {
                 trace.unpublished_port_trace = trace_header;
             }
-            pending.trace = Some(trace);
+            if committed && let Some(head) = birth_head {
+                head.publish(trace);
+            } else {
+                pending.trace = Some(trace);
+            }
         }
         if !committed {
             pending.request = Some(
@@ -44719,6 +44748,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 } else {
                     drop(trace_sessions.take());
                 }
+                let birth_head = if trace.as_ref().is_some_and(|trace| trace.has_module()) {
+                    match PreparedSelectedPortBirthHead::prepare(
+                        self.port_birth_trace_head.as_deref_mut(),
+                    ) {
+                        Ok(head) => Some(head),
+                        Err(()) => {
+                            let mut pending = PendingSelectedRootlessTrace::port_birth(
+                                birth.take().expect("original custom birth admission"),
+                                None,
+                                Some(pending_request.take().restore_recipe(recipe)),
+                            );
+                            pending.unpublished_port_trace = trace.take();
+                            drop(trace_sessions);
+                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let RunningResidentStatelessBuild {
                     built,
                     retirement_incident,
@@ -44863,7 +44911,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let mut pending =
                             PendingSelectedRootlessTrace::port_birth(birth, trace, None);
                         pending.terminal_incident = trace_incident;
-                        RunningSelectedPortSettlement::RootlessTrace(pending)
+                        if let Some(head) = birth_head {
+                            head.publish(pending);
+                            RunningSelectedPortSettlement::Continue
+                        } else {
+                            RunningSelectedPortSettlement::RootlessTrace(pending)
+                        }
                     }
                     None => RunningSelectedPortSettlement::Continue,
                 });
@@ -50208,6 +50261,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
+            port_birth_trace_head: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
@@ -54065,6 +54119,7 @@ impl PreparedSelectedPortCloseTrace {
 struct PendingSelectedHostRelationship(
     Option<HostOp>,
     #[cfg(feature = "beam")] Option<PreparedSelectedPortCloseTrace>,
+    #[cfg(feature = "beam")] Vec<PendingSelectedRootlessTrace>,
 );
 
 #[cfg(not(feature = "beam"))]
@@ -54080,6 +54135,8 @@ impl PendingSelectedHostRelationship {
             operation,
             #[cfg(feature = "beam")]
             None,
+            #[cfg(feature = "beam")]
+            Vec::new(),
         )
     }
 
@@ -54097,6 +54154,12 @@ impl Drop for PendingSelectedHostRelationship {
             && let Err(incident) = trace.retire()
         {
             crate::host_attachment::retire_panic_contained(incident);
+        }
+        #[cfg(feature = "beam")]
+        for birth in self.2.drain(..) {
+            if let Err(incident) = birth.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
         }
         let Some(op) = self.0.take() else { return };
         match op {
@@ -54122,6 +54185,34 @@ impl Drop for PendingSelectedHostRelationship {
             }
             _ => unreachable!("a retained host relationship has one classified variant"),
         }
+    }
+}
+
+/// A real vacant original Home head, borrowed across birth publication.
+#[cfg(feature = "beam")]
+struct PreparedSelectedPortBirthHead<'head> {
+    head: &'head mut Option<PendingSelectedHostRelationship>,
+    source: Vec<PendingSelectedRootlessTrace>,
+}
+
+#[cfg(feature = "beam")]
+impl<'head> PreparedSelectedPortBirthHead<'head> {
+    fn prepare(
+        head: Option<&'head mut Option<PendingSelectedHostRelationship>>,
+    ) -> Result<Self, ()> {
+        let head = head.ok_or(())?;
+        if head.is_some() {
+            return Err(());
+        }
+        let mut source = Vec::new();
+        source.try_reserve_exact(1).map_err(|_| ())?;
+        Ok(Self { head, source })
+    }
+
+    fn publish(mut self, source: PendingSelectedRootlessTrace) {
+        // The exclusive head loan spans admission, Live publication and transfer.
+        self.source.push(source);
+        *self.head = Some(PendingSelectedHostRelationship(None, None, self.source));
     }
 }
 
@@ -54889,7 +54980,7 @@ impl ProcessKernel {
                 pending_selected_off_vm_call: _,
             #[cfg(feature = "beam")]
                 pending_selected_off_vm_send: _,
-            pending_selected_host_relationship: _,
+            pending_selected_host_relationship,
             #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _,
             #[cfg(feature = "beam")]
@@ -54967,6 +55058,7 @@ impl ProcessKernel {
 
                     heap_scope,
                     resident: ActiveBeamKernelResidentScope {
+                        port_birth_trace_head: Some(pending_selected_host_relationship),
                         tracer_scheduler_id: selected_tracer_runtime.as_ref().map(|(_, id)| *id),
                         dist_buf_busy_limit: Some(dist_buf_busy_limit),
                         query_router: query_router.as_ref(),
@@ -71763,8 +71855,11 @@ impl ProcessKernel {
             destination,
             completion,
         ));
-        self.pending_selected_host_relationship =
-            Some(PendingSelectedHostRelationship(None, Some(trace)));
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
+            None,
+            Some(trace),
+            Vec::new(),
+        ));
     }
 
     /// Retain the accepted driver close behind its original published notice.
@@ -71778,8 +71873,11 @@ impl ProcessKernel {
         assert!(self.pending_selected_host_relationship.is_none());
         trace.storage[0].completion =
             Some(SelectedPortCloseTraceCompletion::Driver { incident, receipt });
-        self.pending_selected_host_relationship =
-            Some(PendingSelectedHostRelationship(None, Some(trace)));
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
+            None,
+            Some(trace),
+            Vec::new(),
+        ));
     }
 
     /// Drive the exact accepted close before later Home operations can pass it.
@@ -71788,6 +71886,43 @@ impl ProcessKernel {
         &mut self,
         table: &mut dreamvm_port::PortTable,
     ) -> bool {
+        if self
+            .pending_selected_host_relationship
+            .as_ref()
+            .is_some_and(|head| !head.2.is_empty())
+        {
+            let mut head = self
+                .pending_selected_host_relationship
+                .take()
+                .expect("original birth head");
+            let source = head.2.first_mut().expect("one original birth source");
+            let mut first = source.terminal_incident.take();
+            while first.is_none() && source.next < source.cohorts.len() {
+                let Some(event) = source.cohorts[source.next].as_mut() else {
+                    source.next += 1;
+                    continue;
+                };
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        source.terminal_incident = first;
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+                }
+                let event = source.cohorts[source.next]
+                    .take()
+                    .expect("same completed birth event");
+                retain_first_panic(event.retire(), &mut first);
+                source.next += 1;
+            }
+            let source = head.2.pop().expect("one original accepted birth source");
+            retain_first_panic(source.retire(), &mut first);
+            if let Some(incident) = first {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        }
         if self
             .pending_selected_host_relationship
             .as_ref()
@@ -71863,7 +71998,7 @@ impl ProcessKernel {
         if self
             .pending_selected_host_relationship
             .as_ref()
-            .is_some_and(|head| head.1.is_some())
+            .is_some_and(|head| head.1.is_some() || !head.2.is_empty())
         {
             return None;
         }
@@ -81739,6 +81874,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                port_birth_trace_head: None,
                 tracer_scheduler_id: None,
                 dist_buf_busy_limit: None,
                 query_router,
@@ -81803,6 +81939,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                port_birth_trace_head: None,
                 tracer_scheduler_id: None,
                 dist_buf_busy_limit: None,
                 query_router,
