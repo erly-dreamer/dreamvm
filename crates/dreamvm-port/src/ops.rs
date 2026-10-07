@@ -176,6 +176,12 @@ pub struct SelectedCommittedPortExit {
 }
 
 impl SelectedCommittedPortExit {
+    /// Complete accepted callbacks after registry guards end.
+    #[doc(hidden)]
+    pub fn finish_close_callbacks(&mut self, handle: &tokio::runtime::Handle) {
+        self.profile_captured = self.closed.finish_close_callbacks(handle, &self.reason);
+    }
+
     /// Whether this committed driver callback captured a runnable-port edge.
     #[must_use]
     pub fn profile_captured(&self) -> bool {
@@ -252,6 +258,28 @@ impl PreparedOwnedPortExit<'_> {
                 }
             }
         })
+    }
+
+    /// Withdraw the original canonical seat before postguard callbacks.
+    #[doc(hidden)]
+    pub fn commit_canonical(self, handle: &tokio::runtime::Handle) -> SelectedCommittedPortExit {
+        let Self {
+            mut close,
+            reason,
+            replaced_reason,
+            normal: _,
+            broken_link,
+        } = self;
+        if let Some(subject) = &broken_link {
+            close.commit_broken_link(subject);
+        }
+        let closed = close.commit_canonical(handle, &reason);
+        SelectedCommittedPortExit {
+            closed,
+            reason,
+            replaced_reason,
+            profile_captured: false,
+        }
     }
 
     /// Close the exact prevalidated port without any monitor-DOWN growth.

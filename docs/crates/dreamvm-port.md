@@ -750,3 +750,10 @@ Every producer reserves around outstanding credits. Restoration consumes the
 same credit without allocation; abandoned sources release it and retire each
 notification independently after table loans. The retained suffix carries the
 original owner-exit receipt and cannot publish through another table.
+
+Traced close withdraws canonical membership and its admitted monitor cohort
+while the original trace association is locked. The same committed close
+result retains driver and activity sources. After that guard ends, it attempts
+observer activation and physical driver close once, preserving incidents for
+independent retirement. Ordinary callers use the combined operation; neither
+path recreates an accepted callback on trace or destination refusal.

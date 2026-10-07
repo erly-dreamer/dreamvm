@@ -1733,6 +1733,8 @@ impl PreparedPortOpenCommit<'_> {
 #[doc(hidden)]
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedClosedPort {
+    deferred_os_port: Option<Port>,
+    callbacks_pending: bool,
     port: DreamPort,
     owner: DreamPid,
     port_data: Option<OwnedTerm>,
@@ -1818,8 +1820,65 @@ impl SelectedPortRetirement {
 }
 
 impl SelectedClosedPort {
+    /// Attempt each accepted close callback once, after registry guards end.
+    /// Incidents remain in this original result for independent retirement.
+    #[doc(hidden)]
+    pub fn finish_close_callbacks(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        reason: &OwnedTerm,
+    ) -> bool {
+        if !std::mem::take(&mut self.callbacks_pending) {
+            return self
+                .observer_activity
+                .as_ref()
+                .is_some_and(|activity| activity.captured_activation());
+        }
+        let captured = if let Some(activity) = &self.observer_activity {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| activity.activate())) {
+                Ok(captured) => captured,
+                Err(incident) => {
+                    self.observer_incident = Some(incident);
+                    activity.captured_activation()
+                }
+            }
+        } else {
+            false
+        };
+        if let Some(resource) = &self.classic_resource {
+            self.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resource.close_with_reason(reason)
+            }))
+            .and_then(|result| result)
+            .err();
+        }
+        if let Some(mut port) = self.deferred_os_port.take() {
+            self.close_incident =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| port.close(handle))).err();
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
+            {
+                if self.close_incident.is_none() {
+                    self.close_incident = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        }
+        captured
+    }
+
     /// Split committed identities from all sources awaiting retirement.
+    ///
+    /// # Panics
+    /// Panics if the accepted close callbacks have not finished.
     pub fn into_parts(self) -> (DreamPort, DreamPid, SelectedPortRetirement) {
+        assert!(
+            !self.callbacks_pending && self.deferred_os_port.is_none(),
+            "accepted close callbacks finish before source retirement"
+        );
         (
             self.port,
             self.owner,
@@ -1866,11 +1925,67 @@ impl SelectedPortRemoval {
     }
 }
 
+/// The original bang-close acknowledgement and its existing FIFO credit.
+#[doc(hidden)]
+pub struct PreparedPortClosedDelivery {
+    delivery: SelectedPortDelivery,
+    credit: PendingPortDeliveryCredit,
+}
+
+impl PreparedPortClosedDelivery {
+    /// Publish this exact retained acknowledgement without queue growth.
+    #[doc(hidden)]
+    pub fn commit(self, table: &mut PortTable) {
+        self.credit.consume(table);
+        assert!(table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity());
+        table.pending_port_deliveries.push_back(self.delivery);
+    }
+
+    /// Retire the original delivery outside table and trace loans.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        let result = self.delivery.retire();
+        drop(self.credit);
+        result
+    }
+}
+
 impl PreparedPortClose<'_> {
     /// Borrow the retained table for non-lifecycle trace publication before
     /// this exact close commits. The caller must leave this port live.
     pub fn table_for_traces(&mut self) -> &mut PortTable {
         &mut *self.table
+    }
+
+    /// Retain the already admitted bang acknowledgement through a trace callback.
+    #[doc(hidden)]
+    pub fn defer_closed_delivery(&mut self) -> PreparedPortClosedDelivery {
+        assert!(
+            self.deliver_closed,
+            "only the original bang close owns this acknowledgement"
+        );
+        let reserved = self
+            .table
+            .pending_port_delivery_credits
+            .fetch_add(1, Ordering::AcqRel);
+        assert!(
+            self.table.pending_port_deliveries.len() + reserved
+                < self.table.pending_port_deliveries.capacity()
+        );
+        self.deliver_closed = false;
+        PreparedPortClosedDelivery {
+            delivery: SelectedPortDelivery {
+                port: self.port.clone(),
+                owner: self.owner.clone(),
+                binary_mode: false,
+                owner_linked: false,
+                message: PortMessage::Closed,
+            },
+            credit: PendingPortDeliveryCredit {
+                reserved: Arc::clone(&self.table.pending_port_delivery_credits),
+                armed: true,
+            },
+        }
     }
 
     /// Exact live port selected by this close.
@@ -1911,6 +2026,19 @@ impl PreparedPortClose<'_> {
         handle: &tokio::runtime::Handle,
         reason: &OwnedTerm,
     ) -> (SelectedClosedPort, bool) {
+        let mut closed = self.commit_canonical(handle, reason);
+        let captured = closed.finish_close_callbacks(handle, reason);
+        (closed, captured)
+    }
+
+    /// Withdraw canonical membership and queue the admitted DOWN cohort only.
+    /// The returned source must finish callbacks after registry guards end.
+    #[doc(hidden)]
+    pub fn commit_canonical(
+        self,
+        handle: &tokio::runtime::Handle,
+        reason: &OwnedTerm,
+    ) -> SelectedClosedPort {
         let Self {
             table,
             port,
@@ -1919,15 +2047,9 @@ impl PreparedPortClose<'_> {
             deliver_closed,
             profile_activity,
         } = self;
-        let activation =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| profile_activity.activate()));
-        let (captured, observer_incident) = match activation {
-            Ok(captured) => (captured, None),
-            Err(incident) => (profile_activity.captured_activation(), Some(incident)),
-        };
         let mut closed = table.commit_prepared_port_close(port, owner, handle, reason);
-        closed.observer_incident = observer_incident;
         closed.observer_activity = Some(profile_activity);
+        closed.callbacks_pending = true;
         if deliver_closed {
             debug_assert!(
                 table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity()
@@ -1942,7 +2064,7 @@ impl PreparedPortClose<'_> {
                     message: PortMessage::Closed,
                 });
         }
-        (closed, captured)
+        closed
     }
 }
 
@@ -1995,6 +2117,8 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port.id, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port: port.id,
                 owner: port.owner_pid,
                 port_data,
@@ -2015,6 +2139,8 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port,
                 owner,
                 port_data,
@@ -2034,6 +2160,8 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port,
                 owner,
                 port_data,
@@ -2053,6 +2181,8 @@ impl PreparedPortOwnerClose<'_> {
             self.table.drain_monitors_to_downs(key, &port, reason);
             debug_assert!(self.closed.len() < self.closed.capacity());
             self.closed.push(SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port,
                 owner,
                 port_data,
@@ -5640,7 +5770,7 @@ impl PortTable {
         &mut self,
         port_identity: DreamPort,
         prepared_owner: DreamPid,
-        handle: &tokio::runtime::Handle,
+        _handle: &tokio::runtime::Handle,
         reason: &OwnedTerm,
     ) -> SelectedClosedPort {
         let port_id = self
@@ -5657,8 +5787,10 @@ impl PortTable {
                 unreachable!("selected classic close retains a live seat");
             };
             self.drain_monitors_to_downs(port_id, &port, reason);
-            let close_incident = resource.close_with_reason(reason).err();
+            let close_incident = None;
             return SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port,
                 owner: prepared_owner,
                 port_data,
@@ -5673,6 +5805,8 @@ impl PortTable {
             self.drain_monitors_to_downs(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port: id,
                 owner,
                 port_data,
@@ -5686,6 +5820,8 @@ impl PortTable {
             self.drain_monitors_to_downs(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port: id,
                 owner,
                 port_data,
@@ -5699,6 +5835,8 @@ impl PortTable {
             self.drain_monitors_to_downs(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                deferred_os_port: None,
+                callbacks_pending: false,
                 port: id,
                 owner,
                 port_data,
@@ -5708,17 +5846,18 @@ impl PortTable {
                 observer_activity: None,
             };
         }
-        let mut port = self
+        let port = self
             .ports
             .remove(&port_id)
             .expect("a prepared selected close retains one live port");
         subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-        port.close(handle);
         self.drain_monitors_to_downs(port_id, &port.id, reason);
         debug_assert_eq!(port.owner_pid, prepared_owner);
         SelectedClosedPort {
-            port: port.id,
-            owner: port.owner_pid,
+            port: port.id.clone(),
+            owner: port.owner_pid.clone(),
+            deferred_os_port: Some(port),
+            callbacks_pending: false,
             port_data,
             classic_resource: None,
             close_incident: None,
@@ -5880,6 +6019,8 @@ impl PortTable {
             PreparedPortOwnerClose::retain_first_incident(&mut incident, closed);
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire(SelectedClosedPort {
+                    deferred_os_port: None,
+                    callbacks_pending: false,
                     port: port.id,
                     owner: port.owner_pid,
                     port_data,
@@ -5905,6 +6046,8 @@ impl PortTable {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire(SelectedClosedPort {
+                    deferred_os_port: None,
+                    callbacks_pending: false,
                     port,
                     owner: port_owner,
                     port_data,
@@ -5929,6 +6072,8 @@ impl PortTable {
                 .expect("the shutdown owner scan retains one inet driver");
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire(SelectedClosedPort {
+                    deferred_os_port: None,
+                    callbacks_pending: false,
                     port,
                     owner: port_owner,
                     port_data,
@@ -5953,6 +6098,8 @@ impl PortTable {
                 .expect("the shutdown owner scan retains one IP tracer");
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire(SelectedClosedPort {
+                    deferred_os_port: None,
+                    callbacks_pending: false,
                     port,
                     owner: port_owner,
                     port_data,
@@ -5988,6 +6135,8 @@ impl PortTable {
                 .err();
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire(SelectedClosedPort {
+                    deferred_os_port: None,
+                    callbacks_pending: false,
                     port,
                     owner: owner.clone(),
                     port_data,
@@ -8094,11 +8243,17 @@ mod tests {
         assert_eq!(table.is_port_open(&port), Ok(true));
 
         let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-        let (closed, _profiled) = table
+        let mut prepared = table
             .prepare_port_bang_close(&port, &owner)
             .expect("local selected identities")
-            .expect("selected port remains live")
-            .commit(&handle, &normal);
+            .expect("selected port remains live");
+        let acknowledgement = prepared.defer_closed_delivery();
+        let (closed, _profiled) = prepared.commit(&handle, &normal);
+        assert!(table.pending_port_deliveries.is_empty());
+        assert_eq!(
+            table.pending_port_delivery_credits.load(Ordering::Acquire),
+            1
+        );
         let (closed_port, closed_owner, port_data) = closed.into_parts();
         assert_eq!(closed_port, port);
         assert_eq!(closed_owner, owner);
@@ -8119,6 +8274,11 @@ mod tests {
             "a disappeared port cannot replay its close"
         );
 
+        acknowledgement.commit(&mut table);
+        assert_eq!(
+            table.pending_port_delivery_credits.load(Ordering::Acquire),
+            0
+        );
         {
             let mut deliveries = table.guard_port_deliveries().expect("delivery guard");
             let delivery = deliveries
@@ -9373,9 +9533,16 @@ mod tests {
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        struct PanickingWake(Arc<AtomicUsize>);
+        struct PanickingWake(
+            Arc<AtomicUsize>,
+            Arc<std::sync::RwLock<dreamvm_trace::registry::SessionMap>>,
+        );
         impl std::task::Wake for PanickingWake {
             fn wake(self: Arc<Self>) {
+                assert!(
+                    self.1.try_write().is_ok(),
+                    "close observer runs after the original trace guard ends"
+                );
                 let phase = self.0.fetch_add(1, Ordering::SeqCst);
                 std::panic::panic_any(if phase == 0 {
                     "activation"
@@ -9384,15 +9551,22 @@ mod tests {
                 });
             }
         }
-        let waker = std::task::Waker::from(Arc::new(PanickingWake(Arc::clone(&wakes))));
+        let sessions = Arc::new(std::sync::RwLock::new(
+            dreamvm_trace::registry::SessionMap::default(),
+        ));
+        let waker = std::task::Waker::from(Arc::new(PanickingWake(
+            Arc::clone(&wakes),
+            Arc::clone(&sessions),
+        )));
         let mut context = std::task::Context::from_waker(&waker);
         table.bind_selected_port_profile_timestamp(
             Arc::new(|| Some((0, dreamvm_trace::message::TraceTimestampSnapshot::None))),
             Arc::new(|_| {}),
         );
+        let handle = local_handle();
         let failing_port = table
-            .register_ram_file(true, owner)
-            .expect("observer RAM port");
+            .open_port(&cat_config(), owner, &handle)
+            .expect("observer OS port");
         let key = failing_port.local_parts(table.identity_domain()).unwrap();
         table.port_data.insert(
             key,
@@ -9401,12 +9575,31 @@ mod tests {
         let notify = Arc::clone(table.data_notify());
         let mut activation = Box::pin(Arc::clone(&notify).notified_owned());
         assert!(std::future::Future::poll(activation.as_mut(), &mut context).is_pending());
-        let (closed, captured) = table
+        let guard = sessions.write().expect("original trace guard");
+        let mut closed = table
             .prepare_port_close(&failing_port)
             .unwrap()
             .unwrap()
-            .commit(&local_handle(), &normal);
-        assert!(captured);
+            .commit_canonical(&handle, &normal);
+        assert_eq!(table.is_port_open(&failing_port), Ok(false));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(table.selected_port_profile_front().is_none());
+        assert!(
+            !closed
+                .deferred_os_port
+                .as_ref()
+                .expect("same original driver retained")
+                .closed
+        );
+        drop(guard);
+        assert!(closed.finish_close_callbacks(&handle, &normal));
+        assert!(closed.deferred_os_port.is_none());
+        assert!(closed.finish_close_callbacks(&handle, &normal));
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "completed callbacks never replay"
+        );
         assert_eq!(table.is_port_open(&failing_port), Ok(false));
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         drop(activation);

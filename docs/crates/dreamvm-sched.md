@@ -5008,7 +5008,11 @@ producer reserves around these credits, including immediate noproc monitors
 that can run while the callback parks. Restoration consumes the original credit
 once and cannot allocate. Retirement releases it outside table loans. The
 existing owner-exit receipt qualifies retained DOWNs as well as queued ones.
-Caller cancellation cannot withdraw this accepted target head or replay close.
+Caller cancellation cannot withdraw this accepted target head or replay close. Bang
+close retains its original owner Closed acknowledgement in the same cold header.
+Its existing pending-delivery FIFO credit remains outstanding while the custom
+callback parks. The acknowledgement publishes without growth after trace and
+the retained link/DOWN tail, or retires once with the original head.
 
 Registry sources, route pins and event sources retire independently after all
 registry and table loans. Shutdown of the original head retires its retained

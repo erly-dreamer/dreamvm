@@ -53820,6 +53820,7 @@ struct SelectedPortCloseTraceState {
     unregister_port: Option<dreamvm_term::Port>,
     links: Vec<dreamvm_process::PreparedResidentPortExitDelivery>,
     downs: Option<dreamvm_port::PreparedPortTraceMonitorDownRetention>,
+    closed_delivery: Option<dreamvm_port::PreparedPortClosedDelivery>,
     completion: Option<SelectedPortCloseTraceCompletion>,
 }
 
@@ -53864,6 +53865,7 @@ impl PreparedSelectedPortCloseTrace {
             unregister_port: Some(port.clone()),
             links: Vec::new(),
             downs: None,
+            closed_delivery: None,
             completion: None,
         });
         let mut prepared = Self { storage };
@@ -53914,6 +53916,14 @@ impl PreparedSelectedPortCloseTrace {
         );
     }
 
+    pub(crate) fn retain_closed_delivery(
+        &mut self,
+        delivery: dreamvm_port::PreparedPortClosedDelivery,
+    ) {
+        assert!(self.storage[0].closed_delivery.is_none());
+        self.storage[0].closed_delivery = Some(delivery);
+    }
+
     pub(crate) fn fence_owner_exit_downs(&mut self, receipt: &dreamvm_port::PortOwnerExitReceipt) {
         self.storage[0]
             .downs
@@ -53943,6 +53953,12 @@ impl PreparedSelectedPortCloseTrace {
         table.restore_trace_monitor_down_suffix(
             source.downs.as_mut().expect("original retained DOWN seats"),
         );
+        if let Some(delivery) = source.closed_delivery.take() {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| delivery.commit(table))),
+                &mut first,
+            );
+        }
         first.map_or(Ok(()), Err)
     }
 
@@ -54010,6 +54026,9 @@ impl PreparedSelectedPortCloseTrace {
         }
         if let Some(downs) = source.downs {
             retain_first_panic(downs.retire(), &mut first);
+        }
+        if let Some(delivery) = source.closed_delivery {
+            retain_first_panic(delivery.retire(), &mut first);
         }
         if let Some(completion) = source.completion {
             match completion {
