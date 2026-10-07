@@ -67951,7 +67951,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )
             // Loaded erlang.erl owns the primitive sentinel, scheduled Ref
             // receive and public error translation for these callbacks.
-            || (matches!(func_name, "port_command" | "port_info" | "port_close"
+            || (matches!(func_name, "open_port" | "port_command" | "port_info" | "port_close"
                 | "port_connect" | "port_control") && module_name != "erts_internal")
         {
             return None;

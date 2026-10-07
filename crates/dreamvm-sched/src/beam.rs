@@ -7577,6 +7577,139 @@ mod tests {
             reply_rx.try_recv().is_err(),
             "one original command completion"
         );
+        // The owning pipe proof qualifies one completed raw buffer. This real
+        // OS driver reuses the same Home engine for its framed SEND arrivals.
+        {
+            use erly_etf::Term;
+            use erly_symbols::Atom;
+            let line_port = sched
+                .port_table_mut()
+                .open_port(
+                    &dreamvm_port::PortConfig {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), "printf 'flat\\n'; read ignored".into()],
+                        binary_mode: true,
+                        eof: true,
+                        packet: dreamvm_port::PacketMode::Line(2),
+                        ..Default::default()
+                    },
+                    tracer.clone(),
+                    &tokio::runtime::Handle::current(),
+                )
+                .expect("real OS line driver");
+            let identity =
+                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&line_port, &domain)
+                    .expect("same VM Port source");
+            {
+                let registries = sched.vm_registries();
+                let mut sessions = registries.trace.write().unwrap();
+                assert!(sched.io.port_table.is_port_open(&line_port).unwrap());
+                let reservation = sessions
+                    .reserve_selected_port_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
+                    .unwrap();
+                let displaced = sessions
+                    .publish_selected_port_tracee(
+                        &reservation,
+                        &identity,
+                        &domain,
+                        dreamvm_trace::registry::SelectedTraceePublication::Set {
+                            flags: dreamvm_trace::flags::TRACE_SEND
+                                | dreamvm_trace::flags::TRACE_SCHED_PORTS,
+                            association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                                dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                    tracer.clone(),
+                                ),
+                            ),
+                        },
+                    )
+                    .unwrap();
+                drop(sessions);
+                drop(displaced);
+                drop(reservation);
+            }
+            let atom = |name| Term::Atom(Atom::known(name));
+            let line = |tag, bytes: &[u8]| {
+                Term::Tuple(vec![
+                    Term::Port(line_port.to_erly()),
+                    Term::Tuple(vec![
+                        atom("data"),
+                        Term::Tuple(vec![atom(tag), Term::Binary(bytes.to_vec())]),
+                    ]),
+                ])
+            };
+            let first = line("noeol", b"fl");
+            let second = line("eol", b"at");
+            let scheduling = |tag| {
+                Term::Tuple(vec![
+                    atom("trace"),
+                    Term::Port(line_port.to_erly()),
+                    atom(tag),
+                    Term::Integer(0),
+                ])
+            };
+            let send = |message: Term| {
+                Term::Tuple(vec![
+                    atom("trace"),
+                    Term::Port(line_port.to_erly()),
+                    atom("send"),
+                    message,
+                    Term::Pid(tracer.to_erly()),
+                ])
+            };
+            let expected = vec![send(first.clone()), first, send(second.clone()), second];
+            let mut inside_input = false;
+            let mut completed_output = false;
+            let mut observed = Vec::new();
+            for _ in 0..1000 {
+                let _ = sched.run_one();
+                match sched.test_take_mailbox_message(&tracer) {
+                    Ok(Some(message)) => {
+                        let mut value = dreamvm_etf::owned_to_etf(message).unwrap();
+                        if let Term::Tuple(fields) = &mut value
+                            && fields.len() == 4
+                            && fields[3] == Term::SmallInteger(0)
+                        {
+                            fields[3] = Term::Integer(0);
+                        }
+                        if value == scheduling("in") {
+                            assert!(!inside_input, "original input episodes do not nest");
+                            inside_input = true;
+                        } else if value == scheduling("out") {
+                            assert!(inside_input, "Out completes its admitted input");
+                            inside_input = false;
+                            completed_output = observed.len() == expected.len();
+                        } else {
+                            assert!(
+                                inside_input,
+                                "each SEND and actual arrival is inside its input callback"
+                            );
+                            observed.push(value);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    )) => {}
+                    Err(error) => panic!("original OS callback observation failed: {error:?}"),
+                }
+                if completed_output {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert!(completed_output, "the original final output reaches Out");
+            assert_eq!(
+                observed, expected,
+                "qualified input episodes bracket both original SEND arrivals"
+            );
+            sched
+                .port_table_mut()
+                .close_port(&line_port, &tokio::runtime::Handle::current())
+                .unwrap()
+                .unwrap()
+                .retire_port_data()
+                .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+        }
         let receipt =
             dreamvm_port::PortOwnerExitReceipt::new(Arc::clone(sched.io.port_table.data_notify()));
         sched.raw_host_op_sender().send_recovering(

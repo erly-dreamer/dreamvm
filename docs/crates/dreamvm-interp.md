@@ -1,5 +1,10 @@
 # dreamvm-interp
 
+The loaded `erlang:open_port/2` wrapper owns raw start-error translation.
+Selected admission intercepts `erts_internal:open_port/2`; its retained Home
+completion returns the original error atom only to that primitive caller.
+The wrapper then raises with its original arguments and error information.
+
 Original Port-start result completion validates the same inventoried source
 and armed request before consuming either. Error completion resolves its atom
 through the current term scope first; refusal retains the result seat and

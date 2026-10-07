@@ -907,3 +907,9 @@ outputs from that same byte owner, accounts the read once, and holds the next
 input until offloan retirement acknowledges rearm. This establishes the
 single-input callback invariant, not a fixed number of scheduling pairs for
 separately ready tasks.
+
+The existing Home proof runs real shell line output through the selected input
+engine. It checks each SEND immediately before its actual owner arrival, with
+both framed outputs inside admitted In/Out intervals. A same-owner builtin
+tracer observation on pinned OTP 29.0.5 establishes the same ordering. The
+proof does not fix a scheduling-pair total or activate held public masks.

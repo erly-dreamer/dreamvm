@@ -74177,7 +74177,12 @@ impl ProcessKernel {
         self.nominate_pending_resident_service(caller, 0, 0)
             .unwrap();
         let limit = std::sync::atomic::AtomicU64::new(0);
-        let driven = self.drive_next_beam(&limit, |scope| {
+        let address = self
+            .residents
+            .observe(caller)
+            .unwrap()
+            .expect("same original owner");
+        let driven = self.drive_selected_beam(Some((caller, address)), false, &Cell::new(false), &limit, |scope| {
             let (task, mut heap, mut resident) = scope.into_parts();
             assert_eq!(&resident.process().pid, caller);
             let (x, y) = task.interp.suspended_execution_root_extents();
@@ -74203,7 +74208,7 @@ impl ProcessKernel {
             assert!(!commit.retirement_incident);
             task.interp.charge_reductions(u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX));
             assert_eq!(task.interp.execution_root_counts(Lifecycle::Running { x_extent: x, y_extent: y }, false).get(Role::ResidentPortSource), 1);
-        }).unwrap().expect("original waiting owner has its nominated service turn");
+        }, |_, _, _| {}).unwrap().expect("original waiting owner has its nominated service turn");
         assert!(driven.prepared_terminal.is_none());
         assert!(self.test_pending_port_start_identity(caller).is_some());
     }
