@@ -13565,6 +13565,14 @@ impl Scheduler {
                 return false;
             }
             Desire::Send { dest, msg } => {
+                #[cfg(feature = "test-observability")]
+                eprintln!(
+                    "FIBER_SEND_DIAGNOSTIC phase=desire pid={pid:?} generation={:?}",
+                    self.kernel
+                        .state()
+                        .pid_directory_handle()
+                        .directory_generation(pid)
+                );
                 let pending = match dest {
                     dreamvm_messaging::Dest::Pid(target) => {
                         crate::task::PendingResidentSend::native(
@@ -13667,6 +13675,10 @@ impl Scheduler {
                 self.kernel.with_rescheduled_resident_mut(pid, |proc| {
                     proc.status = dreamvm_process::ProcessStatus::Runnable;
                 });
+                #[cfg(feature = "test-observability")]
+                eprintln!(
+                    "FIBER_SEND_DIAGNOSTIC phase=admitted pid={pid:?} runnable=true publish_trap=false"
+                );
                 return false;
             }
 

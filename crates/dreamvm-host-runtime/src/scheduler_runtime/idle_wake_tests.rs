@@ -106,9 +106,18 @@ fn typed_gen_server_reply_wakes_an_idle_scheduler() {
             .call(atom("delayed_reply"), Ping, Duration::from_secs(10))
             .await
     });
-    entered_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("service receives the call");
+    let entered = entered_rx.recv_timeout(Duration::from_secs(1));
+    if let Err(error) = &entered {
+        if call.is_finished() {
+            eprintln!(
+                "IDLE_TYPED_CALL_ENTRY_FAILURE wait={error:?} original_task={:?}",
+                runtime.block_on(&mut call),
+            );
+        } else {
+            eprintln!("IDLE_TYPED_CALL_ENTRY_FAILURE wait={error:?} original_task=pending");
+        }
+    }
+    entered.expect("service receives the call");
     park_rx
         .recv_timeout(Duration::from_secs(1))
         .expect("scheduler parks while the callback is blocked");
