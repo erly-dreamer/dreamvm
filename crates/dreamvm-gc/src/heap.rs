@@ -3601,6 +3601,20 @@ impl ProcessTermScope<'_> {
         self.heap.committed_allocation_words()
     }
 
+    /// Read the current young limit and occupied words for slot admission.
+    ///
+    /// This projection checks the original heap's published direct-word extent
+    /// without opening cold records or projecting unrelated collection policy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the current heap's published physical header is malformed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn young_allocation_pressure_base(&self) -> (usize, usize) {
+        (self.heap.young_limit(), self.heap.young_len())
+    }
+
     /// Snapshot heap-only scalar state without exposing its owner.
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {

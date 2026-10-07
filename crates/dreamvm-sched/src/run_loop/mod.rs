@@ -5428,11 +5428,8 @@ impl Scheduler {
                 // Its Drop still guarantees context-out on early return or unwind.
 
                 let _alloc_pressure_guard = {
-                    let observation = heap_scope.observation();
-                    dreamvm_gc::arm_alloc_pressure_cap(
-                        observation.young_limit,
-                        observation.young_len,
-                    );
+                    let (young_limit, young_len) = heap_scope.young_allocation_pressure_base();
+                    dreamvm_gc::arm_alloc_pressure_cap(young_limit, young_len);
                     SnapshotAllocPressureGuard
                 };
                 dreamvm_gc::set_stack_words(task.interp.stack_words);

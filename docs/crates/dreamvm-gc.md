@@ -679,6 +679,11 @@ after VM death and its later retirement closes the measured lifetime. These
 observations do not establish a population threshold, backlog envelope, or a
 post-collection shrink ratio.
 
+Slot entry arms the young allocation cap from the exact heap's young policy
+limit and checked occupied direct-word extent. This narrow projection does not
+open cold records or copy unrelated collection policy. Collection decisions
+retain the complete ordinary observation, including cold allocation pressure.
+
 Cold record allocation pressure uses checked occupied record words, excluding
 vacant reserve, descriptor slot capacity and direct regions. The process heap
 retains the occupied-word baseline from its last successful collection. New
