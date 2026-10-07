@@ -42,6 +42,11 @@
 //! established connection from inside the node under test without also killing
 //! the peer that the following arms need.
 //!
+//! Both probe nodes and the peer use `-kernel connect_all false`. Global still
+//! observes connection changes, but its independent locker synchronization does
+//! not reconnect the peer during the cold-node arm. Explicit ping and node
+//! monitoring retain their ordinary connection behavior.
+//!
 //! Skips (never fails the gate) when the pinned OTP is absent or the private
 //! epmd / peer cannot start.
 
@@ -77,6 +82,9 @@ impl PeerGuard {
                 node,
                 "-setcookie",
                 cookie,
+                "-kernel",
+                "connect_all",
+                "false",
                 "-eval",
                 "receive after infinity -> ok end.",
             ])
@@ -321,6 +329,9 @@ fn monitor_node_on_a_live_connection_matches_otp() {
                 "-noshell",
                 "-setcookie",
                 cookie,
+                "-kernel",
+                "connect_all",
+                "false",
                 "-eval",
                 &probe_eval_src("mnode_otp", &peer_node, cookie),
             ]),
@@ -346,6 +357,9 @@ fn monitor_node_on_a_live_connection_matches_otp() {
                 "-noshell",
                 "-setcookie",
                 cookie,
+                "-kernel",
+                "connect_all",
+                "false",
                 "-eval",
                 &probe_eval_src("mnode_drm", &peer_node, cookie),
             ]),
