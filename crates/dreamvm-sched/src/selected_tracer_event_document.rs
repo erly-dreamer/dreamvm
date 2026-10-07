@@ -254,9 +254,10 @@ impl SelectedTracerEventDocumentSession {
     /// loaded NIF generation omits the corresponding optional callback.
     pub(crate) fn event_kind(&self) -> (&'static str, &'static str) {
         match &self.parts {
-            ResidentTracePortParts::PortOpen { .. } | ResidentTracePortParts::PortClosed { .. } => {
-                ("enabled_ports", "trace_ports")
-            }
+            ResidentTracePortParts::PortProcessEvent { .. }
+            | ResidentTracePortParts::PortNameEvent { .. }
+            | ResidentTracePortParts::PortOpen { .. }
+            | ResidentTracePortParts::PortClosed { .. } => ("enabled_ports", "trace_ports"),
             ResidentTracePortParts::Send {
                 operation: ResidentSendTraceOperation::Receive,
                 ..
@@ -345,6 +346,24 @@ impl SelectedTracerEventDocumentSession {
 
     fn prepare_plans(&self) -> Result<[Plan; 5], ()> {
         let (tag, tracee, message, extra, result) = match &self.parts {
+            ResidentTracePortParts::PortProcessEvent {
+                tracee,
+                operation,
+                peer,
+                ..
+            } => (operation.as_str(), port(tracee)?, pid(peer), None, None),
+            ResidentTracePortParts::PortNameEvent {
+                tracee,
+                operation,
+                name,
+                ..
+            } => (
+                operation.as_str(),
+                port(tracee)?,
+                named_atom(name),
+                None,
+                None,
+            ),
             ResidentTracePortParts::PortOpen {
                 tracee,
                 owner,

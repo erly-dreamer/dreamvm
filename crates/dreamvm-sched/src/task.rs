@@ -3074,6 +3074,8 @@ impl PendingSelectedPortTrace {
                 | dreamvm_process::inbox::ResidentTracePortParts::Spawn { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::Schedule { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::GarbageCollection { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortProcessEvent { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortNameEvent { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::PortClosed { .. }
         ));
@@ -3267,6 +3269,23 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::PortProcessEvent {
+                tracee,
+                timestamp,
+                operation,
+                ..
+            }
+            | Parts::PortNameEvent {
+                tracee,
+                timestamp,
+                operation,
+                ..
+            } => (
+                Event::Port(tracee.clone()),
+                *timestamp,
+                4,
+                operation.as_str(),
+            ),
             Parts::PortOpen {
                 tracee, timestamp, ..
             } => (Event::Port(tracee.clone()), *timestamp, 5, "open"),
@@ -3471,7 +3490,9 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::PortOpen { .. }
+            Parts::PortProcessEvent { .. }
+            | Parts::PortNameEvent { .. }
+            | Parts::PortOpen { .. }
             | Parts::PortClosed { .. }
             | Parts::Spawn { .. }
             | Parts::Relationship { .. }
@@ -3481,6 +3502,12 @@ impl PendingSelectedPortTrace {
             | Parts::Send { .. } => {}
         }
         match &self.parts {
+            Parts::PortProcessEvent { peer, .. } => {
+                push_port_trace_scalar(&mut segments, Event::Pid(peer.clone()))?
+            }
+            Parts::PortNameEvent { name, .. } => {
+                push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?
+            }
             Parts::PortOpen {
                 owner, driver_name, ..
             } => {

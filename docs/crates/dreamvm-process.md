@@ -1780,6 +1780,14 @@ state setter. `ResidentOps` remains the semantic lookup and request surface
 used by BIF dispatch. Standalone tables carry their own reference state and do
 not add a production installation path.
 
+Port relationship and registration trace recipes carry the exact Port subject,
+operation atom and PID or name atom through the existing event owner. They need
+no detached graph role; destination preparation and retry recover those same
+scalars. The local mailbox builder, IP encoder and custom `enabled_ports` and
+`trace_ports` callbacks consume the same recipe, with optional timestamps.
+Closed events retain their separate exact owned reason. Process trace subjects
+and PID self-suppression retain their existing behavior.
+
 The selected `trace_delivered/1` effect is rootless: it contains only the
 caller pid, validated `all` or VM-local pid target, and canonical reference.
 The process layer neither owns the scheduler barrier nor stores a marker term.

@@ -1295,6 +1295,14 @@ pub enum ResidentRelationshipTraceTarget {
 
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
+    PortProcessEvent {
+        operation: erly_symbols::Atom,
+        peer: dreamvm_term::Pid,
+    },
+    PortNameEvent {
+        operation: erly_symbols::Atom,
+        name: erly_symbols::Atom,
+    },
     PortOpen {
         owner: dreamvm_term::Pid,
         driver_name: erly_symbols::Atom,
@@ -1352,6 +1360,14 @@ enum ResidentCallTraceRecipeKind {
 
 #[derive(Clone, Debug)]
 enum ResidentCallTraceShape {
+    PortProcessEvent {
+        operation: erly_symbols::Atom,
+        peer: dreamvm_term::Pid,
+    },
+    PortNameEvent {
+        operation: erly_symbols::Atom,
+        name: erly_symbols::Atom,
+    },
     PortOpen {
         owner: dreamvm_term::Pid,
         driver_name: erly_symbols::Atom,
@@ -1496,6 +1512,20 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Port, Operation, Peer}` for an exact process relationship.
+    PortProcessEvent {
+        tracee: dreamvm_term::Port,
+        operation: erly_symbols::Atom,
+        peer: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+    /// `{trace, Port, Operation, Name}` for exact registration metadata.
+    PortNameEvent {
+        tracee: dreamvm_term::Port,
+        operation: erly_symbols::Atom,
+        name: erly_symbols::Atom,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// `{trace, Port, open, Owner, DriverAtom}` with an optional timestamp.
     PortOpen {
         tracee: dreamvm_term::Port,
@@ -2463,6 +2493,28 @@ impl ResidentCallTraceRecipe {
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
         match self.kind {
+            ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer } => {
+                let ResidentTraceIdentity::Port(tracee) = self.tracee else {
+                    unreachable!("port event constructors retain port identities")
+                };
+                ResidentTracePortParts::PortProcessEvent {
+                    tracee,
+                    operation,
+                    peer,
+                    timestamp: self.timestamp,
+                }
+            }
+            ResidentCallTraceRecipeKind::PortNameEvent { operation, name } => {
+                let ResidentTraceIdentity::Port(tracee) = self.tracee else {
+                    unreachable!("port event constructors retain port identities")
+                };
+                ResidentTracePortParts::PortNameEvent {
+                    tracee,
+                    operation,
+                    name,
+                    timestamp: self.timestamp,
+                }
+            }
             ResidentCallTraceRecipeKind::PortOpen { owner, driver_name } => {
                 let ResidentTraceIdentity::Port(tracee) = self.tracee else {
                     unreachable!("port event constructors retain port identities")
@@ -2588,6 +2640,36 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 }
             }
+        }
+    }
+
+    /// Retain one exact Port relationship event without creating a term graph.
+    #[doc(hidden)]
+    pub fn port_process_event(
+        port: dreamvm_term::Port,
+        operation: erly_symbols::Atom,
+        peer: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee: ResidentTraceIdentity::Port(port),
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer },
+        }
+    }
+
+    /// Retain one exact Port registration event without creating a term graph.
+    #[doc(hidden)]
+    pub fn port_name_event(
+        port: dreamvm_term::Port,
+        operation: erly_symbols::Atom,
+        name: erly_symbols::Atom,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee: ResidentTraceIdentity::Port(port),
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::PortNameEvent { operation, name },
         }
     }
 
@@ -2835,6 +2917,18 @@ impl ResidentCallTraceRecipe {
         let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
         let shape = match &self.kind {
+            ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer } => {
+                ResidentCallTraceShape::PortProcessEvent {
+                    operation: operation.clone(),
+                    peer: peer.clone(),
+                }
+            }
+            ResidentCallTraceRecipeKind::PortNameEvent { operation, name } => {
+                ResidentCallTraceShape::PortNameEvent {
+                    operation: operation.clone(),
+                    name: name.clone(),
+                }
+            }
             ResidentCallTraceRecipeKind::PortOpen { owner, driver_name } => {
                 ResidentCallTraceShape::PortOpen {
                     owner: owner.clone(),
@@ -2948,6 +3042,8 @@ impl ResidentCallTraceRecipe {
                 ResidentTraceIdentity::Port(port) => builder.port(port)?,
             };
             let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
+                ResidentCallTraceShape::PortProcessEvent { operation, .. }
+                | ResidentCallTraceShape::PortNameEvent { operation, .. } => operation.as_str(),
                 ResidentCallTraceShape::PortOpen { .. } => "open",
                 ResidentCallTraceShape::PortClosed => "closed",
                 ResidentCallTraceShape::GarbageCollection { major, start, .. } => {
@@ -2987,6 +3083,10 @@ impl ResidentCallTraceRecipe {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let data = match &plan_shape {
+                ResidentCallTraceShape::PortProcessEvent { peer, .. } => {
+                    builder.pid(peer.clone())?
+                }
+                ResidentCallTraceShape::PortNameEvent { name, .. } => builder.atom(name.clone())?,
                 ResidentCallTraceShape::PortOpen { owner, .. } => builder.pid(owner.clone())?,
                 ResidentCallTraceShape::PortClosed => builder.existing(
                     roots
@@ -3196,6 +3296,14 @@ impl ResidentCallTraceRecipe {
         shape: ResidentCallTraceShape,
     ) -> Self {
         let kind = match shape {
+            ResidentCallTraceShape::PortProcessEvent { operation, peer } => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::PortProcessEvent { operation, peer }
+            }
+            ResidentCallTraceShape::PortNameEvent { operation, name } => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::PortNameEvent { operation, name }
+            }
             ResidentCallTraceShape::PortOpen { owner, driver_name } => {
                 debug_assert!(roots.is_empty());
                 ResidentCallTraceRecipeKind::PortOpen { owner, driver_name }
