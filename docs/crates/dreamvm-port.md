@@ -149,12 +149,6 @@ prepared process terminal waits for those exact accepted close receipts. A
 committed VM halt uses a separate no-DOWN shutdown sweep because no BEAM
 process can observe another notification, but still retires each service and
 opaque-data owner before removing the halted resident.
-`PreparedPortOwnerClose::is_empty` is a value-only view of that borrowing
-transaction. It reports whether the prepared OS and RAM-file identity cohorts
-are empty without committing, releasing, or copying any close authority. The
-selected scheduler combines it with the classic inet and TLS owner predicates
-before deciding whether the ordinary owner-exit attempt enters its current
-Tokio-runtime gate.
 Each OS port retains the Tokio handle that admitted its reader and descriptor
 owner. Owner exit and scheduler destruction use that exact handle, so cleanup
 does not require an entered runtime on the scheduler-drop thread. The host

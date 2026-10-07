@@ -140,12 +140,12 @@ pub use table::{
     PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet, PreparedPortDemonitor,
     PreparedPortInfoActivity, PreparedPortIpTracerCommand, PreparedPortMonitor,
     PreparedPortMonitorNoproc, PreparedPortOpenCommit, PreparedPortOpenIdentity,
-    PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
+    PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
     PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, SelectedClosedPort,
     SelectedPortCommandPreparation, SelectedPortDataPreparation, SelectedPortDataSet,
-    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
-    SelectedPortOwnerCloseCommit, SelectedPortRemoval, SelectedPortRetirement,
-    SelectedPortShutdown, SelectedTracePortBatchError, SelectedTracePortCommit,
+    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery, SelectedPortRemoval,
+    SelectedPortRetirement, SelectedPortShutdown, SelectedTracePortBatchError,
+    SelectedTracePortCommit,
 };
 pub use table::{
     PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortOwnerExitReceipt,

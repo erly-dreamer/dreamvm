@@ -119,50 +119,6 @@ pub struct PreparedPortClose<'table> {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
-/// Collection-capacity-complete authority for nonclassic owner ports.
-/// Classic link exits travel to their original table Home independently.
-///
-/// Preparation retains the sole mutable table borrow after reserving the
-/// complete port-key, result, and monitor-DOWN cohorts. Commit can therefore
-/// remove every selected port and publish its DOWN records without a
-/// recoverable collection-capacity failure after the first mutation. Closing
-/// an OS port may still create Tokio task/channel state.
-#[doc(hidden)]
-#[must_use = "a prepared owner close must commit before process retirement"]
-pub struct PreparedPortOwnerClose<'table> {
-    table: &'table mut PortTable,
-    os_ports: Vec<u64>,
-    ram_ports: Vec<u64>,
-    inet_ports: Vec<u64>,
-    tracer_ports: Vec<u64>,
-    closed: Vec<SelectedClosedPort>,
-}
-
-/// Forward-complete result of one selected owner-port close.
-///
-/// Every table and monitor index has committed before this value is returned.
-/// A retained incident came from descriptor shutdown after its port was
-/// withdrawn; later ports still completed before the incident reached the
-/// scheduler containment boundary.
-#[doc(hidden)]
-pub struct SelectedPortOwnerCloseCommit {
-    closed: Vec<SelectedClosedPort>,
-    incident: Option<Box<dyn std::any::Any + Send>>,
-}
-
-impl SelectedPortOwnerCloseCommit {
-    /// Split the exact displaced owners from the first contained close panic.
-    #[doc(hidden)]
-    pub fn into_parts(
-        self,
-    ) -> (
-        Vec<SelectedClosedPort>,
-        Option<Box<dyn std::any::Any + Send>>,
-    ) {
-        (self.closed, self.incident)
-    }
-}
-
 /// Allocation-complete authority for one selected port monitor target half.
 #[doc(hidden)]
 #[must_use = "a prepared port monitor must commit before releasing table authority"]
@@ -2223,141 +2179,6 @@ impl PreparedPortClose<'_> {
     }
 }
 
-impl PreparedPortOwnerClose<'_> {
-    /// Whether this owner-close transaction contains no live ports.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.os_ports.is_empty()
-            && self.ram_ports.is_empty()
-            && self.inet_ports.is_empty()
-            && self.tracer_ports.is_empty()
-    }
-
-    fn retain_first_incident(
-        first: &mut Option<Box<dyn std::any::Any + Send>>,
-        result: std::thread::Result<()>,
-    ) {
-        if let Err(incident) = result
-            && first.is_none()
-        {
-            *first = Some(incident);
-        }
-    }
-
-    /// Commit every prepared port while retaining the first descriptor panic.
-    ///
-    /// The method continues through every OS, RAM-file, tracer, monitor, and
-    /// auxiliary index after a descriptor-close unwind. The caller may thus
-    /// contain the returned incident without exposing a partially retired
-    /// owner.
-    #[doc(hidden)]
-    pub fn commit_contained(mut self, reason: &OwnedTerm) -> SelectedPortOwnerCloseCommit {
-        let mut incident = None;
-        for key in self.os_ports.drain(..) {
-            let port_data = self.table.port_data.remove(&key);
-            let mut port = self
-                .table
-                .ports
-                .remove(&key)
-                .expect("a prepared owner close retains one OS port");
-            subtract_pending_messages(&self.table.pending_messages, port.pending_message_count());
-            let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                port.close_on_admitting_runtime();
-                #[cfg(any(test, feature = "fault-inject"))]
-                if std::mem::take(&mut self.table.fail_next_owner_port_close) {
-                    panic!("injected selected owner-port post-close failure");
-                }
-            }));
-            Self::retain_first_incident(&mut incident, closed);
-            self.table.drain_monitors_to_downs(key, &port.id, reason);
-            debug_assert!(self.closed.len() < self.closed.capacity());
-            self.closed.push(SelectedClosedPort {
-                live_close_observer: None,
-                deferred_os_port: None,
-                callbacks_pending: false,
-                port: port.id,
-                owner: port.owner_pid,
-                port_data,
-                classic_resource: None,
-                close_incident: None,
-                observer_incident: None,
-                observer_activity: None,
-            });
-        }
-        for key in self.ram_ports.drain(..) {
-            let port_data = self.table.port_data.remove(&key);
-            let (ram, port, owner) = self
-                .table
-                .ram_files
-                .remove(&key)
-                .expect("a prepared owner close retains one RAM-file port");
-            subtract_pending_messages(&self.table.pending_messages, ram.pending_len());
-            self.table.drain_monitors_to_downs(key, &port, reason);
-            debug_assert!(self.closed.len() < self.closed.capacity());
-            self.closed.push(SelectedClosedPort {
-                live_close_observer: None,
-                deferred_os_port: None,
-                callbacks_pending: false,
-                port,
-                owner,
-                port_data,
-                classic_resource: None,
-                close_incident: None,
-                observer_incident: None,
-                observer_activity: None,
-            });
-        }
-        for key in self.inet_ports.drain(..) {
-            let port_data = self.table.port_data.remove(&key);
-            let (_driver, port, owner) = self
-                .table
-                .inet_drivers
-                .remove(&key)
-                .expect("a prepared owner close retains one inet driver");
-            self.table.drain_monitors_to_downs(key, &port, reason);
-            debug_assert!(self.closed.len() < self.closed.capacity());
-            self.closed.push(SelectedClosedPort {
-                live_close_observer: None,
-                deferred_os_port: None,
-                callbacks_pending: false,
-                port,
-                owner,
-                port_data,
-                classic_resource: None,
-                close_incident: None,
-                observer_incident: None,
-                observer_activity: None,
-            });
-        }
-        for key in self.tracer_ports.drain(..) {
-            let port_data = self.table.port_data.remove(&key);
-            let (_tracer, port, owner, _name) = self
-                .table
-                .ip_tracers
-                .remove(&key)
-                .expect("a prepared owner close retains one IP tracer");
-            self.table.drain_monitors_to_downs(key, &port, reason);
-            debug_assert!(self.closed.len() < self.closed.capacity());
-            self.closed.push(SelectedClosedPort {
-                live_close_observer: None,
-                deferred_os_port: None,
-                callbacks_pending: false,
-                port,
-                owner,
-                port_data,
-                classic_resource: None,
-                close_incident: None,
-                observer_incident: None,
-                observer_activity: None,
-            });
-        }
-        SelectedPortOwnerCloseCommit {
-            closed: self.closed,
-            incident,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // PortTable
 // ---------------------------------------------------------------------------
@@ -2482,11 +2303,11 @@ pub struct PortTable {
     /// `port` monitor DOWNs produced this slot by a terminating monitored port,
     /// pending delivery to their observers.
     ///
-    /// Every port-removal path ([`Self::close_port`], [`Self::remove_port`],
-    /// [`Self::close_ports_for_owner`]) drains the dying port's
+    /// Each ordinary port-removal path ([`Self::close_port`] and
+    /// [`Self::remove_port`]) drains the dying port's
     /// [`Self::monitored_by`] set into this queue, tagging each entry with the
     /// death reason that path carries. The scheduler drains it via
-    /// [`Self::take_monitor_downs`] and delivers
+    /// [`Self::guard_monitor_downs`] and delivers
     /// `{'DOWN', Ref, port, Object, Reason}` to each observer: the single
     /// delivery site for all three death modes, mirroring the
     /// [`Self::busy_suspends`] hand-off.
@@ -2506,8 +2327,8 @@ pub struct PortTable {
     #[cfg(any(test, feature = "fault-inject"))]
     fail_next_monitor_down_reservation: bool,
     /// Selected fault after one withdrawn OS port arms descriptor closure.
-    #[cfg(any(test, feature = "fault-inject"))]
-    fail_next_owner_port_close: bool,
+    #[cfg(test)]
+    fail_next_shutdown_port_close: bool,
     /// Selected unit-test fault at the exact reserve-before-delivery boundary.
     #[cfg(test)]
     fail_next_port_delivery_reservation: bool,
@@ -3242,8 +3063,8 @@ impl PortTable {
             pending_port_delivery_credits: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "fault-inject"))]
             fail_next_monitor_down_reservation: false,
-            #[cfg(any(test, feature = "fault-inject"))]
-            fail_next_owner_port_close: false,
+            #[cfg(test)]
+            fail_next_shutdown_port_close: false,
             #[cfg(test)]
             fail_next_port_delivery_reservation: false,
             #[cfg(test)]
@@ -3274,10 +3095,9 @@ impl PortTable {
     }
 
     /// Panic after the next prepared OS port arms descriptor closure.
-    #[cfg(any(test, feature = "fault-inject"))]
-    #[doc(hidden)]
-    pub fn fail_next_owner_port_close_for_test(&mut self) {
-        self.fail_next_owner_port_close = true;
+    #[cfg(test)]
+    fn fail_next_shutdown_port_close_for_test(&mut self) {
+        self.fail_next_shutdown_port_close = true;
     }
 
     /// Reserve one original classic controlling-process graph replacement.
@@ -6031,131 +5851,10 @@ impl PortTable {
         }
     }
 
-    /// Reserve a complete selected owner-close transaction.
-    ///
-    /// The returned guard retains the sole mutable port-table authority. Its
-    /// key cohorts, displaced-result cohort, and complete monitor-DOWN queue
-    /// capacity are all reserved before any port or auxiliary index changes.
-    /// Dropping the guard leaves every port and index unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortIdentityError::NonLocalPid`] when `owner` is outside this
-    /// table's VM identity domain, or [`PortIdentityError::Storage`] when any
-    /// required cohort cannot be reserved.
-    #[doc(hidden)]
-    pub fn prepare_close_ports_for_owner(
-        &mut self,
-        owner: &DreamPid,
-    ) -> Result<PreparedPortOwnerClose<'_>, PortIdentityError> {
-        self.require_local_pid(owner)?;
-        let os_count = self
-            .ports
-            .values()
-            .filter(|port| &port.owner_pid == owner)
-            .count();
-        let ram_count = self
-            .ram_files
-            .values()
-            .filter(|(_, _, port_owner)| port_owner == owner)
-            .count();
-        let inet_count = self
-            .inet_drivers
-            .values()
-            .filter(|(_, _, port_owner)| port_owner == owner)
-            .count();
-        let tracer_count = self
-            .ip_tracers
-            .values()
-            .filter(|(_, _, port_owner, _)| port_owner == owner)
-            .count();
-        let mut os_ports = Vec::new();
-        os_ports
-            .try_reserve_exact(os_count)
-            .map_err(|_| PortIdentityError::Storage)?;
-        os_ports.extend(
-            self.ports
-                .iter()
-                .filter(|(_, port)| &port.owner_pid == owner)
-                .map(|(key, _)| *key),
-        );
-        let mut ram_ports = Vec::new();
-        ram_ports
-            .try_reserve_exact(ram_count)
-            .map_err(|_| PortIdentityError::Storage)?;
-        ram_ports.extend(
-            self.ram_files
-                .iter()
-                .filter(|(_, (_, _, port_owner))| port_owner == owner)
-                .map(|(key, _)| *key),
-        );
-        let mut inet_ports = Vec::new();
-        inet_ports
-            .try_reserve_exact(inet_count)
-            .map_err(|_| PortIdentityError::Storage)?;
-        inet_ports.extend(
-            self.inet_drivers
-                .iter()
-                .filter(|(_, (_, _, port_owner))| port_owner == owner)
-                .map(|(key, _)| *key),
-        );
-        let mut tracer_ports = Vec::new();
-        tracer_ports
-            .try_reserve_exact(tracer_count)
-            .map_err(|_| PortIdentityError::Storage)?;
-        tracer_ports.extend(
-            self.ip_tracers
-                .iter()
-                .filter(|(_, (_, _, port_owner, _))| port_owner == owner)
-                .map(|(key, _)| *key),
-        );
-        let close_count = os_ports
-            .len()
-            .checked_add(ram_ports.len())
-            .and_then(|count| count.checked_add(inet_ports.len()))
-            .and_then(|count| count.checked_add(tracer_ports.len()))
-            .ok_or(PortIdentityError::Storage)?;
-        let down_count = os_ports
-            .iter()
-            .chain(&ram_ports)
-            .chain(&inet_ports)
-            .chain(&tracer_ports)
-            .try_fold(0_usize, |count, key| {
-                count.checked_add(self.monitored_by.get(key).map_or(0, Vec::len))
-            })
-            .ok_or(PortIdentityError::Storage)?;
-        self.reserve_selected_monitor_downs(down_count)?;
-        let mut closed = Vec::new();
-        closed
-            .try_reserve_exact(close_count)
-            .map_err(|_| PortIdentityError::Storage)?;
-        Ok(PreparedPortOwnerClose {
-            table: self,
-            os_ports,
-            ram_ports,
-            inet_ports,
-            tracer_ports,
-            closed,
-        })
-    }
-
-    /// Close one owner's ports without reserving result or DOWN cohorts during
-    /// the selected `HaltCalled` terminal.
-    ///
-    /// Unlike [`Self::prepare_close_ports_for_owner`], this terminal does not
-    /// queue monitor DOWN records. The selected run loop may use it only after
-    /// `HaltCalled` has committed the whole-VM halt, when no process will run
-    /// again. It is not an authority for scheduler teardown or init/drain
-    /// shutdown. Each displaced closed-port owner is passed to `retire` before
-    /// the next port is removed, so service registration and opaque data can
-    /// retire without a result cohort.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortIdentityError::NonLocalPid`] when `owner` is outside this
-    /// table's VM identity domain.
-    #[doc(hidden)]
-    pub fn shutdown_close_ports_for_owner(
+    /// Exercise physical component shutdown without a result or DOWN cohort.
+    /// Production callers preadmit trace retirement around each original seat.
+    #[cfg(test)]
+    fn shutdown_close_ports_for_owner(
         &mut self,
         owner: &DreamPid,
         mut retire: impl FnMut(SelectedPortShutdown),
@@ -6165,15 +5864,15 @@ impl PortTable {
         while let Some(port) = self.shutdown_next_port(Some(owner))? {
             let closed = self.shutdown_take_port(&port)?;
             #[cfg(any(test, feature = "fault-inject"))]
-            if std::mem::take(&mut self.fail_next_owner_port_close) {
-                PreparedPortOwnerClose::retain_first_incident(
+            if std::mem::take(&mut self.fail_next_shutdown_port_close) {
+                Self::retain_first_incident(
                     &mut incident,
                     std::panic::catch_unwind(|| {
                         panic!("injected selected shutdown post-close failure")
                     }),
                 );
             }
-            PreparedPortOwnerClose::retain_first_incident(
+            Self::retain_first_incident(
                 &mut incident,
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retire(closed))),
             );
@@ -7073,6 +6772,21 @@ impl PortTable {
         }
     }
 
+    fn retain_first_incident(
+        first: &mut Option<Box<dyn std::any::Any + Send>>,
+        result: std::thread::Result<()>,
+    ) {
+        if let Err(incident) = result {
+            if first.is_none() {
+                *first = Some(incident);
+            } else if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(secondary);
+            }
+        }
+    }
+
     /// Retire every queued monitor DOWN during committed whole-VM shutdown.
     ///
     /// Global halt suppresses process notification, but the immutable reason
@@ -7082,7 +6796,7 @@ impl PortTable {
     pub fn shutdown_retire_monitor_downs(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         let mut incident = None;
         while let Some(down) = self.pending_monitor_downs.pop_front() {
-            PreparedPortOwnerClose::retain_first_incident(&mut incident, down.retire());
+            Self::retain_first_incident(&mut incident, down.retire());
         }
         incident
     }
@@ -7589,25 +7303,22 @@ mod tests {
         }
     }
 
-    fn close_for_owner_normal(
+    fn close_owned_fixture_ports(
         table: &mut PortTable,
         owner: &DreamPid,
     ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
-        {
-            let committed = table
-                .prepare_close_ports_for_owner(owner)?
-                .commit_contained(&normal_owned_down_reason());
-            let (closed, incident) = committed.into_parts();
-            assert!(incident.is_none());
-            Ok(closed
-                .into_iter()
-                .map(|closed| {
-                    let (port, owner, port_data) = closed.into_parts();
-                    drop(port_data);
-                    (port, owner)
-                })
-                .collect())
+        let handle = local_handle();
+        let mut closed = Vec::new();
+        while let Some(port) = table.shutdown_next_port(Some(owner))? {
+            let prepared = table
+                .prepare_port_close(&port)?
+                .expect("original fixture Port");
+            let (source, _) = prepared.commit(&handle, &normal_owned_down_reason());
+            let (port, owner, data) = source.into_parts();
+            data.retire().expect("original fixture data retires");
+            closed.push((port, owner));
         }
+        Ok(closed)
     }
 
     /// `add_port_monitor` records observers a live port; `port_monitored_by`
@@ -7689,7 +7400,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_owner_close_retains_one_reason_for_fifo_monitor_downs() {
+    fn selected_close_retains_one_reason_for_fifo_monitor_downs() {
         let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
@@ -7711,13 +7422,14 @@ mod tests {
         }
         let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
 
-        let committed = table
-            .prepare_close_ports_for_owner(&owner)
-            .expect("local owner")
-            .commit_contained(&reason);
-        let (closed, incident) = committed.into_parts();
-        assert!(incident.is_none());
-        assert_eq!(closed.len(), 1);
+        let prepared = table
+            .prepare_port_close(&port)
+            .expect("local Port")
+            .expect("live original Port");
+        let (closed, _) = prepared.commit(&handle, &reason);
+        closed
+            .retire_port_data()
+            .expect("original close sources retire");
         drop(reason);
         let downs = take_test_monitor_downs(&mut table);
         assert_eq!(downs.len(), 2);
@@ -7957,12 +7669,11 @@ mod tests {
     fn selected_close_reservation_failure_preserves_each_live_source() {
         enum CloseKind {
             Explicit,
-            Owner,
             Natural,
         }
 
         let handle = local_handle();
-        for kind in [CloseKind::Explicit, CloseKind::Owner, CloseKind::Natural] {
+        for kind in [CloseKind::Explicit, CloseKind::Natural] {
             let mut table = PortTable::new(VmIdentityDomain::new());
             let owner = make_pid(&table, 1);
             let observer = make_pid(&table, 2);
@@ -7987,10 +7698,6 @@ mod tests {
                     Err(error) => error,
                     Ok(_) => panic!("explicit close mutated despite reserve failure"),
                 },
-                CloseKind::Owner => match table.prepare_close_ports_for_owner(&owner) {
-                    Err(error) => error,
-                    Ok(_) => panic!("owner close prepared despite reserve failure"),
-                },
                 CloseKind::Natural => match table.remove_port(&port) {
                     Err(error) => error,
                     Ok(_) => panic!("natural close mutated despite reserve failure"),
@@ -8008,102 +7715,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_owner_close_retry_commits_every_index_without_growth() {
-        let handle = local_handle();
-        let mut table = PortTable::new(VmIdentityDomain::new());
-        let owner = make_pid(&table, 1);
-        let observer = make_pid(&table, 2);
-        let os_port = table
-            .open_port(&cat_config(), owner.clone(), &handle)
-            .expect("open selected OS port");
-        let ram_port = table
-            .register_ram_file(true, owner.clone())
-            .expect("open selected RAM-file port");
-        for (ordinal, port) in [(31, &os_port), (32, &ram_port)] {
-            table
-                .add_port_monitor(
-                    port,
-                    PortMonitor {
-                        mref: make_ref(&table, ordinal),
-                        observer: observer.clone(),
-                        name: None,
-                    },
-                )
-                .expect("monitor selected owner port");
-            let data = OwnedTerm::portable_atom(erly_symbols::Atom::known("owned_port_data"));
-            match table
-                .set_port_data_owned(port, data)
-                .expect("install selected port data")
-            {
-                SelectedPortDataSet::Stored(update) => {
-                    update.retire().expect("empty displaced data retires")
-                }
-                SelectedPortDataSet::Missing(_) => panic!("selected owner port remains live"),
-            }
-        }
-        table
-            .drop_owner_link(&ram_port)
-            .expect("selected RAM-file owner link");
-
-        for _ in 0..2 {
-            table.fail_next_monitor_down_reservation_for_test();
-            assert!(matches!(
-                table.prepare_close_ports_for_owner(&owner),
-                Err(PortIdentityError::Storage)
-            ));
-            assert_eq!(table.is_port_open(&os_port), Ok(true));
-            assert_eq!(table.is_port_open(&ram_port), Ok(true));
-        }
-        assert!(table.owner_linked(&os_port).expect("live OS port"));
-        assert!(!table.owner_linked(&ram_port).expect("live RAM-file port"));
-        assert_eq!(
-            table.port_monitored_by(&os_port),
-            Ok(vec![observer.clone()])
-        );
-        assert_eq!(
-            table.port_monitored_by(&ram_port),
-            Ok(vec![observer.clone()])
-        );
-        assert!(table.guard_monitor_downs().is_empty());
-
-        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
-        let committed = table
-            .prepare_close_ports_for_owner(&owner)
-            .expect("retry reserves the complete owner close")
-            .commit_contained(&reason);
-        let (closed, incident) = committed.into_parts();
-        assert!(incident.is_none());
-        assert_eq!(closed.len(), 2);
-        assert_eq!(table.is_port_open(&os_port), Ok(false));
-        assert_eq!(table.is_port_open(&ram_port), Ok(false));
-        for port in [&os_port, &ram_port] {
-            let key = port
-                .local_parts(table.identity_domain())
-                .expect("selected test port is local");
-            assert!(!table.port_data.contains_key(&key));
-            assert!(table.id_gen.selected_port_links(key).unwrap().is_empty());
-            assert!(!table.monitored_by.contains_key(&key));
-        }
-        let mut downs = table.guard_monitor_downs();
-        let mut down_count = 0;
-        while let Some(down) = downs.commit_front() {
-            down_count += 1;
-            assert_eq!(
-                down.reason
-                    .as_portable_atom()
-                    .map(erly_symbols::Atom::as_str),
-                Some("boom")
-            );
-            down.retire().expect("queued reason retires contained");
-        }
-        assert_eq!(down_count, 2);
-        for closed in closed {
-            assert!(closed.into_parts().2.is_some());
-        }
-    }
-
-    #[test]
-    fn selected_halt_retires_preexisting_and_new_owner_close_downs() {
+    fn selected_halt_retires_preexisting_and_new_close_downs() {
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
         let observer = make_pid(&table, 2);
@@ -8132,15 +7744,15 @@ mod tests {
             reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("old_reason")),
         });
 
-        let committed = table
-            .prepare_close_ports_for_owner(&owner)
-            .expect("halt fixture reserves ordinary owner close")
-            .commit_contained(&OwnedTerm::portable_atom(erly_symbols::Atom::known(
-                "normal",
-            )));
-        let (closed, incident) = committed.into_parts();
-        assert!(incident.is_none());
-        drop(closed);
+        let handle = local_handle();
+        let (closed, _) = table
+            .prepare_port_close(&port)
+            .expect("local Port")
+            .expect("live fixture Port")
+            .commit(&handle, &normal_owned_down_reason());
+        closed
+            .retire_port_data()
+            .expect("original close sources retire");
         assert_eq!(table.pending_monitor_downs.len(), 2);
 
         assert!(table.shutdown_retire_monitor_downs().is_none());
@@ -8231,10 +7843,10 @@ mod tests {
             assert!(!table.monitored_by.contains_key(&key));
         }
         assert!(table.guard_monitor_downs().is_empty());
-        assert!(matches!(
-            table.prepare_close_ports_for_owner(&owner),
-            Err(PortIdentityError::Storage)
-        ));
+        assert!(
+            table.fail_next_monitor_down_reservation,
+            "shutdown must not spend ordinary DOWN reservation"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !marker.is_file() {
             assert!(
@@ -8251,7 +7863,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_owner_close_finishes_later_ports_after_close_panic() {
+    fn selected_shutdown_finishes_later_ports_after_close_panic() {
         let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
@@ -8277,36 +7889,21 @@ mod tests {
                 )
                 .expect("monitor selected panic-completion port");
         }
-        table.fail_next_owner_port_close_for_test();
+        table.fail_next_shutdown_port_close_for_test();
 
-        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
-        let committed = table
-            .prepare_close_ports_for_owner(&owner)
-            .expect("panic-completion close reserves every cohort")
-            .commit_contained(&reason);
-        let (closed, incident) = committed.into_parts();
-
+        let mut retired = 0;
+        let incident = table
+            .shutdown_close_ports_for_owner(&owner, |closed| {
+                closed.finish().expect("original shutdown sources retire");
+                retired += 1;
+            })
+            .expect("exact local owner");
         assert!(incident.is_some());
-        assert_eq!(closed.len(), 3);
+        assert_eq!(retired, 3);
         for port in [&first, &second, &ram] {
             assert_eq!(table.is_port_open(port), Ok(false));
         }
-        let mut downs = table.guard_monitor_downs();
-        let mut down_count = 0;
-        while let Some(down) = downs.commit_front() {
-            down_count += 1;
-            assert_eq!(
-                down.reason
-                    .as_portable_atom()
-                    .map(erly_symbols::Atom::as_str),
-                Some("boom")
-            );
-            down.retire().expect("panic-completion DOWN retires");
-        }
-        assert_eq!(down_count, 3);
-        for closed in closed {
-            assert!(closed.into_parts().2.is_none());
-        }
+        assert!(table.guard_monitor_downs().is_empty());
     }
 
     #[test]
@@ -9034,13 +8631,12 @@ mod tests {
 
         let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
         let prepared = table
-            .prepare_close_ports_for_owner(&owner)
-            .expect("reserve owner close");
-        assert!(!prepared.is_empty());
-        let (closed, incident) = prepared.commit_contained(&reason).into_parts();
-        assert!(incident.is_none());
-        assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].port, port);
+            .prepare_port_close(&port)
+            .expect("local original Port")
+            .expect("live original Port");
+        let (closed, _) = prepared.commit(&local_handle(), &reason);
+        assert_eq!(closed.port, port);
+        closed.retire_port_data().expect("original sources retire");
         assert!(!table.is_port_open(&port).expect("local port"));
     }
 
@@ -10661,7 +10257,7 @@ mod tests {
 
         assert_eq!(table.len(), 3);
 
-        let closed = close_for_owner_normal(&mut table, &owner_a).expect("local owner");
+        let closed = close_owned_fixture_ports(&mut table, &owner_a).expect("local owner");
         assert_eq!(closed.len(), 2, "owner_a has 2 ports");
         assert_eq!(table.len(), 1, "owner_b port remains");
     }
@@ -10716,7 +10312,7 @@ mod tests {
         );
 
         // Closing for owner_b should now find the port; owner_a should find none.
-        let closed_a = close_for_owner_normal(&mut table, &owner_a).expect("local owner");
+        let closed_a = close_owned_fixture_ports(&mut table, &owner_a).expect("local owner");
         assert!(closed_a.is_empty(), "owner_a no longer owns any ports");
     }
 
