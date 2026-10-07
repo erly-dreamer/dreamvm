@@ -69,7 +69,7 @@ def kill():
 dl = start + PROMPT_WAIT
 while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
-        sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
+        sys.stderr.write("NO_PROMPT boot_tail=" + repr(buf[-16384:]) + "\n"); kill(); sys.exit(2)
     buf += drain(1.0)
 boot = len(buf)
 os.write(fd, b"1+1\r")
@@ -118,9 +118,19 @@ fn capture_post_input_hex(
         .output()
         .expect("spawn pty driver");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
+    let captured = stdout
         .lines()
-        .find_map(|l| l.strip_prefix("HEX=").map(str::to_owned))
+        .find_map(|l| l.strip_prefix("HEX=").map(str::to_owned));
+    if captured.is_none() {
+        eprintln!(
+            "PTY capture failed for {}: status={}\nstdout={}\nstderr={}",
+            target.display(),
+            out.status,
+            stdout,
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+    captured
 }
 
 /// The staircase fix, end to end. DREAM's `iex` byte stream after `1+1\r` must
