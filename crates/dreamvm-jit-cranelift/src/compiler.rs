@@ -18509,7 +18509,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_aot_projection_admits_exact_counters_add_tail_window() {
+    fn offline_aot_projection_retains_ordinary_counters_dispatch() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("subsys_counters", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
@@ -18521,20 +18521,36 @@ mod tests {
             .iter()
             .find(|entry| entry.function() == "add_loop" && entry.arity() == 2)
             .expect("projection accounts for add_loop/2");
-        let StaticSourceEntryAdmission::Admitted(identity) = entry.admission() else {
-            panic!("add_loop/2 must use exact recursive native lowering");
+        // The deleted owning counters helper has no selected execution ABI.
+        // Preserve the actual source rejection instead of admitting a product
+        // which could replay the stateful counters update.
+        let StaticSourceEntryAdmission::Rejected(rejection) = entry.admission() else {
+            panic!("stateful counters dispatch remains outside static admission");
         };
-        assert_eq!(identity.entry_label(), function.entry.0);
-        assert_eq!(identity.role(), NativeFunctionRole::Entry);
-        assert!(projection.definitions().iter().any(|definition| {
+        assert_eq!(rejection.phase(), NativeRejectionPhase::Admission);
+        assert_eq!(rejection.reason(), NativeRejectionReason::UnsupportedOpcode);
+        assert_eq!(
+            rejection.detail(),
+            "external call to counters:add/3 is outside static artifact admission"
+        );
+        assert!(rejection.source().is_some());
+        assert!(!projection.definitions().iter().any(|definition| {
             definition.identity()
                 == NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry)
         }));
         let artifact = emit_static_module_artifact(&module, &key, &bif_table)
             .expect("counter fixture artifact emission")
-            .expect("counter fixture has admitted native definitions");
-        assert!(artifact.manifest().definitions().iter().any(|definition| {
-            definition.identity() == *identity && definition.entry_ordinal().is_some()
+            .expect("counter fixture has other admitted native definitions");
+        assert!(
+            artifact
+                .manifest()
+                .rejected_entries()
+                .contains(&function.entry.0)
+        );
+        assert!(!artifact.manifest().definitions().iter().any(|definition| {
+            definition.identity()
+                == NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry)
+                && definition.entry_ordinal().is_some()
         }));
     }
 

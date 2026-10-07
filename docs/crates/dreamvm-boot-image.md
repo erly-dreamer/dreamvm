@@ -149,6 +149,9 @@ It also retains schema 2's rule: function-head plain and intercepted
 `nif_start` forms as the same marker. Binding derives the destination handle
 and arity from the containing MFA, upgrading for current native coverage and
 otherwise leaving the marker plain; producer coverage is not preserved.
+The current relocatable-IR schema also retains debugger body-marker live X
+extents. Its version is part of the envelope applicability metadata, so an
+older image is rejected rather than discarding the required debugger roots.
 
 ## Out of scope
 
