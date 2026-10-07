@@ -529,8 +529,18 @@ fn elixir_module_definition_needs_an_application_controller() {
     };
     let reason = exception.reason.as_portable_atom().expect("atom reason");
     assert_eq!(reason.as_str(), "badarg");
+    let stacktrace = as_etf(&exception.stacktrace);
+    let EtfTerm::List { elements, tail } = &stacktrace else {
+        panic!("expected captured stack frames, got: {stacktrace:?}");
+    };
+    assert_eq!(tail.as_ref(), &EtfTerm::Nil);
     assert!(
-        format!("{:?}", exception.stacktrace).contains("elixir_config"),
-        "expected the stacktrace to identify the missing elixir_config table: {exception:?}"
+        elements.iter().any(|frame| matches!(
+            frame,
+            EtfTerm::Tuple(fields)
+                if matches!(fields.first(), Some(EtfTerm::Atom(module))
+                    if module.as_str() == "elixir_config")
+        )),
+        "expected the stacktrace to identify the missing elixir_config table: {stacktrace:?}"
     );
 }
