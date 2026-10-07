@@ -1951,7 +1951,7 @@ impl PreparedSelectedTcpAccept {
             .resource
             .take()
             .expect("one selected TCP accept publication");
-        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.take()) {
+        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.as_ref().cloned()) {
             let inner = resource
                 .with_value(|state| state.clone_inner())
                 .expect("fresh selected TCP resource is open");
