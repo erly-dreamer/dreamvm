@@ -117,12 +117,41 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
         "boot_apply_target",
         "-module(boot_apply_target).\n-export([go/0, complete/0]).\n\
          status() -> init ! {self(),get_status}, receive {init,Status} -> Status end.\n\
-         go() -> {starting,{phase,[one,2],<<3>>}} = status(), ok.\n\
-         complete() -> {started,{phase,[one,2],<<3>>}} = status(), ok.\n",
+         go() -> {starting,{phase,[one,2],<<3>>}} = status(),\n\
+           Parent = self(), Pid = spawn(fun() ->\n\
+             ok = init:notify_when_started(self()), Parent ! subscribed,\n\
+             receive {init,started} -> ok end,\n\
+             receive {check,From} ->\n\
+               receive {init,started} -> exit(duplicate_notification)\n\
+               after 0 -> From ! exactly_once end\n\
+             end end),\n\
+           true = register(boot_init_subscriber, Pid),\n\
+           receive subscribed -> ok end.\n\
+         complete() -> {started,{phase,[one,2],<<3>>}} = status(),\n\
+           boot_init_subscriber ! {check,self()},\n\
+           receive exactly_once -> ok end.\n",
     );
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
+    // This proof invokes the pinned public init notification wrapper, not a
+    // hand-constructed substitute for the producer's message protocol.
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let init_path = std::fs::read_dir(otp.root().join("lib"))
+        .expect("OTP library directory")
+        .map(|entry| entry.expect("OTP library entry").path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("erts-"))
+        })
+        .expect("pinned ERTS application")
+        .join("ebin/init.beam");
+    let init_bytes = std::fs::read(init_path).expect("pinned init module");
+    let init_repr = dreamvm_loader::parse_beam(&init_bytes).expect("parse pinned init");
+    let init_module = dreamvm_ir::lower(&init_repr, &BifTable::new()).expect("lower pinned init");
+    sched
+        .activate_portable_module(std::sync::Arc::new(init_module))
+        .expect("publish pinned init");
     let relay = make_script(vec![BootInstruction::Apply(
         dreamvm_code_server::ApplyEntry {
             module: atom("dreamvm_user_io"),

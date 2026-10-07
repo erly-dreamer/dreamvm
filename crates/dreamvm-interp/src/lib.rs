@@ -1066,7 +1066,7 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// The scheduler clones the VM-owned handle into every slot. The `init`
     /// intercept therefore never consults process-wide or thread-local state,
-    /// and sibling schedulers observe the same boot status.
+    /// and sibling schedulers observe the same explicit ordering transition.
     pub init_started_gate: Arc<InitStartedGate>,
     /// Modules whose *current* code generation was removed this slot by
     /// `code:delete/1` (the `curr` -> `old` promotion that empties `curr`).
@@ -15079,19 +15079,23 @@ fn do_hibernate0<P: SchedulingPolicy>(
 /// `{apply,{c,erlangrc,[]}}` -- has completed (see the "accessing the shell too
 /// early could interfere with the boot procedure" note in `lib/stdlib/src/
 /// shell.erl`). That is what makes an interactive `erl` observe `$HOME/.erlang`'s
-/// effects on the very first prompt. This typed service owns init's boot
-/// status for one VM; the genuine registered init relay performs the resulting
+/// effects on the very first prompt. This typed service owns the explicit
+/// erlangrc ordering transition; the genuine registered init relay performs the resulting
 /// notifications through ordinary BEAM sends.
 ///
 /// The interactive CLI asks its scheduler to arm and complete this transition.
 /// The gate handle never leaves scheduler/interpreter composition. Peer nodes,
-/// `-noshell`, and tool launchers leave their VM's gate disarmed, so
-/// `notify_when_started/1` continues to answer `started` immediately.
+/// `-noshell`, and tool launchers leave this ordering gate disarmed. Once an
+/// actual system boot is admitted, notifications follow the original init
+/// relay's internal and provided status. Compositions without system boot
+/// continue to answer `started` immediately.
 pub struct InitStartedGate {
     state: Mutex<InitStartedState>,
 }
 
 struct InitStartedState {
+    /// An explicitly admitted system boot uses the original relay's phase.
+    relay_lifecycle: bool,
     /// Armed only for the interactive `.erlang` boot; disarmed everywhere else.
     gating: bool,
     /// Set once the daemon signals boot complete (post-erlangrc).
@@ -15107,11 +15111,32 @@ impl InitStartedGate {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(InitStartedState {
+                relay_lifecycle: false,
                 gating: false,
                 started: false,
                 subscribers: Vec::new(),
             }),
         }
+    }
+
+    /// Qualify notifications against an admitted system boot's original relay.
+    ///
+    /// This records only the boot admission purpose, not another status value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the original gate mutex is poisoned.
+    #[doc(hidden)]
+    pub fn admit_relay_lifecycle(&self) {
+        self.state
+            .lock()
+            .expect("init-started gate poisoned")
+            .relay_lifecycle = true;
+    }
+
+    fn uses_relay_notifications(&self) -> bool {
+        let state = self.state.lock().expect("init-started gate poisoned");
+        state.relay_lifecycle && (!state.gating || state.started)
     }
 
     /// Arm this VM's interactive boot gate and discard stale subscribers.
@@ -62571,7 +62596,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .and_then(|()| self.finish_resident_stateless_bif_replay()),
                     );
                 }
-                let gate = Arc::clone(&self.proc_ctx.as_deref()?.init_started_gate);
+                let context = self.proc_ctx.as_deref()?;
+                let gate = Arc::clone(&context.init_started_gate);
+                // Preserve any already admitted notification across allocation
+                // and build retries before consulting the current composition.
+                let retained = self
+                    .process
+                    .resident_stateless_bif
+                    .as_ref()
+                    .is_some_and(|holder| {
+                        holder.resume_ip == self.process.ip
+                            && holder.target == ResidentBifTarget::CompatibilityBuild
+                            && holder.site == site
+                            && holder.destination == Register::X(0)
+                            && holder.fail == Label::NO_FAIL
+                            && holder.tail == is_tail
+                            && holder.owner.same_dispatch_owner(&owner)
+                            && holder.arguments.len() == 1
+                            && (holder.init_notification.is_some()
+                                || holder.compatibility_build.is_some())
+                    });
+                if !retained && gate.uses_relay_notifications() {
+                    // The loaded OTP request keeps the authored target intact;
+                    // the original init owner decides reply and subscription.
+                    return None;
+                }
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 let mut arguments = Vec::new();
                 if arguments.try_reserve_exact(1).is_err() {

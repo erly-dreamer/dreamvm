@@ -472,6 +472,9 @@ impl<'a> BootExecutor<'a> {
             &boot_vars,
             publishes_boot_status,
         )?;
+        if publishes_boot_status {
+            scheduler.env.init_started_gate.admit_relay_lifecycle();
+        }
 
         match drive_until_exit(
             scheduler,

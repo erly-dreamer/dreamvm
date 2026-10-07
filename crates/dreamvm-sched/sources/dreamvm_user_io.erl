@@ -372,33 +372,49 @@ init_sink_loop() ->
     init_sink_loop(undefined).
 
 init_sink_loop(Heart) ->
-    init_sink_loop(Heart, {starting, starting}, undefined).
+    init_sink_loop(Heart, {starting, starting}, undefined, []).
 
-init_sink_loop(Heart, {Internal, Provided} = Status, Boot) ->
+init_sink_loop(Heart, {Internal, Provided} = Status, Boot, Subscribed) ->
     receive
+        {From, {notify_when_started, Target}} when is_pid(From) ->
+            case Internal =:= started orelse Provided =:= started of
+                true ->
+                    From ! {init, started},
+                    init_sink_loop(Heart, Status, Boot, Subscribed);
+                false ->
+                    From ! {init, ok},
+                    init_sink_loop(Heart, Status, Boot, [Target | Subscribed])
+            end;
         {From, get_status} when is_pid(From) ->
             From ! {init, Status},
-            init_sink_loop(Heart, Status, Boot);
+            init_sink_loop(Heart, Status, Boot, Subscribed);
         {dreamvm_boot_status, Driver, Ref, begin_boot}
           when is_pid(Driver), is_reference(Ref), Boot =:= undefined ->
             Monitor = monitor(process, Driver),
             Driver ! {dreamvm_boot_status, Ref, ok},
-            init_sink_loop(Heart, Status, {Driver, Monitor});
+            init_sink_loop(Heart, Status, {Driver, Monitor}, Subscribed);
         {dreamvm_boot_status, Driver, Ref, {progress, Info}}
           when is_pid(Driver), is_reference(Ref),
                is_tuple(Boot), element(1, Boot) =:= Driver ->
             Driver ! {dreamvm_boot_status, Ref, ok},
-            init_sink_loop(Heart, {Internal, Info}, Boot);
+            case Info of
+                started ->
+                    notify_started_targets(Subscribed),
+                    init_sink_loop(Heart, {Internal, Info}, Boot, []);
+                _ ->
+                    init_sink_loop(Heart, {Internal, Info}, Boot, Subscribed)
+            end;
         {dreamvm_boot_status, Driver, Ref, _Update}
           when is_pid(Driver), is_reference(Ref) ->
             Driver ! {dreamvm_boot_status, Ref, {error, stale_boot}},
-            init_sink_loop(Heart, Status, Boot);
+            init_sink_loop(Heart, Status, Boot, Subscribed);
         {'DOWN', Monitor, process, Driver, normal}
           when Boot =:= {Driver, Monitor} ->
-            init_sink_loop(Heart, {started, Provided}, undefined);
+            notify_started_targets(Subscribed),
+            init_sink_loop(Heart, {started, Provided}, undefined, []);
         {'DOWN', Monitor, process, Driver, _Reason}
           when Boot =:= {Driver, Monitor} ->
-            init_sink_loop(Heart, Status, undefined);
+            init_sink_loop(Heart, Status, undefined, Subscribed);
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
             %% Resolve the current user for each request. The original init
             %% owner can outlive user startup and replacement.
@@ -406,21 +422,21 @@ init_sink_loop(Heart, {Internal, Provided} = Status, Boot) ->
                 undefined -> ok;
                 User -> User ! IoReq
             end,
-            init_sink_loop(Heart, Status, Boot);
+            init_sink_loop(Heart, Status, Boot, Subscribed);
         {dreamvm_init_started, Targets} ->
             notify_started_targets(Targets),
-            init_sink_loop(Heart, Status, Boot);
+            init_sink_loop(Heart, Status, Boot, Subscribed);
         {dreamvm_kernel_heart, Driver, Pid} when is_pid(Driver), is_pid(Pid) ->
             Driver ! {dreamvm_kernel_heart_recorded, self()},
-            init_sink_loop(Pid, Status, Boot);
+            init_sink_loop(Pid, Status, Boot, Subscribed);
         {stop, reboot} ->
-            reboot_sink(Provided, Boot);
+            reboot_sink(Provided, Boot, Subscribed);
         {stop, stop} ->
-            stop_sink(0, Heart, Provided, Boot);
+            stop_sink(0, Heart, Provided, Boot, Subscribed);
         {stop, {stop, ExitStatus}} ->
-            stop_sink(ExitStatus, Heart, Provided, Boot);
+            stop_sink(ExitStatus, Heart, Provided, Boot, Subscribed);
         _Any ->
-            init_sink_loop(Heart, Status, Boot)
+            init_sink_loop(Heart, Status, Boot, Subscribed)
     end.
 
 %% The selected receiver publishes one retained action. The runtime owns
@@ -428,40 +444,49 @@ init_sink_loop(Heart, {Internal, Provided} = Status, Boot) ->
 request_stop(_Status, _Heart) ->
     erlang:nif_error(undef).
 
-stop_sink(Status, Heart, Provided, Boot) ->
+stop_sink(Status, Heart, Provided, Boot, Subscribed) ->
     ok = ?MODULE:request_stop(Status, Heart),
-    shutdown_sink_loop(Provided, Boot).
+    shutdown_sink_loop(Provided, Boot, Subscribed).
 
 %% OTP do_stop(reboot, _) skips stop_heart, leaving the watchdog to restart.
 request_reboot() ->
     erlang:nif_error(undef).
 
-reboot_sink(Provided, Boot) ->
+reboot_sink(Provided, Boot, Subscribed) ->
     ok = ?MODULE:request_reboot(),
-    shutdown_sink_loop(Provided, Boot).
+    shutdown_sink_loop(Provided, Boot, Subscribed).
 
 %% Keep original I/O and status requests live during accepted shutdown. The
 %% last arbitrary provided progress remains rooted in this same init process.
-shutdown_sink_loop(Provided, Boot) ->
+shutdown_sink_loop(Provided, Boot, Subscribed) ->
     receive
+        {From, {notify_when_started, Target}} when is_pid(From) ->
+            case Provided =:= started of
+                true ->
+                    From ! {init, started},
+                    shutdown_sink_loop(Provided, Boot, Subscribed);
+                false ->
+                    From ! {init, ok},
+                    shutdown_sink_loop(Provided, Boot, [Target | Subscribed])
+            end;
         {From, get_status} when is_pid(From) ->
             From ! {init, {stopping, Provided}},
-            shutdown_sink_loop(Provided, Boot);
+            shutdown_sink_loop(Provided, Boot, Subscribed);
         {'DOWN', Monitor, process, Driver, _Reason}
           when Boot =:= {Driver, Monitor} ->
-            shutdown_sink_loop(Provided, undefined);
+            shutdown_sink_loop(Provided, undefined, Subscribed);
         {dreamvm_boot_status, Driver, Ref, _Update}
           when is_pid(Driver), is_reference(Ref) ->
             Driver ! {dreamvm_boot_status, Ref, {error, stopping}},
-            shutdown_sink_loop(Provided, Boot);
+            shutdown_sink_loop(Provided, Boot, Subscribed);
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
             case whereis(user) of
                 undefined -> ok;
                 User -> User ! IoReq
             end,
-            shutdown_sink_loop(Provided, Boot);
+            shutdown_sink_loop(Provided, Boot, Subscribed);
         _Any ->
-            shutdown_sink_loop(Provided, Boot)
+            shutdown_sink_loop(Provided, Boot, Subscribed)
     end.
 
 %% The scheduler supplies subscription order reversed, as OTP init does.

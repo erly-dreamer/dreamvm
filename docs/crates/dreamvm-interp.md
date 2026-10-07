@@ -150,8 +150,10 @@ it. Before a boot script is loaded, the selected result is `[]`, matching
 OTP's initial init state. CLI boot loading and embedded application boot
 seed their own header before executing the script.
 
-`init:notify_when_started/1` retains its arbitrary authored target in the
-existing selected call argument roots. An armed gate admits bounded cohort
+After explicit system boot admission, `init:notify_when_started/1` uses the
+loaded OTP request and the original init relay owns its phase and authored
+subscriptions. An uncompleted explicit erlangrc gate instead retains its
+arbitrary authored target in the existing selected call argument roots. An armed gate admits bounded cohort
 detachment under the complete running inventory before preparing the answer
 and publishing the detached subscription atomically. A started gate prepares
 `started` without detaching or validating the target's send shape. The genuine

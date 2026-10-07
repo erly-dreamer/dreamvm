@@ -137,6 +137,15 @@ application-controller bootstrap joins that completion; ordinary apply helpers
 do not reset init state. Accepted stop and reboot retain the last provided
 progress while answering internal `stopping`, and continue serving ordinary
 I/O requests during cleanup.
+Actual boot admission also qualifies notification dispatch to that relay. Its
+original status determines whether `notify_when_started/1` returns `started`
+(internal or provided status is `started`) or retains an authored subscription
+and returns `ok`. Progress `started` and actual normal driver completion drain
+that same subscription list in reverse order. Targets remain arbitrary terms
+until the original init owner sends them; duplicate subscriptions remain
+separate. The explicit interactive erlangrc gate retains its existing admitted
+subscriptions and completion ordering. Compositions without an admitted system
+boot retain their existing immediate started answer.
 
 Synchronous portable batch activation owns the code writer permission before
 staging any input. Busy admission returns the unchanged portable cohort with
