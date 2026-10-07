@@ -508,6 +508,8 @@ impl Future for SelectedInetControlWait {
 pub struct SelectedPrimitivePortConnectOutcome {
     /// The target served the original owner/link effect.
     pub accepted: bool,
+    /// The original graph mutation inserted a previously absent endpoint.
+    pub linked: bool,
     /// Its actual callback recorded a runnable profile edge.
     pub profiled: bool,
     /// Original observer incident after the accepted owner/link effect.
@@ -527,6 +529,7 @@ impl std::fmt::Debug for SelectedPrimitivePortConnectOutcome {
         formatter
             .debug_struct("SelectedPrimitivePortConnectOutcome")
             .field("accepted", &self.accepted)
+            .field("linked", &self.linked)
             .field("profiled", &self.profiled)
             .field("incident", &self.incident.is_some())
             .finish()

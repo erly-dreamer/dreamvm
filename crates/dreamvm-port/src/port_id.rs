@@ -378,6 +378,7 @@ impl PreparedSelectedPortLink {
     pub(crate) fn commit_target_owner(
         &mut self,
         add_link: bool,
+        created: &mut bool,
         update: &mut dyn FnMut() -> bool,
     ) -> bool {
         if !self.pending {
@@ -398,14 +399,15 @@ impl PreparedSelectedPortLink {
             return false;
         }
         row.reserved_links -= 1;
-        if add_link && !row.links.contains(&self.target) {
+        *created = add_link && !row.links.contains(&self.target);
+        if *created {
             row.links.push(self.target.clone());
         }
         self.pending = false;
         true
     }
 
-    pub(crate) fn commit(mut self) {
+    pub(crate) fn commit(mut self) -> bool {
         let mut state = self
             .live
             .lock()
@@ -416,10 +418,12 @@ impl PreparedSelectedPortLink {
             .filter(|row| row.port == self.port)
             .expect("prepared original port link retains its live identity");
         row.reserved_links -= 1;
-        if !row.links.contains(&self.target) {
+        let created = !row.links.contains(&self.target);
+        if created {
             row.links.push(self.target.clone());
         }
         self.pending = false;
+        created
     }
 }
 pub(crate) struct PreparedClassicOwnerLink {

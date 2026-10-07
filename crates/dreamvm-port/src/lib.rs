@@ -142,9 +142,9 @@ pub use table::{
     PreparedPortMonitorNoproc, PreparedPortOpenCommit, PreparedPortOpenIdentity,
     PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
     PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, SelectedClosedPort,
-    SelectedPortCommandPreparation, SelectedPortDataPreparation, SelectedPortDataSet,
-    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery, SelectedPortRemoval,
-    SelectedPortRetirement, SelectedPortShutdown, SelectedTracePortBatchError,
+    SelectedPortCommandPreparation, SelectedPortConnectCommit, SelectedPortDataPreparation,
+    SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
+    SelectedPortRemoval, SelectedPortRetirement, SelectedPortShutdown, SelectedTracePortBatchError,
     SelectedTracePortCommit,
 };
 pub use table::{

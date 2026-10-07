@@ -620,11 +620,12 @@ impl dreamvm_resources::inet_control::SelectedPrimitivePortConnectEffect
             return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
         }
         let link = &mut self.link;
+        let mut linked = false;
         if !self.source.commit_with_graph(
             deliveries,
             target,
             self.expected_owner.as_ref(),
-            |update| link.commit_target_owner(self.add_link, update),
+            |update| link.commit_target_owner(self.add_link, &mut linked, update),
         ) {
             return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
         }
@@ -636,6 +637,58 @@ impl dreamvm_resources::inet_control::SelectedPrimitivePortConnectEffect
         };
         dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
             accepted: true,
+            linked,
+            profiled,
+            incident,
+        }
+    }
+}
+
+/// Original accepted connect receipt and its unexecuted observer source.
+#[doc(hidden)]
+pub struct SelectedPortConnectCommit {
+    linked: bool,
+    target_profiled: Option<bool>,
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+}
+impl SelectedPortConnectCommit {
+    /// Complete the original observer outside registry and graph guards.
+    #[doc(hidden)]
+    pub fn finish_callbacks(
+        self,
+    ) -> dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
+        let Self {
+            linked,
+            target_profiled,
+            profile_activity,
+        } = self;
+        let mut incident = None;
+        let profiled = match target_profiled {
+            Some(profiled) => profiled,
+            None => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                profile_activity.activate()
+            })) {
+                Ok(profiled) => profiled,
+                Err(first) => {
+                    incident = Some(first);
+                    profile_activity.captured_activation()
+                }
+            },
+        };
+        if let Err(later) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(profile_activity)))
+        {
+            if incident.is_none() {
+                incident = Some(later);
+            } else if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+            {
+                std::mem::forget(secondary);
+            }
+        }
+        dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
+            accepted: true,
+            linked,
             profiled,
             incident,
         }
@@ -772,7 +825,7 @@ impl PreparedPortConnect {
         };
         let link = self.link.as_mut().expect("original bang graph credit");
         if !resource.connect_bang_with_graph(&self.new_owner, &self.old_owner, |update| {
-            link.commit_target_owner(false, update)
+            link.commit_target_owner(false, &mut false, update)
         }) {
             return dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome::default();
         }
@@ -786,6 +839,7 @@ impl PreparedPortConnect {
         self.target_profiled = Some(profiled);
         dreamvm_resources::inet_control::SelectedPrimitivePortConnectOutcome {
             accepted: true,
+            linked: false,
             profiled,
             incident,
         }
@@ -812,6 +866,24 @@ impl PreparedPortConnect {
         reason = "refusal retains the original prepared token without another allocation"
     )]
     pub fn commit(self, table: &mut PortTable) -> Result<bool, Self> {
+        let outcome = self.commit_canonical(table)?.finish_callbacks();
+        if let Some(incident) = outcome.incident {
+            std::panic::resume_unwind(incident);
+        }
+        Ok(outcome.profiled)
+    }
+
+    /// Commit only the original owner/link graph and acknowledgement.
+    /// Original observer ownership remains in the returned receipt.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original prepared connect"
+    )]
+    pub fn commit_canonical(
+        self,
+        table: &mut PortTable,
+    ) -> Result<SelectedPortConnectCommit, Self> {
         if self.target_profiled.is_none()
             && let Some(ClassicPortSeat::Live { resource, .. }) =
                 table.classic_ports.get(&self.port_id)
@@ -831,7 +903,7 @@ impl PreparedPortConnect {
             target_profiled,
             profile_activity,
         } = self;
-        let captured = target_profiled.unwrap_or_else(|| profile_activity.activate());
+
         if target_profiled.is_some() {
             // Original target already committed owner and graph.
         } else if let Some(port) = table.ports.get_mut(&port_id) {
@@ -850,12 +922,14 @@ impl PreparedPortConnect {
         } else {
             unreachable!("a prepared port connect retains one live table slot");
         }
-        if let Some(link) = link
+        let linked = if let Some(link) = link
             && target_profiled.is_none()
             && !deliver_connected
         {
-            link.commit();
-        }
+            link.commit()
+        } else {
+            false
+        };
         if deliver_connected {
             delivery_credit
                 .expect("original bang retains its queue credit")
@@ -873,7 +947,11 @@ impl PreparedPortConnect {
                     message: PortMessage::Connected,
                 });
         }
-        Ok(captured)
+        Ok(SelectedPortConnectCommit {
+            linked,
+            target_profiled,
+            profile_activity,
+        })
     }
 }
 
@@ -9001,9 +9079,17 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         let mut table = PortTable::new(VmIdentityDomain::new());
+        let sessions = Arc::new(std::sync::RwLock::new(
+            dreamvm_trace::registry::SessionMap::default(),
+        ));
+        let observer_sessions = Arc::clone(&sessions);
         let sequence = Arc::new(AtomicU64::new(0));
         table.bind_selected_port_profile_timestamp(
             Arc::new(move || {
+                assert!(
+                    observer_sessions.try_write().is_ok(),
+                    "connect observer runs outside trace guard"
+                );
                 Some((
                     sequence.fetch_add(1, Ordering::Relaxed),
                     dreamvm_trace::message::TraceTimestampSnapshot::None,
@@ -9031,11 +9117,15 @@ mod tests {
             .prepare_port_connect(&port, second.clone())
             .expect("local identities")
             .expect("live port");
-        assert!(
-            prepared
-                .commit(&mut table)
-                .unwrap_or_else(|_| panic!("live RAM owner commit"))
-        );
+        let guard = sessions.write().expect("original trace association guard");
+        let committed = prepared
+            .commit_canonical(&mut table)
+            .unwrap_or_else(|_| panic!("live RAM owner commit"));
+        assert!(table.selected_port_profile_front().is_none());
+        drop(guard);
+        let outcome = committed.finish_callbacks();
+        assert!(outcome.accepted && outcome.linked && outcome.profiled);
+        assert!(outcome.incident.is_none());
         assert_eq!(table.owner_snapshot(&port), Ok(Some(second.clone())));
         assert_eq!(
             table.linked_processes(&port).unwrap(),
@@ -9060,11 +9150,12 @@ mod tests {
             .prepare_port_bang_connect(&port, &second, first.clone())
             .expect("local identities")
             .expect("live old owner");
-        assert!(
-            prepared
-                .commit(&mut table)
-                .unwrap_or_else(|_| panic!("live RAM owner commit"))
-        );
+        let outcome = prepared
+            .commit_canonical(&mut table)
+            .unwrap_or_else(|_| panic!("live RAM owner commit"))
+            .finish_callbacks();
+        assert!(outcome.accepted && !outcome.linked && outcome.profiled);
+        assert!(outcome.incident.is_none());
         assert_eq!(table.owner_snapshot(&port), Ok(Some(first.clone())));
         for expected in [true, false] {
             let edge = table

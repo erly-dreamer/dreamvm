@@ -759,3 +759,9 @@ Physical shutdown consumes the actual table seat without requiring an
 accessible socket owner or entered runtime; OS descriptors retain their
 original admitting executor. No lifecycle delivery or monitor DOWN is added
 to the whole-VM halt terminal.
+
+Canonical connect retains the original profile observer in its accepted
+receipt. The same graph mutation reports whether it inserts a previously
+absent endpoint; bang connect never grants a link. Observer activation and
+source retirement follow the trace guard. The combined direct consumer uses
+that same receipt and preserves its first callback incident.

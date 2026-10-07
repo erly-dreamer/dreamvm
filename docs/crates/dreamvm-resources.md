@@ -679,6 +679,11 @@ lower layer:
 - `alias_trace` and `fault_inject` provide explicitly gated diagnostics for
   narrow concurrency investigations.
 
+Primitive Port connect returns the actual new-link verdict captured under the
+original graph lock. Reconnecting an existing endpoint and bang-connected
+ownership do not invent a new link. The terminal retains observer incidents
+separately from accepted publication and profiling.
+
 Selected classic-inet ownership transfer uses a move-only source progression
 in this crate. The live source can become quiesced only after its reader stops
 publishing old-owner deliveries, and becomes paused only after a fresh
