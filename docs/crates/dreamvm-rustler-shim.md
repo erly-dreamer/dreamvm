@@ -572,3 +572,7 @@ join and is not enabled by this identity representation.
 The ordinary selected NIF invocation arena derives its caller-presence bit
 from the canonical optional identity query. Process-independent invocation
 therefore preserves VM capabilities without marking a tracee as the caller.
+
+Canonical Port callback-document scalars use the same identity projection and
+portable hash law as bounded Port nodes. Semantic comparison uses the shared
+qualified document view; wire export uses the original Port identity.

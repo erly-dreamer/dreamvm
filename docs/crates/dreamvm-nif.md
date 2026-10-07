@@ -105,3 +105,7 @@ resource projection, import envelopes, and owner retention. Runtime import
 behavior is checked with real `.beam` fixtures and pinned OTP evidence. Run
 narrow affected checks during integration, then the workspace gate, nextest,
 and one final preflight for the accepted C1 candidate.
+
+Selected callback documents materialize their canonical Port scalar through
+the existing destination builder, preserving the original identity and VM
+qualification supplied by the owning callback admission.

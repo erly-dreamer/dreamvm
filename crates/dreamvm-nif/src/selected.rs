@@ -649,6 +649,7 @@ fn encode_nif_call_term<'build>(
                             context.builder.retained_binary_range(range)?
                         }
                         CallDocument::Pid(pid) => context.pid(pid.clone())?,
+                        CallDocument::Port(port) => context.port(port.clone())?,
                         CallDocument::Reference(reference) => {
                             context.reference(reference.clone())?
                         }

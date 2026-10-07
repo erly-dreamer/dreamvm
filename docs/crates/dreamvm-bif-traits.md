@@ -214,3 +214,7 @@ for irreversible effects still validate their exact preprepared destination.
 `TermRef::bitstring_is_inline` forwards the term owner's qualified storage
 observation within the original lexical call. It exposes no binary carrier,
 descriptor coordinate or owner and does not classify from visible length.
+
+Callback documents retain a canonical Port identity as a scalar subject.
+The semantic view and selected NIF builder consume that same identity, so
+Port trace_status probes use the actual Port rather than a substitute PID.

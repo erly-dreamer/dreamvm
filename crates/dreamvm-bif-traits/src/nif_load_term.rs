@@ -718,6 +718,8 @@ pub enum NifCallTermDocument {
     RetainedBinary(RetainedBinaryRange),
     /// Canonical process identity.
     Pid(Pid),
+    /// Canonical Port identity retained as the actual callback subject.
+    Port(Port),
     /// Canonical ordinary reference identity.
     Reference(Ref),
     /// Canonical reference identity retaining one exact native resource edge.
@@ -813,6 +815,7 @@ impl NifCallTermDocument {
             Self::Float(_) => "float",
             Self::Binary(_) | Self::NativeResourceBinary(_) | Self::RetainedBinary(_) => "binary",
             Self::Pid(_) => "pid",
+            Self::Port(_) => "port",
             Self::Reference(_) | Self::MagicReference { .. } => "reference",
             Self::Tuple(_) => "tuple",
             Self::Cons(_, _) => "cons",
@@ -1102,6 +1105,7 @@ impl<'a> NifCallSemanticRef<'a> {
                     bit_len: range.bit_len(),
                 },
                 NifCallTermDocument::Pid(pid) => NifCallSemanticKind::Pid(pid),
+                NifCallTermDocument::Port(port) => NifCallSemanticKind::Port(port),
                 NifCallTermDocument::Reference(reference) => {
                     NifCallSemanticKind::Reference(reference)
                 }

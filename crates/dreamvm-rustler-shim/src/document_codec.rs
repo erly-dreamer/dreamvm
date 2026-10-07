@@ -108,6 +108,7 @@ impl<'a> Node<'a> {
                         .ok_or(Error::BadArg)?,
                 )?,
                 Call::Pid(pid) => Wire::Pid(pid.to_erly()),
+                Call::Port(port) => Wire::Port(port.to_erly()),
                 Call::Reference(reference) => Wire::Reference(reference.to_erly()),
                 Call::MagicReference { identity, .. } => Wire::Reference(identity.to_erly()),
                 Call::Nil => Wire::Nil,
@@ -545,6 +546,7 @@ impl<'a> erly_term_hash::TermSource<'a> for HashSource<'a> {
                 Call::RetainedBinary(range) => binary(range.bytes(), range.bit_len())?,
                 Call::NativeResourceBinary(lease) => View::Binary(lease.as_slice()),
                 Call::Pid(pid) => View::Pid(pid.to_erly().id()),
+                Call::Port(port) => View::Port(port.to_erly().id()),
                 Call::Reference(reference) => {
                     View::Reference(*reference.to_erly().ids().first().ok_or_else(hash_invalid)?)
                 }
