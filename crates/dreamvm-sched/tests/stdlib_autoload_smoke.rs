@@ -146,6 +146,9 @@ enum Outcome {
 /// `extra_paths` are added in the order given; the smoke dir is always last
 /// (auto-load finds stdlib before smoke).
 fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize) -> Outcome {
+    // Loaded lists.beam contains NIF stubs for the native key-search family.
+    // Retain its selected providers before constructing or lowering BIF tables.
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
     // Register lists + maps (harness baseline; many stdlib modules need them).
