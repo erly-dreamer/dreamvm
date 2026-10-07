@@ -21,13 +21,15 @@
 //!
 //! ## Where DREAM legitimately differs
 //!
-//! DREAM has no BEAM allocators and no per-block-type accounting, so its
-//! synthetic instance carries `mbcs`/`sbcs` carrier totals but no `blocks`
-//! list. `alloc_blocks_size/1` therefore answers `undefined`, which is exactly
-//! what OTP's `alloc_blocks_size_1/3` returns when nothing reports blocks, and
-//! what `ets_SUITE:verify_etsmem/1` reads as "incomplete or no mem leak
-//! testing". Declining to report a block size is honest; fabricating one would
-//! make the suite's memory-leak assertions pass while measuring nothing.
+//! DREAM has no ERTS allocation utilities or per-block-type accounting. A
+//! recognized unavailable allocator reports `false`, just as OTP does when
+//! that allocator is disabled. Atom and one-name-list forms agree on
+//! capability class, not separately observed dynamic sizes. Enabled results
+//! contain `{instance, Index, Information}` rows; unavailable results are
+//! `false` (erlang.erl::get_alloc_info/2 and insert_info/2).
+//! `erts_debug:alloc_blocks_size/1` skips `false` rows and returns `undefined`
+//! when no allocator reports blocks. The test retains the enabled stock OTP
+//! block-size check and DREAM's explicit unavailable-accounting check.
 
 mod support;
 
@@ -39,6 +41,18 @@ use std::process::Command;
 const PROBE_SRC: &str = r#"-module(dream_alloc_sizes_probe).
 -export([main/0]).
 
+allocator_class(false) -> unavailable;
+allocator_class([_ | _] = Instances) ->
+    case lists:all(fun({instance, Index, Information}) ->
+                       is_integer(Index) andalso Index >= 0 andalso
+                       is_list(Information);
+                     (_) -> false
+                  end, Instances) of
+        true -> enabled;
+        false -> invalid
+    end;
+allocator_class(_) -> invalid.
+
 main() ->
     Allocs = erlang:system_info(alloc_util_allocators),
     io:format("names        -> ~p~n", [Allocs]),
@@ -47,7 +61,12 @@ main() ->
            catch C1:E1 -> {C1, E1} end,
     io:format("list_form    -> ~p~n", [List]),
     One = try erlang:system_info({allocator_sizes, ets_alloc}) of
-              V2 -> {ok, is_list(V2)}
+              V2 ->
+                  [{ets_alloc, OneListValue}] =
+                      erlang:system_info({allocator_sizes, [ets_alloc]}),
+                  Class = allocator_class(V2),
+                  {ok, Class =/= invalid andalso
+                       Class =:= allocator_class(OneListValue)}
           catch C2:E2 -> {C2, E2} end,
     io:format("atom_form    -> ~p~n", [One]),
     Bad = try erlang:system_info({allocator_sizes, [no_such_alloc]}) of
@@ -94,9 +113,9 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
 }
 
-/// The one line that must be identical is the shape: same names in, same
-/// names out, in order. `blocks_size` is where the two engines legitimately
-/// part, and the test pins both sides of that so neither can drift silently.
+/// Names retain their order, and atom/list forms agree on valid capability
+/// class. The enabled stock allocator and DREAM's unavailable accounting
+/// retain separate explicit block-size assertions.
 #[test]
 fn dream_answers_the_allocator_sizes_list_form_like_otp() {
     let Some(otp_root) = otp_root() else {

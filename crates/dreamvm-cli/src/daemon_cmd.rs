@@ -14930,6 +14930,10 @@ mod tests {
         use dreamvm_sched::{BootExecutor, Scheduler};
         use erly_symbols::Atom;
 
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("the tracked pump proof requires the pinned OTP installation");
+        let ebins = otp.ebin_dirs().expect("the pinned OTP has library ebins");
+
         let atom = |name: &'static [u8]| Atom::from_utf8(name).expect("static atom");
         let cases = [
             (atom(b"error"), vec![erly_etf::Term::Atom(atom(b"oops"))], 1),
@@ -14938,6 +14942,9 @@ mod tests {
 
         for (function, args, expected_code) in cases {
             let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table());
+            scheduler.code_path_mut().add_paths(ebins.clone());
+            init_otp_sticky_and_preloaded(&mut scheduler, &ebins, &ebins, None)
+                .expect("the real erlang halt/0 wrapper is current before driver admission");
             let script = BootScript {
                 name: "tracked_epmd_pump".into(),
                 version: "1.0".into(),
