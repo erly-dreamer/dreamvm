@@ -399,8 +399,15 @@ fn build_value<'build>(
                 (builder.atom(Atom::known("dictID"))?, dict_id),
                 (builder.atom(Atom::known("checksumFlag"))?, checksum),
             ];
-            let map =
-                builder.canonical_map(&pairs, CanonicalMapBuildBudget::new(7, 64, 8_192, 8_192))?;
+            // The seven fixed atom keys charge 82 semantic source units.
+            // Canonical ordering admits its conservative comparison bound:
+            // (7 * ceil(log2(7)) + 6) * 82^2 + 82 + (7 * 3 + 7).
+            // This is a work bound for the fixed schema, not heap capacity.
+            let semantic_work = 27 * 82 * 82 + 82 + 28;
+            let map = builder.canonical_map(
+                &pairs,
+                CanonicalMapBuildBudget::new(7, 64, semantic_work, 8_192),
+            )?;
             let ok = builder.atom(Atom::known("ok"))?;
             builder.tuple(&[ok, map])
         }

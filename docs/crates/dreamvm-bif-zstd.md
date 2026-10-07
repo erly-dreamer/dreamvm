@@ -48,6 +48,9 @@ registry and callback family have been deleted.
   LDM, frame flags, ...) via `set_compress_parameter_nif`; `windowLogMax` via
   `set_decompress_parameter_nif`. Previously `notsup`, now supported.
 - **Frame introspection**: `get_frame_header/1`, `get_dict_id/1` (frame + dict).
+  The fixed header map admits the canonical key-ordering semantic-work bound
+  for its atom-key schema; its return uses the existing destination build
+  and complete roots, with unchanged heap and workspace admission.
 
 `term_to_binary(T, [{compressed, zstd}])` is a SEPARATE erts surface (not
 `zstd.beam`); it is not this crate's scope and is tracked elsewhere.
