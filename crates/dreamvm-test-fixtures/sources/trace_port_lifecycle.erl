@@ -14,6 +14,18 @@ run() ->
         {trace, Port, open, Me, tcp_inet} -> true
     after 1000 -> missing_open
     end,
+    %% io.c traces the raw control reply as a binary even when the driver
+    %% returns a byte list to the original caller. GETOPTS is request 8 and
+    %% INET_LOPT_ACTIVE is 22 in the pinned inet_drv.c descriptor grammar.
+    1 = erlang:trace(Port, true, [send]),
+    Reply = erlang:port_control(Port, 16#03f1a308, [22]),
+    ControlSend = receive
+        {trace, Port, send, {Port, {control, TraceBytes}}, Me} ->
+            is_list(Reply) andalso is_binary(TraceBytes) andalso
+                TraceBytes =:= iolist_to_binary(Reply)
+    after 1000 -> missing_control_send
+    end,
+    1 = erlang:trace(Port, false, [send]),
     true = erlang:port_close(Port),
     Closed = receive
         {trace, Port, closed, normal} -> true
@@ -22,4 +34,5 @@ run() ->
     0 = erlang:trace(new_ports, false, [ports]),
     Cleared = erlang:trace_info(new_ports, flags),
     {Default =:= {flags, [ports]}, Flags =:= {flags, [ports]},
-     Tracer =:= {tracer, Me}, Open, Closed, Cleared =:= {flags, []}}.
+     Tracer =:= {tracer, Me}, Open, Closed, Cleared =:= {flags, []},
+     ControlSend}.

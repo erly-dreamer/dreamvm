@@ -1,4 +1,4 @@
-//! Real-BEAM differential for future-Port tracing and original lifecycle events.
+//! Real-BEAM differential for future-Port tracing and original lifecycle and Control SEND events.
 //!
 //! Pinned OTP 29.0.5 returns all true from the same committed fixture. The
 //! tcp_inet driver performs no socket traffic or child-executable work.
@@ -36,7 +36,7 @@ fn future_port_trace_default_delivers_original_open_and_close_events() {
         });
     assert_eq!(
         result,
-        Term::Tuple(vec![Term::Atom(erly_symbols::Atom::known("true")); 6]),
-        "future default, inherited flags/tracer, original open/closed grammar and disable match OTP"
+        Term::Tuple(vec![Term::Atom(erly_symbols::Atom::known("true")); 7]),
+        "future default, inherited flags/tracer, original open/closed grammar, raw Control SEND bytes and disable match OTP"
     );
 }
