@@ -81288,6 +81288,29 @@ mod tests {
         holder.terminal = Some(ResidentStatelessBifTerminal::Return);
     }
 
+    // A direct opcode proof has no scheduler postlease callback. Withdraw only
+    // the original typed receipt after the dispatcher borrow has returned.
+    #[cfg(target_pointer_width = "64")]
+    #[allow(clippy::result_large_err)]
+    fn dispatch_pdict_with_retirement(
+        process: &mut Process,
+        module: &Arc<ActivatedExecutionModule>,
+        bifs: &BifTable,
+    ) -> Result<ProcessWord, InterpError> {
+        loop {
+            let result = dispatch_loop::<LatencyPolicy>(process, module, bifs, None, false);
+            let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = result else {
+                return result;
+            };
+            assert_eq!(resume_ip, process.ip);
+            process
+                .take_resident_code_mutation_retirement()
+                .expect("retirement service retains its original receipt")
+                .retire()
+                .unwrap_or_else(|_| panic!("pdict proof source retirement must complete"));
+        }
+    }
+
     /// External and dynamic pdict requests refund their first opcode charge;
     /// the ready-holder replay and final return each charge exactly once.
     #[cfg(target_pointer_width = "64")]
@@ -81329,14 +81352,14 @@ mod tests {
         external_process.x_regs[0] = key;
         let external_budget = external_process.fcalls;
         let external_error =
-            dispatch_loop::<LatencyPolicy>(&mut external_process, &external, &bifs, None, false)
+            dispatch_pdict_with_retirement(&mut external_process, &external, &bifs)
                 .expect_err("fresh CallExt pdict route must request settlement");
         let external_request = resident_pdict_request(external_error);
         assert_eq!(external_request.site, ResidentStatelessBifSite::CallExt);
         assert_eq!(external_process.fcalls, external_budget);
         arm_test_pdict_return(&mut external_process, key);
         assert_eq!(
-            dispatch_loop::<LatencyPolicy>(&mut external_process, &external, &bifs, None, false,)
+            dispatch_pdict_with_retirement(&mut external_process, &external, &bifs)
                 .expect("ready CallExt pdict holder must replay"),
             key
         );
@@ -81358,15 +81381,14 @@ mod tests {
         dynamic_process.x_regs[1] = proof.atom(dynamic.atom(erlang).unwrap().index()).unwrap();
         dynamic_process.x_regs[2] = proof.atom(dynamic.atom(get).unwrap().index()).unwrap();
         let dynamic_budget = dynamic_process.fcalls;
-        let dynamic_error =
-            dispatch_loop::<LatencyPolicy>(&mut dynamic_process, &dynamic, &bifs, None, false)
-                .expect_err("fresh Apply pdict route must request settlement");
+        let dynamic_error = dispatch_pdict_with_retirement(&mut dynamic_process, &dynamic, &bifs)
+            .expect_err("fresh Apply pdict route must request settlement");
         let dynamic_request = resident_pdict_request(dynamic_error);
         assert_eq!(dynamic_request.site, ResidentStatelessBifSite::CallExt);
         assert_eq!(dynamic_process.fcalls, dynamic_budget);
         arm_test_pdict_return(&mut dynamic_process, key);
         assert_eq!(
-            dispatch_loop::<LatencyPolicy>(&mut dynamic_process, &dynamic, &bifs, None, false,)
+            dispatch_pdict_with_retirement(&mut dynamic_process, &dynamic, &bifs)
                 .expect("ready Apply pdict holder must replay"),
             key
         );
@@ -81418,14 +81440,14 @@ mod tests {
             resident_ets_fold: None,
         });
 
-        let error = dispatch_loop::<LatencyPolicy>(&mut process, &caller, &bifs, None, false)
+        let error = dispatch_pdict_with_retirement(&mut process, &caller, &bifs)
             .expect_err("fresh CallExtOnly pdict route must request settlement");
         let request = resident_pdict_request(error);
         assert_eq!(request.site, ResidentStatelessBifSite::CallExtOnly);
         assert_eq!(process.call_stack.len(), 1);
         arm_test_pdict_return(&mut process, key);
         assert_eq!(
-            dispatch_loop::<LatencyPolicy>(&mut process, &caller, &bifs, None, false)
+            dispatch_pdict_with_retirement(&mut process, &caller, &bifs)
                 .expect("tail pdict replay must return through the outer owner"),
             key
         );
