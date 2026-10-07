@@ -773,3 +773,8 @@ independent retirement after the table loan. The OS send boundary follows the
 pinned Tokio oneshot implementation: VALUE_SENT publication and receiver-close
 qualification precede the receiver Waker. A wake panic therefore retains an
 accepted write; explicit channel refusal rolls back the original queue charge.
+
+Prepared trace batches retire each unused original driver source independently
+after the table loan ends. A contained commit receipt preserves actual queue
+acceptance and retained observer incidents; compatibility commit wrappers do
+not replace the scheduler's postlease source-retirement handoff.

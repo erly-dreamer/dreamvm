@@ -490,6 +490,32 @@ impl SelectedTracePortCommitOutcome {
 }
 
 impl PreparedSelectedTracePortBatch {
+    /// Whether every original frame has consumed its admitted queue seat.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Independently retire each unused original frame after its table loan.
+    ///
+    /// # Errors
+    /// Returns the first original source-retirement incident.
+    pub fn retire(mut self) -> std::thread::Result<()> {
+        let mut first = None;
+        for entry in self.entries.drain(..) {
+            if let Err(incident) = entry.retire() {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// Commit one route in the frozen session order. `false` means its local
     /// Port closed, belongs to another VM, or the IP driver dropped the frame.
     pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {

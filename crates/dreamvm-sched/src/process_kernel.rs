@@ -22810,6 +22810,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 entry,
                 PendingResidentOrdinarySendTrace::CustomRecipe { .. }
                     | PendingResidentOrdinarySendTrace::ModuleEvent(_)
+                    | PendingResidentOrdinarySendTrace::PortBatch { .. }
+                    | PendingResidentOrdinarySendTrace::PortBatched(_)
             )
         }) {
             return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
@@ -23523,6 +23525,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     | PendingResidentOrdinarySendTrace::ModuleEvent(_)
                     | PendingResidentOrdinarySendTrace::PreparedModuleEvent(_)
                     | PendingResidentOrdinarySendTrace::CallbackReady(_)
+                    | PendingResidentOrdinarySendTrace::PortBatch { .. }
+                    | PendingResidentOrdinarySendTrace::PortBatched(_)
             )
         }) {
             let arguments_ready = !ordinary.iter().any(|entry| {
@@ -23533,6 +23537,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             });
             if arguments_ready
+                && !ordinary.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        PendingResidentOrdinarySendTrace::PortBatch { .. }
+                            | PendingResidentOrdinarySendTrace::PortBatched(_)
+                    )
+                })
                 && let Err(incident) = Self::commit_selected_send_prefix_before_callback(
                     context,
                     port_table.as_deref_mut(),
@@ -23653,7 +23664,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_selected_send_prefix_before_callback(
         context: &mut ResidentCallbackContext<'_, '_>,
-        port_table: Option<&mut dreamvm_port::PortTable>,
+        _port_table: Option<&mut dreamvm_port::PortTable>,
         ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
     ) -> std::thread::Result<()> {
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
@@ -23666,81 +23677,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             })
             .expect("one prepared custom route remains");
-        let mut batch: Option<dreamvm_port::PreparedSelectedTracePortBatch> = None;
-        let mut authority = port_table.map(|table| table.trace_commit_authority());
         for entry in &mut ordinary[..stop] {
             match std::mem::replace(entry, Trace::Dropped) {
                 Trace::Ready(delivery) => {
                     dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)?;
                 }
                 Trace::Dropped => {}
-                Trace::PortBatch {
-                    batch: prepared,
-                    event,
-                } => {
-                    assert!(batch.is_none(), "one send owns its admitted port batch");
-                    batch = Some(prepared);
-                    let delivered = batch
-                        .as_mut()
-                        .expect("port batch retained")
-                        .commit_next_in(
-                            authority
-                                .as_mut()
-                                .expect("admitted port frames retain their table"),
-                        )
-                        .expect("one admitted port frame");
-                    if delivered {
-                        event.finish_after_port_commit()?;
-                    } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
-                    }
-                }
-                Trace::PortBatched(event) => {
-                    let delivered = batch
-                        .as_mut()
-                        .expect("earlier port route owns the batch")
-                        .commit_next_in(
-                            authority
-                                .as_mut()
-                                .expect("admitted port frames retain their table"),
-                        )
-                        .expect("one admitted port frame");
-                    if delivered {
-                        event.finish_after_port_commit()?;
-                    } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
-                    }
-                }
-                _ => unreachable!("the complete trace cohort prepares before effects"),
-            }
-        }
-        if let Some(mut batch) = batch {
-            if let Some(next) = ordinary[stop + 1..]
-                .iter_mut()
-                .find(|entry| matches!(entry, Trace::PortBatched(_)))
-            {
-                let Trace::PortBatched(event) = std::mem::replace(next, Trace::Dropped) else {
-                    unreachable!("the next port route retains its exact event")
-                };
-                *next = Trace::PortBatch { batch, event };
-            } else {
-                assert!(
-                    batch
-                        .commit_next_in(
-                            authority
-                                .as_mut()
-                                .expect("admitted port frames retain their table")
-                        )
-                        .is_none(),
-                    "the completed port prefix consumes its exact admitted frames"
-                );
+                _ => unreachable!("Port trace prefixes settle through the original postlease send"),
             }
         }
         if matches!(ordinary[stop], Trace::PreparedModuleEvent(_)) {
             let Trace::PreparedModuleEvent(event) =
                 std::mem::replace(&mut ordinary[stop], Trace::Dropped)
             else {
-                unreachable!()
+                unreachable!("same prepared callback");
             };
             ordinary[stop] = Trace::CallbackReady(event);
         }
@@ -23763,70 +23713,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_prepared_selected_send_traces_with_authority(
         context: &mut ResidentCallbackContext<'_, '_>,
-        mut port_authority: Option<dreamvm_port::SelectedTracePortCommit<'_>>,
+        _port_authority: Option<dreamvm_port::SelectedTracePortCommit<'_>>,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     ) -> std::thread::Result<()> {
-        use crate::task::{PendingResidentOrdinarySendTrace, PendingResidentSeqTraceSend};
-
-        let mut port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch> = None;
+        use crate::task::{PendingResidentOrdinarySendTrace as Trace, PendingResidentSeqTraceSend};
+        // Every original Port frame has settled on the existing postlease purpose.
         for event in ordinary {
             match event {
-                PendingResidentOrdinarySendTrace::Ready(delivery) => {
+                Trace::Ready(delivery) => {
                     dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)?;
                 }
-                PendingResidentOrdinarySendTrace::Dropped => continue,
-                PendingResidentOrdinarySendTrace::PortBatch { batch, event } => {
-                    assert!(
-                        port_batch.is_none(),
-                        "one send owns one complete IP trace batch"
-                    );
-                    port_batch = Some(batch);
-                    let delivered = port_batch
-                        .as_mut()
-                        .expect("batch retained")
-                        .commit_next_in(
-                            port_authority.as_mut().expect("a port batch has its table"),
-                        )
-                        .expect("one prepared frame per port route");
-                    if delivered {
-                        event.finish_after_port_commit()?;
-                    } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
-                    }
-                }
-                PendingResidentOrdinarySendTrace::PortBatched(event) => {
-                    let delivered = port_batch
-                        .as_mut()
-                        .expect("first port route owns the batch")
-                        .commit_next_in(
-                            port_authority.as_mut().expect("a port batch has its table"),
-                        )
-                        .expect("one prepared frame per port route");
-                    if delivered {
-                        event.finish_after_port_commit()?;
-                    } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
-                    }
-                }
-                PendingResidentOrdinarySendTrace::Recipe { .. }
-                | PendingResidentOrdinarySendTrace::CustomRecipe { .. }
-                | PendingResidentOrdinarySendTrace::ModuleEvent(_)
-                | PendingResidentOrdinarySendTrace::PreparedModuleEvent(_)
-                | PendingResidentOrdinarySendTrace::CallbackReady(_)
-                | PendingResidentOrdinarySendTrace::CallbackInFlight
-                | PendingResidentOrdinarySendTrace::Port(_) => {
-                    unreachable!("all selected send traces prepare before publication")
-                }
+                Trace::Dropped => {}
+                _ => unreachable!(
+                    "the original send settles Port and custom traces before its payload"
+                ),
             }
-        }
-        if let Some(mut batch) = port_batch {
-            assert!(
-                batch
-                    .commit_next_in(port_authority.as_mut().expect("a port batch has its table"))
-                    .is_none(),
-                "one commit per port event"
-            );
         }
         if let Some(event) = seq_trace {
             let delivery = match event {
@@ -64372,6 +64274,164 @@ impl ProcessKernel {
         Ok(true)
     }
 
+    /// Commit one original Port trace prefix after restoring the resident loan.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_selected_send_port_trace(
+        &mut self,
+        pid: &DreamPid,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<bool> {
+        use crate::task::{
+            PendingResidentMaterialization as Purpose, PendingResidentOrdinarySendTrace as Trace,
+            PendingResidentSend as Send,
+        };
+        self.residents
+            .claim_current_thread()
+            .map_err(|error| Box::new(error) as crate::host_attachment::HostPanic)?;
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|error| Box::new(error) as crate::host_attachment::HostPanic)?
+        else {
+            return Ok(false);
+        };
+        let mut ordinary = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, _resident) = scope.into_parts();
+                let Some(Purpose::Send(Send::Prepared { ordinary, .. })) =
+                    task.pending_resident_materialization.as_mut()
+                else {
+                    return None;
+                };
+                if !ordinary
+                    .iter()
+                    .any(|entry| matches!(entry, Trace::PortBatch { .. } | Trace::PortBatched(_)))
+                {
+                    return None;
+                }
+                Some(std::mem::take(ordinary))
+            })
+            .ok()
+            .flatten();
+        let restored = lease.restore_origin();
+        if let Err(error) = restored {
+            let mut first = Some(Box::new(error) as crate::host_attachment::HostPanic);
+            if let Some(ordinary) = ordinary.take() {
+                for entry in ordinary {
+                    retain_first_panic(entry.retire(), &mut first);
+                }
+            }
+            return Err(first.expect("original restore refusal"));
+        }
+        let Some(mut ordinary) = ordinary else {
+            return Ok(false);
+        };
+        let result = self.advance_selected_send_port_trace_prefix(table, &mut ordinary);
+        let restored = self
+            .with_beam_task_mut(pid, |task| {
+                let Some(Purpose::Send(Send::Prepared {
+                    ordinary: original, ..
+                })) = task.pending_resident_materialization.as_mut()
+                else {
+                    return false;
+                };
+                assert!(
+                    original.is_empty(),
+                    "same original send trace Vec is withdrawn"
+                );
+                std::mem::swap(original, &mut ordinary);
+                true
+            })
+            .unwrap_or(false);
+        if !restored {
+            let mut first = result.err();
+            for entry in ordinary {
+                retain_first_panic(entry.retire(), &mut first);
+            }
+            return first.map_or(Ok(false), Err);
+        }
+        result
+    }
+
+    #[cfg(feature = "beam")]
+    fn advance_selected_send_port_trace_prefix(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
+    ) -> std::thread::Result<bool> {
+        use crate::task::PendingResidentOrdinarySendTrace as Trace;
+        // Admit all custom arguments before any earlier trace publishes.
+        if ordinary
+            .iter()
+            .any(|entry| matches!(entry, Trace::CustomRecipe { .. } | Trace::ModuleEvent(_)))
+        {
+            return Ok(false);
+        }
+        let mut progressed = false;
+        for index in 0..ordinary.len() {
+            match &ordinary[index] {
+                Trace::Dropped => continue,
+                Trace::CallbackReady(_) => return Ok(progressed),
+                Trace::PreparedModuleEvent(_) => {
+                    let Trace::PreparedModuleEvent(event) =
+                        std::mem::replace(&mut ordinary[index], Trace::Dropped)
+                    else {
+                        unreachable!("same prepared callback");
+                    };
+                    ordinary[index] = Trace::CallbackReady(event);
+                    return Ok(true);
+                }
+                _ => {}
+            }
+            let entry = std::mem::replace(&mut ordinary[index], Trace::Dropped);
+            match entry {
+                Trace::Ready(delivery) => {
+                    self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })?;
+                    progressed = true;
+                }
+                Trace::PortBatch { mut batch, event } => {
+                    let outcome = batch
+                        .commit_next_contained(table)
+                        .expect("one original admitted trace frame");
+                    // Restore the exact unused batch before any observer source retires.
+                    let mut unused = Some(batch);
+                    if let Some(next) = ordinary[index + 1..]
+                        .iter_mut()
+                        .find(|entry| matches!(entry, Trace::PortBatched(_)))
+                    {
+                        let Trace::PortBatched(event) = std::mem::replace(next, Trace::Dropped)
+                        else {
+                            unreachable!("same next Port trace");
+                        };
+                        *next = Trace::PortBatch {
+                            batch: unused.take().expect("same remaining batch"),
+                            event,
+                        };
+                    } else {
+                        assert!(
+                            unused.as_ref().expect("same completed batch").is_empty(),
+                            "every original batch frame has its event"
+                        );
+                    }
+                    let delivered = outcome.delivered;
+                    let mut first = outcome.retire().err();
+                    retain_first_panic(event.retire_with_disposition(delivered), &mut first);
+                    if let Some(unused) = unused {
+                        retain_first_panic(unused.retire(), &mut first);
+                    }
+                    return first.map_or(Ok(true), Err);
+                }
+                other => {
+                    ordinary[index] = other;
+                    return Ok(progressed);
+                }
+            }
+        }
+        Ok(progressed)
+    }
+
     #[cfg(feature = "beam")]
     #[allow(
         clippy::result_large_err,
@@ -73434,7 +73494,7 @@ impl ProcessKernel {
     )]
     pub(crate) fn drive_rust_host_selected_send(
         &mut self,
-        port_table: Option<&mut dreamvm_port::PortTable>,
+        mut port_table: Option<&mut dreamvm_port::PortTable>,
         expected_pid: &DreamPid,
         expected_directory: dreamvm_process::DirectoryGeneration,
         expected_key: HostAttachmentKey,
@@ -73628,7 +73688,7 @@ impl ProcessKernel {
                         };
                         ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
                             &mut context,
-                            port_table,
+                            port_table.as_deref_mut(),
                             self.vm_registries.as_deref(),
                             &pid,
                             pending,
@@ -73640,8 +73700,10 @@ impl ProcessKernel {
                         return RustHostSelectedSendDrive::Installed;
                     }
                     RustHostResidentSendSettlement::Retry(mut pending) => {
-                        if let Err(incident) = self.advance_rust_host_send_trace_event(&mut pending)
-                        {
+                        if let Err(incident) = self.advance_rust_host_send_trace_event(
+                            port_table,
+                            &mut pending,
+                        ) {
                             return Self::fatal_rust_host_selected_send(
                                 PendingSelectedRustHostSend::from_state_for(
                                     purpose,
@@ -73704,6 +73766,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     fn advance_rust_host_send_trace_event(
         &mut self,
+        port_table: Option<&mut dreamvm_port::PortTable>,
         pending: &mut crate::task::PendingResidentSend,
     ) -> Result<(), Option<crate::host_attachment::HostPanic>> {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
@@ -73711,6 +73774,20 @@ impl ProcessKernel {
         let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {
             return Ok(());
         };
+        if ordinary
+            .iter()
+            .any(|entry| matches!(entry, Trace::PortBatch { .. } | Trace::PortBatched(_)))
+        {
+            let Some(table) = port_table else {
+                return Err(None);
+            };
+            if self
+                .advance_selected_send_port_trace_prefix(table, ordinary)
+                .map_err(Some)?
+            {
+                return Ok(());
+            }
+        }
         let Some(index) = ordinary.iter().position(|entry| {
             matches!(
                 entry,

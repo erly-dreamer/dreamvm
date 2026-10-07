@@ -5105,7 +5105,14 @@ transport join does not activate incomplete Port trace masks.
 Local Port lifecycle frames use that same postlease header too. Their contained
 write receipts and original event owners retire after the resident loan, with
 actual accepted delivery preserved across observer incidents. Ordinary process
-send trace retirement remains a separate join before complete acceptance.
+sends retain their original trace Vec on the existing Prepared send purpose.
+Port frames join its postlease prefix before payload or command publication.
+The original admitted batch moves to the next existing Port slot before any
+observer retires; accepted frames publish their exact deferred identity saves.
+Driver receipts, encoded sources and unused batch entries retire independently
+outside resident and table loans. Rust-host sends use the same prefix while
+their original host FIFO holder is withdrawn. No final disposition or idle
+retirement field is added, and a completed trace never returns to publication.
 
 Direct Port trace probe, enabled callback and publication share the original
 Port Home FIFO head. This follows OTP start_trace's Port-lock exclusion, so a

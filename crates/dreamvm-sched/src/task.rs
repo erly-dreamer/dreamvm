@@ -2075,14 +2075,7 @@ impl PendingResidentSend {
                 payload,
             } => {
                 for event in ordinary {
-                    let result = match event {
-                        PendingResidentOrdinarySendTrace::ModuleEvent(event)
-                        | PendingResidentOrdinarySendTrace::PreparedModuleEvent(event)
-                        | PendingResidentOrdinarySendTrace::CallbackReady(event) => event.retire(),
-                        other => {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other)))
-                        }
-                    };
+                    let result = event.retire();
                     retain(result);
                 }
                 retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -2581,6 +2574,29 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     Dropped,
 }
 
+impl PendingResidentOrdinarySendTrace {
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::ModuleEvent(event)
+            | Self::PreparedModuleEvent(event)
+            | Self::CallbackReady(event) => event.retire(),
+            Self::Port(event) | Self::PortBatched(event) => event.retire_with_disposition(false),
+            Self::PortBatch { batch, event } => {
+                let mut first = batch.retire().err();
+                if let Err(incident) = event.retire_with_disposition(false) {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            }
+            other => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(other))),
+        }
+    }
+}
+
 /// One name operation retains admitted trace arguments before mutation, then
 /// settles its exact trace sequence before advancing the caller return.
 pub(crate) struct PendingResidentNameRegistry {
@@ -3063,27 +3079,69 @@ impl PendingSelectedPortTrace {
     /// Publish deferred same-VM MagicRef recovery only after the port queue
     /// owns the complete frame, then retire every exact detached source.
     pub(crate) fn finish_after_port_commit(self) -> std::thread::Result<()> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Self {
-                first,
-                second,
-                parts,
-                ..
-            } = self;
-            for encoded in [first, second].into_iter().flatten() {
-                let (source, _chunks, saves) = encoded.into_parts();
-                for save in saves {
-                    if save.publish().is_err() {
-                        return Err(Box::new("selected IP trace MagicRef save rejected")
-                            as Box<dyn std::any::Any + Send>);
-                    }
+        self.retire_with_disposition(true)
+    }
+
+    /// Retire each original encoding owner independently after the resident loan.
+    /// Only an actual accepted driver frame publishes its deferred identity saves.
+    pub(crate) fn retire_with_disposition(self, delivered: bool) -> std::thread::Result<()> {
+        let Self {
+            first,
+            second,
+            parts,
+            encoding,
+            flatten,
+            ready,
+            port,
+        } = self;
+        let mut first_incident = None;
+        let mut keep = |result: std::thread::Result<()>| {
+            if let Err(incident) = result {
+                if first_incident.is_none() {
+                    first_incident = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
                 }
-                drop(source);
             }
-            drop(parts);
-            Ok(())
-        }))
-        .unwrap_or_else(Err)
+        };
+        for encoded in [first, second].into_iter().flatten() {
+            let (source, chunks, saves) = encoded.into_parts();
+            for save in saves {
+                keep(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if delivered {
+                            save.publish().map_err(|_| {
+                                Box::new("selected IP trace MagicRef save rejected")
+                                    as Box<dyn std::any::Any + Send>
+                            })
+                        } else {
+                            drop(save);
+                            Ok(())
+                        }
+                    }))
+                    .unwrap_or_else(Err),
+                );
+            }
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(source),
+            )));
+            keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(chunks),
+            )));
+        }
+        keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(parts),
+        )));
+        keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(encoding),
+        )));
+        keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(flatten),
+        )));
+        keep(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop((ready, port)),
+        )));
+        first_incident.map_or(Ok(()), Err)
     }
 
     /// Advance at most one detached role or one bounded byte-copy window.
