@@ -876,3 +876,11 @@ like tail filling. It does not allocate a new complete cold-directory view.
 
 Activated direct atom observation borrows canonical identity from the exact
 activated operand. Compound roles retain ordinary semantic projection.
+
+The bounded owned binary visitor can report original byte alignment from the
+same qualified Fragment projection before normalized range construction.
+Driver iovec windows retain exact leased backing even when their visible
+extent is small. Checked driver subranges narrow that same lease; they do not
+reclassify a copied unaligned source as an original aligned window or change
+ordinary binary-build thresholds. Port RECEIVE uses this source contract for
+OTP's reference-counted outputv trace binaries.

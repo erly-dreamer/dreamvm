@@ -5785,36 +5785,65 @@ impl Scheduler {
                 if policy.force {
                     return Ok(retire_source(terminal(Err(Error::Notsup)), data));
                 }
-                // Cloning retains the same immutable source capability; decode
-                // refusal never consumes the original head's retry source.
-                let decoded = match dreamvm_port::decode_owned_port_iodata(data.clone()) {
-                    Ok(decoded) => decoded,
-                    Err(Error::SystemLimit) => return Err(restore(data)),
-                    Err(_error) if bang => {
-                        return self
-                            .settle_original_home_port_bang(
-                                port,
-                                caller,
-                                dreamvm_port::ResidentPortBang::BadSignal,
-                                Some(data),
-                                policy,
-                            )
-                            .map(|(result, incident, trace)| {
-                                assert!(trace.is_none(), "badsig does not execute a Port close");
-                                (result, incident)
-                            });
+                let classic = match self.io.port_table.classic_driver_delivery_route(port) {
+                    Ok(route) => route.is_some(),
+                    Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
+                };
+                // The table selects actual UDP flat or TCP outputv grammar
+                // from the same canonical source. Other drivers remain flat.
+                let decoded = if classic {
+                    Vec::new()
+                } else {
+                    match dreamvm_port::decode_owned_port_iodata(data.clone()) {
+                        Ok(decoded) => decoded,
+                        Err(Error::SystemLimit) => return Err(restore(data)),
+                        Err(_error) if bang => {
+                            return self
+                                .settle_original_home_port_bang(
+                                    port,
+                                    caller,
+                                    dreamvm_port::ResidentPortBang::BadSignal,
+                                    Some(data),
+                                    policy,
+                                )
+                                .map(|(result, incident, trace)| {
+                                    assert!(
+                                        trace.is_none(),
+                                        "badsig does not execute a Port close"
+                                    );
+                                    (result, incident)
+                                });
+                        }
+                        Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                     }
-                    Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                 };
                 match self.io.port_table.classic_driver_delivery_route(port) {
                     Ok(Some(_)) => {
                         let command = match self
                             .io
                             .port_table
-                            .prepare_classic_driver_command_owned(port, decoded)
+                            .prepare_classic_driver_command_owned(port, data.clone())
                         {
                             Ok(command) => command,
-                            Err(_) => return Ok(retire_source(terminal(Err(Error::Badarg)), data)),
+                            Err(Error::SystemLimit) => return Err(restore(data)),
+                            Err(_error) if bang => {
+                                return self
+                                    .settle_original_home_port_bang(
+                                        port,
+                                        caller,
+                                        dreamvm_port::ResidentPortBang::BadSignal,
+                                        Some(data),
+                                        policy,
+                                    )
+                                    .map(|(result, incident, trace)| {
+                                        assert!(
+                                            trace.is_none(),
+                                            "badsig does not execute a Port close"
+                                        );
+                                        (result, incident)
+                                    });
+                            }
+                            Err(error) => return Ok(retire_source(terminal(Err(error)), data)),
                         };
                         let preparation = ClassicDatagramPreparation::new(
                             command,
@@ -5824,23 +5853,25 @@ impl Scheduler {
                         // its caller envelope, including truncated commands.
                         // Restore this exact prepared source to the Home head
                         // so its input callback completes before driver entry.
-                        let needs_input = preparation.flat_receive_command_bytes().is_some() && {
-                            let vm = Arc::clone(&self.env.vm_registries);
-                            let sessions = vm
-                                .trace
-                                .read()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let identity =
-                                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
-                                    port,
+                        let needs_input = (preparation.flat_receive_command_bytes().is_some()
+                            || preparation.outputv_receive_command().is_some())
+                            && {
+                                let vm = Arc::clone(&self.env.vm_registries);
+                                let sessions = vm
+                                    .trace
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let identity =
+                                    dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
+                                        port,
+                                        self.io.port_table.identity_domain(),
+                                    )
+                                    .expect("the original classic table seat qualified this Port");
+                                sessions.has_selected_port_receive_trace(
+                                    &identity,
                                     self.io.port_table.identity_domain(),
                                 )
-                                .expect("the original classic table seat qualified this Port");
-                            sessions.has_selected_port_receive_trace(
-                                &identity,
-                                self.io.port_table.identity_domain(),
-                            )
-                        };
+                            };
                         if needs_input {
                             return Err(Call::DatagramPreparing {
                                 preparation,
@@ -6416,6 +6447,7 @@ impl Scheduler {
             Connect(DreamPid),
             Control(u32, Vec<u8>),
             FlatCommand(Vec<u8>),
+            VectorCommand(Vec<dreamvm_term::RetainedBinaryRange>),
         }
         if request
             .port
@@ -6508,13 +6540,23 @@ impl Scheduler {
                 (connected.clone(), Input::Connect(new_owner.clone()))
             }
             Call::DatagramPreparing { preparation, .. } => {
-                let Some(bytes) = preparation.flat_receive_command_bytes() else {
-                    return Ok(None);
-                };
-                let mut copy = Vec::new();
-                copy.try_reserve_exact(bytes.len()).map_err(|_| None)?;
-                copy.extend_from_slice(bytes);
-                (request.completion.pid().clone(), Input::FlatCommand(copy))
+                if let Some((_bytes, windows)) = preparation.outputv_receive_command() {
+                    let mut vector = Vec::new();
+                    vector.try_reserve_exact(windows.len()).map_err(|_| None)?;
+                    vector.extend(windows.iter().cloned());
+                    (
+                        request.completion.pid().clone(),
+                        Input::VectorCommand(vector),
+                    )
+                } else {
+                    let Some(bytes) = preparation.flat_receive_command_bytes() else {
+                        return Ok(None);
+                    };
+                    let mut copy = Vec::new();
+                    copy.try_reserve_exact(bytes.len()).map_err(|_| None)?;
+                    copy.extend_from_slice(bytes);
+                    (request.completion.pid().clone(), Input::FlatCommand(copy))
+                }
             }
             Call::Control { operation, data } => {
                 if !self
@@ -6546,6 +6588,15 @@ impl Scheduler {
                     let tag = builder.atom(Atom::known("connect"))?;
                     let owner = builder.pid(owner)?;
                     builder.tuple(&[tag, owner])?
+                }
+                Input::VectorCommand(vector) => {
+                    let tag = builder.atom(Atom::known("command"))?;
+                    let mut list = builder.nil()?;
+                    for range in vector.into_iter().rev() {
+                        let part = builder.retained_binary_range(&range)?;
+                        list = builder.cons(part, list)?;
+                    }
+                    builder.tuple(&[tag, list])?
                 }
                 Input::FlatCommand(data) => {
                     let tag = builder.atom(Atom::known("command"))?;

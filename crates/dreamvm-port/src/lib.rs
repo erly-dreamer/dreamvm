@@ -122,12 +122,13 @@ pub use ram_file::{RamFilePort, RamReply};
 
 #[doc(hidden)]
 pub use selected::{
-    ResidentPortBang, ResidentPortBuildPlan, ResidentPortCall, ResidentPortCallError,
-    ResidentPortCommandAdmission, ResidentPortCommandError, ResidentPortCommandPolicy,
-    ResidentPortControlError, ResidentPortDemonitorOptions, ResidentPortEffectPlan,
-    ResidentPortInfoItem, ResidentPortInfoSnapshot, ResidentPortOpen, ResidentPortOpenError,
-    ResidentPortReturnRole, ResidentPortSettlementPlan, decode_owned_port_command_policy,
-    decode_owned_port_iodata, decode_owned_port_open, invoke_resident_port_call,
+    DecodedPortOutputVector, ResidentPortBang, ResidentPortBuildPlan, ResidentPortCall,
+    ResidentPortCallError, ResidentPortCommandAdmission, ResidentPortCommandError,
+    ResidentPortCommandPolicy, ResidentPortControlError, ResidentPortDemonitorOptions,
+    ResidentPortEffectPlan, ResidentPortInfoItem, ResidentPortInfoSnapshot, ResidentPortOpen,
+    ResidentPortOpenError, ResidentPortReturnRole, ResidentPortSettlementPlan,
+    decode_owned_port_command_policy, decode_owned_port_iodata, decode_owned_port_open,
+    decode_owned_port_output_vector, invoke_resident_port_call,
     prepare_selected_busy_dist_port_plan, prepare_selected_busy_port_plan,
     prepare_selected_port_message_plan, prepare_selected_port_monitor_down_plan,
 };

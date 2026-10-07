@@ -2585,6 +2585,112 @@ impl RetainedBinaryRange {
         })
     }
 
+    /// Retain an actual driver iovec window, including a small leased window.
+    /// Port RECEIVE tracing wraps each driver window as a reference-counted
+    /// binary; its visible length does not select inline storage. The backing
+    /// remains the complete immutable driver arena for referenced-byte size.
+    ///
+    /// # Errors
+    /// Returns extent or original backing admission refusal before publication.
+    #[doc(hidden)]
+    pub fn try_from_driver_shared_window(
+        backing: Arc<[u8]>,
+        offset: usize,
+        len: usize,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let end = offset
+            .checked_add(len)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > backing.len() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let bit_start = u64::try_from(offset)
+            .ok()
+            .and_then(|n| n.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let bit_len = u64::try_from(len)
+            .ok()
+            .and_then(|n| n.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let descriptor = ResidentBinaryLeaseDescriptor::try_from_storage(
+            BinaryLeaseGeneration::Young,
+            BinaryStorage::ordinary(backing),
+        )
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        Self::from_source(
+            RetainedBinaryRangeOrigin::Source,
+            PreparedResidentBinaryMatchSource {
+                root_alias_eligible: false,
+                original_context_cursor: None,
+                backing: PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor,
+                    bit_start,
+                },
+                bit_len,
+                bit_position: 0,
+                bit_end: bit_len,
+            },
+        )
+    }
+
+    /// Narrow a qualified leased driver input while preserving its original
+    /// backing and leased representation, even for a small final iov window.
+    ///
+    /// # Errors
+    /// Returns invalid extent or a non-leased/unaligned source rejection.
+    #[doc(hidden)]
+    pub fn checked_driver_byte_subrange(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let start = u64::try_from(offset)
+            .ok()
+            .and_then(|n| n.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let bit_len = u64::try_from(len)
+            .ok()
+            .and_then(|n| n.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if start
+            .checked_add(bit_len)
+            .is_none_or(|end| end > self.bit_len)
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let PreparedResidentBinaryMatchBacking::Leased {
+            descriptor,
+            bit_start,
+        } = &self.source.backing
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        let bit_start = bit_start
+            .checked_add(self.bit_start)
+            .and_then(|n| n.checked_add(start))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if !bit_start.is_multiple_of(8) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        Self::from_source(
+            RetainedBinaryRangeOrigin::Source,
+            PreparedResidentBinaryMatchSource {
+                root_alias_eligible: false,
+                original_context_cursor: None,
+                backing: PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
+                        BinaryLeaseGeneration::Young,
+                        descriptor.owner.clone_exact(),
+                    ),
+                    bit_start,
+                },
+                bit_len,
+                bit_position: 0,
+                bit_end: bit_len,
+            },
+        )
+    }
+
     /// Capture a complete shared-byte binary, copying small inline values.
     ///
     /// # Errors

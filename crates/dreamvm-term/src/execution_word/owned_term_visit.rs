@@ -311,6 +311,19 @@ pub trait OwnedTermBoundedVisitor {
         Ok(false)
     }
 
+    /// Consume a retained binary with its original qualified bit alignment.
+    /// Normalized retained bytes alone cannot distinguish a copied unaligned
+    /// source window from an aligned source. This scalar is observed from the
+    /// same validated Fragment projection before range normalization.
+    /// The default preserves the ordinary retained-binary consumer contract.
+    fn retain_binary_with_source_alignment(
+        &mut self,
+        range: crate::RetainedBinaryRange,
+        _byte_aligned: bool,
+    ) -> Result<bool, Self::Error> {
+        self.retain_binary(range)
+    }
+
     /// Whether this consumer retains canonical owners for syntax nodes.
     /// The default avoids extra root handles for serialization consumers.
     fn retain_owned_nodes(&self) -> bool {
@@ -1422,7 +1435,7 @@ impl OwnedTermVisitCursor {
                             );
                         }
                         FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
-                            let (bit_len, refc_info) = match owner
+                            let (bit_len, refc_info, byte_aligned) = match owner
                                 .joined_binary_observation(resolved)
                             {
                                 Ok(observation) => observation,
@@ -1458,7 +1471,9 @@ impl OwnedTermVisitCursor {
                                         work_charged
                                     ),
                                 };
-                                match visitor.retain_binary(range) {
+                                match visitor
+                                    .retain_binary_with_source_alignment(range, byte_aligned)
+                                {
                                     Ok(true) => {
                                         work_charged += 1;
                                         continue;

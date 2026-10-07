@@ -433,6 +433,271 @@ pub fn decode_owned_port_iodata(source: OwnedTerm) -> Result<Vec<u8>, ResidentPo
     Ok(visitor.bytes)
 }
 
+/// Original driver bytes and exact outputv windows decoded from qualified
+/// iodata. Windows include empty leaves until OTP's packing decision, then
+/// omit empty entries from the actual callback vector.
+#[doc(hidden)]
+pub struct DecodedPortOutputVector {
+    /// Complete original callback byte sequence.
+    pub bytes: Vec<u8>,
+    /// Nonempty callback windows, in original byte order.
+    pub windows: Vec<dreamvm_term::RetainedBinaryRange>,
+}
+
+/// Decode TCP's actual outputv input without flattening its vector geometry.
+/// OTP io.c uses SMALL_WRITE_VEC=16 and packs binary leaves smaller than
+/// ERL_SMALL_IO_BIN_LIMIT=256 only when the unpacked vector reaches that bound.
+/// erl_io_queue.c coalesces bytes, inline binaries and unaligned windows;
+/// aligned leased binaries remain separate callback windows.
+///
+/// # Errors
+/// Returns badarg for invalid iodata, or system_limit before any driver effect
+/// if the original qualified traversal or callback storage cannot be admitted.
+#[doc(hidden)]
+pub fn decode_owned_port_output_vector(
+    source: OwnedTerm,
+) -> Result<DecodedPortOutputVector, ResidentPortCallError> {
+    use dreamvm_term::{
+        OwnedTermBoundedVisitEvent as Event, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+        OwnedTermVisitCursorProgress as Progress, OwnedTermVisitCursorRejection as Rejection,
+        RetainedBinaryRange,
+    };
+    struct Window {
+        start: usize,
+        end: usize,
+        retained: Option<RetainedBinaryRange>,
+    }
+    struct Visitor {
+        bytes: Vec<u8>,
+        windows: Vec<Window>,
+        stack: Vec<u8>,
+        complete: bool,
+    }
+    impl Visitor {
+        fn allowed(&self) -> bool {
+            !self.complete && self.stack.last().is_none_or(|next| *next < 2)
+        }
+        fn finish_value(&mut self) -> Result<(), ResidentPortCallError> {
+            if let Some(next) = self.stack.last_mut() {
+                *next += 1;
+                if *next > 2 {
+                    return Err(ResidentPortCallError::Badarg);
+                }
+            } else if self.complete {
+                return Err(ResidentPortCallError::Badarg);
+            } else {
+                self.complete = true;
+            }
+            Ok(())
+        }
+        fn append(
+            &mut self,
+            bytes: &[u8],
+            retained: Option<RetainedBinaryRange>,
+        ) -> Result<(), ResidentPortCallError> {
+            let start = self.bytes.len();
+            self.bytes
+                .try_reserve(bytes.len())
+                .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            self.bytes.extend_from_slice(bytes);
+            let end = self.bytes.len();
+            if retained.is_none()
+                && let Some(last) = self.windows.last_mut()
+                && last.retained.is_none()
+            {
+                last.end = end;
+            } else {
+                self.windows
+                    .try_reserve(1)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                self.windows.push(Window {
+                    start,
+                    end,
+                    retained,
+                });
+            }
+            Ok(())
+        }
+    }
+    impl OwnedTermBoundedVisitor for Visitor {
+        type Error = ResidentPortCallError;
+        fn wants_retained_binary(&self) -> bool {
+            true
+        }
+        fn retain_binary_with_source_alignment(
+            &mut self,
+            range: RetainedBinaryRange,
+            byte_aligned: bool,
+        ) -> Result<bool, Self::Error> {
+            if !self.allowed() || !range.bit_len().is_multiple_of(8) {
+                return Err(ResidentPortCallError::Badarg);
+            }
+            let direct = byte_aligned && range.refc_info().is_some();
+            self.append(range.bytes(), direct.then(|| range.clone()))?;
+            self.finish_value()?;
+            Ok(true)
+        }
+        fn visit(&mut self, event: Event) -> Result<(), Self::Error> {
+            if !matches!(event, Event::End) && !self.allowed() {
+                return Err(ResidentPortCallError::Badarg);
+            }
+            match event {
+                Event::BeginCons => {
+                    self.stack
+                        .try_reserve(1)
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    self.stack.push(0);
+                    Ok(())
+                }
+                Event::End => {
+                    if self.stack.pop() != Some(2) {
+                        return Err(ResidentPortCallError::Badarg);
+                    }
+                    self.finish_value()
+                }
+                Event::Nil => self.finish_value(),
+                Event::Small(value)
+                    if self.stack.last() == Some(&0) && (0..=255).contains(&value) =>
+                {
+                    self.append(&[value as u8], None)?;
+                    self.finish_value()
+                }
+                _ => Err(ResidentPortCallError::Badarg),
+            }
+        }
+    }
+    let mut visitor = Visitor {
+        bytes: Vec::new(),
+        windows: Vec::new(),
+        stack: Vec::new(),
+        complete: false,
+    };
+    let mut cursor = OwnedTermVisitCursor::new(source);
+    loop {
+        match cursor.resume(&mut visitor, 64) {
+            Ok(Progress::Pending { .. }) => {}
+            Ok(Progress::NeedCapacity { required, .. }) => {
+                cursor
+                    .reserve_work_capacity(required)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            }
+            Ok(Progress::Ready { .. }) => break,
+            Err(failure) => {
+                return Err(match failure.rejection {
+                    Rejection::Visitor(error) => error,
+                    Rejection::Storage => ResidentPortCallError::SystemLimit,
+                    _ => ResidentPortCallError::Badarg,
+                });
+            }
+        }
+    }
+    if !visitor.complete || !visitor.stack.is_empty() {
+        return Err(ResidentPortCallError::Badarg);
+    }
+    // OTP's non-debug MAX_SYSIOVEC_IOVLEN uses the sign-bit boundary of
+    // SysIOVec.iov_len: size_t on Unix, unsigned long on Windows.
+    #[cfg(not(windows))]
+    const MAX_WINDOW: usize = 1usize << (usize::BITS - 1);
+    #[cfg(windows)]
+    const MAX_WINDOW: usize = 1usize << 31;
+    let unpacked = visitor
+        .windows
+        .iter()
+        .try_fold(0usize, |count, window| {
+            count.checked_add(
+                1 + usize::from(window.retained.is_some())
+                    * ((window.end - window.start) / MAX_WINDOW),
+            )
+        })
+        .ok_or(ResidentPortCallError::SystemLimit)?;
+    let pack = unpacked >= 16;
+    enum Part {
+        Direct(RetainedBinaryRange),
+        Copied(std::ops::Range<usize>),
+    }
+    let mut parts = Vec::new();
+    let mut copied_bytes = Vec::new();
+    let mut copied: Option<std::ops::Range<usize>> = None;
+    for window in visitor.windows {
+        if window.retained.is_none() || (pack && window.end - window.start < 256) {
+            let start = copied_bytes.len();
+            let bytes = &visitor.bytes[window.start..window.end];
+            copied_bytes
+                .try_reserve(bytes.len())
+                .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            copied_bytes.extend_from_slice(bytes);
+            if let Some(run) = copied.as_mut() {
+                run.end = copied_bytes.len();
+            } else {
+                copied = Some(start..copied_bytes.len());
+            }
+            continue;
+        }
+        if let Some(run) = copied.take()
+            && !run.is_empty()
+        {
+            parts
+                .try_reserve(1)
+                .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            parts.push(Part::Copied(run));
+        }
+        let range = window.retained.expect("qualified direct window");
+        let mut start = 0;
+        while start < range.bytes().len() {
+            let len = (range.bytes().len() - start).min(MAX_WINDOW);
+            let range = range
+                .checked_driver_byte_subrange(start, len)
+                .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            parts
+                .try_reserve(1)
+                .map_err(|_| ResidentPortCallError::SystemLimit)?;
+            parts.push(Part::Direct(range));
+            start += len;
+        }
+    }
+    if let Some(run) = copied
+        && !run.is_empty()
+    {
+        parts
+            .try_reserve(1)
+            .map_err(|_| ResidentPortCallError::SystemLimit)?;
+        parts.push(Part::Copied(run));
+    }
+    let arena: std::sync::Arc<[u8]> = copied_bytes.into();
+    let mut windows = Vec::new();
+    for part in parts {
+        match part {
+            Part::Direct(range) => {
+                windows
+                    .try_reserve(1)
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                windows.push(range);
+            }
+            Part::Copied(run) => {
+                let mut start = run.start;
+                while start < run.end {
+                    let len = (run.end - start).min(MAX_WINDOW);
+                    let range = RetainedBinaryRange::try_from_driver_shared_window(
+                        std::sync::Arc::clone(&arena),
+                        start,
+                        len,
+                    )
+                    .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    windows
+                        .try_reserve(1)
+                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                    windows.push(range);
+                    start += len;
+                }
+            }
+        }
+    }
+    Ok(DecodedPortOutputVector {
+        bytes: visitor.bytes,
+        windows,
+    })
+}
+
 /// Consume one detached `port_command/3` option list.
 ///
 /// The process-term lender is closed before this traversal. The visitor owns

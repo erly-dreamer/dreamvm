@@ -5488,36 +5488,35 @@ impl PortTable {
             .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
     }
 
-    /// Prepare one original classic TCP or UDP vector from its exact Live seat.
+    /// Prepare the exact classic callback input from its original qualified
+    /// iodata. UDP uses flat bytes; TCP preserves the actual outputv windows.
     /// Pending and unrelated driver rows never enter this callback source.
     ///
     /// # Errors
-    /// Returns the unchanged original bytes before any callback effect.
+    /// Returns semantic or storage refusal before any callback effect. The
+    /// Home caller retains the same original owned source for retry.
     #[doc(hidden)]
     pub fn prepare_classic_driver_command_owned(
         &self,
         port: &DreamPort,
-        data: Vec<u8>,
-    ) -> Result<
-        dreamvm_bif_inet::PreparedClassicDriverCommand,
-        (crate::ResidentPortCommandError, Vec<u8>),
-    > {
-        let id = match self.require_local_port(port) {
-            Ok(id) => id,
-            Err(_) => return Err((crate::ResidentPortCommandError::Badarg, data)),
-        };
+        data: dreamvm_term::OwnedTerm,
+    ) -> Result<dreamvm_bif_inet::PreparedClassicDriverCommand, crate::ResidentPortCallError> {
+        use crate::ResidentPortCallError as Error;
+        let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
         let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) else {
-            return Err((crate::ResidentPortCommandError::Badarg, data));
+            return Err(Error::Badarg);
         };
         let source = resource.as_resource_ref();
         if resource.datagram_delivery_route().is_some() {
-            dreamvm_bif_inet::prepare_classic_udp_command(&source, data)
+            let bytes = crate::decode_owned_port_iodata(data)?;
+            dreamvm_bif_inet::prepare_classic_udp_command(&source, bytes)
                 .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
-                .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
+                .map_err(|_| Error::Badarg)
         } else {
-            dreamvm_bif_inet::prepare_classic_tcp_command(&source, data)
+            let vector = crate::decode_owned_port_output_vector(data)?;
+            dreamvm_bif_inet::prepare_classic_tcp_command(&source, vector.bytes, vector.windows)
                 .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
-                .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
+                .map_err(|_| Error::Badarg)
         }
     }
 

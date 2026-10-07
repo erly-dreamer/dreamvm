@@ -5175,8 +5175,9 @@ The current paired producer covers close, valid bang connect, installed
 control callbacks and original classic UDP flat commands. UDP input uses the
 retained raw driver bytes before caller-tag decoding, including malformed
 framing; retry retains that same prepared source and completed input phase.
-TCP command outputv windows remain unjoined, so this subset does not activate
-RECEIVE masks.
+Classic TCP command outputv uses its original prepared callback windows.
+Public RECEIVE masks remain held until the complete event and timestamp
+boundaries join.
 
 A trap-parked BEAM owner serves an ingested primitive Port connect grant through
 its original signal FIFO. The target can be the same caller waiting on the
@@ -5218,3 +5219,11 @@ original ACK or DOWN. Driver start, ready callbacks, flush and command
 vectors remain unjoined scheduling producers. Existing preadmitted Port
 lifecycle and response recipes also require actual-boundary timestamp
 qualification before full timestamped lifecycle acceptance is established.
+
+Classic TCP RECEIVE input uses the retained prepared outputv windows, rather
+than a fabricated singleton list over flattened bytes. The same Home input
+phase completes before caller-tag decoding and driver entry, including for
+truncated framing. Each trace list element retains the actual driver's binary
+backing and visible extent. Input/callback refusal preserves the original
+request and completed input phase; accepted effects never replay. Public Port
+masks and exact driver-boundary timestamp acceptance remain held.

@@ -50,6 +50,15 @@ impl PreparedClassicDriverCommand {
         }
     }
 
+    /// Borrow TCP's actual outputv bytes and nonempty callback windows.
+    #[must_use]
+    pub fn outputv_receive_command(&self) -> Option<(&[u8], &[dreamvm_term::RetainedBinaryRange])> {
+        match self {
+            Self::Tcp(command) => Some((&command.command, &command.outputv_windows)),
+            Self::Udp(_) => None,
+        }
+    }
+
     /// Borrow only the original caller-tag bytes.
     #[must_use]
     pub fn caller_tag_bytes(&self) -> Option<&[u8]> {
@@ -144,6 +153,7 @@ pub struct PreparedClassicTcpCommand {
     backing: TcpCommandBacking,
     activity: PortActivitySource,
     command: Vec<u8>,
+    outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
     caller_tag_end: Option<usize>,
     payload: Option<Vec<u8>>,
 }
@@ -258,7 +268,17 @@ impl PreparedClassicTcpCommand {
 pub fn prepare_classic_tcp_command(
     resource: &ResourceRef,
     command: Vec<u8>,
-) -> Result<PreparedClassicTcpCommand, Vec<u8>> {
+    outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
+) -> Result<PreparedClassicTcpCommand, (Vec<u8>, Vec<dreamvm_term::RetainedBinaryRange>)> {
+    let length = outputv_windows.iter().try_fold(0usize, |total, range| {
+        if range.bytes().is_empty() || !range.bit_len().is_multiple_of(8) {
+            return None;
+        }
+        total.checked_add(range.bytes().len())
+    });
+    if length != Some(command.len()) {
+        return Err((command, outputv_windows));
+    }
     let source = if let Ok(socket) =
         dreamvm_resources::Resource::<crate::resource::SocketState>::from_resource_ref(resource)
     {
@@ -294,7 +314,7 @@ pub fn prepare_classic_tcp_command(
         None
     };
     let Some((backing, activity)) = source else {
-        return Err(command);
+        return Err((command, outputv_windows));
     };
     let caller_tag_end = command.get(..2).and_then(|bytes| {
         let length = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
@@ -304,6 +324,7 @@ pub fn prepare_classic_tcp_command(
         backing,
         activity,
         command,
+        outputv_windows,
         caller_tag_end,
         payload: None,
     })

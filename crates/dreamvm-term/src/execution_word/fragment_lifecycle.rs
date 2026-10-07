@@ -5814,13 +5814,20 @@ impl SharedFragmentRoot {
     pub(super) fn joined_binary_observation(
         &self,
         resolved: ResolvedFragmentRoot,
-    ) -> Result<(u64, Option<BinaryRefcInfo>), FragmentBuildRejection> {
+    ) -> Result<(u64, Option<BinaryRefcInfo>, bool), FragmentBuildRejection> {
         Ok(
             match self.fragment.backing.joined_binary_projection(resolved)? {
-                JoinedFragmentBinaryProjection::Inline { bit_len, .. } => (bit_len, None),
-                JoinedFragmentBinaryProjection::Leased { bit_len, owner, .. } => {
-                    (bit_len, Some(owner.refc_info()))
-                }
+                JoinedFragmentBinaryProjection::Inline { bit_len, .. } => (bit_len, None, true),
+                JoinedFragmentBinaryProjection::Leased {
+                    bit_len,
+                    owner,
+                    bit_start,
+                    ..
+                } => (
+                    bit_len,
+                    Some(owner.refc_info()),
+                    bit_start.is_multiple_of(8),
+                ),
             },
         )
     }

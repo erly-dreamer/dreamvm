@@ -809,3 +809,12 @@ The selected control-callback observer qualifies the original Port and borrows
 its actual installed classic, inet or IP driver seat. RECEIVE preparation uses
 this capability before tracing input; it neither invokes control nor admits a
 callback for an OS or RAM port without that driver capability.
+
+Classic TCP command preparation decodes the original qualified iodata into
+its actual outputv geometry. Bytes, inline binary leaves and unaligned leased
+windows coalesce into copied runs. Aligned leased windows retain their exact
+backing. The unpacked vector count includes empty leaves; OTP's packing rule
+only coalesces small leased windows when that count reaches SMALL_WRITE_VEC.
+The prepared callback owns the original byte sequence plus those exact driver
+windows. Refusal leaves the Home caller's original owned source available for
+retry, before any callback executes.

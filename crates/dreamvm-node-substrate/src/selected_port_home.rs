@@ -71,6 +71,12 @@ impl ClassicDatagramPreparation {
         self.command.flat_receive_command_bytes()
     }
 
+    /// Borrow the original TCP callback vector before any driver effect.
+    #[must_use]
+    pub fn outputv_receive_command(&self) -> Option<(&[u8], &[dreamvm_term::RetainedBinaryRange])> {
+        self.command.outputv_receive_command()
+    }
+
     /// Retain one original command and its exact identity domain.
     pub fn new(
         command: impl Into<dreamvm_bif_inet::PreparedClassicDriverCommand>,
