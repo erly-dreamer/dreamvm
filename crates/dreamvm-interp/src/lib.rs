@@ -61397,6 +61397,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
             return self.op_nif_start_bif_intercept(bif, *arity);
         }
+        // Ordinary callee entry consumes only its argument prefix. Trace and
+        // native-entry retries above retain the original register bank until
+        // they complete; their independently inventoried sources stay intact.
+        // The complete GC inventory may scan every physical X slot, so replace
+        // dead caller words instead of teaching it an advisory live hint.
+        for slot in self.process.x_regs.iter_mut().skip(*arity as usize) {
+            *slot = self.process.nil_word;
+        }
         Ok(DispatchStep::Continue)
     }
 

@@ -2698,3 +2698,13 @@ source holder while its start callback parks. The same root category visits
 and rewrites that result before the original armed continuation publishes it.
 The callback carrier retains no resident result word; cancellation retires
 the original source holder through its existing terminal path.
+
+Ordinary local bytecode tail-call entry clears physical X slots above the exact
+callee argument prefix. Trace preflight and local compatibility/native entry
+selection complete first; any retained request keeps its original bank until
+that boundary commits. Y frames, catch ceilings and independent holder roots
+remain unchanged. Complete collection inventories still visit the physical X
+bank, whose dead caller slots now contain nil. This follows OTP's call ABI:
+`emu/ops.tab` lowers `call_only` to direct callee dispatch, and
+`beam_common.c` saves only the current callee's arity-sized argument prefix on
+context switch. It does not reinstate the discarded advisory GC-live model.
