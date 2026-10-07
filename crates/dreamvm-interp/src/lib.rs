@@ -68625,7 +68625,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .skip_ets_raw_candidate(&request, &issuing_owner, anchor_found)
                     };
                     if let Err(failure) = settled {
-                        if failure == ResidentEtsFailure::Allocation {
+                        if matches!(failure, ResidentEtsFailure::Allocation) {
                             // Selection has not withdrawn the exact candidate or
                             // advanced its version-bound cursor. Retry at this IP.
                             self.process.fcalls = 0;
