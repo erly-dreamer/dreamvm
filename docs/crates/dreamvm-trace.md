@@ -22,6 +22,12 @@ ordering unchanged, while replacement, removal/reinsertion, and one-shot flag
 clearing invalidate prior snapshots. Revision space is admitted before effects. Exhaustion is a distinct terminal
 rejection; it cannot be retried as allocation refusal.
 
+Future-process flags and their exact tracer association live only in
+`selected_new_process_trace`. Its original session reservation qualifies
+publication after return admission, and canonical birth inherits that same
+default. The retired PID-only future-default pair and unused reader are
+removed; no inverse future-process state remains.
+
 ## What it owns
 
 Three modules, all pure (no per-VM container, no I/O):

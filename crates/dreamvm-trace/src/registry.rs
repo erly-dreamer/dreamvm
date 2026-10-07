@@ -573,10 +573,6 @@ pub struct TraceRegistry {
     ///
     /// OTP analog: `ErtsTraceSession`'s `receive_tracing[]`.
     pub recv_tracing: EventTracing,
-    /// New-process trace flags (for `trace(new, true, FlagList)`).
-    pub new_process_flags: u32,
-    /// Tracer PID assigned to newly-spawned processes when `new_process_flags != 0`.
-    pub new_process_tracer: Option<ErlPid>,
     /// The session-level tracer, set at `trace:session_create(Name, Tracer, [])`
     /// (OTP 27+). When `erts_internal:trace/4` is called on a session whose
     /// flag list carries no explicit `{tracer, Pid}`, this is the tracer the
@@ -726,10 +722,9 @@ pub struct TraceRegistry {
     /// updates retain that registration order.
     pub selected_tracees:
         HashMap<ErlPid, (u32, SelectedTraceeAssociation, SelectedTraceeRegistration)>,
-    /// Future process membership for this session. A new process imports this
-    /// exact association at spawn; keeping it separate from the inverse
-    /// `new_process_flags` pair preserves custom session and port/module
-    /// tracer identity without a second selected owner.
+    /// Sole future-process default for this session. A new process imports
+    /// these flags and this exact process, port, module or session association
+    /// at birth.
     pub selected_new_process_trace: Option<(u32, SelectedTraceeAssociation)>,
     /// The session's deferred `trace_pattern(on_load, ...)` pattern, replayed
     /// at module scope every time a module's code becomes current.
@@ -2090,17 +2085,6 @@ impl SessionMap {
                 && identity.name() == name)
                 .then_some(id)
         })
-    }
-
-    /// Read the `new_process_flags` + `new_process_tracer` for `session_id`.
-    ///
-    /// Returns `(0, None)` when the session has no state yet (same as a
-    /// fresh `TraceRegistry`).
-    pub fn new_process_trace(&self, session_id: u64) -> (u32, Option<ErlPid>) {
-        match self.0.get(&session_id) {
-            Some(reg) => (reg.new_process_flags, reg.new_process_tracer.clone()),
-            None => (0, None),
-        }
     }
 
     /// The session-level tracer for `session_id`, set at `session_create`
