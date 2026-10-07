@@ -27,6 +27,13 @@ enters the delivery queue until its SEND callback and the original accepted
 header's notification tail settle. Cancellation retires the same unused credit
 after loans; no replacement delivery or queue is constructed.
 
+Natural removal reserves monitor notifications while the original EOF remains
+installed, then withdraws canonical membership into the same retirement
+source. Removed OS, ram-file, inet and IP driver owners remain in that source;
+observer notification and independent source destruction happen after the
+mutable table loan. Closing name routes remain charged and routable until the
+scheduler finishes exact name removal and retires the original token.
+
 ## Purpose
 
 `dreamvm-port` implements Erlang ports: the BEAM boundary for child processes,

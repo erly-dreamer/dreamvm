@@ -13699,45 +13699,23 @@ impl Scheduler {
             }
         }
 
-        // Port deliveries.
-
-        if self.io.port_table.has_pending_messages() {
-            let mut deliveries = match self.io.port_table.guard_port_deliveries() {
-                Ok(deliveries) => deliveries,
-                Err(_) => return,
-            };
-            while let Some(front) = deliveries.front() {
+        // Port deliveries stay in the original table FIFO through source
+        // preparation. No table guard crosses destination publication or Drop.
+        if self.io.port_table.has_pending_messages()
+            && self.io.port_table.stage_selected_port_deliveries().is_ok()
+        {
+            loop {
+                if self.kernel.selected_host_op_cutoff_active() {
+                    break;
+                }
+                let Some(front) = self.io.port_table.selected_port_delivery_front() else {
+                    break;
+                };
                 let (port, owner, binary_mode, _owner_linked, message) = front.parts();
                 if matches!(message, PortMessage::Exit) {
-                    let port_identity = port.clone();
-                    let route = match self.kernel.prepare_selected_natural_port_exit(
-                        owner,
-                        &port_identity,
-                        _owner_linked,
-                    ) {
-                        Ok(route) => route,
-                        Err(()) => break,
-                    };
-                    let (delivery, removal) = match deliveries.commit_natural_exit_front() {
-                        Ok(Some(committed)) => committed,
-                        Ok(None) | Err(_) => break,
-                    };
-                    let (removed, port_data) = removal.into_parts();
-                    if removed {
-                        let _ = self.kernel.services.unregister_port(&port_identity);
-                    }
-                    if let Some(route) = route
-                        && let Err(incident) = self.kernel.commit_selected_natural_port_exit(route)
-                    {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                    if let Err(incident) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)))
-                    {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                    if let Err(incident) = delivery.retire() {
-                        crate::host_attachment::retire_panic_contained(incident);
+                    let port = port.clone();
+                    if !self.settle_selected_natural_port_exit(&port) {
+                        break;
                     }
                     continue;
                 }
@@ -13750,36 +13728,19 @@ impl Scheduler {
                     Err(_) => break,
                 };
                 let owner = owner.clone();
-                let publication = if matches!(message, PortMessage::Connected) {
-                    if self
-                        .kernel
-                        .publish_selected_port_message(&owner, port, plan)
-                        .is_err()
-                    {
-                        break;
-                    }
-                    None
-                } else {
-                    match self
-                        .kernel
-                        .publish_selected_message_build_plan(&owner, plan, true)
-                    {
-                        Ok(publication) => publication,
-                        Err(_) => break,
-                    }
-                };
-                let delivery = deliveries
-                    .commit_front()
-                    .expect("one prepared selected port delivery remains at the front");
-                if publication
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.retirement_incident)
+                let port = port.clone();
+                if self
+                    .kernel
+                    .publish_selected_port_message(&owner, &port, plan)
+                    .is_err()
                 {
-                    tracing::error!(
-                        target: "dreamvm_sched::port_delivery",
-                        "port mailbox publication contained a destination retirement panic"
-                    );
+                    break;
                 }
+                let delivery = self
+                    .io
+                    .port_table
+                    .take_selected_port_delivery_front()
+                    .expect("the prepared original FIFO front is unchanged");
                 if let Err(incident) = delivery.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -13820,6 +13781,111 @@ impl Scheduler {
         if self.port_table_mut().has_ip_tracers() {
             self.port_table_mut().flush_ip_tracers();
         }
+    }
+
+    fn retire_prepared_natural_port_links(
+        links: Vec<dreamvm_process::PreparedResidentPortExitDelivery>,
+    ) {
+        for link in links {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(link)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
+
+    // The exact EOF remains installed until every trace/name/notification
+    // source is admitted. Accepted custom events use the original Home head.
+    fn settle_selected_natural_port_exit(&mut self, port: &DreamPort) -> bool {
+        if !self.io.port_table.is_port_open(port).unwrap_or(false) {
+            let delivery = self
+                .io
+                .port_table
+                .take_selected_port_delivery_front()
+                .expect("one stale original EOF front");
+            if let Err(incident) = delivery.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        }
+        let linked = match self.io.port_table.linked_processes(port) {
+            Ok(linked) => linked,
+            Err(_) => return false,
+        };
+        let mut links = Vec::new();
+        if links.try_reserve_exact(linked.len()).is_err() {
+            return false;
+        }
+        for target in &linked {
+            match self
+                .kernel
+                .prepare_selected_natural_port_exit(target, port, true)
+            {
+                Ok(Some(route)) => links.push(route),
+                Ok(None) => {}
+                Err(()) => {
+                    Self::retire_prepared_natural_port_links(links);
+                    return false;
+                }
+            }
+        }
+        let reason = OwnedTerm::portable_atom(Atom::known("normal"));
+        let vm = Arc::clone(&self.env.vm_registries);
+        let mut sessions = vm
+            .trace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut trace = match self.kernel.prepare_port_close_trace(
+            &mut self.io.port_table,
+            &mut sessions,
+            port,
+            &reason,
+            self.id.0,
+        ) {
+            Ok(trace) => trace,
+            Err(trace) => {
+                drop(sessions);
+                if let Some(trace) = trace
+                    && let Err(incident) = trace.retire()
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                Self::retire_prepared_natural_port_links(links);
+                return false;
+            }
+        };
+        let checkpoint = self.io.port_table.monitor_down_checkpoint();
+        let domain = self.io.port_table.identity_domain().clone();
+        let (delivery, mut removal) = match self.io.port_table.commit_selected_natural_exit_front()
+        {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) | Err(_) => {
+                drop(sessions);
+                if let Err(incident) = trace.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                Self::retire_prepared_natural_port_links(links);
+                return false;
+            }
+        };
+        trace.commit_retirement(&mut sessions, &domain);
+        drop(sessions);
+        trace.retain_notifications(&mut self.io.port_table, checkpoint, links);
+        removal.finish_callbacks();
+        trace.retain_natural_sources(&mut removal);
+        let (removed, sources) = removal.into_parts();
+        assert!(
+            removed,
+            "the retained natural EOF owned its exact Live seat"
+        );
+        trace.retain_natural_retirement(delivery, sources);
+        // Handoff precedes arbitrary removed-source retirement. The Driver
+        // completion has no socket receipt or second result-channel owner.
+        self.kernel
+            .retain_selected_driver_close_trace(trace, None, None);
+        self.arm_selected_native_continuation_retry();
+        true
     }
 
     /// Stage classic-inet reader barriers before the old-owner delivery drain.

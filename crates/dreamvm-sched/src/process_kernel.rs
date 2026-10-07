@@ -54154,6 +54154,10 @@ struct SelectedPortCloseTraceState {
     connected_delivery: Option<dreamvm_port::PreparedPortConnectedDelivery>,
     control_send: Option<SelectedPortControlSend>,
     completion: Option<SelectedPortCloseTraceCompletion>,
+    natural_sources: Option<(
+        dreamvm_port::SelectedPortDelivery,
+        dreamvm_port::SelectedPortRetirement,
+    )>,
     connect: Option<(dreamvm_term::Port, DreamPid)>,
     input: Option<(dreamvm_term::Port, bool)>,
     control_schedule: Option<SelectedPortControlSchedule>,
@@ -54357,6 +54361,7 @@ impl PreparedSelectedPortCloseTrace {
             connected_delivery: None,
             control_send: None,
             completion: None,
+            natural_sources: None,
             connect: None,
             input: None,
             control_schedule: None,
@@ -54450,6 +54455,7 @@ impl PreparedSelectedPortCloseTrace {
             connected_delivery: None,
             control_send: None,
             completion: None,
+            natural_sources: None,
             connect: None,
             input: None,
             control_schedule: None,
@@ -54547,6 +54553,26 @@ impl PreparedSelectedPortCloseTrace {
             source.closing_name_route.is_some(),
             "accepted close retains its original Closing route"
         );
+    }
+
+    pub(crate) fn retain_natural_sources(
+        &mut self,
+        removal: &mut dreamvm_port::SelectedPortRemoval,
+    ) {
+        if let Some(incident) = removal.take_observer_incident() {
+            retain_first_panic(Err(incident), &mut self.storage[0].incident);
+        }
+        assert!(self.storage[0].closing_name_route.is_none());
+        self.storage[0].closing_name_route = removal.take_closing_name_route();
+    }
+
+    pub(crate) fn retain_natural_retirement(
+        &mut self,
+        delivery: dreamvm_port::SelectedPortDelivery,
+        sources: dreamvm_port::SelectedPortRetirement,
+    ) {
+        assert!(self.storage[0].natural_sources.is_none());
+        self.storage[0].natural_sources = Some((delivery, sources));
     }
 
     fn finish_name_unregister(&mut self) -> std::thread::Result<()> {
@@ -54898,6 +54924,10 @@ impl PreparedSelectedPortCloseTrace {
         }
         if let Some(schedule) = source.control_schedule.take() {
             retain_first_panic(schedule.retire(), &mut first);
+        }
+        if let Some((delivery, sources)) = source.natural_sources.take() {
+            retain_first_panic(sources.retire(), &mut first);
+            retain_first_panic(delivery.retire(), &mut first);
         }
         if let Some(event) = source.event.take() {
             retain_first_panic(event.retire(), &mut first);
@@ -73553,6 +73583,7 @@ impl ProcessKernel {
                 connected_delivery: None,
                 control_send: None,
                 completion: None,
+                natural_sources: None,
                 connect: None,
                 input: None,
                 control_schedule: None,

@@ -864,7 +864,11 @@ mod tests {
         );
 
         // Close the port so the reader task tears down cleanly.
-        let _ = sched.port_table_mut().remove_port(&port_id);
+        if let Ok(removal) = sched.port_table_mut().remove_port(&port_id)
+            && let Err(incident) = removal.retire_port_data()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
     }
 
     #[test]

@@ -1679,6 +1679,7 @@ impl PreparedPortUnlink<'_> {
         }
         SelectedPortUnlinkCommit {
             sources: SelectedPortRetirement {
+                driver_retirement: None,
                 closing_name_route: None,
                 port_data: None,
                 classic_resource: None,
@@ -2029,6 +2030,7 @@ impl PreparedPortOpenCommit<'_> {
 #[doc(hidden)]
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedClosedPort {
+    driver_retirement: Option<SelectedPortDriverRetirement>,
     live_close_observer: Option<crate::port_id::SelectedPortLiveRetirement>,
     deferred_os_port: Option<Port>,
     callbacks_pending: bool,
@@ -2046,12 +2048,49 @@ pub struct SelectedClosedPort {
 #[doc(hidden)]
 #[must_use = "displaced port sources must retire outside table and heap loans"]
 pub struct SelectedPortRetirement {
+    driver_retirement: Option<SelectedPortDriverRetirement>,
     closing_name_route: Option<crate::port_id::SelectedPortLiveRetirement>,
     port_data: Option<OwnedTerm>,
     classic_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
     close_incident: Option<Box<dyn std::any::Any + Send>>,
     observer_incident: Option<Box<dyn std::any::Any + Send>>,
     observer_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
+}
+
+// Only displaced driver owners enter this existing cold retirement carrier.
+// The original OS close remains a callback in SelectedClosedPort; a natural
+// OS EOF retains the already terminated driver here without closing it again.
+// Keep the actual owner inline: withdrawal must not allocate a replacement
+// box after canonical membership has already been removed.
+#[allow(clippy::large_enum_variant)]
+enum SelectedPortDriverRetirement {
+    Os(Port),
+    Ram(RamFilePort),
+    Inet(InetDriverPort),
+    Ip(IpTracerPort, String),
+}
+
+impl SelectedPortDriverRetirement {
+    fn retire(self) -> std::thread::Result<()> {
+        match self {
+            Self::Os(port) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port))),
+            Self::Ram(port) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
+            }
+            Self::Inet(port) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
+            }
+            Self::Ip(port, name) => {
+                let mut first =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port))).err();
+                PortTable::retain_first_incident(
+                    &mut first,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(name))),
+                );
+                first.map_or(Ok(()), Err)
+            }
+        }
+    }
 }
 
 impl SelectedPortRetirement {
@@ -2063,7 +2102,8 @@ impl SelectedPortRetirement {
     /// Whether this carrier owns no displaced source.
     #[must_use]
     pub fn is_none(&self) -> bool {
-        self.closing_name_route.is_none()
+        self.driver_retirement.is_none()
+            && self.closing_name_route.is_none()
             && self.port_data.is_none()
             && self.classic_resource.is_none()
             && self.close_incident.is_none()
@@ -2081,6 +2121,7 @@ impl SelectedPortRetirement {
     /// Returns the first incident after attempting both source retirements.
     pub fn retire(self) -> std::thread::Result<()> {
         let Self {
+            driver_retirement,
             closing_name_route,
             port_data,
             classic_resource,
@@ -2102,6 +2143,9 @@ impl SelectedPortRetirement {
         };
         if let Some(incident) = close_incident {
             retain(Err(incident));
+        }
+        if let Some(driver) = driver_retirement {
+            retain(driver.retire());
         }
         retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || drop(port_data),
@@ -2323,6 +2367,7 @@ impl SelectedClosedPort {
             self.port,
             self.owner,
             SelectedPortRetirement {
+                driver_retirement: self.driver_retirement,
                 closing_name_route: self.live_close_observer,
                 port_data: self.port_data,
                 classic_resource: self.classic_resource,
@@ -2347,22 +2392,62 @@ impl SelectedClosedPort {
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedPortRemoval {
     removed: bool,
-    port_data: Option<OwnedTerm>,
+    callbacks_pending: bool,
+    sources: SelectedPortRetirement,
 }
 
 impl SelectedPortRemoval {
-    /// Split the removal verdict from the source awaiting retirement.
-    pub fn into_parts(self) -> (bool, Option<OwnedTerm>) {
-        (self.removed, self.port_data)
+    /// Attempt the original observer only after table and registry loans end.
+    #[doc(hidden)]
+    pub fn finish_callbacks(&mut self) {
+        if std::mem::take(&mut self.callbacks_pending)
+            && let Some(observer) = self.sources.closing_name_route.as_mut()
+            && let Err(incident) = observer.notify_observer()
+        {
+            self.sources.observer_incident = Some(incident);
+        }
     }
 
-    /// Retire the displaced opaque source outside port-table authority.
+    /// Transfer the already observed first incident into the original upper header.
+    #[doc(hidden)]
+    pub fn take_observer_incident(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.sources.observer_incident.take()
+    }
+
+    /// Move the original Closing route after its observer callback is attempted.
+    ///
+    /// # Panics
+    /// Panics if the original callback is still pending.
+    #[doc(hidden)]
+    pub fn take_closing_name_route(
+        &mut self,
+    ) -> Option<crate::port_id::SelectedPortLiveRetirement> {
+        assert!(
+            !self.callbacks_pending,
+            "natural observer finishes before route handoff"
+        );
+        self.sources.closing_name_route.take()
+    }
+
+    /// Split the verdict from the exact displaced driver and data sources.
+    ///
+    /// # Panics
+    /// Panics if the original observer callback is still pending.
+    pub fn into_parts(self) -> (bool, SelectedPortRetirement) {
+        assert!(
+            !self.callbacks_pending,
+            "natural observer finishes before source retirement"
+        );
+        (self.removed, self.sources)
+    }
+
+    /// Finish the observer and retire each original source outside table loans.
     ///
     /// # Errors
-    ///
-    /// Returns a contained panic payload if the displaced source's drop panics.
-    pub fn retire_port_data(self) -> std::thread::Result<()> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.port_data)))
+    /// Returns the first contained source or observer incident.
+    pub fn retire_port_data(mut self) -> std::thread::Result<()> {
+        self.finish_callbacks();
+        self.sources.retire()
     }
 }
 
@@ -3200,18 +3285,12 @@ impl GuardedPortDeliveries<'_> {
             return Ok(None);
         }
         let port = front.port.clone();
-        let port_id = self.table.require_local_port(&port)?;
-        let down_count = self.table.monitored_by.get(&port_id).map_or(0, Vec::len);
-        self.table.reserve_selected_monitor_downs(down_count)?;
+        let removal = self.table.remove_port(&port)?;
         let delivery = self
             .table
             .pending_port_deliveries
             .pop_front()
             .expect("one prepared natural-exit front remains installed");
-        let removal = self
-            .table
-            .remove_port(&port)
-            .expect("one guarded local port retains its removal authority");
         Ok(Some((delivery, removal)))
     }
 
@@ -6129,6 +6208,7 @@ impl PortTable {
                 self.drain_monitors_to_downs_canonical(port_id, &port, reason);
             let close_incident = None;
             return SelectedClosedPort {
+                driver_retirement: None,
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -6146,6 +6226,7 @@ impl PortTable {
             let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                driver_retirement: Some(SelectedPortDriverRetirement::Ram(ram)),
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -6158,10 +6239,11 @@ impl PortTable {
                 observer_activity: None,
             };
         }
-        if let Some((_driver, id, owner)) = self.inet_drivers.remove(&port_id) {
+        if let Some((driver, id, owner)) = self.inet_drivers.remove(&port_id) {
             let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                driver_retirement: Some(SelectedPortDriverRetirement::Inet(driver)),
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -6174,10 +6256,11 @@ impl PortTable {
                 observer_activity: None,
             };
         }
-        if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
+        if let Some((tracer, id, owner, name)) = self.ip_tracers.remove(&port_id) {
             let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
             return SelectedClosedPort {
+                driver_retirement: Some(SelectedPortDriverRetirement::Ip(tracer, name)),
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -6198,6 +6281,7 @@ impl PortTable {
         let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &port.id, reason);
         debug_assert_eq!(port.owner_pid, prepared_owner);
         SelectedClosedPort {
+            driver_retirement: None,
             live_close_observer,
             port: port.id.clone(),
             owner: port.owner_pid.clone(),
@@ -6309,6 +6393,7 @@ impl PortTable {
             port: port.clone(),
             os_port: None,
             sources: SelectedPortRetirement {
+                driver_retirement: None,
                 closing_name_route: None,
                 port_data: None,
                 classic_resource: None,
@@ -6326,12 +6411,18 @@ impl PortTable {
             assert_eq!(actual, port, "shutdown retains the exact full Port");
             let (ram, _, _) = self.ram_files.remove(&key).expect("same original RAM seat");
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Ram(ram));
         } else if let Some((_, actual, _)) = self.inet_drivers.get(&key) {
             assert_eq!(actual, port, "shutdown retains the exact full Port");
-            self.inet_drivers.remove(&key);
+            let (driver, _, _) = self
+                .inet_drivers
+                .remove(&key)
+                .expect("same original inet seat");
+            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Inet(driver));
         } else if let Some((_, actual, _, _)) = self.ip_tracers.get(&key) {
             assert_eq!(actual, port, "shutdown retains the exact full Port");
-            self.ip_tracers.remove(&key);
+            let (tracer, _, _, name) = self.ip_tracers.remove(&key).expect("same original IP seat");
+            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Ip(tracer, name));
         } else {
             let Some(ClassicPortSeat::Live { port: actual, .. }) = self.classic_ports.get(&key)
             else {
@@ -6627,6 +6718,44 @@ impl PortTable {
         Ok(GuardedPortDeliveries { table: self })
     }
 
+    /// Stage the existing source census into its canonical FIFO without lending it.
+    ///
+    /// # Errors
+    /// Returns source-preserving capacity refusal before withdrawal.
+    #[doc(hidden)]
+    pub fn stage_selected_port_deliveries(&mut self) -> Result<(), PortIdentityError> {
+        self.guard_port_deliveries().map(|_| ())
+    }
+
+    /// Borrow the original FIFO front only for source preparation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_port_delivery_front(&self) -> Option<&SelectedPortDelivery> {
+        self.pending_port_deliveries.front()
+    }
+
+    /// Withdraw the same front after its destination publication is accepted.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_selected_port_delivery_front(&mut self) -> Option<SelectedPortDelivery> {
+        self.pending_port_deliveries.pop_front()
+    }
+
+    /// Canonically remove the exact installed natural-exit front.
+    /// The result retains all displaced owners and callbacks for offloan finish.
+    ///
+    /// # Errors
+    /// Returns the original identity or capacity refusal without withdrawal.
+    ///
+    /// # Panics
+    /// Panics if a checked original front disappears under the exclusive table.
+    #[doc(hidden)]
+    pub fn commit_selected_natural_exit_front(
+        &mut self,
+    ) -> Result<Option<(SelectedPortDelivery, SelectedPortRemoval)>, PortIdentityError> {
+        GuardedPortDeliveries { table: self }.commit_natural_exit_front()
+    }
+
     /// Remove one naturally terminated selected port without dropping its
     /// opaque data source under table authority.
     ///
@@ -6639,38 +6768,50 @@ impl PortTable {
         port: &DreamPort,
     ) -> Result<SelectedPortRemoval, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
-        // Natural exit does not own an unpublished classic data reservation.
+        let mut removal = SelectedPortRemoval {
+            removed: false,
+            callbacks_pending: false,
+            sources: SelectedPortRetirement {
+                driver_retirement: None,
+                closing_name_route: None,
+                port_data: None,
+                classic_resource: None,
+                close_incident: None,
+                observer_incident: None,
+                observer_activity: None,
+            },
+        };
         if matches!(
             self.classic_ports.get(&port_id),
             Some(ClassicPortSeat::Pending { .. })
         ) {
-            return Ok(SelectedPortRemoval {
-                removed: false,
-                port_data: None,
-            });
+            return Ok(removal);
         }
         let down_count = self.monitored_by.get(&port_id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
-        let port_data = self.port_data.remove(&port_id);
+        removal.sources.port_data = self.port_data.remove(&port_id);
         let reason = normal_owned_down_reason();
-        let removed = if let Some(port) = self.ports.remove(&port_id) {
+        let driver = if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-            self.drain_monitors_to_downs(port_id, &port.id, &reason);
-            true
-        } else if let Some((ram, id, _)) = self.ram_files.remove(&port_id) {
+            Some(SelectedPortDriverRetirement::Os(port))
+        } else if let Some((ram, _, _)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            self.drain_monitors_to_downs(port_id, &id, &reason);
-            true
-        } else if let Some((_driver, id, _)) = self.inet_drivers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id, &reason);
-            true
-        } else if let Some((_tracer, id, _owner, _name)) = self.ip_tracers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id, &reason);
-            true
+            Some(SelectedPortDriverRetirement::Ram(ram))
+        } else if let Some((driver, _, _)) = self.inet_drivers.remove(&port_id) {
+            Some(SelectedPortDriverRetirement::Inet(driver))
+        } else if let Some((tracer, _, _, name)) = self.ip_tracers.remove(&port_id) {
+            Some(SelectedPortDriverRetirement::Ip(tracer, name))
         } else {
-            false
+            None
         };
-        Ok(SelectedPortRemoval { removed, port_data })
+        if let Some(driver) = driver {
+            removal.sources.driver_retirement = Some(driver);
+            removal.sources.closing_name_route =
+                self.drain_monitors_to_downs_canonical(port_id, port, &reason);
+            removal.callbacks_pending = true;
+            removal.removed = true;
+        }
+        Ok(removal)
     }
 
     /// `true` if the numeric ID names any live port (spawn, ram_file, or IP
@@ -6953,19 +7094,6 @@ impl PortTable {
     /// owner-exit path's process heap is dropped before the scheduler delivers
     /// the DOWN. The scheduler later drains
     /// [`Self::pending_monitor_downs`] and delivers the DOWNs.
-    fn drain_monitors_to_downs(
-        &mut self,
-        port_id: u64,
-        port: &DreamPort,
-        reason: &RetainedPortMonitorReason,
-    ) {
-        if let Some(observer) = self.drain_monitors_to_downs_canonical(port_id, port, reason)
-            && let Err(incident) = observer.notify()
-        {
-            std::panic::resume_unwind(incident);
-        }
-    }
-
     fn drain_monitors_to_downs_canonical(
         &mut self,
         port_id: u64,

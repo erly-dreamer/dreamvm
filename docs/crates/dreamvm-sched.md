@@ -453,6 +453,17 @@ callback retry and caller cancellation retain the original source and first
 incident without replaying the owner effect. This producer join does not admit
 additional trace flags or close the remaining driver-output SEND boundaries.
 
+Natural Port output stays in the original table FIFO through plan preparation
+and canonical destination arrival. No mutable table guard spans destination
+publication or source retirement. A natural EOF admits the current canonical
+Port link cohort and trace/name sources before withdrawal. Its same Driver
+completion retains removed driver owners and the EOF marker behind the
+original Home cutoff until Closed, exact unregister and notifications settle.
+Capacity refusal leaves the original front installed; accepted output never
+replays after an observer or source retirement incident. This join does not
+activate additional trace masks or establish timestamp parity for the existing
+prebuilt lifecycle events.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler
