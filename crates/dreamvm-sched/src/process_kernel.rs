@@ -73862,6 +73862,25 @@ impl ProcessKernel {
             .is_some_and(|head| {
                 head.1.as_ref().is_some_and(|trace| {
                     trace.storage[0]
+                        .output_delivery
+                        .as_ref()
+                        .is_some_and(|(source, _)| source.is_read_episode())
+                })
+            })
+        {
+            let head = self
+                .pending_selected_host_relationship
+                .take()
+                .expect("original accepted read head");
+            self.drive_selected_read_episode(table, head);
+            return true;
+        }
+        if self
+            .pending_selected_host_relationship
+            .as_ref()
+            .is_some_and(|head| {
+                head.1.as_ref().is_some_and(|trace| {
+                    trace.storage[0]
                         .input
                         .as_ref()
                         .is_some_and(|(_, ready)| !ready)
@@ -74803,6 +74822,465 @@ impl ProcessKernel {
             .expect("the prepared original output FIFO front is unchanged");
         trace.storage[0].output_delivery = Some((original, arrival));
         Ok(Some(trace))
+    }
+
+    #[cfg(feature = "beam")]
+    fn prepare_read_output_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        original: &dreamvm_port::SelectedPortDelivery,
+        scheduler_id: u32,
+        arrival_out: &mut Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    ) -> Result<Option<PreparedSelectedPortCloseTrace>, Option<PreparedSelectedPortCloseTrace>>
+    {
+        let front = original;
+        let (port, receiver, binary_mode, _, message) = front.parts();
+        use dreamvm_port::PortMessage;
+        let read_output = match message {
+            PortMessage::Data(_) | PortMessage::LineData { .. } | PortMessage::RamReply { .. } => {
+                true
+            }
+            PortMessage::Eof | PortMessage::ExitStatus(_) => false,
+            // Accepted close/connect heads already authored their exact SEND event.
+            PortMessage::Closed
+            | PortMessage::Connected
+            | PortMessage::Exit
+            | PortMessage::ReadEpisode(_)
+            | PortMessage::ReadProgress => return Ok(None),
+        };
+        let port = port.clone();
+        let receiver = receiver.clone();
+        let Some(vm) = self.vm_registries.as_ref().map(Arc::clone) else {
+            return Ok(None);
+        };
+        let domain = table.identity_domain().clone();
+        let Some(identity) =
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
+        else {
+            return Ok(None);
+        };
+        let routes = {
+            let sessions = vm
+                .trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .selected_port_trace_routes(
+                    &identity,
+                    &domain,
+                    dreamvm_trace::registry::SelectedPortTraceClass::Send,
+                )
+                .map_err(|_| None)?
+        };
+        if routes.routes().is_empty() {
+            if let Err(incident) = routes.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Ok(None);
+        }
+        let mut storage = Vec::new();
+        if storage.try_reserve_exact(1).is_err() {
+            if let Err(incident) = routes.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(None);
+        }
+        storage.push(SelectedPortCloseTraceState {
+            incident: None,
+            send_closed: None,
+            send_routes: None,
+            connect_receive: None,
+            connect_receive_routes: None,
+            event: None,
+            routes: Some(routes),
+            retirement: None,
+            unregister: None,
+            unregister_event: None,
+            closing_name_route: None,
+            links: Vec::new(),
+            downs: None,
+            closed_delivery: None,
+            connected_delivery: None,
+            control_send: None,
+            completion: None,
+            output_delivery: None,
+            close_sources: None,
+            connect: None,
+            input: None,
+            control_schedule: None,
+        });
+        let mut trace = PreparedSelectedPortCloseTrace { storage };
+        let route = match self.state.prepare_resident_delivery_route(&receiver) {
+            Ok(route) => route,
+            Err(_) => return Err(Some(trace)),
+        };
+        let recipient_exists = route.is_some();
+        if read_output && !recipient_exists {
+            if let Err(incident) = trace.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Ok(None);
+        }
+        let (_, _, _, _, message) = original.parts();
+        let plan =
+            match dreamvm_port::prepare_selected_port_message_plan(&port, message, binary_mode) {
+                Ok(plan) => plan,
+                Err(_) => {
+                    if let Some(incident) = retire_selected_send_values(route) {
+                        retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                    }
+                    return Err(Some(trace));
+                }
+            };
+        let (payload, build_incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            self.state.term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+        ) {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(incident) = retire_selected_send_values(route) {
+                    retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                }
+                return Err(Some(trace));
+            }
+        };
+        if build_incident {
+            tracing::error!(target: "dreamvm_sched::port_send", "output build retirement contained an incident");
+        }
+        // Both the notification and the arrival borrow one canonical graph.
+        let arrival = if let Some(route) = route {
+            let staged =
+                match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+                    payload.clone(),
+                    dreamvm_resources::SelectedMessageFrom::Port(port.clone()),
+                ) {
+                    Ok(staged) => staged,
+                    Err(refused) => {
+                        for incident in [
+                            retire_selected_send_values(refused),
+                            retire_selected_send_values(route),
+                            retire_selected_send_values(payload),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                        }
+                        return Err(Some(trace));
+                    }
+                };
+            match route.prepare_user_message_recover(staged) {
+                Ok(arrival) => Some(arrival),
+                Err((route, staged)) => {
+                    for incident in [
+                        retire_selected_send_values(route),
+                        retire_selected_send_values(staged),
+                        retire_selected_send_values(payload),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                    }
+                    return Err(Some(trace));
+                }
+            }
+        } else {
+            None
+        };
+        let event = prepare_selected_port_lifecycle_trace(
+            &mut self.state,
+            table,
+            &port,
+            trace.storage[0]
+                .routes
+                .as_ref()
+                .expect("original output routes")
+                .routes(),
+            SelectedPortLifecycleTrace::SendMessage {
+                receiver: &receiver,
+                message: &payload,
+                recipient_exists,
+            },
+            Some(scheduler_id),
+            self.host_op_router
+                .as_ref()
+                .map(|router| router.senders.as_slice()),
+        );
+        if let Some(incident) = retire_selected_send_values(payload) {
+            retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+        }
+        match event {
+            Ok(event) => trace.storage[0].event = Some(event),
+            Err(()) => {
+                if let Some(incident) = retire_selected_send_values(arrival) {
+                    retain_first_panic(Err(incident), &mut trace.storage[0].incident);
+                }
+                return Err(Some(trace));
+            }
+        }
+        *arrival_out = arrival;
+        Ok(Some(trace))
+    }
+
+    /// Admit scheduling on the original read FIFO source before callback work.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_port_read_episode_trace(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        scheduler_id: u32,
+    ) -> Result<Option<PreparedSelectedPortCloseTrace>, Option<PreparedSelectedPortCloseTrace>>
+    {
+        if self.vm_registries.is_none() {
+            return Ok(None);
+        }
+        let port = table
+            .selected_port_delivery_front()
+            .expect("original read source")
+            .parts()
+            .0
+            .clone();
+        let mut trace = self.prepare_port_queued_input(table, &port, None, scheduler_id)?;
+        // Readiness has no RECEIVE message. Retire that unused borrowed
+        // snapshot outside its original registry guard before source withdrawal.
+        if let Some(routes) = trace.storage[0].routes.take() {
+            retain_first_panic(routes.retire(), &mut trace.storage[0].incident);
+        }
+        let mut original = table
+            .take_selected_port_delivery_front()
+            .expect("same original read FIFO source");
+        assert!(original.is_read_episode());
+        if let Some(earlier) = original.take_read_incident() {
+            let later = trace.storage[0].incident.take();
+            trace.storage[0].incident = Some(earlier);
+            if let Some(later) = later {
+                retain_first_panic(Err(later), &mut trace.storage[0].incident);
+            }
+        }
+        trace.storage[0].output_delivery = Some((original, None));
+        Ok(Some(trace))
+    }
+
+    /// Drive one accepted read callback from its sole cold Home header.
+    #[cfg(feature = "beam")]
+    fn drive_selected_read_episode(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        mut head: PendingSelectedHostRelationship,
+    ) {
+        use SelectedPortControlSchedulePhase as Phase;
+        let mut trace = head.1.take().expect("original read header");
+        let source = &mut trace.storage[0];
+        let phase = source
+            .control_schedule
+            .as_ref()
+            .expect("read scheduling admission")
+            .phase;
+        if matches!(phase, Phase::In | Phase::Receive) {
+            match self.advance_port_control_schedule(table, source) {
+                Ok(true) => {
+                    source
+                        .control_schedule
+                        .as_mut()
+                        .expect("same read phase")
+                        .phase = Phase::Ready;
+                }
+                Ok(false) | Err(()) => {
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return;
+                }
+            }
+        }
+        if matches!(
+            source
+                .control_schedule
+                .as_ref()
+                .expect("same read phase")
+                .phase,
+            Phase::Out | Phase::Complete
+        ) {
+            match self.advance_port_control_schedule(table, source) {
+                Ok(true) => {}
+                Ok(false) | Err(()) => {
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return;
+                }
+            }
+            let (original, arrival) = source
+                .output_delivery
+                .take()
+                .expect("same finished read source");
+            assert!(arrival.is_none());
+            let mut first = source.incident.take();
+            retain_first_panic(original.retire_completed(), &mut first);
+            retain_first_panic(trace.retire(), &mut first);
+            if let Some(incident) = first {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        // Original raw input and framing remain unchanged on storage refusal.
+        let alive = match table.prepare_selected_read_episode(
+            &mut source
+                .output_delivery
+                .as_mut()
+                .expect("original read source")
+                .0,
+        ) {
+            Ok(alive) => alive,
+            Err(_) => {
+                head.1 = Some(trace);
+                self.pending_selected_host_relationship = Some(head);
+                return;
+            }
+        };
+        if !alive {
+            // No callback runs after canonical Live withdrawal. Cancellation
+            // closes the original disposition-only rearm instead of replaying.
+            let mut first = source.incident.take();
+            retain_first_panic(trace.retire(), &mut first);
+            if let Some(incident) = first {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        let progress = matches!(
+            source
+                .output_delivery
+                .as_ref()
+                .expect("same callback source")
+                .0
+                .parts()
+                .4,
+            dreamvm_port::PortMessage::ReadProgress
+        );
+        if progress {
+            source
+                .control_schedule
+                .as_mut()
+                .expect("same callback")
+                .phase = Phase::Out;
+            head.1 = Some(trace);
+            self.pending_selected_host_relationship = Some(head);
+            return;
+        }
+        if source.event.is_none() && source.routes.is_none() {
+            let scheduler_id = source
+                .control_schedule
+                .as_ref()
+                .expect("original read admission")
+                .scheduler_id;
+            let mut arrival = None;
+            match self.prepare_read_output_trace(
+                table,
+                &source
+                    .output_delivery
+                    .as_ref()
+                    .expect("original read source")
+                    .0,
+                scheduler_id,
+                &mut arrival,
+            ) {
+                Ok(Some(mut output)) => {
+                    source.event = output.storage[0].event.take();
+                    source.routes = output.storage[0].routes.take();
+                    source
+                        .output_delivery
+                        .as_mut()
+                        .expect("original read source")
+                        .1 = arrival;
+                    if let Some(incident) = output.storage[0].incident.take() {
+                        retain_first_panic(Err(incident), &mut source.incident);
+                    }
+                    retain_first_panic(output.retire(), &mut source.incident);
+                }
+                Err(refused) => {
+                    if let Some(refused) = refused {
+                        retain_first_panic(refused.retire(), &mut source.incident);
+                    }
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return;
+                }
+                Ok(None) => {
+                    let (port, owner, binary, _, message) = source
+                        .output_delivery
+                        .as_ref()
+                        .expect("original callback output")
+                        .0
+                        .parts();
+                    let plan = match dreamvm_port::prepare_selected_port_message_plan(
+                        port, message, binary,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(_) => {
+                            head.1 = Some(trace);
+                            self.pending_selected_host_relationship = Some(head);
+                            return;
+                        }
+                    };
+                    if self
+                        .publish_selected_port_message(owner, port, plan)
+                        .is_err()
+                    {
+                        head.1 = Some(trace);
+                        self.pending_selected_host_relationship = Some(head);
+                        return;
+                    }
+                    source
+                        .output_delivery
+                        .as_mut()
+                        .expect("accepted callback output")
+                        .0
+                        .advance_read_episode();
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return;
+                }
+            }
+        }
+        if let Some(event) = source.event.as_mut() {
+            match self.advance_rootless_trace_postlease(table, event) {
+                Ok((_work, incident)) => retain_first_panic(incident, &mut source.incident),
+                Err(()) => {
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return;
+                }
+            }
+        }
+        if let Some(event) = source.event.take() {
+            retain_first_panic(event.retire(), &mut source.incident);
+        }
+        if let Some(arrival) = source
+            .output_delivery
+            .as_mut()
+            .expect("original output arrival")
+            .1
+            .take()
+        {
+            retain_first_panic(
+                self.with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, arrival)
+                })
+                .map(|_| ()),
+                &mut source.incident,
+            );
+        }
+        if let Some(routes) = source.routes.take() {
+            retain_first_panic(routes.retire(), &mut source.incident);
+        }
+        source
+            .output_delivery
+            .as_mut()
+            .expect("accepted traced output")
+            .0
+            .advance_read_episode();
+        head.1 = Some(trace);
+        self.pending_selected_host_relationship = Some(head);
     }
 
     #[cfg(feature = "beam")]

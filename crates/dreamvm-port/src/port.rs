@@ -1011,38 +1011,39 @@ struct PortReaderProfile {
     active_workers: Arc<AtomicUsize>,
 }
 
-impl PortReaderProfile {
-    async fn start(&self) -> Option<Arc<crate::profile_activity::PortActivityToken>> {
-        let token = self
-            .journal
-            .reserve_reader(&self.port, &self.active_workers)
-            .await?;
-        let _ = token.activate();
-        Some(token)
-    }
-}
-
 /// One original completed host-read source in the existing reader channel.
 ///
 /// The producer remains parked on `rearm` while this exact source resides in
 /// the channel, selected FIFO, or accepted Home callback. Output preparation
 /// borrows the original cohort; no callback byte accounting is replayed.
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct PreparedPortReadEpisode {
-    messages: Vec<PortMessage>,
+    raw: Vec<u8>,
     cursor: usize,
-    input_bytes: usize,
+    terminal: bool,
+    output: Option<PortMessage>,
+    complete: bool,
+    started: bool,
     accounting: Option<(Arc<AtomicU64>, Arc<IoAccounting>)>,
-    accounted: bool,
     rearm: Option<oneshot::Sender<()>>,
+    activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
+    incident: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl std::fmt::Debug for PreparedPortReadEpisode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedPortReadEpisode")
+            .field("raw_bytes", &self.raw.len())
+            .field("cursor", &self.cursor)
+            .field("terminal", &self.terminal)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedPortReadEpisode {
     fn current(&self) -> &PortMessage {
-        self.messages
-            .get(self.cursor)
-            .unwrap_or(&PortMessage::ReadProgress)
+        self.output.as_ref().unwrap_or(&PortMessage::ReadProgress)
     }
 
     pub(crate) fn bind_accounting(&mut self, bytes: Arc<AtomicU64>, io: Arc<IoAccounting>) {
@@ -1050,26 +1051,89 @@ impl PreparedPortReadEpisode {
         self.accounting = Some((bytes, io));
     }
 
-    pub(crate) fn begin(&mut self) {
-        if !self.accounted {
-            let (bytes, io) = self.accounting.as_ref().expect("original read accounting");
-            bytes.fetch_add(self.input_bytes as u64, Ordering::Relaxed);
-            io.record_input(self.input_bytes);
-            self.accounted = true;
+    pub(crate) fn prepare(
+        &mut self,
+        framing: &mut crate::read_framing::OsReadFraming,
+    ) -> Result<(), ()> {
+        if self.output.is_some() || self.complete {
+            return Ok(());
         }
+        let step = framing.prepare(&self.raw, self.cursor, self.terminal, self.started)?;
+        // All output and next-state storage admits while both original sources
+        // remain unchanged. These byte-only owners have no user destructors.
+        *framing = step.next;
+        self.cursor = step.cursor;
+        self.output = step.message;
+        self.complete = step.complete;
+        self.started = true;
+        let (bytes, io) = self.accounting.as_ref().expect("original read accounting");
+        bytes.fetch_add(step.input_bytes as u64, Ordering::Relaxed);
+        io.record_input(step.input_bytes);
+        Ok(())
     }
 
     pub(crate) fn advance(&mut self) -> bool {
-        self.cursor += 1;
-        self.cursor < self.messages.len()
+        self.output = None;
+        !self.complete
     }
 
-    pub(crate) fn complete(mut self) {
-        let rearm = self.rearm.take();
-        drop(self);
-        if let Some(rearm) = rearm {
-            let _ = rearm.send(());
+    pub(crate) fn take_incident(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.incident.take()
+    }
+
+    pub(crate) fn retire(self, completed: bool) -> std::thread::Result<()> {
+        fn keep(
+            result: std::thread::Result<()>,
+            first: &mut Option<Box<dyn std::any::Any + Send>>,
+        ) {
+            if let Err(incident) = result {
+                if first.is_none() {
+                    *first = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
         }
+        let Self {
+            raw,
+            output,
+            accounting,
+            rearm,
+            activity,
+            mut incident,
+            ..
+        } = self;
+        keep(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(raw))),
+            &mut incident,
+        );
+        keep(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(output))),
+            &mut incident,
+        );
+        keep(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(accounting))),
+            &mut incident,
+        );
+        keep(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity))),
+            &mut incident,
+        );
+        keep(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if completed {
+                    if let Some(rearm) = rearm {
+                        let _ = rearm.send(());
+                    }
+                } else {
+                    drop(rearm);
+                }
+            })),
+            &mut incident,
+        );
+        incident.map_or(Ok(()), Err)
     }
 }
 
@@ -1101,23 +1165,41 @@ impl PortMessage {
     }
 }
 
+fn completed_read(
+    raw: Vec<u8>,
+    terminal: bool,
+    rearm: Option<oneshot::Sender<()>>,
+    activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
+    incident: Option<Box<dyn std::any::Any + Send>>,
+) -> PortMessage {
+    PortMessage::ReadEpisode(PreparedPortReadEpisode {
+        raw,
+        cursor: 0,
+        terminal,
+        output: None,
+        complete: false,
+        started: false,
+        accounting: None,
+        rearm,
+        activity,
+        incident,
+    })
+}
+
 async fn publish_read_episode(
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     pending_messages: &AtomicUsize,
-    messages: Vec<PortMessage>,
-    input_bytes: usize,
+    raw: Vec<u8>,
+    activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
+    incident: Option<Box<dyn std::any::Any + Send>>,
 ) -> bool {
     let (rearm, resumed) = oneshot::channel();
-    let episode = PreparedPortReadEpisode {
-        messages,
-        cursor: 0,
-        input_bytes,
-        accounting: None,
-        accounted: false,
-        rearm: Some(rearm),
-    };
-    if tx.send(PortMessage::ReadEpisode(episode)).await.is_err() {
+    if tx
+        .send(completed_read(raw, false, Some(rearm), activity, incident))
+        .await
+        .is_err()
+    {
         return false;
     }
     note_message_pending(pending_messages, notify);
@@ -1172,6 +1254,7 @@ pub struct Port {
     /// command, matching OTP's `outputv`. `Raw`/`Line` write the payload bytes
     /// unframed.
     pub packet: PacketMode,
+    pub(crate) read_framing: crate::read_framing::OsReadFraming,
 
     /// The port's write handle (the `port_command/2` output stream).
     ///
@@ -1799,6 +1882,7 @@ impl Port {
                 os_pid,
                 binary_mode: config.binary_mode,
                 packet: config.packet,
+                read_framing: crate::read_framing::OsReadFraming::new(config.packet),
                 stdin,
                 messages: rx,
                 child: None, // child moved into reader task
@@ -1830,6 +1914,7 @@ impl Port {
             os_pid,
             binary_mode: config.binary_mode,
             packet: config.packet,
+            read_framing: crate::read_framing::OsReadFraming::new(config.packet),
             stdin,
             messages: rx,
             child: Some(child),
@@ -2018,6 +2103,7 @@ impl Port {
             os_pid: None,
             binary_mode: config.binary_mode,
             packet: config.packet,
+            read_framing: crate::read_framing::OsReadFraming::new(config.packet),
             stdin,
             messages: rx,
             child: None,
@@ -2711,88 +2797,59 @@ fn frame_packet_output_in_place_selected(
 // Keep the reader borrowed from its existing delivery and accounting owners.
 #[allow(clippy::too_many_arguments)]
 async fn read_stdout_framed<R: AsyncRead + Unpin>(
-    stdout: R,
-    mode: PacketMode,
+    mut stdout: R,
+    _mode: PacketMode,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
-    bytes_in: &AtomicU64,
+    _bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
-    io_accounting: &IoAccounting,
+    _io_accounting: &IoAccounting,
     profile: Option<&PortReaderProfile>,
 ) -> Option<Vec<PortMessage>> {
-    match mode {
-        PacketMode::Raw => read_raw(
-            stdout,
-            tx,
-            notify,
-            bytes_in,
-            pending_messages,
-            io_accounting,
-            profile,
-        )
-        .await
-        .then(Vec::new),
-        PacketMode::N1 => read_n_byte_prefix(
-            stdout,
-            tx,
-            notify,
-            bytes_in,
-            pending_messages,
-            io_accounting,
-            profile,
-            1,
-        )
-        .await
-        .then(Vec::new),
-        PacketMode::N2 => read_n_byte_prefix(
-            stdout,
-            tx,
-            notify,
-            bytes_in,
-            pending_messages,
-            io_accounting,
-            profile,
-            2,
-        )
-        .await
-        .then(Vec::new),
-        PacketMode::N4 => read_n_byte_prefix(
-            stdout,
-            tx,
-            notify,
-            bytes_in,
-            pending_messages,
-            io_accounting,
-            profile,
-            4,
-        )
-        .await
-        .then(Vec::new),
-        PacketMode::Line(max) => {
-            read_lines(
-                stdout,
-                tx,
-                notify,
-                bytes_in,
-                pending_messages,
-                io_accounting,
-                profile,
-                max,
-            )
-            .await
+    loop {
+        let mut raw = vec![0u8; 4096];
+        let read = stdout.read(&mut raw).await;
+        let (activity, incident) = match profile {
+            Some(profile) => {
+                let token = profile
+                    .journal
+                    .reserve_reader(&profile.port, &profile.active_workers)
+                    .await?;
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| token.activate()))
+                        .err();
+                (Some(token), incident)
+            }
+            None => (None, None),
+        };
+        match read {
+            Ok(0) | Err(_) => {
+                // The original coordinator drops stdout, obtains optional exit
+                // status, then enqueues this EOF source before EOF/Exit. Home
+                // flushes the sole framing state without a second tail owner.
+                return Some(vec![completed_read(
+                    Vec::new(),
+                    true,
+                    None,
+                    activity,
+                    incident,
+                )]);
+            }
+            Ok(length) => {
+                raw.truncate(length);
+                if !publish_read_episode(tx, notify, pending_messages, raw, activity, incident)
+                    .await
+                {
+                    return None;
+                }
+            }
         }
     }
 }
 
-/// Raw mode: forward bytes as they arrive from the OS.
-///
-/// Each `read()` syscall produces one `PortMessage::Data`.  This matches
-/// OTP's behaviour: the BEAM does not accumulate raw bytes; it delivers
-/// whatever the driver handed up.
-///
-/// Fires `notify.notify_one()` after each successful send.
+#[cfg(test)]
 async fn read_raw<R: AsyncRead + Unpin>(
-    mut stdout: R,
+    stdout: R,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
@@ -2800,38 +2857,18 @@ async fn read_raw<R: AsyncRead + Unpin>(
     io_accounting: &IoAccounting,
     profile: Option<&PortReaderProfile>,
 ) -> bool {
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let read = stdout.read(&mut buf).await;
-
-        let _activity = if let Some(profile) = profile {
-            let Some(activity) = profile.start().await else {
-                return false;
-            };
-            Some(activity)
-        } else {
-            None
-        };
-        match read {
-            Ok(0) => {
-                return publish_read_episode(tx, notify, pending_messages, Vec::new(), 0).await;
-            } // EOF
-            Ok(n) => {
-                if !publish_read_episode(
-                    tx,
-                    notify,
-                    pending_messages,
-                    vec![PortMessage::Data(buf[..n].to_vec())],
-                    n,
-                )
-                .await
-                {
-                    return false; // receiver dropped
-                }
-            }
-            Err(_) => return true, // read error -- treat as EOF
-        }
-    }
+    read_stdout_framed(
+        stdout,
+        PacketMode::Raw,
+        tx,
+        notify,
+        bytes_in,
+        pending_messages,
+        io_accounting,
+        profile,
+    )
+    .await
+    .is_some()
 }
 
 #[cfg(test)]
@@ -2890,227 +2927,6 @@ mod selected_profile_reader_tests {
                 .front()
                 .is_some_and(|edge| edge.port == port && !edge.active)
         );
-    }
-}
-
-/// Length-prefix framing: read a `prefix_bytes`-byte big-endian length,
-/// then read exactly that many data bytes, deliver as one `PortMessage::Data`.
-///
-/// OTP: the packet-1/2/4 read path uses a fixed-size header followed by `len`
-/// data bytes. The header is consumed and not included in the delivered data.
-///
-/// Fires `notify.notify_one()` after each successful send.
-// Keep the reader borrowed from its existing delivery and accounting owners.
-#[allow(clippy::too_many_arguments)]
-async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
-    mut stdout: R,
-    tx: &mpsc::Sender<PortMessage>,
-    notify: &Notify,
-    bytes_in: &AtomicU64,
-    pending_messages: &AtomicUsize,
-    io_accounting: &IoAccounting,
-    profile: Option<&PortReaderProfile>,
-    prefix_bytes: usize,
-) -> bool {
-    let mut hdr = vec![0u8; prefix_bytes];
-    loop {
-        // Read the length header.
-        let header = stdout.read_exact(&mut hdr).await;
-
-        let _header_activity = if let Some(profile) = profile {
-            let Some(activity) = profile.start().await else {
-                return false;
-            };
-            Some(activity)
-        } else {
-            None
-        };
-        match header {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return publish_read_episode(tx, notify, pending_messages, Vec::new(), 0).await;
-            }
-            Err(_) => {
-                return publish_read_episode(tx, notify, pending_messages, Vec::new(), 0).await;
-            }
-        }
-
-        if !publish_read_episode(tx, notify, pending_messages, Vec::new(), 0).await {
-            return false;
-        }
-        drop(_header_activity);
-        // Decode big-endian length.
-        let len = match prefix_bytes {
-            1 => hdr[0] as usize,
-            2 => u16::from_be_bytes([hdr[0], hdr[1]]) as usize,
-            4 => u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize,
-            _ => unreachable!("only 1/2/4 byte prefixes are valid"),
-        };
-        // Read exactly `len` data bytes.
-        let mut data = vec![0u8; len];
-        let payload = stdout.read_exact(&mut data).await;
-
-        let _payload_activity = if let Some(profile) = profile {
-            let Some(activity) = profile.start().await else {
-                return false;
-            };
-            Some(activity)
-        } else {
-            None
-        };
-        match payload {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return publish_read_episode(tx, notify, pending_messages, Vec::new(), 0).await;
-            }
-            Err(_) => {
-                return publish_read_episode(tx, notify, pending_messages, Vec::new(), 0).await;
-            }
-        }
-        let len = data.len();
-        if !publish_read_episode(
-            tx,
-            notify,
-            pending_messages,
-            vec![PortMessage::Data(data)],
-            len,
-        )
-        .await
-        {
-            return false;
-        }
-    }
-}
-
-/// Line mode: deliver line-buffered data as [`PortMessage::LineData`] units.
-///
-/// Each complete line (terminated by `\n`, newline stripped) up to `max` bytes
-/// is delivered with `eol = true`. A line longer than `max` is split into
-/// `eol = false` chunks of exactly `max` bytes, with the final
-/// newline-terminated remainder delivered `eol = true`. A trailing partial line
-/// at EOF (no `\n`) is flushed with `eol = false`.
-///
-/// `max` is the `{line, L}` length cap (the bare `line` atom uses 512).
-///
-/// `\n` is the line delimiter. A `\r` immediately followed by `\n` (CRLF) is
-/// dropped: only the `\n` ends the line and the CR is not delivered. A `\r`
-/// followed by any other byte is preserved. This mirrors OTP's `read_linebuf`
-/// CR-hold states: the CR is held back and only materialised into the line when
-/// the following byte is not a `\n`.
-///
-/// OTP: `read_linebuf`. `LINEBUF_EOL` when a `\n` is seen, `LINEBUF_NOEOL`
-/// when the buffer fills first, plus the CR-hold states;
-/// `deliver_read_message` wraps each unit as `{eol | noeol, Line}`.
-///
-/// Fires `notify.notify_one()` after each successful send.
-// Keep the reader borrowed from its existing delivery and accounting owners.
-#[allow(clippy::too_many_arguments)]
-async fn read_lines<R: AsyncRead + Unpin>(
-    mut stdout: R,
-    tx: &mpsc::Sender<PortMessage>,
-    notify: &Notify,
-    bytes_in: &AtomicU64,
-    pending_messages: &AtomicUsize,
-    io_accounting: &IoAccounting,
-    profile: Option<&PortReaderProfile>,
-    max: usize,
-) -> Option<Vec<PortMessage>> {
-    // `pending` accumulates bytes of the current (not-yet-terminated) line.
-    let mut pending: Vec<u8> = Vec::new();
-    // `cr_held` is set when the previous byte was a `\r` that has not yet been
-    // committed to `pending` -- mirrors OTP's `LINEBUF_CR_INSIDE` state. If the
-    // next byte is `\n` the CR is dropped (CRLF); otherwise the CR is committed.
-    let mut cr_held = false;
-    let mut buf = vec![0u8; 4096];
-
-    // Emit one complete line/chunk. Input accounting happens on the raw read:
-    // OTP counts delimiters and buffered bytes even though line messages omit
-    // the newline and CR in CRLF.
-    fn emit(messages: &mut Vec<PortMessage>, bytes: Vec<u8>, eol: bool) -> bool {
-        messages.push(PortMessage::LineData { bytes, eol });
-        true
-    }
-
-    loop {
-        let read = stdout.read(&mut buf).await;
-
-        let _activity = if let Some(profile) = profile {
-            Some(profile.start().await?)
-        } else {
-            None
-        };
-        let n = match read {
-            Ok(0) | Err(_) => {
-                // EOF or read failure. A held CR with no following byte is a
-                // real trailing byte: commit it before the final flush.
-                if cr_held {
-                    pending.push(b'\r');
-                }
-                // `driver_failure_eof` flushes these after an optional exit
-                // status. Preserve the line cap even when a held trailing CR
-                // pushes the pending bytes past it.
-                let deferred = pending
-                    .chunks(max)
-                    .map(|bytes| PortMessage::LineData {
-                        bytes: bytes.to_vec(),
-                        eol: false,
-                    })
-                    .collect();
-                if !publish_read_episode(tx, notify, pending_messages, Vec::new(), 0).await {
-                    return None;
-                }
-                return Some(deferred);
-            }
-            Ok(n) => n,
-        };
-
-        let mut messages = Vec::new();
-
-        for &b in &buf[..n] {
-            if b == b'\n' {
-                // CRLF: a held CR is dropped (the `\n` is the delimiter).
-                cr_held = false;
-                // Complete line: deliver pending (newline stripped) as `eol`.
-                // This fires even when `pending` is exactly `max` bytes long: OTP
-                // checks for the newline at the top of `read_linebuf` *before* the
-                // FULL->NOEOL transition, so a line of exactly `max` bytes followed
-                // by `\n` is `{eol, Line}`, not `{noeol, Line}` + `{eol, <<>>}`.
-                if !emit(&mut messages, std::mem::take(&mut pending), true) {
-                    return None;
-                }
-                continue;
-            }
-
-            // A held CR was not followed by `\n`: commit it as a normal byte
-            // (it counts toward the line length, like any other byte).
-            if cr_held {
-                cr_held = false;
-                if pending.len() == max && !emit(&mut messages, std::mem::take(&mut pending), false)
-                {
-                    return None;
-                }
-                pending.push(b'\r');
-            }
-
-            if b == b'\r' {
-                // Hold the CR: its fate depends on whether the next byte is `\n`.
-                cr_held = true;
-                continue;
-            }
-
-            // Over-long line: flush a `noeol` chunk only once the buffer is
-            // already full (`max` bytes) AND the next byte is a non-newline.
-            // OTP's LINEBUF_FULL state defers the emit until it sees the byte
-            // past the cap (`read_linebuf` LINEBUF_FULL arm), so the split lands
-            // one byte later than a naive `len >= max` flush.
-            if pending.len() == max && !emit(&mut messages, std::mem::take(&mut pending), false) {
-                return None;
-            }
-            pending.push(b);
-        }
-        if !publish_read_episode(tx, notify, pending_messages, messages, n).await {
-            return None;
-        }
     }
 }
 

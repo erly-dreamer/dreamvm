@@ -3576,11 +3576,12 @@ impl SelectedPortDelivery {
         matches!(self.message, PortMessage::ReadEpisode(_))
     }
 
-    /// Begin the original callback accounting after input scheduling admits.
+    /// Transfer the earlier original reader observer incident once.
     #[doc(hidden)]
-    pub fn begin_read_episode(&mut self) {
-        if let PortMessage::ReadEpisode(episode) = &mut self.message {
-            episode.begin();
+    pub fn take_read_incident(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        match &mut self.message {
+            PortMessage::ReadEpisode(episode) => episode.take_incident(),
+            _ => None,
         }
     }
 
@@ -3597,11 +3598,11 @@ impl SelectedPortDelivery {
     /// Retire completed callback sources offloan, then permit original rearm.
     #[doc(hidden)]
     pub fn retire_completed(self) -> std::thread::Result<()> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let PortMessage::ReadEpisode(episode) = self.message {
-                episode.complete();
-            }
-        }))
+        if let PortMessage::ReadEpisode(episode) = self.message {
+            episode.retire(true)
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.message)))
+        }
     }
 
     /// Consume the exact source after destination publication is prepared.
@@ -3622,7 +3623,11 @@ impl SelectedPortDelivery {
     /// Returns a contained panic payload if the retained host source panics
     /// during retirement.
     pub fn retire(self) -> std::thread::Result<()> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
+        if let PortMessage::ReadEpisode(episode) = self.message {
+            episode.retire(false)
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.message)))
+        }
     }
 }
 
@@ -7353,6 +7358,55 @@ impl PortTable {
             subtract_pending_messages(&self.pending_messages, reply_count);
         }
         Ok(GuardedPortDeliveries { table: self })
+    }
+
+    /// Prepare one callback step while its exact raw-read source stays owned.
+    ///
+    /// Storage refusal leaves both original framing and raw input unchanged.
+    /// A missing local seat leaves the source untouched for cancellation.
+    #[doc(hidden)]
+    pub fn prepare_selected_read_episode(
+        &mut self,
+        source: &mut SelectedPortDelivery,
+    ) -> Result<bool, PortIdentityError> {
+        let id = self.require_local_port(&source.port)?;
+        let Some(port) = self.ports.get_mut(&id) else {
+            return Ok(false);
+        };
+        if port.id != source.port {
+            return Ok(false);
+        }
+        if let PortMessage::ReadEpisode(episode) = &mut source.message {
+            episode
+                .prepare(&mut port.read_framing)
+                .map_err(|_| PortIdentityError::Storage)?;
+        }
+        Ok(true)
+    }
+
+    /// Prepare the original FIFO front without withdrawing it on refusal.
+    #[doc(hidden)]
+    pub fn prepare_selected_read_episode_front(&mut self) -> Result<bool, PortIdentityError> {
+        let Some(front) = self.pending_port_deliveries.front() else {
+            return Ok(false);
+        };
+        let id = self.require_local_port(&front.port)?;
+        let front = self
+            .pending_port_deliveries
+            .front_mut()
+            .expect("same original read front");
+        let Some(port) = self.ports.get_mut(&id) else {
+            return Ok(false);
+        };
+        if port.id != front.port {
+            return Ok(false);
+        }
+        if let PortMessage::ReadEpisode(episode) = &mut front.message {
+            episode
+                .prepare(&mut port.read_framing)
+                .map_err(|_| PortIdentityError::Storage)?;
+        }
+        Ok(true)
     }
 
     /// Stage the existing source census into its canonical FIFO without lending it.

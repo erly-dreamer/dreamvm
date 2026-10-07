@@ -93,6 +93,7 @@ pub mod ip_tracer;
 pub mod ops;
 mod port;
 mod port_id;
+mod read_framing;
 
 use dreamvm_resources::port_profile as profile_activity;
 

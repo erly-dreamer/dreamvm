@@ -13938,32 +13938,60 @@ impl Scheduler {
                 let Some(front) = self.io.port_table.selected_port_delivery_front() else {
                     break;
                 };
-                // The schedule In/Out Home join must surround this original
-                // read episode. No reader rearm follows a mere channel take.
-                let read_progress = matches!(front.parts().4, PortMessage::ReadProgress);
                 if front.is_read_episode() {
-                    self.io
-                        .port_table
-                        .selected_port_delivery_front_mut()
-                        .expect("original callback source")
-                        .begin_read_episode();
-                }
-                if read_progress {
-                    let delivery = self
-                        .io
-                        .port_table
-                        .take_selected_port_delivery_front()
-                        .expect("original framing-only callback");
-                    if let Err(incident) = delivery.retire_completed() {
-                        crate::host_attachment::retire_panic_contained(incident);
+                    match self
+                        .kernel
+                        .prepare_port_read_episode_trace(&mut self.io.port_table, self.id.0)
+                    {
+                        Ok(Some(trace)) => {
+                            self.kernel
+                                .retain_selected_driver_close_trace(trace, None, None);
+                            break;
+                        }
+                        Ok(None) => {
+                            if self
+                                .io
+                                .port_table
+                                .prepare_selected_read_episode_front()
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(refused) => {
+                            if let Some(refused) = refused {
+                                if let Err(incident) = refused.retire() {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                            }
+                            break;
+                        }
                     }
-                    continue;
+                    if matches!(
+                        self.io
+                            .port_table
+                            .selected_port_delivery_front()
+                            .expect("original prepared read")
+                            .parts()
+                            .4,
+                        PortMessage::ReadProgress
+                    ) {
+                        let original = self
+                            .io
+                            .port_table
+                            .take_selected_port_delivery_front()
+                            .expect("framing-only callback");
+                        if let Err(incident) = original.retire_completed() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        continue;
+                    }
                 }
                 let front = self
                     .io
                     .port_table
                     .selected_port_delivery_front()
-                    .expect("original callback front");
+                    .expect("same prepared delivery");
                 let (port, _owner, _binary_mode, _owner_linked, message) = front.parts();
                 if matches!(message, PortMessage::Exit) {
                     let port = port.clone();
