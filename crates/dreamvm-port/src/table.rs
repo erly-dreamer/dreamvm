@@ -2165,19 +2165,21 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                 port_object.bind_profile_activity(Arc::clone(&table.profile_activity));
                 PreparedPortOpenSlot::Os(port_object)
             }
-            RamFile { binary_mode, name } => {
-                PreparedPortOpenSlot::Ram(RamFilePort::with_open_name(binary_mode, name))
-            }
+            RamFile {
+                binary_mode, name, ..
+            } => PreparedPortOpenSlot::Ram(RamFilePort::with_open_name(binary_mode, name)),
             InetDriver {
                 protocol,
                 binary_mode,
                 name,
+                ..
             } => PreparedPortOpenSlot::Inet(InetDriverPort::new(protocol, name, binary_mode)),
             IpTracer {
                 listen_port,
                 queue_size,
                 fill_always,
                 name,
+                ..
             } => {
                 let listener =
                     std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, listen_port))
@@ -4450,7 +4452,8 @@ impl PortTable {
         let live_reservation = self
             .id_gen
             .reserve_selected_port_live(self.home)
-            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
+            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?
+            .with_parallelism(target.parallelism());
         let port = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -4555,7 +4558,8 @@ impl PortTable {
                     std::io::ErrorKind::OutOfMemory,
                     "port admission capacity exhausted",
                 )
-            })?;
+            })?
+            .with_parallelism(config.parallelism);
         let dream_id = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -4647,7 +4651,8 @@ impl PortTable {
                     std::io::ErrorKind::OutOfMemory,
                     "port admission capacity exhausted",
                 )
-            })?;
+            })?
+            .with_parallelism(config.parallelism);
         let dream_id = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -5323,6 +5328,9 @@ impl PortTable {
         id: u64,
         item: Option<crate::ResidentPortInfoItem>,
     ) -> Result<Option<crate::ResidentPortInfoSnapshot>, PortIdentityError> {
+        let Some(parallelism) = self.id_gen.selected_port_parallelism(id) else {
+            return Ok(None);
+        };
         let links = || {
             if item.is_none() || matches!(item, Some(crate::ResidentPortInfoItem::Links)) {
                 self.id_gen.selected_port_links(id)
@@ -5348,6 +5356,7 @@ impl PortTable {
         };
         if let Some(port) = self.ports.get(&id) {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
+                parallelism,
                 id: port.id.clone(),
                 owner: port.owner_pid.clone(),
                 links: links()?,
@@ -5360,6 +5369,7 @@ impl PortTable {
         }
         if let Some((ram, port, owner)) = self.ram_files.get(&id) {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
+                parallelism,
                 id: port.clone(),
                 owner: owner.clone(),
                 links: links()?,
@@ -5372,6 +5382,7 @@ impl PortTable {
         }
         if let Some((driver, port, owner)) = self.inet_drivers.get(&id) {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
+                parallelism,
                 id: port.clone(),
                 owner: owner.clone(),
                 links: links()?,
@@ -5384,6 +5395,7 @@ impl PortTable {
         }
         if let Some((tracer, port, owner, name)) = self.ip_tracers.get(&id) {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
+                parallelism,
                 id: port.clone(),
                 owner: owner.clone(),
                 links: links()?,
@@ -5399,6 +5411,7 @@ impl PortTable {
                 return Ok(None);
             };
             return Ok(Some(crate::ResidentPortInfoSnapshot {
+                parallelism,
                 id: port.clone(),
                 owner: snapshot.owner,
                 links: links()?,
@@ -9372,6 +9385,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::RamFile {
+                    parallelism: false,
                     binary_mode: true,
                     name: "ram_file_drv".to_owned(),
                 },
@@ -9401,6 +9415,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::RamFile {
+                    parallelism: true,
                     binary_mode: true,
                     name: "ram_file_drv extra".to_owned(),
                 },
@@ -9453,6 +9468,8 @@ mod tests {
             .expect("port-info snapshot")
             .expect("committed RAM-file slot");
         assert_eq!(info.name.as_deref(), Some("ram_file_drv extra"));
+        assert!(info.parallelism);
+        assert_eq!(live_on_sibling.selected_port_parallelism(key), Some(true));
         let closed = table
             .close_port(&port, &local_handle())
             .expect("selected port close")
@@ -9498,6 +9515,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::InetDriver {
+                    parallelism: false,
                     protocol: dreamvm_bif_inet::InetDriverProtocol::Tcp,
                     binary_mode: true,
                     name: "tcp_inet extra".to_owned(),
@@ -9566,6 +9584,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::InetDriver {
+                    parallelism: false,
                     protocol: dreamvm_bif_inet::InetDriverProtocol::Tcp,
                     binary_mode: true,
                     name: "tcp_inet".to_owned(),
@@ -9862,6 +9881,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::InetDriver {
+                    parallelism: false,
                     protocol: dreamvm_bif_inet::InetDriverProtocol::Tcp,
                     binary_mode: true,
                     name: "tcp_inet".to_owned(),
@@ -10295,6 +10315,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::IpTracer {
+                    parallelism: false,
                     listen_port: 0,
                     queue_size: 1,
                     fill_always: true,
@@ -10385,6 +10406,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::IpTracer {
+                    parallelism: false,
                     listen_port: 0,
                     queue_size: 1,
                     fill_always: true,
@@ -10512,6 +10534,7 @@ mod tests {
         let identity = table
             .prepare_selected_port_open(
                 crate::ResidentPortOpen::IpTracer {
+                    parallelism: false,
                     listen_port: 0,
                     queue_size: 4,
                     fill_always: true,

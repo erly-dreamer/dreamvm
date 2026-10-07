@@ -17,6 +17,7 @@ enum SelectedPortPhase {
 }
 
 struct SelectedLivePort {
+    parallelism: bool,
     phase: SelectedPortPhase,
     home: usize,
     port: dreamvm_term::Port,
@@ -44,12 +45,18 @@ impl Default for SelectedLivePorts {
 
 /// Capacity for one unpublished port. Only its PortTable can publish it.
 pub(crate) struct SelectedPortLiveReservation {
+    parallelism: bool,
     home: usize,
     live: Option<Arc<Mutex<SelectedLivePorts>>>,
     links: Vec<dreamvm_term::Pid>,
 }
 
 impl SelectedPortLiveReservation {
+    pub(crate) fn with_parallelism(mut self, parallelism: bool) -> Self {
+        self.parallelism = parallelism;
+        self
+    }
+
     pub(crate) fn commit(mut self, id: u64, port: &dreamvm_term::Port, owner: &dreamvm_term::Pid) {
         let live = self.live.take().expect("port reservation commits once");
         let mut state = live
@@ -60,6 +67,7 @@ impl SelectedPortLiveReservation {
         let displaced = state.ids.insert(
             id,
             SelectedLivePort {
+                parallelism: self.parallelism,
                 phase: SelectedPortPhase::Live,
                 home: self.home,
                 port: port.clone(),
@@ -112,6 +120,17 @@ impl PortIdGenerator {
     /// modification order; allocating an ID does not publish other state.
     pub fn next(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Borrow the scheduler hint from the same canonical committed seat.
+    pub(crate) fn selected_port_parallelism(&self, id: u64) -> Option<bool> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ids
+            .get(&id)
+            .filter(|row| row.phase == SelectedPortPhase::Live)
+            .map(|row| row.parallelism)
     }
 
     /// Observe the exact committed local port set across sibling tables.
@@ -336,6 +355,7 @@ impl PortIdGenerator {
             .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
         state.reserved = additional;
         Ok(SelectedPortLiveReservation {
+            parallelism: false,
             home,
             live: Some(Arc::clone(&self.live)),
             links,

@@ -3963,7 +3963,13 @@ fn selected_port_info_value<'build>(
             builder.small(48_i64.saturating_add(name_len as i64))?
         }
         ResidentPortInfoItem::QueueSize => builder.small(snapshot.queue_bytes as i64)?,
-        ResidentPortInfoItem::Parallelism => builder.atom(erly_symbols::Atom::known("false"))?,
+        ResidentPortInfoItem::Parallelism => {
+            builder.atom(erly_symbols::Atom::known(if snapshot.parallelism {
+                "true"
+            } else {
+                "false"
+            }))?
+        }
         ResidentPortInfoItem::Locking => builder.atom(erly_symbols::Atom::known("port_level"))?,
     })
 }

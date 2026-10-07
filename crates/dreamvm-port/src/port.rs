@@ -769,6 +769,10 @@ pub struct PortConfig {
     /// Working directory override (`{cd, Dir}`).  `None` = inherit.
     pub cd: Option<String>,
 
+    /// Accepted scheduler hint from `{parallelism, Boolean}`.
+    /// The default is false. The canonical Port seat retains this value.
+    pub parallelism: bool,
+
     /// `true` when the `binary` option was passed (`{mode, binary}`).
     ///
     /// When `false`, stdout/stderr data is delivered as a proper byte list.

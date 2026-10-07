@@ -583,8 +583,15 @@ the same driver validation and their OTP wrapper-specific error envelopes.
   data. `memory` is an explicit estimate because DREAM does not use OTP's port
   allocation layout. `monitored_by` reports the processes currently monitoring
   a port; `monitors` remains empty because DREAM ports do not initiate driver
-  monitors. `parallelism` and `locking` describe DREAM's scheduler-owned driver
-  model rather than OTP driver flags.
+  monitors. `parallelism` reports the accepted `open_port` scheduler hint
+  from the same canonical Port seat. The selected open reservation retains it
+  before host effects and publishes it with that original Live row; Closing
+  or absent rows return no snapshot. OTP `erl_bif_info.c` reports this accepted
+  bit rather than reconstructing it from current callback activity. The
+  global default remains distinct from this per-Port value. `locking`
+  describes DREAM's scheduler-owned driver model. Immediate-versus-queued
+  command execution and its exact scheduling location remain an open
+  producer boundary; retaining the hint does not establish that parity.
 - User-loaded native drivers through `erl_ddll` are outside DREAM's safe Rust
   runtime. DREAM implements required built-in drivers directly; it does not
   load arbitrary driver shared libraries into the VM process.

@@ -533,6 +533,7 @@ mod selected_tests {
         let owner = test_owner(&table);
         let port = open_port_selected(
             crate::ResidentPortOpen::RamFile {
+                parallelism: false,
                 binary_mode: true,
                 name: "ram_file_drv".to_owned(),
             },
@@ -547,6 +548,7 @@ mod selected_tests {
         assert_eq!(
             open_port_selected(
                 crate::ResidentPortOpen::RamFile {
+                    parallelism: false,
                     binary_mode: false,
                     name: "ram_file_drv".to_owned(),
                 },

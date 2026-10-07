@@ -191,6 +191,7 @@ fn prepare_selected_busy_monitor_plan(
 pub enum ResidentPortOpen {
     Spawn(PortConfig),
     IpTracer {
+        parallelism: bool,
         listen_port: u16,
         queue_size: usize,
         fill_always: bool,
@@ -202,14 +203,29 @@ pub enum ResidentPortOpen {
         config: PortConfig,
     },
     RamFile {
+        parallelism: bool,
         binary_mode: bool,
         name: String,
     },
     InetDriver {
+        parallelism: bool,
         protocol: dreamvm_bif_inet::InetDriverProtocol,
         binary_mode: bool,
         name: String,
     },
+}
+
+impl ResidentPortOpen {
+    /// Borrow the accepted scheduler hint before the original Live admission.
+    #[must_use]
+    pub(crate) fn parallelism(&self) -> bool {
+        match self {
+            Self::Spawn(config) | Self::FileDescriptor { config, .. } => config.parallelism,
+            Self::IpTracer { parallelism, .. }
+            | Self::RamFile { parallelism, .. }
+            | Self::InetDriver { parallelism, .. } => *parallelism,
+        }
+    }
 }
 
 /// Typed selected open failure before a process-local exception is built.
@@ -1263,7 +1279,10 @@ pub fn decode_owned_port_open(
                     }
                     "parallelism" => match &fields[1] {
                         OwnedPortOpenValue::Atom(value)
-                            if matches!(value.as_str(), "true" | "false") => {}
+                            if matches!(value.as_str(), "true" | "false") =>
+                        {
+                            config.parallelism = value.as_str() == "true";
+                        }
                         _ => return Err(ResidentPortOpenError::Badopt),
                     },
                     _ => return Err(ResidentPortOpenError::Badopt),
@@ -1331,10 +1350,12 @@ pub fn decode_owned_port_open(
             }
             return Ok(match linked {
                 None => ResidentPortOpen::RamFile {
+                    parallelism: config.parallelism,
                     binary_mode: config.binary_mode,
                     name: command,
                 },
                 Some(protocol) => ResidentPortOpen::InetDriver {
+                    parallelism: config.parallelism,
                     protocol,
                     binary_mode: config.binary_mode,
                     name: command,
@@ -1389,6 +1410,7 @@ pub fn decode_owned_port_open(
         let (listen_port, queue_size, fill_always) =
             parse_trace_ip_drv_command(&command).ok_or(ResidentPortOpenError::Badarg)?;
         return Ok(ResidentPortOpen::IpTracer {
+            parallelism: config.parallelism,
             listen_port,
             queue_size,
             fill_always,
@@ -1461,6 +1483,7 @@ pub enum ResidentPortInfoItem {
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct ResidentPortInfoSnapshot {
+    pub parallelism: bool,
     pub id: Port,
     pub owner: Pid,
     pub links: Vec<Pid>,
