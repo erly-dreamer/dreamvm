@@ -2901,6 +2901,65 @@ mod selected_profile_reader_tests {
     use dreamvm_term::VmIdentityDomain;
     use dreamvm_trace::message::TraceTimestampSnapshot;
 
+    #[test]
+    fn queued_reader_teardown_cancels_rearm_during_hostile_incident_unwind() {
+        struct HostilePayload(Arc<AtomicUsize>);
+
+        impl Drop for HostilePayload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("hostile caught-panic payload destructor");
+            }
+        }
+
+        let domain = VmIdentityDomain::new();
+        let port = domain.mint_port(1).expect("local port");
+        let journal = crate::profile_activity::PortProfileJournal::new(Arc::new(Notify::new()));
+        let observer_attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&observer_attempts);
+        journal.bind_timestamp(Arc::new(move || {
+            Some((
+                observed.fetch_add(1, Ordering::SeqCst) as u64,
+                TraceTimestampSnapshot::None,
+            ))
+        }));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let activity = journal
+            .reserve(port, Arc::clone(&active_workers))
+            .expect("admit original reader observer");
+        let _ = activity.activate();
+        let hostile_drops = Arc::new(AtomicUsize::new(0));
+        let (rearm, mut rearmed) = oneshot::channel();
+        let episode = completed_read(
+            b"unconsumed".to_vec(),
+            false,
+            Some(rearm),
+            Some(activity),
+            Some(Box::new(HostilePayload(Arc::clone(&hostile_drops)))),
+        );
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let (tx, _receiver) = mpsc::channel(1);
+            tx.try_send(episode)
+                .expect("queue the original reader episode");
+            // Receiver destruction owns the queued episode during this unwind.
+            panic!("original receiver teardown");
+        }));
+        assert_eq!(
+            unwind
+                .expect_err("preserve the original unwind")
+                .downcast_ref::<&str>(),
+            Some(&"original receiver teardown")
+        );
+        assert_eq!(hostile_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(observer_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            rearmed.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
+
     #[tokio::test]
     async fn selected_raw_reader_records_data_before_owner_delivery() {
         let domain = VmIdentityDomain::new();
