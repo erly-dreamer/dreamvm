@@ -2847,3 +2847,8 @@ scoped capacity admission. The existing stateless result is ready before the
 loan begins; insert or removal updates that same set and its actual hot-path
 count without allocation. No reservation registry or second breakpoint owner
 survives the call.
+
+Public process-BIF resolution uses the same borrowed-name nested MFA index as
+stateless resolution. Qualified local calls consult this original resolver
+without allocating temporary module or function strings on ordinary BEAM
+misses. Private NIF visibility and sentinel slot identity remain unchanged.

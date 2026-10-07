@@ -365,10 +365,11 @@ pub struct BifTable {
     enabled_capabilities: Vec<String>,
     /// Resolver-only index for process-context BIFs.
     ///
-    /// Not consulted by [`BifTable::lookup`] (runtime dispatch); only by
-    /// [`BifTable::resolve_bif`] (IR lowering). Indices are in the sentinel
-    /// range starting at [`PROCESS_BIF_SENTINEL_BASE`].
-    process_resolver: HashMap<(String, String, u32), BifRef>,
+    /// Not consulted by [`BifTable::lookup`]. Canonical MFA resolution uses
+    /// it during lowering and qualified local-call dispatch. Borrowed name
+    /// probes allocate nothing. Indices are in the sentinel range starting
+    /// at [`PROCESS_BIF_SENTINEL_BASE`].
+    process_resolver: MfaIndex,
     /// Local NIF-stub visibility index over the same complete process slots.
     process_nif_resolver: HashMap<(String, String, u32), BifRef>,
     /// Canonical inverse of the complete process slots, indexed by sentinel offset.
@@ -884,8 +885,7 @@ impl BifTable {
 
     #[inline]
     fn lookup_process_resolver(&self, module: &str, function: &str, arity: u32) -> Option<BifRef> {
-        let key = (module.to_string(), function.to_string(), arity);
-        self.process_resolver.get(&key).copied()
+        mfa_index_get(&self.process_resolver, module, function, arity)
     }
 
     /// Retrieve the `BifEntry` for a resolved [`BifRef`].
@@ -1209,7 +1209,7 @@ impl BifTable {
             );
             self.process_nif_resolver.insert(key.clone(), sentinel);
             if visibility == BifVisibility::Public {
-                self.process_resolver.insert(key, sentinel);
+                mfa_index_insert(&mut self.process_resolver, module, function, arity, sentinel);
             }
             self.process_symbols
                 .push((module.to_string(), function.to_string(), arity));
