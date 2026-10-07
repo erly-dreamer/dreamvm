@@ -1605,6 +1605,7 @@ impl PreparedPortUnlink<'_> {
         }
         SelectedPortUnlinkCommit {
             sources: SelectedPortRetirement {
+                closing_name_route: None,
                 port_data: None,
                 classic_resource: None,
                 close_incident: None,
@@ -1971,6 +1972,7 @@ pub struct SelectedClosedPort {
 #[doc(hidden)]
 #[must_use = "displaced port sources must retire outside table and heap loans"]
 pub struct SelectedPortRetirement {
+    closing_name_route: Option<crate::port_id::SelectedPortLiveRetirement>,
     port_data: Option<OwnedTerm>,
     classic_resource: Option<dreamvm_bif_inet::ClassicPortResource>,
     close_incident: Option<Box<dyn std::any::Any + Send>>,
@@ -1987,7 +1989,8 @@ impl SelectedPortRetirement {
     /// Whether this carrier owns no displaced source.
     #[must_use]
     pub fn is_none(&self) -> bool {
-        self.port_data.is_none()
+        self.closing_name_route.is_none()
+            && self.port_data.is_none()
             && self.classic_resource.is_none()
             && self.close_incident.is_none()
             && self.observer_incident.is_none()
@@ -2004,6 +2007,7 @@ impl SelectedPortRetirement {
     /// Returns the first incident after attempting both source retirements.
     pub fn retire(self) -> std::thread::Result<()> {
         let Self {
+            closing_name_route,
             port_data,
             classic_resource,
             close_incident,
@@ -2033,6 +2037,9 @@ impl SelectedPortRetirement {
         )));
         retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || drop(observer_activity),
+        )));
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(closing_name_route),
         )));
         match first {
             Some(incident) => Err(incident),
@@ -2080,8 +2087,9 @@ impl SelectedPortShutdown {
         if !std::mem::take(&mut self.callbacks_pending) {
             return Ok(());
         }
-        if let Some(observer) = self.live_close_observer.take() {
-            self.sources.observer_incident = observer.notify().err();
+        if let Some(mut observer) = self.live_close_observer.take() {
+            self.sources.observer_incident = observer.notify_observer().err();
+            self.sources.closing_name_route = Some(observer);
         }
         if let Some(resource) = &self.sources.classic_resource {
             self.sources.close_incident =
@@ -2176,8 +2184,8 @@ impl SelectedClosedPort {
         } else {
             false
         };
-        if let Some(observer) = self.live_close_observer.take()
-            && let Err(incident) = observer.notify()
+        if let Some(observer) = self.live_close_observer.as_mut()
+            && let Err(incident) = observer.notify_observer()
         {
             if self.observer_incident.is_none() {
                 self.observer_incident = Some(incident);
@@ -2212,21 +2220,36 @@ impl SelectedClosedPort {
         captured
     }
 
+    /// Transfer the exact Closing route to the original accepted Home header.
+    /// The caller must finish exact name cleanup before retiring this token.
+    ///
+    /// # Panics
+    /// Panics if the original accepted close callbacks have not finished.
+    #[doc(hidden)]
+    pub fn take_closing_name_route(
+        &mut self,
+    ) -> Option<crate::port_id::SelectedPortLiveRetirement> {
+        assert!(
+            !self.callbacks_pending,
+            "original callbacks finish before source handoff"
+        );
+        self.live_close_observer.take()
+    }
+
     /// Split committed identities from all sources awaiting retirement.
     ///
     /// # Panics
     /// Panics if the accepted close callbacks have not finished.
     pub fn into_parts(self) -> (DreamPort, DreamPid, SelectedPortRetirement) {
         assert!(
-            !self.callbacks_pending
-                && self.deferred_os_port.is_none()
-                && self.live_close_observer.is_none(),
+            !self.callbacks_pending && self.deferred_os_port.is_none(),
             "accepted close callbacks finish before source retirement"
         );
         (
             self.port,
             self.owner,
             SelectedPortRetirement {
+                closing_name_route: self.live_close_observer,
                 port_data: self.port_data,
                 classic_resource: self.classic_resource,
                 close_incident: self.close_incident,
@@ -3865,6 +3888,22 @@ impl PortTable {
     pub fn selected_port_home(&self, port: &DreamPort) -> Result<Option<usize>, PortIdentityError> {
         self.require_local_port(port)?;
         Ok(self.id_gen.selected_port_home(port, &self.identity_domain))
+    }
+
+    /// Route only an exact name transaction through the retained original
+    /// Closing row. Other Port operations must use the Live-only locator.
+    ///
+    /// # Errors
+    /// Returns the original foreign Port identity refusal.
+    #[doc(hidden)]
+    pub fn selected_port_name_home(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<usize>, PortIdentityError> {
+        self.require_local_port(port)?;
+        Ok(self
+            .id_gen
+            .selected_port_name_home(port, &self.identity_domain))
     }
 
     /// Qualify an admitted operation at its original table. A withdrawn Port
@@ -6182,6 +6221,7 @@ impl PortTable {
             port: port.clone(),
             os_port: None,
             sources: SelectedPortRetirement {
+                closing_name_route: None,
                 port_data: None,
                 classic_resource: None,
                 close_incident: None,
@@ -8803,15 +8843,38 @@ mod tests {
             .expect("port-info snapshot")
             .expect("committed RAM-file slot");
         assert_eq!(info.name.as_deref(), Some("ram_file_drv extra"));
-        table
+        let closed = table
             .close_port(&port, &local_handle())
             .expect("selected port close")
-            .expect("live selected port")
-            .retire_port_data()
-            .expect("selected close retires opaque data");
+            .expect("live selected port");
         assert!(!live_on_sibling.selected_port_is_live(key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        assert_eq!(
+            live_on_sibling.selected_port_home(&port, &table.identity_domain),
+            None
+        );
+        assert_eq!(
+            live_on_sibling.selected_port_name_home(&port, &table.identity_domain),
+            Some(table.original_home())
+        );
+        assert!(
+            live_on_sibling
+                .selected_port_links(key)
+                .expect("qualified Closing identity")
+                .is_empty()
+        );
         table.set_max_ports(1);
+        assert!(matches!(
+            live_on_sibling.reserve_selected_port_live(0),
+            Err(crate::ResidentPortOpenError::SystemLimit)
+        ));
+        closed
+            .retire_port_data()
+            .expect("same exact cleanup token retires the Closing row");
+        assert_eq!(
+            live_on_sibling.selected_port_name_home(&port, &table.identity_domain),
+            None
+        );
         let reservation = live_on_sibling
             .reserve_selected_port_live(0)
             .expect("close releases the shared admission seat");

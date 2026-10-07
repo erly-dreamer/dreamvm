@@ -38896,7 +38896,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             _ => None,
         };
         if let Some(port) = target_port
-            && let Ok(Some(home)) = port_table.selected_port_home(&port)
+            && let Ok(Some(home)) = port_table.selected_port_name_home(&port)
         {
             task.pending_resident_materialization
                 .try_admit()
@@ -54154,12 +54154,35 @@ struct SelectedPortCloseTraceState {
     event: Option<PreparedSelectedRelationshipTrace>,
     routes: Option<dreamvm_trace::registry::SelectedPortTraceRouteSnapshot>,
     retirement: Option<dreamvm_trace::registry::PreparedSelectedPortTraceRetirement>,
-    unregister_port: Option<dreamvm_term::Port>,
+    unregister: Option<SelectedPortNameCleanup>,
+    unregister_event: Option<PreparedSelectedRelationshipTrace>,
+    closing_name_route: Option<dreamvm_port::SelectedPortLiveRetirement>,
     links: Vec<dreamvm_process::PreparedResidentPortExitDelivery>,
     downs: Option<dreamvm_port::PreparedPortTraceMonitorDownRetention>,
     closed_delivery: Option<dreamvm_port::PreparedPortClosedDelivery>,
     completion: Option<SelectedPortCloseTraceCompletion>,
     connect: Option<(dreamvm_term::Port, DreamPid)>,
+}
+
+#[cfg(feature = "beam")]
+struct SelectedPortNameCleanup {
+    port: dreamvm_term::Port,
+    name: dreamvm_term::AtomIndex,
+    registry: dreamvm_process::name_registry::SharedNameRegistry,
+}
+
+#[cfg(feature = "beam")]
+impl SelectedPortNameCleanup {
+    fn commit(&self) {
+        let mut registry = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.selected_unregister(
+            &self.name,
+            &mut |target| matches!(target, Ok(RegName::Port(port)) if port == self.port),
+        );
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -54255,7 +54278,9 @@ impl PreparedSelectedPortCloseTrace {
             event: None,
             routes: None,
             retirement: None,
-            unregister_port: None,
+            unregister: None,
+            unregister_event: None,
+            closing_name_route: None,
             links: Vec::new(),
             downs: None,
             closed_delivery: None,
@@ -54316,7 +54341,9 @@ impl PreparedSelectedPortCloseTrace {
             event: None,
             routes: None,
             retirement: Some(retirement),
-            unregister_port: Some(port.clone()),
+            unregister: None,
+            unregister_event: None,
+            closing_name_route: None,
             links: Vec::new(),
             downs: None,
             closed_delivery: None,
@@ -54354,6 +54381,39 @@ impl PreparedSelectedPortCloseTrace {
                 Err(()) => return Err(Some(prepared)),
             }
         }
+        let registry = state.name_registry_handle();
+        let name = registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_port_name(port);
+        if let Some(name) = name {
+            prepared.storage[0].unregister = Some(SelectedPortNameCleanup {
+                port: port.clone(),
+                name: name.clone(),
+                registry,
+            });
+            let routes = prepared.storage[0]
+                .routes
+                .as_ref()
+                .expect("same original close routes");
+            if !routes.routes().is_empty() {
+                match prepare_selected_port_lifecycle_trace(
+                    state,
+                    table,
+                    port,
+                    routes.routes(),
+                    SelectedPortLifecycleTrace::Name {
+                        operation: &erly_symbols::Atom::known("unregister"),
+                        name: name.atom(),
+                    },
+                    Some(scheduler_id),
+                    port_senders,
+                ) {
+                    Ok(event) => prepared.storage[0].unregister_event = Some(event),
+                    Err(()) => return Err(Some(prepared)),
+                }
+            }
+        }
         Ok(prepared)
     }
 
@@ -54370,6 +54430,38 @@ impl PreparedSelectedPortCloseTrace {
             checkpoint,
             source.downs.as_mut().expect("original retained DOWN seats"),
         );
+    }
+
+    pub(crate) fn retain_closing_name_route(
+        &mut self,
+        closed: &mut dreamvm_port::SelectedClosedPort,
+    ) {
+        let source = &mut self.storage[0];
+        assert!(source.closing_name_route.is_none());
+        source.closing_name_route = closed.take_closing_name_route();
+        assert!(
+            source.closing_name_route.is_some(),
+            "accepted close retains its original Closing route"
+        );
+    }
+
+    fn finish_name_unregister(&mut self) -> std::thread::Result<()> {
+        let source = &mut self.storage[0];
+        let Some(route) = source.closing_name_route.take() else {
+            return Ok(());
+        };
+        let mut first = None;
+        if let Some(cleanup) = source.unregister.as_ref() {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cleanup.commit())),
+                &mut first,
+            );
+        }
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route))),
+            &mut first,
+        );
+        first.map_or(Ok(()), Err)
     }
 
     /// Admit the exact ACK SEND before the same accepted close executes.
@@ -54439,14 +54531,6 @@ impl PreparedSelectedPortCloseTrace {
     ) -> std::thread::Result<()> {
         let mut first = None;
         let source = &mut self.storage[0];
-        if let Some(port) = source.unregister_port.take() {
-            retain_first_panic(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = kernel.services.unregister_port(&port);
-                })),
-                &mut first,
-            );
-        }
         for link in source.links.drain(..) {
             retain_first_panic(kernel.commit_selected_natural_port_exit(link), &mut first);
         }
@@ -54468,6 +54552,10 @@ impl PreparedSelectedPortCloseTrace {
             .as_ref()
             .is_none_or(|event| !event.needs_postlease())
             && self.storage[0]
+                .unregister_event
+                .as_ref()
+                .is_none_or(|event| !event.needs_postlease())
+            && self.storage[0]
                 .send_closed
                 .as_ref()
                 .is_none_or(|event| !event.needs_postlease())
@@ -54483,8 +54571,17 @@ impl PreparedSelectedPortCloseTrace {
             "custom callbacks retain their original Home head"
         );
         let mut first = None;
+        if let Some(event) = self.storage[0].event.take() {
+            retain_first_panic(
+                kernel.with_resident_owner(|owner| {
+                    publish_selected_relationship_trace(owner, Some(table), event)
+                }),
+                &mut first,
+            );
+        }
+        retain_first_panic(self.finish_name_unregister(), &mut first);
         for event in [
-            self.storage[0].event.take(),
+            self.storage[0].unregister_event.take(),
             self.storage[0].send_closed.take(),
         ]
         .into_iter()
@@ -54515,6 +54612,7 @@ impl PreparedSelectedPortCloseTrace {
     }
 
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        let cleanup_incident = self.finish_name_unregister().err();
         let mut first;
         let mut source = self.storage.pop().expect("one original close trace header");
         first = source
@@ -54529,10 +54627,16 @@ impl PreparedSelectedPortCloseTrace {
                     completion.incident.take()
                 }
             });
+        if let Some(incident) = cleanup_incident {
+            retain_first_panic(Err(incident), &mut first);
+        }
         if let Some(incident) = source.incident.take() {
             retain_first_panic(Err(incident), &mut first);
         }
         if let Some(event) = source.event.take() {
+            retain_first_panic(event.retire(), &mut first);
+        }
+        if let Some(event) = source.unregister_event.take() {
             retain_first_panic(event.retire(), &mut first);
         }
         if let Some(event) = source.send_closed.take() {
@@ -54548,9 +54652,7 @@ impl PreparedSelectedPortCloseTrace {
             retain_first_panic(retirement.retire(), &mut first);
         }
         retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(source.unregister_port)
-            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source.unregister))),
             &mut first,
         );
         for link in source.links {
@@ -72799,6 +72901,19 @@ impl ProcessKernel {
                 Ok((_work, incident)) => retain_first_panic(incident, &mut first),
             }
         }
+        retain_first_panic(trace.finish_name_unregister(), &mut first);
+        let source = &mut trace.storage[0];
+        if let Some(event) = source.unregister_event.as_mut() {
+            match self.advance_rootless_trace_postlease(table, event) {
+                Err(()) => {
+                    source.incident = first;
+                    head.1 = Some(trace);
+                    self.pending_selected_host_relationship = Some(head);
+                    return true;
+                }
+                Ok((_work, incident)) => retain_first_panic(incident, &mut first),
+            }
+        }
         if let Some(event) = source.send_closed.as_mut() {
             match self.advance_rootless_trace_postlease(table, event) {
                 Err(()) => {
@@ -73700,10 +73815,9 @@ impl ProcessKernel {
                         return RustHostSelectedSendDrive::Installed;
                     }
                     RustHostResidentSendSettlement::Retry(mut pending) => {
-                        if let Err(incident) = self.advance_rust_host_send_trace_event(
-                            port_table,
-                            &mut pending,
-                        ) {
+                        if let Err(incident) =
+                            self.advance_rust_host_send_trace_event(port_table, &mut pending)
+                        {
                             return Self::fatal_rust_host_selected_send(
                                 PendingSelectedRustHostSend::from_state_for(
                                     purpose,

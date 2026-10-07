@@ -154,3 +154,6 @@ pub use table::{
 
 #[doc(hidden)]
 pub use table::{SelectedInetBindReply, selected_inet_bind_reply};
+
+#[doc(hidden)]
+pub use port_id::SelectedPortLiveRetirement;

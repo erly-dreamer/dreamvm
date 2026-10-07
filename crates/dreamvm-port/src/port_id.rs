@@ -10,7 +10,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectedPortPhase {
+    Live,
+    Closing,
+}
+
 struct SelectedLivePort {
+    phase: SelectedPortPhase,
     home: usize,
     port: dreamvm_term::Port,
     links: Vec<dreamvm_term::Pid>,
@@ -53,6 +60,7 @@ impl SelectedPortLiveReservation {
         let displaced = state.ids.insert(
             id,
             SelectedLivePort {
+                phase: SelectedPortPhase::Live,
                 home: self.home,
                 port: port.clone(),
                 links: std::mem::take(&mut self.links),
@@ -114,7 +122,8 @@ impl PortIdGenerator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
-            .contains_key(&id)
+            .get(&id)
+            .is_some_and(|row| row.phase == SelectedPortPhase::Live)
     }
 
     /// Observe the immutable original table home of an exact committed Port.
@@ -134,7 +143,30 @@ impl PortIdGenerator {
         state
             .ids
             .get(&id)
-            .filter(|row| row.port.local_parts(domain).is_some() && &row.port == port)
+            .filter(|row| {
+                row.phase == SelectedPortPhase::Live
+                    && row.port.local_parts(domain).is_some()
+                    && &row.port == port
+            })
+            .map(|row| row.home)
+    }
+
+    /// Borrow only the original Home for an exact name transaction, including
+    /// the retained Closing row owned by its original cleanup token.
+    pub(crate) fn selected_port_name_home(
+        &self,
+        port: &dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Option<usize> {
+        let id = port.local_parts(domain)?;
+        let state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .ids
+            .get(&id)
+            .filter(|row| &row.port == port)
             .map(|row| row.home)
     }
 
@@ -146,7 +178,9 @@ impl PortIdGenerator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
-            .len()
+            .values()
+            .filter(|row| row.phase == SelectedPortPhase::Live)
+            .count()
     }
 
     pub(crate) fn selected_max_ports(&self) -> u32 {
@@ -201,7 +235,7 @@ impl PortIdGenerator {
         let row = state
             .ids
             .get_mut(&id)
-            .filter(|row| &row.port == port)
+            .filter(|row| row.phase == SelectedPortPhase::Live && &row.port == port)
             .ok_or(crate::PortIdentityError::NonLocalPort)?;
         let additional = row
             .reserved_links
@@ -225,14 +259,18 @@ impl PortIdGenerator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
             .get(&id)
-            .is_some_and(|row| row.links.contains(target))
+            .is_some_and(|row| row.phase == SelectedPortPhase::Live && row.links.contains(target))
     }
     pub(crate) fn unlink_selected_port(&self, id: u64, target: &dreamvm_term::Pid) -> bool {
         let mut state = self
             .live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(row) = state.ids.get_mut(&id) else {
+        let Some(row) = state
+            .ids
+            .get_mut(&id)
+            .filter(|row| row.phase == SelectedPortPhase::Live)
+        else {
             return false;
         };
         let Some(index) = row.links.iter().position(|pid| pid == target) else {
@@ -247,6 +285,7 @@ impl PortIdGenerator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
             .get(&id)
+            .filter(|row| row.phase == SelectedPortPhase::Live)
             .map(|row| row.port.clone())
     }
     pub(crate) fn selected_port_links(
@@ -257,7 +296,11 @@ impl PortIdGenerator {
             .live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(row) = state.ids.get(&id) else {
+        let Some(row) = state
+            .ids
+            .get(&id)
+            .filter(|row| row.phase == SelectedPortPhase::Live)
+        else {
             return Ok(Vec::new());
         };
         let mut links = Vec::new();
@@ -308,28 +351,42 @@ impl PortIdGenerator {
     }
 
     pub(crate) fn withdraw_selected_port(&self, id: u64) -> Option<SelectedPortLiveRetirement> {
-        let (removed, observer) = {
-            let mut state = self
-                .live
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (state.ids.remove(&id), state.close_observer.clone())
-        };
-        debug_assert!(removed.is_some(), "only a live port can be retired");
-        removed.and_then(|_| observer.map(|observer| SelectedPortLiveRetirement { id, observer }))
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observer = state.close_observer.clone();
+        let row = state.ids.get_mut(&id)?;
+        assert!(
+            row.phase == SelectedPortPhase::Live,
+            "only the original Live row withdraws once"
+        );
+        row.phase = SelectedPortPhase::Closing;
+        Some(SelectedPortLiveRetirement {
+            id,
+            port: row.port.clone(),
+            live: Arc::clone(&self.live),
+            observer,
+        })
     }
 }
 
-pub(crate) struct SelectedPortLiveRetirement {
+/// Sole cleanup token retaining an exact original Closing Port name route.
+#[doc(hidden)]
+pub struct SelectedPortLiveRetirement {
     id: u64,
-    observer: Arc<dyn Fn(u64) + Send + Sync>,
+    port: dreamvm_term::Port,
+    live: Arc<Mutex<SelectedLivePorts>>,
+    observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl SelectedPortLiveRetirement {
-    pub(crate) fn notify(self) -> std::thread::Result<()> {
-        let Self { id, observer } = self;
+    pub(crate) fn notify_observer(&mut self) -> std::thread::Result<()> {
+        let Some(observer) = self.observer.take() else {
+            return Ok(());
+        };
         let mut first =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(id))).err();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(self.id))).err();
         if let Err(incident) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(observer)))
         {
@@ -342,6 +399,28 @@ impl SelectedPortLiveRetirement {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+    pub(crate) fn notify(mut self) -> std::thread::Result<()> {
+        self.notify_observer()
+    }
+}
+
+impl Drop for SelectedPortLiveRetirement {
+    fn drop(&mut self) {
+        let removed = {
+            let mut state = self
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                state.ids.get(&self.id).is_some_and(
+                    |row| row.phase == SelectedPortPhase::Closing && row.port == self.port
+                ),
+                "the original cleanup token retains its exact Closing row"
+            );
+            state.ids.remove(&self.id)
+        };
+        drop(removed);
     }
 }
 
@@ -360,7 +439,7 @@ impl dreamvm_resources::port_membership::SelectedPortMembership for PortIdGenera
             state
                 .ids
                 .values()
-                .filter(|row| row.links.contains(owner))
+                .filter(|row| row.phase == SelectedPortPhase::Live && row.links.contains(owner))
                 .map(|row| row.port.clone()),
         );
         Ok(ports)
@@ -391,7 +470,7 @@ impl PreparedSelectedPortLink {
         let Some(row) = state
             .ids
             .get_mut(&self.id)
-            .filter(|row| row.port == self.port)
+            .filter(|row| row.phase == SelectedPortPhase::Live && row.port == self.port)
         else {
             return false;
         };
@@ -415,7 +494,7 @@ impl PreparedSelectedPortLink {
         let row = state
             .ids
             .get_mut(&self.id)
-            .filter(|row| row.port == self.port)
+            .filter(|row| row.phase == SelectedPortPhase::Live && row.port == self.port)
             .expect("prepared original port link retains its live identity");
         row.reserved_links -= 1;
         let created = !row.links.contains(&self.target);
@@ -441,7 +520,7 @@ impl dreamvm_resources::inet_control::SelectedInetOwnerLinkTransfer for Prepared
         let Some(row) = state
             .ids
             .get_mut(&transfer.link.id)
-            .filter(|row| row.port == transfer.link.port)
+            .filter(|row| row.phase == SelectedPortPhase::Live && row.port == transfer.link.port)
         else {
             return false;
         };

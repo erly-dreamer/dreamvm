@@ -278,6 +278,13 @@ impl NameRegistry {
         self.id_to_name.get(id).cloned()
     }
 
+    /// Borrow the original canonical reverse name for an exact Port.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_port_name(&self, port: &Port) -> Option<AtomIndex> {
+        self.name_of(&RegisteredId::Port(port.clone()))
+    }
+
     /// All currently-registered names, order unspecified.
     ///
     /// OTP: `registered_0`.

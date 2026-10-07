@@ -4180,7 +4180,10 @@ impl Scheduler {
             );
         }
         committed.finish_close_callbacks(&handle);
-        let (closed, reason, replaced_reason) = committed.into_parts();
+        let (mut closed, reason, replaced_reason) = committed.into_parts();
+        if let Some(trace) = &mut trace {
+            trace.retain_closing_name_route(&mut closed);
+        }
         let mut first = None;
         macro_rules! contain {
             ($result:expr) => {
@@ -4203,7 +4206,6 @@ impl Scheduler {
                 .and_then(|result| result)
             );
         }
-        contain!(closed.retire_port_data());
         if trace.is_none() {
             contain!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || {
@@ -4211,6 +4213,7 @@ impl Scheduler {
                 }
             )));
         }
+        contain!(closed.retire_port_data());
         if let Some(trace) = &mut trace
             && trace.is_builtin()
         {
@@ -4496,8 +4499,10 @@ impl Scheduler {
             || !self
                 .io
                 .port_table
-                .accepts_original_port_home(&original)
-                .unwrap_or(false)
+                .selected_port_name_home(&original)
+                .is_ok_and(|home| {
+                    home.is_none_or(|home| home == self.io.port_table.original_home())
+                })
         {
             if let Err(incident) = request.retire() {
                 crate::host_attachment::retire_panic_contained(incident);
@@ -5579,6 +5584,9 @@ impl Scheduler {
                     );
                 }
                 let _profiled = closed.finish_close_callbacks(&handle, &normal);
+                if let Some(trace) = &mut trace {
+                    trace.retain_closing_name_route(&mut closed);
+                }
                 let mut trace_incident = None;
                 if let Some(trace) = &mut trace
                     && trace.is_builtin()
@@ -5592,7 +5600,6 @@ impl Scheduler {
                     );
                 }
                 let mut incident = trace_incident;
-                retain_first_panic(closed.retire_port_data(), &mut incident);
                 if trace.is_none() {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5601,6 +5608,7 @@ impl Scheduler {
                         &mut incident,
                     );
                 }
+                retain_first_panic(closed.retire_port_data(), &mut incident);
                 if let Some(trace) = &mut trace
                     && trace.is_builtin()
                 {

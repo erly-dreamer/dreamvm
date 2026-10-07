@@ -778,3 +778,15 @@ Prepared trace batches retire each unused original driver source independently
 after the table loan ends. A contained commit receipt preserves actual queue
 acceptance and retained observer incidents; compatibility commit wrappers do
 not replace the scheduler's postlease source-retirement handoff.
+
+### Closing name routing
+
+The original global Port index row transitions from Live to Closing at canonical
+withdrawal. The original close retirement token owns that Closing row until
+exact name cleanup finishes; no second routing index or reconstructed Home
+exists. Only name transactions may read its original Home. Ordinary Live,
+count, link and identity observations exclude Closing rows. Resource admission
+still charges their retained seats until token withdrawal. Observer notification
+does not retire that route. Accepted Home tracing moves the same token into its
+existing cold header, while physical shutdown keeps it with its original
+retirement sources. All route withdrawal and source destruction follow loans.

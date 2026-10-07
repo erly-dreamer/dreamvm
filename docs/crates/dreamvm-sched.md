@@ -5075,8 +5075,12 @@ event before mutation. A changed unregister target returns the original
 uneffected transaction for re-adjudication. Accepted custom events retain the
 sole original generation/IP-qualified completion independently of caller
 cancellation. Source and event retirement follow both registry guards.
-Close-derived unregister remains a paired producer requirement before PORTS
-masks activate; explicit names do not claim that terminal event is joined.
+Close preadmits the original reverse name and unregister event before Live
+withdrawal. Its existing accepted header owns the sole Closing route token and
+sequences Closed, exact canonical unregister, unregister delivery, then SEND
+and the original terminal notifications. A callback retry retains that source;
+cancellation cleans the exact original name before retiring its route. The
+retained canonical name-registry handle is not a new registration authority.
 
 Physical halt and owner shutdown fallback preadmit each actual Port's trace
 association retirement before destructive withdrawal. The trace guard spans
