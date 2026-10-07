@@ -149,6 +149,8 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
     // Loaded lists.beam contains NIF stubs for the native key-search family.
     // Retain its selected providers before constructing or lowering BIF tables.
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
     // Register lists + maps (harness baseline; many stdlib modules need them).
@@ -172,6 +174,9 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
         sched.code_path_mut().add_pathz(p.to_path_buf());
     }
     sched.code_path_mut().add_pathz(stdlib_ebin());
+    // ERTS ships interpreted erlang wrappers such as list_to_integer/1;
+    // their bodies call the selected erts_internal providers retained above.
+    sched.code_path_mut().add_pathz(otp_app_ebin("erts"));
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     // Lower and register the smoke module.
