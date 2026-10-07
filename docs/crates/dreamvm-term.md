@@ -852,3 +852,12 @@ contribute their actual multiplicity; an empty fixation anchor contributes one
 kept seat. Empty head slots remain in the denominator. This backend-specific
 introspection describes canonical slot occupancy, not allocator capacity or
 OTP's linear-hash growth state, and adds no retained metadata or source owner.
+
+Borrowed activated-literal reuse charges each origin record actually visited
+by its qualified lookup. Both planning and output passes retain their source
+qualification and fault ordering. The output pass holds the resulting Copy word
+only while the same immutable selection and original source view remain lent;
+its shared output consumes that result without a third origin search. Attempted
+qualification and lookup work is charged before its result is consumed, including
+refusal. Planning charges precede output scratch admission. No origin index or
+durable receipt is added.

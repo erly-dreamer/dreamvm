@@ -22155,8 +22155,10 @@ impl<'owner> LiveB5Source<'owner> {
         vm: &crate::VmIdentityDomain,
         fragment: super::super::UniqueFragmentIdentity,
         root: ResolvedFragmentRoot,
+        mut charge: impl FnMut(usize),
     ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
         let Some(entry) = self.literal_origins.iter().find(|entry| {
+            charge(128);
             entry.source_root == root
                 && entry
                     .origin
@@ -29197,13 +29199,8 @@ impl RegionSetOwner {
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
-                charge(
-                    source
-                        .literal_origins
-                        .len()
-                        .saturating_add(1)
-                        .saturating_mul(128),
-                );
+                // Charge selection work separately from actual visited origins.
+                charge(128);
                 let selection =
                     select(index).map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
                 if !selection.matches_reuse_vm(lease) {
@@ -29212,12 +29209,18 @@ impl RegionSetOwner {
                     ));
                 }
                 let mut lookup_failure = None;
+                let mut lookup_work = 0_usize;
+                let mut qualification_work = 0_usize;
                 let reused = selection.qualify_reused_roots(lease, |qualification, vm, fragment, root| {
-                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root) {
+                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root, |work| {
+                        lookup_work = lookup_work.saturating_add(work);
+                    }) {
                         Ok(word) => Ok(word.is_some()),
                         Err(failure) => { lookup_failure = Some(failure); Err(super::super::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
                     }
-                }, &mut charge);
+                }, |work| qualification_work = qualification_work.saturating_add(work));
+                // Retain attempted work even when the qualified lookup refuses.
+                charge(lookup_work.saturating_add(qualification_work));
                 if let Some(failure) = lookup_failure {
                     return Err(failure);
                 }
@@ -29236,13 +29239,8 @@ impl RegionSetOwner {
                 return Err(FragmentHeapCopyRejection::Allocation);
             }
             for index in 0..count {
-                charge(
-                    source
-                        .literal_origins
-                        .len()
-                        .saturating_add(1)
-                        .saturating_mul(128),
-                );
+                // Charge selection work separately from actual visited origins.
+                charge(128);
                 let selection =
                     select(index).map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
                 if !selection.matches_reuse_vm(lease) {
@@ -29251,12 +29249,21 @@ impl RegionSetOwner {
                     ));
                 }
                 let mut failure = None;
+                let mut reused_word = None;
+                let mut lookup_work = 0_usize;
+                let mut qualification_work = 0_usize;
                 let qualified = selection.qualify_reused_roots(lease, |qualification, vm, fragment, root| {
-                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root) {
-                        Ok(word) => Ok(word.is_some()),
+                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root, |work| {
+                        lookup_work = lookup_work.saturating_add(work);
+                    }) {
+                        Ok(word) => {
+                            reused_word = word;
+                            Ok(word.is_some())
+                        },
                         Err(error) => { failure = Some(error); Err(super::super::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
                     }
-                }, &mut charge);
+                }, |work| qualification_work = qualification_work.saturating_add(work));
+                charge(lookup_work.saturating_add(qualification_work));
                 if let Some(failure) = failure {
                     return Err(failure);
                 }
@@ -29274,10 +29281,10 @@ impl RegionSetOwner {
                                 .map_err(|_| FragmentHeapCopyRejection::Destination),
                             ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
                         },
-                        |qualification, vm, fragment, root| {
-                            source
-                                .lookup_borrowed_literal_origin(qualification, vm, fragment, root)?
-                                .ok_or(FragmentHeapCopyRejection::InvalidReference)
+                        |_, _, _, _| {
+                            // The same immutable selection just qualified this
+                            // exact source root and its current destination word.
+                            reused_word.ok_or(FragmentHeapCopyRejection::InvalidReference)
                         },
                     )
                     .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)??;
