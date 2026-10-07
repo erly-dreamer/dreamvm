@@ -6,7 +6,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_port::{PortConfig, PortMessage};
 use dreamvm_sched::{Scheduler, SchedulerId};
-use dreamvm_term::Pid as DreamPid;
+use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
 
 fn scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
@@ -17,6 +17,52 @@ fn owner(scheduler: &Scheduler, id: u32) -> DreamPid {
         .vm_identity_domain()
         .mint_pid(id, 0)
         .expect("valid owner pid in scheduler domain")
+}
+
+// Consume actual output through the same selected FIFO used by the scheduler.
+fn consume_output(scheduler: &mut Scheduler, port: &DreamPort, bytes: &[u8]) -> bool {
+    scheduler
+        .port_table_mut()
+        .stage_selected_port_deliveries()
+        .expect("stage original output");
+    let mut found = false;
+    loop {
+        let (retired, completed) = {
+            let table = scheduler.port_table_mut();
+            let Some(front) = table.selected_port_delivery_front() else {
+                break;
+            };
+            let read = front.is_read_episode();
+            let live = !read
+                || table
+                    .prepare_selected_read_episode_front()
+                    .expect("prepare original framing");
+            if live {
+                let front = table
+                    .selected_port_delivery_front_mut()
+                    .expect("same output front");
+                let (actual_port, _, _, _, message) = front.parts();
+                found |= actual_port == port
+                    && matches!(message, PortMessage::Data(actual) if actual == bytes);
+                if front.advance_read_episode() {
+                    continue;
+                }
+            }
+            (
+                table
+                    .take_selected_port_delivery_front()
+                    .expect("same retired front"),
+                live,
+            )
+        };
+        let result = if completed {
+            retired.retire_completed()
+        } else {
+            retired.retire()
+        };
+        result.unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+    }
+    found
 }
 
 #[test]
@@ -57,16 +103,7 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                let messages = a
-                    .port_table_mut()
-                    .get_mut(&a_port)
-                    .expect("exact VM A port identity")
-                    .expect("VM A port remains open")
-                    .drain_messages();
-                if messages
-                    .iter()
-                    .any(|message| matches!(message, PortMessage::Data(bytes) if bytes == b"alpha"))
-                {
+                if consume_output(&mut a, &a_port, b"alpha") {
                     break;
                 }
             }
@@ -93,16 +130,7 @@ fn alternating_vm_port_io_and_recreation_are_isolated() {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                let messages = b
-                    .port_table_mut()
-                    .get_mut(&b_port)
-                    .expect("exact VM B port identity")
-                    .expect("VM B port remains open")
-                    .drain_messages();
-                if messages
-                    .iter()
-                    .any(|message| matches!(message, PortMessage::Data(bytes) if bytes == b"beta"))
-                {
+                if consume_output(&mut b, &b_port, b"beta") {
                     break;
                 }
             }

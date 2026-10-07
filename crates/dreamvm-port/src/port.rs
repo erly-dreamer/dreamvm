@@ -26,10 +26,10 @@
 //!
 //! ## Stdout reading
 //!
-//! A dedicated tokio task reads stdout in a loop and sends messages through an
-//! `mpsc::Sender<PortMessage>` channel. The scheduler (or the BIF call site
-//! that created the port) polls this channel to drain pending messages into the
-//! owner mailbox.
+//! A dedicated tokio task transfers each completed read through the existing
+//! message channel. The selected PortTable FIFO retains the original bytes
+//! while its Home prepares framing and delivers each output. Completed source
+//! retirement permits the reader to rearm.
 //!
 //! ## OTP message shapes
 //!
@@ -2727,18 +2727,31 @@ impl Port {
         self.owner_pid = new_owner;
     }
 
-    /// Drain any pending messages from the stdout-reader task without blocking.
-    ///
-    /// Returns a `Vec<PortMessage>` of all messages that are currently in the
-    /// channel buffer. The caller converts these to mailbox terms and deposits
-    /// them in the owner's mailbox.
-    ///
-    /// Uses `try_recv` so it never blocks; this is safe to call from the
-    /// single-threaded scheduler loop.
-    pub fn drain_messages(&mut self) -> Vec<PortMessage> {
+    // Standalone tests consume the same framing owner without a table loan.
+    #[cfg(test)]
+    fn drain_messages(&mut self) -> Vec<PortMessage> {
         let mut out = Vec::new();
-        while let Ok(msg) = self.messages.try_recv() {
-            out.push(msg);
+        while let Ok(message) = self.messages.try_recv() {
+            if let PortMessage::ReadEpisode(mut episode) = message {
+                episode
+                    .bind_accounting(Arc::clone(&self.bytes_in), Arc::clone(&self.io_accounting));
+                loop {
+                    episode
+                        .prepare(&mut self.read_framing)
+                        .expect("prepare original read");
+                    if let Some(message) = episode.output.pop() {
+                        out.push(message);
+                    }
+                    if episode.complete {
+                        break;
+                    }
+                }
+                episode
+                    .retire(true)
+                    .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+            } else {
+                out.push(message);
+            }
         }
         out
     }

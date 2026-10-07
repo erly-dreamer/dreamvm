@@ -893,3 +893,10 @@ callback parks. Its exact table identity and target-slot capacity credit stay
 with that reservation through host preparation, publication, or rollback.
 Later admissions reserve against those outstanding credits; Home equality does
 not authorize a different table to consume the reservation.
+
+Standalone port unit tests consume original read episodes with their installed
+framing owner. The former public direct channel drain is retired; external
+consumers use the selected PortTable FIFO, prepare its original read source,
+and retire it after the table loan ends. The VM I/O isolation proof uses this
+path and preserves actual driver bytes and accounting. This test adaptation
+does not establish readiness scheduling parity or enable public Port masks.
