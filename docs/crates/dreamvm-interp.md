@@ -349,10 +349,16 @@ Runtime interception admits both `erts_internal:trace_pattern/3` and `/4`
 before the loaded OTP NIF stubs. Both enter the existing retained source and
 publication protocol.
 
-The session-scoped private `erts_internal:trace_pattern/4` uses the same source
-holder after validating and retaining its exact live session handle. Publication
-checks that session again under the trace registry lock; a destroyed session
-raises the OTP `session` cause instead of writing into the default session.
+The session-scoped private `erts_internal:trace_pattern/4` preadmits the original
+compile holder and its cleanup backing before acquiring a live session handle.
+The same cold holder retains that exact handle through flag parsing, source
+compilation and publication retries. Flags replay does not resolve a replacement
+session. Terminal rejection, cancellation and completed publication move the
+whole original holder into the existing postlease retirement receipt, which
+independently retires its session, tracer and code owners after runtime loans.
+Publication checks the session again under the trace registry lock; a destroyed
+session raises the OTP `session` cause instead of writing into the default
+session. This operation-specific backing does not widen the idle process carrier.
 
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
 process ownership outside this crate and lends the interpreter the tables and
