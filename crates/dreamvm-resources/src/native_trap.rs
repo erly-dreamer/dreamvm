@@ -752,7 +752,6 @@ mod resume_tests {
         loop {
             match future.as_mut().poll(&mut context) {
                 Poll::Ready(TrapCompletion::Resume(_)) => break,
-                Poll::Ready(_) => panic!("expected original resume recipe"),
                 Poll::Pending => {
                     assert!(Instant::now() < deadline, "no-runtime retry did not finish");
                     std::thread::sleep(Duration::from_millis(1));
