@@ -38,6 +38,13 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 
 ## Selected operations
 
+`slot/2` freezes one call-local backend version. Hash slots name the existing
+sixteen physical head slots; ordered slots name zero-based ordered node ranks.
+The terminal coordinate returns `$end_of_table`, and larger or non-small
+coordinates raise `badarg`. Deleted fixed anchors consume traversal work but
+never become returned objects. The complete object list uses the ordinary
+recoverable import and postlease source retirement, without a newer lookup.
+
 `next_lookup/2` and `prev_lookup/2` retain one immutable navigation version
 through key comparison and object traversal. Their canonical stored key and
 complete object list come from the same bucket or ordered node. Hash tables

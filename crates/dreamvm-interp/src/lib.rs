@@ -3884,6 +3884,7 @@ pub enum ResidentEtsOperation {
     RawLast,
     RawNext,
     RawPrevious,
+    Slot,
     NextLookup,
     PreviousLookup,
     SuperUser,
@@ -4303,6 +4304,11 @@ fn retire_resident_ets_source_stage(stage: ResidentEtsStage) -> std::thread::Res
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(objects))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owned))),
         ],
+        ResidentEtsStage::SlotLookup { cursor, owned, .. } => [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cursor))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owned))),
+            Ok(()),
+        ],
         ResidentEtsStage::GiveAway { receipt, .. } => {
             let [gift, table] = receipt.retire();
             [gift, table, Ok(())]
@@ -4376,6 +4382,11 @@ enum ResidentEtsStage {
         cursor: ResidentEtsRawKeyCursor,
         objects: dreamvm_ets::ResidentEtsRawLookupCursor,
         owned: Vec<OwnedTerm>,
+    },
+    SlotLookup {
+        cursor: dreamvm_ets::ResidentEtsSlotCursor,
+        owned: Vec<OwnedTerm>,
+        complete: bool,
     },
     RawEnd,
     AllStart {
@@ -20743,6 +20754,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         | ResidentEtsOperation::SelectCount
                         | ResidentEtsOperation::RawNext
                         | ResidentEtsOperation::RawPrevious
+                        | ResidentEtsOperation::Slot
                         | ResidentEtsOperation::NextLookup
                         | ResidentEtsOperation::PreviousLookup
                         | ResidentEtsOperation::LookupBinaryInfo
@@ -23256,7 +23268,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::RawStart { .. } | ResidentEtsStage::RawKeys { .. } => {
                 Ok(ResidentEtsAction::AdvanceRawKeys)
             }
-            ResidentEtsStage::RawLookup { .. } => Ok(ResidentEtsAction::AdvanceLookup),
+            ResidentEtsStage::RawLookup { .. } | ResidentEtsStage::SlotLookup { .. } => {
+                Ok(ResidentEtsAction::AdvanceLookup)
+            }
             ResidentEtsStage::MatchPatternDetach { .. } => {
                 Ok(ResidentEtsAction::DetachMatchPattern)
             }
@@ -26073,6 +26087,70 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(false)
     }
 
+    fn advance_ets_slot(&mut self) -> Result<bool, ResidentEtsFailure> {
+        if self.fcalls <= 0 {
+            return Ok(false);
+        }
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::SlotLookup {
+            cursor,
+            owned,
+            complete,
+        } = &mut holder.stage
+        else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if !*complete {
+            // Admit the next result seat before any source coordinate advances.
+            owned
+                .try_reserve(1)
+                .map_err(|_| ResidentEtsFailure::Allocation)?;
+            use dreamvm_term::ResidentEtsHashSlotStep as Step;
+            let step = match cursor.advance(1) {
+                Ok(step) => step,
+                Err((reason, work)) => {
+                    self.fcalls = self
+                        .fcalls
+                        .saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
+                    return Err(match reason {
+                        ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
+                        ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
+                    });
+                }
+            };
+            let work = match step {
+                Step::Pending { work } => work,
+                Step::Object { object, work } => {
+                    assert!(
+                        owned.len() < owned.capacity(),
+                        "the next result seat is admitted before cursor advancement"
+                    );
+                    owned.push(object);
+                    work
+                }
+                Step::SlotEnd { work, .. } | Step::End { work } => {
+                    *complete = true;
+                    work
+                }
+            };
+            self.fcalls = self
+                .fcalls
+                .saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
+            if !*complete {
+                return Ok(false);
+            }
+        }
+        let plan = Self::ets_lookup_plan(owned.len())?;
+        let owned = core::mem::take(owned);
+        self.withdraw_ets_stage_source();
+        self.resident_ets.as_mut().expect("admitted holder").stage =
+            ResidentEtsStage::ResultImport {
+                owned: Some(owned),
+                plan: Some(plan),
+            };
+        Ok(true)
+    }
+
     /// Advance one object of a selected lookup and freeze the final list plan.
     #[doc(hidden)]
     pub fn advance_ets_lookup(
@@ -26080,6 +26158,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if matches!(
+            self.resident_ets.as_ref().expect("validated holder").stage,
+            ResidentEtsStage::SlotLookup { .. }
+        ) {
+            return self.advance_ets_slot();
+        }
         if matches!(
             self.resident_ets.as_ref().expect("validated holder").stage,
             ResidentEtsStage::RawLookup { .. }
@@ -67244,6 +67328,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
                 ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
                 ("prev", 2) => (ResidentEtsOperation::RawPrevious, "prev"),
+                ("slot", 2) => (ResidentEtsOperation::Slot, "slot"),
                 ("next_lookup", 2) => (ResidentEtsOperation::NextLookup, "next_lookup"),
                 ("prev_lookup", 2) => (ResidentEtsOperation::PreviousLookup, "prev_lookup"),
                 ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
@@ -67754,6 +67839,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::RawLast
                                 | ResidentEtsOperation::RawNext
                                 | ResidentEtsOperation::RawPrevious
+                                | ResidentEtsOperation::Slot
                                 | ResidentEtsOperation::NextLookup
                                 | ResidentEtsOperation::PreviousLookup
                                 | ResidentEtsOperation::Fixation
@@ -68008,6 +68094,59 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_mut()
                             .expect("admitted holder")
                             .stage = ResidentEtsStage::RenameBuild { receipt, value };
+                        continue;
+                    }
+                    if operation == ResidentEtsOperation::Slot {
+                        let slot =
+                            with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                                Ok(value.as_small())
+                            });
+                        let slot = match slot {
+                            Ok(Some(slot)) if slot >= 0 => usize::try_from(slot).ok(),
+                            _ => None,
+                        };
+                        let Some(slot) = slot else {
+                            self.process
+                                .resident_ets
+                                .as_mut()
+                                .expect("admitted holder")
+                                .stage = ResidentEtsStage::Badarg;
+                            continue;
+                        };
+                        let cursor = match table.begin_slot(slot) {
+                            Ok(source) => source,
+                            Err(ResidentEtsRawKeyRejection::Allocation) => {
+                                self.process.fcalls = 0;
+                                return Some(Err(InterpError::Yielded {
+                                    resume_ip: self.process.ip,
+                                }));
+                            }
+                            Err(ResidentEtsRawKeyRejection::Projection) => {
+                                self.process
+                                    .resident_ets
+                                    .as_mut()
+                                    .expect("admitted holder")
+                                    .stage = ResidentEtsStage::Badarg;
+                                continue;
+                            }
+                        };
+                        let Some(cursor) = cursor else {
+                            self.process
+                                .resident_ets
+                                .as_mut()
+                                .expect("admitted holder")
+                                .stage = ResidentEtsStage::RawEnd;
+                            continue;
+                        };
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("admitted holder")
+                            .stage = ResidentEtsStage::SlotLookup {
+                            cursor,
+                            owned: Vec::new(),
+                            complete: false,
+                        };
                         continue;
                     }
                     if matches!(
@@ -69394,6 +69533,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::MissingOrderedInsert { .. }
                     | ResidentEtsStage::InsertSources { .. }
                     | ResidentEtsStage::Delete { .. }
+                    | ResidentEtsStage::SlotLookup { .. }
                     | ResidentEtsStage::RawLookup { .. }
                     | ResidentEtsStage::LookupHash { .. }
                     | ResidentEtsStage::LookupOrdered { .. }

@@ -81,6 +81,12 @@ strictly above or below the anchor, even when that anchor is absent. Hash
 tables require an existing or fixed deleted anchor and use the same traversal
 order for both calls.
 
+`ets:slot(Table, Slot)` returns the objects in a backend slot, or
+`'$end_of_table'` at its terminal coordinate. Start at zero and increment until
+that marker; slot numbers are private to the backend. Ordered tables use zero-based key ranks. Use
+`safe_fixtable/2` when deleting during a hash slot walk. Each call reads one
+table version, so its returned list cannot mix concurrent publications.
+
 A caveat worth planning around: a table dies with its owning process. If BEAM
 code owns the table, a Rust reader must handle the table disappearing during a
 restart.

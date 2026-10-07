@@ -62,7 +62,7 @@ pub use selected_registry::{
     ResidentEtsPreparedGiveAway, ResidentEtsPreparedRename, ResidentEtsPreparedSetOptions,
     ResidentEtsPublicHandle, ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection,
     ResidentEtsRawLookupCursor, ResidentEtsRegistry, ResidentEtsRenameRejection,
-    ResidentEtsSetOptions, ResidentEtsSetOptionsRejection, ResidentEtsTable,
+    ResidentEtsSetOptions, ResidentEtsSetOptionsRejection, ResidentEtsSlotCursor, ResidentEtsTable,
     ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
 };
 

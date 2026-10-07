@@ -410,6 +410,75 @@ pub enum ResidentEtsRawKeyRejection {
     Projection,
 }
 
+/// One call-local immutable slot traversal in the selected backend topology.
+#[must_use = "the slot cursor retains its exact table version"]
+pub enum ResidentEtsSlotCursor {
+    /// One of the canonical hash head's sixteen physical slots.
+    Hash(dreamvm_term::ResidentEtsHashSlotCursor),
+    /// One zero-based ordered node rank.
+    Ordered {
+        /// Exact ordered source publication.
+        cursor: crate::ResidentEtsOrderedSnapshotCursor,
+        /// Nodes remaining before the requested rank.
+        skip: usize,
+        /// Whether the requested object was already emitted.
+        emitted: bool,
+    },
+}
+
+impl ResidentEtsSlotCursor {
+    /// Advance bounded source work without observing a later publication.
+    ///
+    /// # Errors
+    /// Refuses typed source projection without consuming that object.
+    pub fn advance(
+        &mut self,
+        budget: usize,
+    ) -> Result<dreamvm_term::ResidentEtsHashSlotStep, (ResidentEtsRawKeyRejection, usize)> {
+        use dreamvm_term::ResidentEtsHashSlotStep as Step;
+        match self {
+            Self::Hash(cursor) => cursor.advance(budget).map_err(|failure| {
+                if failure.rejection == dreamvm_term::ResidentEtsSetStoreRejection::Allocation {
+                    (ResidentEtsRawKeyRejection::Allocation, failure.work)
+                } else {
+                    (ResidentEtsRawKeyRejection::Projection, failure.work)
+                }
+            }),
+            Self::Ordered {
+                cursor,
+                skip,
+                emitted,
+            } => {
+                if *emitted {
+                    return Ok(Step::End { work: 0 });
+                }
+                for index in 0..budget {
+                    let object = cursor
+                        .next()
+                        .map_err(|reason| {
+                            if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                                (ResidentEtsRawKeyRejection::Allocation, index + 1)
+                            } else {
+                                (ResidentEtsRawKeyRejection::Projection, index + 1)
+                            }
+                        })?
+                        .ok_or((ResidentEtsRawKeyRejection::Projection, index + 1))?;
+                    if *skip != 0 {
+                        *skip -= 1;
+                        continue;
+                    }
+                    *emitted = true;
+                    return Ok(Step::Object {
+                        object,
+                        work: index + 1,
+                    });
+                }
+                Ok(Step::Pending { work: budget })
+            }
+        }
+    }
+}
+
 /// Objects belonging to one selected key in the same immutable navigation version.
 #[must_use = "the selected bucket retains its immutable source"]
 pub enum ResidentEtsRawLookupCursor {
@@ -2198,6 +2267,60 @@ impl ResidentEtsTable {
             source: ResidentEtsBinaryInfoObjects::Table(source),
             current: None,
         })
+    }
+
+    /// Freeze one selected `slot/2` source after ordinary table access checks.
+    /// Hash coordinates name physical head slots; ordered coordinates name
+    /// zero-based node ranks. `None` is the exact terminal coordinate.
+    ///
+    /// # Errors
+    /// `Projection` means an out-of-range coordinate or invalid source;
+    /// `Allocation` leaves the original request available for retry.
+    pub fn begin_slot(
+        &self,
+        slot: usize,
+    ) -> Result<Option<ResidentEtsSlotCursor>, ResidentEtsRawKeyRejection> {
+        match &self.storage {
+            ResidentEtsTableStorage::Hash(table) => {
+                let source = table.snapshot();
+                if slot > 16 {
+                    return Err(ResidentEtsRawKeyRejection::Projection);
+                }
+                if slot == 16 {
+                    return Ok(None);
+                }
+                let cursor = source.begin_slots(slot).map_err(|reason| {
+                    if reason == dreamvm_term::ResidentEtsSetStoreRejection::Allocation {
+                        ResidentEtsRawKeyRejection::Allocation
+                    } else {
+                        ResidentEtsRawKeyRejection::Projection
+                    }
+                })?;
+                Ok(Some(ResidentEtsSlotCursor::Hash(cursor)))
+            }
+            ResidentEtsTableStorage::Ordered(table) => {
+                let source = table.snapshot();
+                let count = source.object_count();
+                if slot > count {
+                    return Err(ResidentEtsRawKeyRejection::Projection);
+                }
+                if slot == count {
+                    return Ok(None);
+                }
+                let cursor = source.begin_objects(false).map_err(|reason| {
+                    if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                        ResidentEtsRawKeyRejection::Allocation
+                    } else {
+                        ResidentEtsRawKeyRejection::Projection
+                    }
+                })?;
+                Ok(Some(ResidentEtsSlotCursor::Ordered {
+                    cursor,
+                    skip: slot,
+                    emitted: false,
+                }))
+            }
+        }
     }
 
     /// Freeze one backend-order traversal for selected key navigation.
