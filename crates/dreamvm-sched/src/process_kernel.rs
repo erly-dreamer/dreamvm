@@ -74436,7 +74436,11 @@ impl ProcessKernel {
             }
             PortMessage::Eof | PortMessage::ExitStatus(_) => false,
             // Accepted close/connect heads already authored their exact SEND event.
-            PortMessage::Closed | PortMessage::Connected | PortMessage::Exit => return Ok(None),
+            PortMessage::Closed
+            | PortMessage::Connected
+            | PortMessage::Exit
+            | PortMessage::ReadEpisode(_)
+            | PortMessage::ReadProgress => return Ok(None),
         };
         let port = port.clone();
         let receiver = receiver.clone();
