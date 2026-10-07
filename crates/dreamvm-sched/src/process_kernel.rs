@@ -67433,10 +67433,19 @@ impl ProcessKernel {
             };
             pending.current = Some(recipe.into_parts());
         }
-        let (owned, plan) = pending
+        let (mut owned, plan) = pending
             .current
             .take()
             .expect("one selected eval argument build is current");
+        if plan.can_forward_single_fragment_role(self.state.term_domain_lease(), &owned) {
+            let argument = owned.pop().expect("one qualified immutable argument role");
+            // The preadmitted argument vector now owns the original Fragment.
+            // Only owner-free plan storage and the empty role vector retire.
+            pending.arguments.push(argument);
+            drop((owned, plan));
+            self.pending_selected_off_vm_eval = Some(pending);
+            return None;
+        }
         match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
             self.state.term_domain_lease(),
             owned,

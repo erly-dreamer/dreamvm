@@ -1909,6 +1909,14 @@ rewritten. Runtime routing uses provenance-bearing wrappers and domain-local
 keys; canonical Erlang identities are projected only at wire, public-data,
 display, and observability boundaries.
 
+An off-VM eval identity-only argument plan may forward its original immutable
+Fragment into the preadmitted argument vector. The owning term predicate checks
+exact sole-role plan geometry, original VM, root generation and open term lease
+before the move. The eval child still performs its ordinary same-VM import.
+Constructed plans, portable values and failed qualification keep the recoverable
+build path and its canonical atom resolver. No temporary process heap copies and
+detaches an already complete argument solely to recreate that owner.
+
 ## Scheduler slots and run queues
 
 `LatencyPolicy::SLOT_BUDGET` is 4,000 reductions, matching OTP's

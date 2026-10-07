@@ -93,12 +93,13 @@ use super::super::fragment_lifecycle::{
     FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
     FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
     ModuleLiteralSourceOrigin, OwnedTerm, OwnedTermCohortAtomResolver,
-    OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
-    PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole,
-    PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermCohort,
-    PreparedSharedOwnedTermImport, RegionSetDetachBinaryManifestEntry, SealedUniqueFragment,
-    SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch, SharedFragmentRoot,
-    SharedRootPublicationRejection, UniqueFragmentTransferRejection,
+    OwnedTermImportBatchPreparationRejection, OwnedTermStorage, PreparedOwnedTerm,
+    PreparedOwnedTermCohort, PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch,
+    PreparedOwnedTermImportRole, PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport,
+    PreparedSharedOwnedTermCohort, PreparedSharedOwnedTermImport,
+    RegionSetDetachBinaryManifestEntry, SealedUniqueFragment, SelectedUniqueFragmentRoot,
+    SelectedUniqueFragmentRootBatch, SharedFragmentRoot, SharedRootPublicationRejection,
+    UniqueFragmentTransferRejection,
 };
 #[cfg(test)]
 use super::super::fragment_lifecycle::{
@@ -19699,6 +19700,43 @@ impl PreparedTermBuildPlan {
             return Err(RegionSetTermBuildRejection::ResultSelection);
         }
         builder.prepare()
+    }
+
+    /// Qualify an identity-only plan over one existing immutable Fragment role.
+    ///
+    /// The original source remains borrowed. No graph, atom resolver or
+    /// destination preparation runs. Portable inputs and constructed plans
+    /// retain their ordinary build path.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn can_forward_single_fragment_role(
+        &self,
+        lease: &SchedulerTermLease,
+        owned: &[OwnedTerm],
+    ) -> bool {
+        if self.cohort_outputs.is_some()
+            || self.local_root_count != 1
+            || owned.len() != 1
+            || self.values.len() != 1
+            || self.root != 0
+            || !matches!(self.values[0], TermBuildValue::ExistingRoot(0))
+            || !self.nodes.is_empty()
+            || !self.node_placements.is_empty()
+            || !self.direct_starts.is_empty()
+            || self.direct_words != 0
+            || self.allocation_words != 0
+            || self.cold_descriptors != 0
+            || self.young_binary_words != 0
+            || lease.validate_region_set_detach_open().is_err()
+        {
+            return false;
+        }
+        match &owned[0].storage {
+            OwnedTermStorage::FragmentRoot(root) => {
+                lease.belongs_to_vm(root.vm()) && root.resolve().is_ok()
+            }
+            OwnedTermStorage::Inline(_) => false,
+        }
     }
 
     /// Resolve one sealed rootless scalar without allocating destination scratch.
@@ -67798,6 +67836,24 @@ mod tests {
             .into_terms()
             .next()
             .unwrap();
+        let identity_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let result = builder.existing(roots.get(0).unwrap())?;
+            builder.select_result(result)
+        })
+        .unwrap();
+        let roles = vec![source.clone()];
+        assert!(identity_plan.can_forward_single_fragment_role(&domain.lease, &roles));
+        let foreign = Domain::new();
+        assert!(!identity_plan.can_forward_single_fragment_role(&foreign.lease, &roles));
+        let constructed = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let field = builder.existing(roots.get(0).unwrap())?;
+            let result = builder.tuple(&[field])?;
+            builder.select_result(result)
+        })
+        .unwrap();
+        assert!(!constructed.can_forward_single_fragment_role(&domain.lease, &roles));
+        assert!(roles[0].has_same_retained_root(&source));
+        drop((constructed, identity_plan, roles));
         let alias = source.clone();
         let recoverable = owned_term_exit_envelope_plan(2, domain.vm.mint_pid(127, 13).unwrap())
             .prepare_same_vm_owned_term_term_build_recoverable(vec![source, alias], |atom| {
