@@ -1823,6 +1823,14 @@ roles. Its send recipe also exposes the tracee PID for the scheduler's
 built-in `erl_tracer` self-trace check. The process crate does not serialize or
 publish a Port frame.
 
+Port lifecycle recipes use the same destination recipe and publication
+carrier as process tracing. Its subject is the original canonical Port identity,
+not a substituted process PID. Open retains the creator PID and driver atom;
+closed retains the exact detached reason as one owned role. Prepared-plan and
+inbox refusal reconstruct that same subject and role. The IP tracer projection
+uses the same Port variants and role inventory. PID self-trace suppression
+applies only to process subjects; it does not suppress a Port event.
+
 Ordinary selected receive tracing retains the exact inbox publication epoch,
 priority lane, typed `ERL_MESSAGE_FROM` origin, and frozen session routes in
 the receiver's rare state. The bookmarked mailbox root stays visible across a

@@ -1219,9 +1219,24 @@ pub struct ResidentSystemTaskReplyRecipe {
 #[doc(hidden)]
 #[must_use = "a call-trace recipe must prepare, stage, or retire"]
 pub struct ResidentCallTraceRecipe {
-    tracee: dreamvm_term::Pid,
+    tracee: ResidentTraceIdentity,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     kind: ResidentCallTraceRecipeKind,
+}
+
+#[derive(Clone, Debug)]
+enum ResidentTraceIdentity {
+    Process(dreamvm_term::Pid),
+    Port(dreamvm_term::Port),
+}
+
+impl ResidentTraceIdentity {
+    fn into_process(self) -> dreamvm_term::Pid {
+        match self {
+            Self::Process(pid) => pid,
+            Self::Port(_) => unreachable!("process trace constructors retain process identities"),
+        }
+    }
 }
 
 /// Frozen OTP GC information, captured on one side of the collection.
@@ -1280,6 +1295,14 @@ pub enum ResidentRelationshipTraceTarget {
 
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
+    PortOpen {
+        owner: dreamvm_term::Pid,
+        driver_name: erly_symbols::Atom,
+    },
+    PortClosed {
+        reason: OwnedTerm,
+    },
+
     Spawn {
         spawned: bool,
         child: dreamvm_term::Pid,
@@ -1329,6 +1352,12 @@ enum ResidentCallTraceRecipeKind {
 
 #[derive(Clone, Debug)]
 enum ResidentCallTraceShape {
+    PortOpen {
+        owner: dreamvm_term::Pid,
+        driver_name: erly_symbols::Atom,
+    },
+    PortClosed,
+
     Spawn {
         spawned: bool,
         child: dreamvm_term::Pid,
@@ -1467,6 +1496,20 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Port, open, Owner, DriverAtom}` with an optional timestamp.
+    PortOpen {
+        tracee: dreamvm_term::Port,
+        owner: dreamvm_term::Pid,
+        driver_name: erly_symbols::Atom,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+    /// `{trace, Port, closed, Reason}` with the exact original reason source.
+    PortClosed {
+        tracee: dreamvm_term::Port,
+        reason: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+
     /// `{trace, Parent, spawn, Child, {Module, Function, Arguments}}`.
     Spawn {
         spawned: bool,
@@ -2409,17 +2452,42 @@ impl ResidentCallTraceRecipe {
     /// Exact process identity used by the selected tracer destination check.
     #[doc(hidden)]
     #[must_use]
-    pub fn selected_tracee(&self) -> &dreamvm_term::Pid {
-        &self.tracee
+    pub fn selected_tracee(&self) -> Option<&dreamvm_term::Pid> {
+        match &self.tracee {
+            ResidentTraceIdentity::Process(pid) => Some(pid),
+            ResidentTraceIdentity::Port(_) => None,
+        }
     }
 
     /// Consume the exact event for the existing source-free IP port encoder.
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
         match self.kind {
+            ResidentCallTraceRecipeKind::PortOpen { owner, driver_name } => {
+                let ResidentTraceIdentity::Port(tracee) = self.tracee else {
+                    unreachable!("port event constructors retain port identities")
+                };
+                ResidentTracePortParts::PortOpen {
+                    tracee,
+                    owner,
+                    driver_name,
+                    timestamp: self.timestamp,
+                }
+            }
+            ResidentCallTraceRecipeKind::PortClosed { reason } => {
+                let ResidentTraceIdentity::Port(tracee) = self.tracee else {
+                    unreachable!("port event constructors retain port identities")
+                };
+                ResidentTracePortParts::PortClosed {
+                    tracee,
+                    reason,
+                    timestamp: self.timestamp,
+                }
+            }
+
             ResidentCallTraceRecipeKind::GarbageCollection { major, start, info } => {
                 ResidentTracePortParts::GarbageCollection {
-                    tracee: self.tracee,
+                    tracee: self.tracee.into_process(),
                     major,
                     start,
                     info,
@@ -2431,7 +2499,7 @@ impl ResidentCallTraceRecipe {
                 mfa,
                 scheduler_id,
             } => ResidentTracePortParts::Schedule {
-                tracee: self.tracee,
+                tracee: self.tracee.into_process(),
                 operation,
                 mfa,
                 scheduler_id,
@@ -2444,7 +2512,7 @@ impl ResidentCallTraceRecipe {
                 arguments,
                 result,
             } => ResidentTracePortParts::Call {
-                tracee: self.tracee,
+                tracee: self.tracee.into_process(),
                 module,
                 function,
                 arity,
@@ -2459,7 +2527,7 @@ impl ResidentCallTraceRecipe {
                 value,
             } => match value {
                 Some(value) => ResidentTracePortParts::ReturnFrom {
-                    tracee: self.tracee,
+                    tracee: self.tracee.into_process(),
                     module,
                     function,
                     arity,
@@ -2467,7 +2535,7 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 },
                 None => ResidentTracePortParts::ReturnTo {
-                    tracee: self.tracee,
+                    tracee: self.tracee.into_process(),
                     module,
                     function,
                     arity,
@@ -2481,7 +2549,7 @@ impl ResidentCallTraceRecipe {
                 class,
                 value,
             } => ResidentTracePortParts::ExceptionFrom {
-                tracee: self.tracee,
+                tracee: self.tracee.into_process(),
                 module,
                 function,
                 arity,
@@ -2491,7 +2559,7 @@ impl ResidentCallTraceRecipe {
             },
             ResidentCallTraceRecipeKind::Name { name, registered } => {
                 ResidentTracePortParts::Name {
-                    tracee: self.tracee,
+                    tracee: self.tracee.into_process(),
                     name,
                     registered,
                     timestamp: self.timestamp,
@@ -2505,7 +2573,7 @@ impl ResidentCallTraceRecipe {
                 arguments,
             } => ResidentTracePortParts::Spawn {
                 spawned,
-                tracee: self.tracee,
+                tracee: self.tracee.into_process(),
                 child,
                 module,
                 function,
@@ -2514,12 +2582,41 @@ impl ResidentCallTraceRecipe {
             },
             ResidentCallTraceRecipeKind::Relationship { operation, target } => {
                 ResidentTracePortParts::Relationship {
-                    tracee: self.tracee,
+                    tracee: self.tracee.into_process(),
                     operation,
                     target,
                     timestamp: self.timestamp,
                 }
             }
+        }
+    }
+
+    /// Freeze the canonical Port, creator, and driver atom for one open event.
+    #[doc(hidden)]
+    pub fn port_open(
+        tracee: dreamvm_term::Port,
+        owner: dreamvm_term::Pid,
+        driver_name: erly_symbols::Atom,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee: ResidentTraceIdentity::Port(tracee),
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::PortOpen { owner, driver_name },
+        }
+    }
+
+    /// Retain the exact detached reason for one canonical Port closed event.
+    #[doc(hidden)]
+    pub fn port_closed(
+        tracee: dreamvm_term::Port,
+        reason: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee: ResidentTraceIdentity::Port(tracee),
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::PortClosed { reason },
         }
     }
 
@@ -2535,7 +2632,7 @@ impl ResidentCallTraceRecipe {
     ) -> Self {
         let spawned = false;
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::Spawn {
                 spawned,
@@ -2575,7 +2672,7 @@ impl ResidentCallTraceRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::GarbageCollection { major, start, info },
         }
@@ -2591,7 +2688,7 @@ impl ResidentCallTraceRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::Schedule {
                 operation,
@@ -2612,7 +2709,7 @@ impl ResidentCallTraceRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::Return {
                 module,
@@ -2633,7 +2730,7 @@ impl ResidentCallTraceRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::Return {
                 module,
@@ -2653,7 +2750,7 @@ impl ResidentCallTraceRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::Relationship { operation, target },
         }
@@ -2669,7 +2766,7 @@ impl ResidentCallTraceRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::Call {
                 module,
@@ -2712,7 +2809,7 @@ impl ResidentCallTraceRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
-            tracee,
+            tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
             kind: ResidentCallTraceRecipeKind::Name { name, registered },
         }
@@ -2728,7 +2825,7 @@ impl ResidentCallTraceRecipe {
         (
             Vec<OwnedTerm>,
             PreparedTermBuildPlan,
-            dreamvm_term::Pid,
+            ResidentTraceIdentity,
             dreamvm_trace::message::TraceTimestampSnapshot,
             ResidentCallTraceShape,
         ),
@@ -2738,6 +2835,13 @@ impl ResidentCallTraceRecipe {
         let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
         let shape = match &self.kind {
+            ResidentCallTraceRecipeKind::PortOpen { owner, driver_name } => {
+                ResidentCallTraceShape::PortOpen {
+                    owner: owner.clone(),
+                    driver_name: driver_name.clone(),
+                }
+            }
+            ResidentCallTraceRecipeKind::PortClosed { .. } => ResidentCallTraceShape::PortClosed,
             ResidentCallTraceRecipeKind::GarbageCollection { major, start, info } => {
                 ResidentCallTraceShape::GarbageCollection {
                     major: *major,
@@ -2827,7 +2931,8 @@ impl ResidentCallTraceRecipe {
             ResidentCallTraceShape::Spawn { .. }
             | ResidentCallTraceShape::Return { value: true, .. }
             | ResidentCallTraceShape::ExceptionFrom { .. }
-            | ResidentCallTraceShape::Relationship { target: None, .. } => 1,
+            | ResidentCallTraceShape::Relationship { target: None, .. }
+            | ResidentCallTraceShape::PortClosed => 1,
             _ => 0,
         };
         let plan = match PreparedTermBuildPlan::build(root_count, move |builder, roots| {
@@ -2838,8 +2943,13 @@ impl ResidentCallTraceRecipe {
                     "trace_ts"
                 },
             ))?;
-            let tracee = builder.pid(plan_tracee)?;
+            let tracee = match plan_tracee {
+                ResidentTraceIdentity::Process(pid) => builder.pid(pid)?,
+                ResidentTraceIdentity::Port(port) => builder.port(port)?,
+            };
             let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
+                ResidentCallTraceShape::PortOpen { .. } => "open",
+                ResidentCallTraceShape::PortClosed => "closed",
                 ResidentCallTraceShape::GarbageCollection { major, start, .. } => {
                     match (*major, *start) {
                         (true, true) => "gc_major_start",
@@ -2877,6 +2987,12 @@ impl ResidentCallTraceRecipe {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let data = match &plan_shape {
+                ResidentCallTraceShape::PortOpen { owner, .. } => builder.pid(owner.clone())?,
+                ResidentCallTraceShape::PortClosed => builder.existing(
+                    roots
+                        .first()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
                 ResidentCallTraceShape::Spawn { child, .. } => builder.pid(child.clone())?,
                 ResidentCallTraceShape::GarbageCollection { info, .. } => {
                     let mut list = builder.nil()?;
@@ -2945,7 +3061,10 @@ impl ResidentCallTraceRecipe {
                     )?,
                 },
             };
-            let payload = if let ResidentCallTraceShape::Spawn {
+            let payload = if let ResidentCallTraceShape::PortOpen { driver_name, .. } = &plan_shape
+            {
+                Some(builder.atom(driver_name.clone())?)
+            } else if let ResidentCallTraceShape::Spawn {
                 module, function, ..
             } = &plan_shape
             {
@@ -3051,6 +3170,7 @@ impl ResidentCallTraceRecipe {
             return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
         }
         match self.kind {
+            ResidentCallTraceRecipeKind::PortClosed { reason } => roots.push(reason),
             ResidentCallTraceRecipeKind::Spawn { arguments, .. } => roots.push(arguments),
             ResidentCallTraceRecipeKind::Call {
                 arguments, result, ..
@@ -3071,11 +3191,21 @@ impl ResidentCallTraceRecipe {
 
     fn from_prepared_parts(
         roots: Vec<OwnedTerm>,
-        tracee: dreamvm_term::Pid,
+        tracee: ResidentTraceIdentity,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
         shape: ResidentCallTraceShape,
     ) -> Self {
         let kind = match shape {
+            ResidentCallTraceShape::PortOpen { owner, driver_name } => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::PortOpen { owner, driver_name }
+            }
+            ResidentCallTraceShape::PortClosed => {
+                let mut roots = roots.into_iter();
+                let reason = roots.next().expect("one Port closed reason is retained");
+                debug_assert!(roots.next().is_none());
+                ResidentCallTraceRecipeKind::PortClosed { reason }
+            }
             ResidentCallTraceShape::Spawn {
                 spawned,
                 child,
@@ -3214,7 +3344,7 @@ impl ResidentExceptionFromTraceRecipe {
     ) -> Self {
         Self {
             inner: ResidentCallTraceRecipe {
-                tracee,
+                tracee: ResidentTraceIdentity::Process(tracee),
                 timestamp,
                 kind: ResidentCallTraceRecipeKind::ExceptionFrom {
                     module,
@@ -5329,7 +5459,7 @@ pub struct PrevalidatedResidentCallTracePublication {
     reservation: InboxMessageInsertionReservation,
     roots: Option<Vec<OwnedTerm>>,
     plan: Option<PreparedTermBuildPlan>,
-    tracee: dreamvm_term::Pid,
+    tracee: ResidentTraceIdentity,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     shape: ResidentCallTraceShape,
     output: ExecutionWord,

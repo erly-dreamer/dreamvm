@@ -3019,7 +3019,8 @@ impl PendingSelectedPortTrace {
                 0,
             ) => Some(target),
             (ResidentTracePortParts::Spawn { arguments, .. }, 0) => Some(arguments),
-            (ResidentTracePortParts::Exit { reason, .. }, 0) => Some(reason),
+            (ResidentTracePortParts::Exit { reason, .. }, 0)
+            | (ResidentTracePortParts::PortClosed { reason, .. }, 0) => Some(reason),
             (ResidentTracePortParts::Receive { message, .. }, 0) => Some(message),
             (ResidentTracePortParts::ReturnFrom { value, .. }, 0)
             | (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
@@ -3073,6 +3074,8 @@ impl PendingSelectedPortTrace {
                 | dreamvm_process::inbox::ResidentTracePortParts::Spawn { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::Schedule { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::GarbageCollection { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortOpen { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::PortClosed { .. }
         ));
         let mut charged = 0usize;
         if let Some(source) = self.role(0) {
@@ -3264,6 +3267,12 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::PortOpen {
+                tracee, timestamp, ..
+            } => (Event::Port(tracee.clone()), *timestamp, 5, "open"),
+            Parts::PortClosed {
+                tracee, timestamp, ..
+            } => (Event::Port(tracee.clone()), *timestamp, 4, "closed"),
             Parts::GarbageCollection {
                 tracee,
                 timestamp,
@@ -3271,7 +3280,7 @@ impl PendingSelectedPortTrace {
                 start,
                 ..
             } => (
-                tracee,
+                Event::Pid(tracee.clone()),
                 *timestamp,
                 4,
                 match (*major, *start) {
@@ -3286,14 +3295,19 @@ impl PendingSelectedPortTrace {
                 timestamp,
                 operation,
                 ..
-            } => (tracee, *timestamp, 4, operation.atom_name()),
+            } => (
+                Event::Pid(tracee.clone()),
+                *timestamp,
+                4,
+                operation.atom_name(),
+            ),
             Parts::Spawn {
                 tracee,
                 timestamp,
                 spawned,
                 ..
             } => (
-                tracee,
+                Event::Pid(tracee.clone()),
                 *timestamp,
                 5,
                 if *spawned { "spawned" } else { "spawn" },
@@ -3303,14 +3317,19 @@ impl PendingSelectedPortTrace {
                 timestamp,
                 operation,
                 ..
-            } => (tracee, *timestamp, 4, operation.atom_name()),
+            } => (
+                Event::Pid(tracee.clone()),
+                *timestamp,
+                4,
+                operation.atom_name(),
+            ),
             Parts::Name {
                 tracee,
                 timestamp,
                 registered,
                 ..
             } => (
-                tracee,
+                Event::Pid(tracee.clone()),
                 *timestamp,
                 4,
                 if *registered {
@@ -3321,37 +3340,37 @@ impl PendingSelectedPortTrace {
             ),
             Parts::Exit {
                 tracee, timestamp, ..
-            } => (tracee, *timestamp, 4, "exit"),
+            } => (Event::Pid(tracee.clone()), *timestamp, 4, "exit"),
             Parts::Receive {
                 tracee, timestamp, ..
-            } => (tracee, *timestamp, 4, "receive"),
+            } => (Event::Pid(tracee.clone()), *timestamp, 4, "receive"),
             Parts::Call {
                 tracee,
                 timestamp,
                 result,
                 ..
             } => (
-                tracee,
+                Event::Pid(tracee.clone()),
                 *timestamp,
                 if result.is_some() { 5 } else { 4 },
                 "call",
             ),
             Parts::ReturnFrom {
                 tracee, timestamp, ..
-            } => (tracee, *timestamp, 5, "return_from"),
+            } => (Event::Pid(tracee.clone()), *timestamp, 5, "return_from"),
             Parts::ReturnTo {
                 tracee, timestamp, ..
-            } => (tracee, *timestamp, 4, "return_to"),
+            } => (Event::Pid(tracee.clone()), *timestamp, 4, "return_to"),
             Parts::ExceptionFrom {
                 tracee, timestamp, ..
-            } => (tracee, *timestamp, 5, "exception_from"),
+            } => (Event::Pid(tracee.clone()), *timestamp, 5, "exception_from"),
             Parts::Send {
                 tracee,
                 timestamp,
                 operation,
                 ..
             } => (
-                tracee,
+                Event::Pid(tracee.clone()),
                 *timestamp,
                 5,
                 match operation {
@@ -3383,7 +3402,7 @@ impl PendingSelectedPortTrace {
                 "trace"
             })),
         )?;
-        push_port_trace_scalar(&mut segments, Event::Pid(tracee.clone()))?;
+        push_port_trace_scalar(&mut segments, tracee)?;
         push_port_trace_scalar(
             &mut segments,
             Event::Atom(erly_symbols::Atom::known(operation)),
@@ -3452,7 +3471,9 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::Spawn { .. }
+            Parts::PortOpen { .. }
+            | Parts::PortClosed { .. }
+            | Parts::Spawn { .. }
             | Parts::Relationship { .. }
             | Parts::Name { .. }
             | Parts::Exit { .. }
@@ -3460,6 +3481,15 @@ impl PendingSelectedPortTrace {
             | Parts::Send { .. } => {}
         }
         match &self.parts {
+            Parts::PortOpen {
+                owner, driver_name, ..
+            } => {
+                push_port_trace_scalar(&mut segments, Event::Pid(owner.clone()))?;
+                push_port_trace_scalar(&mut segments, Event::Atom(driver_name.clone()))?;
+            }
+            Parts::PortClosed { .. } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            }
             Parts::Spawn {
                 child,
                 module,

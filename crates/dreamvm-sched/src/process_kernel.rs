@@ -7751,12 +7751,15 @@ fn prepare_selected_receive_trace_batch(
             )));
             continue;
         }
-        let destination =
-            match selected_builtin_tracer_destination(&route.destination, &tracee, port_table) {
-                Ok(Some(destination)) => destination,
-                Ok(None) => continue,
-                Err(()) => return SelectedReceiveTracePreparation::Pending,
-            };
+        let destination = match selected_builtin_tracer_destination(
+            &route.destination,
+            Some(&tracee),
+            port_table,
+        ) {
+            Ok(Some(destination)) => destination,
+            Ok(None) => continue,
+            Err(()) => return SelectedReceiveTracePreparation::Pending,
+        };
         match destination {
             SelectedTraceDestination::Process(tracer) => {
                 let delivery_route = match state.prepare_resident_delivery_route(&tracer) {
@@ -16023,19 +16026,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             );
         }
-        let tracer = match selected_builtin_tracer_destination(&tracer, tracee, Some(port_table)) {
-            Ok(Some(tracer)) => tracer,
-            Ok(None) => {
-                let retirement =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(recipe))).err();
-                return RunningResidentExceptionFromSettlement::Settled(retirement);
-            }
-            Err(()) => {
-                return RunningResidentExceptionFromSettlement::Settled(Some(Box::new(
-                    "selected exception_from tracer module is unsupported",
-                )));
-            }
-        };
+        let tracer =
+            match selected_builtin_tracer_destination(&tracer, Some(tracee), Some(port_table)) {
+                Ok(Some(tracer)) => tracer,
+                Ok(None) => {
+                    let retirement =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(recipe)))
+                            .err();
+                    return RunningResidentExceptionFromSettlement::Settled(retirement);
+                }
+                Err(()) => {
+                    return RunningResidentExceptionFromSettlement::Settled(Some(Box::new(
+                        "selected exception_from tracer module is unsupported",
+                    )));
+                }
+            };
         let tracer = match tracer {
             SelectedTraceDestination::Process(tracer) => tracer,
             SelectedTraceDestination::Port(port) => {
@@ -16399,7 +16404,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let destination = match selected_builtin_tracer_destination(
                 &destination,
-                &task.pid,
+                Some(&task.pid),
                 Some(port_table),
             ) {
                 Ok(Some(destination)) => destination,
@@ -22669,7 +22674,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 tracer: tracer @ SelectedTraceDestination::Module { .. },
                 recipe,
                 flags,
-            } => match selected_builtin_tracer_destination(&tracer, recipe.tracee(), port_table) {
+            } => match selected_builtin_tracer_destination(
+                &tracer,
+                Some(recipe.tracee()),
+                port_table,
+            ) {
                 Ok(Some(destination)) => Self::advance_selected_ordinary_send_trace(
                     context,
                     port_table,
@@ -38925,8 +38934,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }));
                 continue;
             }
-            let destination =
-                selected_builtin_tracer_destination(&route.destination, &tracee, Some(port_table))?;
+            let destination = selected_builtin_tracer_destination(
+                &route.destination,
+                Some(&tracee),
+                Some(port_table),
+            )?;
             let Some(destination) = destination else {
                 continue;
             };
@@ -50237,7 +50249,7 @@ fn selected_trace4_endpoint(
 #[cfg(feature = "beam")]
 fn selected_builtin_tracer_destination(
     destination: &dreamvm_trace::registry::SelectedTraceDestination,
-    tracee: &DreamPid,
+    tracee: Option<&DreamPid>,
     port_table: Option<&dreamvm_port::PortTable>,
 ) -> Result<Option<dreamvm_trace::registry::SelectedTraceDestination>, ()> {
     use dreamvm_trace::registry::SelectedTraceDestination as Destination;
@@ -50258,7 +50270,9 @@ fn selected_builtin_tracer_destination(
             }
             let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
             match (pid, port) {
-                (Some(pid), None) if pid != *tracee => Ok(Some(Destination::Process(pid))),
+                (Some(pid), None) if !tracee.is_some_and(|tracee| pid == *tracee) => {
+                    Ok(Some(Destination::Process(pid)))
+                }
                 (Some(_), None) | (None, None) => Ok(None),
                 (None, Some(port)) => match port_table {
                     Some(table) => Ok(table

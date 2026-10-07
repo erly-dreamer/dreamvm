@@ -254,6 +254,9 @@ impl SelectedTracerEventDocumentSession {
     /// loaded NIF generation omits the corresponding optional callback.
     pub(crate) fn event_kind(&self) -> (&'static str, &'static str) {
         match &self.parts {
+            ResidentTracePortParts::PortOpen { .. } | ResidentTracePortParts::PortClosed { .. } => {
+                ("enabled_ports", "trace_ports")
+            }
             ResidentTracePortParts::Send {
                 operation: ResidentSendTraceOperation::Receive,
                 ..
@@ -342,6 +345,21 @@ impl SelectedTracerEventDocumentSession {
 
     fn prepare_plans(&self) -> Result<[Plan; 5], ()> {
         let (tag, tracee, message, extra, result) = match &self.parts {
+            ResidentTracePortParts::PortOpen {
+                tracee,
+                owner,
+                driver_name,
+                ..
+            } => (
+                "open",
+                port(tracee)?,
+                pid(owner),
+                Some(named_atom(driver_name)),
+                None,
+            ),
+            ResidentTracePortParts::PortClosed { tracee, reason, .. } => {
+                ("closed", port(tracee)?, Plan::owned(reason), None, None)
+            }
             ResidentTracePortParts::Spawn {
                 spawned,
                 tracee,
@@ -352,7 +370,7 @@ impl SelectedTracerEventDocumentSession {
                 ..
             } => (
                 if *spawned { "spawned" } else { "spawn" },
-                tracee,
+                pid(tracee),
                 pid(child),
                 Some(mfa(module, function, Plan::owned(arguments))?),
                 None,
@@ -376,7 +394,7 @@ impl SelectedTracerEventDocumentSession {
                 for (key, value) in ResidentGcTraceInfo::KEYS.iter().zip(info.values) {
                     rows.push(Plan::Tuple(fields([atom(key), integer(value)])?));
                 }
-                (tag, tracee, Plan::List(rows), None, None)
+                (tag, pid(tracee), Plan::List(rows), None, None)
             }
             ResidentTracePortParts::Schedule {
                 tracee,
@@ -390,7 +408,7 @@ impl SelectedTracerEventDocumentSession {
                     }
                     None => integer(0),
                 };
-                (operation.atom_name(), tracee, message, None, None)
+                (operation.atom_name(), pid(tracee), message, None, None)
             }
             ResidentTracePortParts::Relationship {
                 tracee,
@@ -402,7 +420,7 @@ impl SelectedTracerEventDocumentSession {
                     ResidentRelationshipTraceTarget::Pid(value) => pid(value),
                     ResidentRelationshipTraceTarget::Owned(value) => Plan::owned(value),
                 };
-                (operation.atom_name(), tracee, message, None, None)
+                (operation.atom_name(), pid(tracee), message, None, None)
             }
             ResidentTracePortParts::Name {
                 tracee,
@@ -415,13 +433,13 @@ impl SelectedTracerEventDocumentSession {
                 } else {
                     "unregister"
                 },
-                tracee,
+                pid(tracee),
                 named_atom(name),
                 None,
                 None,
             ),
             ResidentTracePortParts::Exit { tracee, reason, .. } => {
-                ("exit", tracee, Plan::owned(reason), None, None)
+                ("exit", pid(tracee), Plan::owned(reason), None, None)
             }
             ResidentTracePortParts::Call {
                 tracee,
@@ -437,7 +455,7 @@ impl SelectedTracerEventDocumentSession {
                     .map_or_else(|| integer(*arity as usize), Plan::owned);
                 (
                     "call",
-                    tracee,
+                    pid(tracee),
                     mfa(module, function, last)?,
                     None,
                     result
@@ -459,7 +477,7 @@ impl SelectedTracerEventDocumentSession {
                 ..
             } => (
                 "return_from",
-                tracee,
+                pid(tracee),
                 mfa(module, function, integer(*arity as usize))?,
                 Some(Plan::owned(value)),
                 None,
@@ -472,7 +490,7 @@ impl SelectedTracerEventDocumentSession {
                 ..
             } => (
                 "return_to",
-                tracee,
+                pid(tracee),
                 mfa(module, function, integer(*arity as usize))?,
                 None,
                 None,
@@ -493,7 +511,7 @@ impl SelectedTracerEventDocumentSession {
                 };
                 (
                     "exception_from",
-                    tracee,
+                    pid(tracee),
                     mfa(module, function, integer(*arity as usize))?,
                     Some(Plan::Tuple(fields([atom(class), Plan::owned(value)])?)),
                     None,
@@ -515,7 +533,7 @@ impl SelectedTracerEventDocumentSession {
                 };
                 (
                     tag,
-                    tracee,
+                    pid(tracee),
                     Plan::owned(message),
                     Some(target(destination)?),
                     None,
@@ -523,7 +541,7 @@ impl SelectedTracerEventDocumentSession {
             }
             ResidentTracePortParts::Receive {
                 tracee, message, ..
-            } => ("receive", tracee, Plan::owned(message), None, None),
+            } => ("receive", pid(tracee), Plan::owned(message), None, None),
         };
         let mut options = Vec::new();
         options.try_reserve_exact(4).map_err(|_| ())?;
@@ -548,7 +566,7 @@ impl SelectedTracerEventDocumentSession {
         Ok([
             atom(tag),
             Plan::owned(&self.state),
-            pid(tracee),
+            tracee,
             message,
             Plan::Map(options),
         ])
