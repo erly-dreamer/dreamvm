@@ -70,22 +70,38 @@ fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
 
 #[test]
 fn debugger_autohit_restores_live_heap_roots_after_collection() {
-    // Pinned OTP 29.0.5 +D returns six true values. Its disassembly retains
-    // debug_line Live=3 before live_target/3 constructs the result tuple.
+    // Pinned OTP 29.0.5 +D returns {{true,true,true,true,true,true},{true,true}}.
+    // Its disassembly retains Live=3 before live_target/3 builds the tuple.
     let mut harness = Harness::new();
     harness.configure_debugger(true);
     harness
         .load_fixture(FIXTURE)
         .expect("auto-hit fixture loads");
     let result = harness
-        .run_scheduled_etf(FIXTURE, "live_roots", &[])
+        .run_scheduled_etf(FIXTURE, "traced_live_roots", &[])
         .result
         .map(portable)
-        .unwrap_or_else(|e| panic!("live_roots/0 raised: {e}"));
+        .unwrap_or_else(|error| match error {
+            dreamvm::VmError::CallError(error) => match *error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "traced_live_roots/0 raised {class:?}: {:?}, stacktrace: {:?}",
+                        portable(reason),
+                        portable(stacktrace),
+                    )
+                }
+                error => panic!("traced_live_roots/0 failed: {error}"),
+            },
+            error => panic!("traced_live_roots/0 failed: {error}"),
+        });
     assert_eq!(
         result,
-        Term::Tuple(vec![atom("true"); 6]),
-        "auto-hit preserves live X arguments across debugger suspension and GC"
+        Term::Tuple(vec![
+            Term::Tuple(vec![atom("true"); 6]),
+            Term::Tuple(vec![atom("true"); 2]),
+        ]),
+        "auto-hit preserves live roots and traces the loaded helper call and ok return"
     );
 }
 

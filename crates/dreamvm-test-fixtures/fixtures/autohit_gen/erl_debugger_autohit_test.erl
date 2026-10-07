@@ -20,7 +20,7 @@
 %%
 %% Compiled with +beam_debug_info via fixtures/autohit_gen/gen.escript.
 -module(erl_debugger_autohit_test).
--export([run/0, target/1, badkey/0, live_roots/0, live_target/3]).
+-export([run/0, target/1, badkey/0, live_roots/0, live_target/3, traced_live_roots/0]).
 
 target(X) ->
     X * 2 + 1.
@@ -96,3 +96,28 @@ live_roots() ->
      HitLine =:= 70,
      Suspended, Collected,
      Completed =:= {ExpectedA, ExpectedB, ExpectedC}}.
+
+%% The automatically entered loaded helper is a genuine globally traced call.
+traced_live_roots() ->
+    Parent = self(),
+    Tracer = spawn(fun() -> helper_trace(Parent) end),
+    1 = erlang:trace_pattern({erts_internal, breakpoint, 4},
+                            [{'_', [], [{return_trace}]}], []),
+    _ = erlang:trace(new, true, [call, {tracer, Tracer}]),
+    Roots = live_roots(),
+    Trace = receive {helper_trace, Tracer, Verdict} -> Verdict
+            after 2000 -> timed_out
+            end,
+    _ = erlang:trace(new, false, [call]),
+    1 = erlang:trace_pattern({erts_internal, breakpoint, 4}, false, []),
+    {Roots, Trace}.
+
+helper_trace(Parent) ->
+    receive
+        {trace, Worker, call,
+         {erts_internal, breakpoint, [?MODULE, live_target, 3, 70]}} ->
+            receive
+                {trace, Worker, return_from, {erts_internal, breakpoint, 4}, ok} ->
+                    Parent ! {helper_trace, self(), {true, true}}
+            end
+    end.
