@@ -106,3 +106,18 @@ module loading has begun. Debugger timing remains excluded. The unrelated
 runtime-debugger local interception now rejects module and arity before pure
 function metadata probes; matching interception retains the same checks.
 The original timeout and its remaining cause are still open.
+
+Pinned OTP's `erl_eval:exprs/2` runs `check_command/2` before evaluation.
+That check calls `erl_lint:exprs_opt/3`, whose `set_file(Exprs, "nofile")`
+rewrites the complete expression annotations through `erl_parse:map_anno/2`
+and `erl_anno:set_file/2`. The decimal binary input names one integer AST node
+per compiled byte. This source chain supplies a concrete pre-evaluation reason
+to reach the observed annotation function; the single stopped MFA does not
+prove its caller chain or establish a dominant cost. The required OTP lint
+traversal cannot be skipped to make the deadline pass.
+
+The reachable public process resolver and selected call-route snapshot no
+longer construct temporary module and function strings on ordinary untraced
+local-call misses. Their affected resolver and trace checks pass. The original
+module-load deadline still fails, so these allocation removals do not establish
+a latency improvement or close the remaining evaluation cost.
