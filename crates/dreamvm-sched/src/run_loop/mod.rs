@@ -1197,6 +1197,40 @@ fn settle_running_pending_stateless_bif<'scope>(
     }
 }
 
+// Classify only the selected simple installer family.
+fn selected_simple_materialization_request(error: InterpError) -> PendingResidentMaterialization {
+    match error {
+        InterpError::OperandMaterializationRequested { request } => {
+            PendingResidentMaterialization::Operand(request)
+        }
+        InterpError::ListDeconstructionRequested { request } => {
+            PendingResidentMaterialization::ListDeconstruction(request)
+        }
+        InterpError::TupleElementProjectionRequested { request } => {
+            PendingResidentMaterialization::TupleElement(request)
+        }
+        InterpError::UpdateRecordMaterializationRequested { request } => {
+            PendingResidentMaterialization::UpdateRecord(request)
+        }
+        InterpError::PersistentTermSettlementRequested { request } => {
+            PendingResidentMaterialization::PersistentTerm(request)
+        }
+        InterpError::EtsSettlementRequested { request } => {
+            PendingResidentMaterialization::Ets(request)
+        }
+        InterpError::SelectValMaterializationRequested { request } => {
+            PendingResidentMaterialization::SelectVal(request)
+        }
+        InterpError::PutRecordMaterializationRequested { request } => {
+            PendingResidentMaterialization::PutRecord(request)
+        }
+        InterpError::ModuleInfoMaterializationRequested { request } => {
+            PendingResidentMaterialization::ModuleInfo(request)
+        }
+        _ => unreachable!("only simple materialization requests enter this classifier"),
+    }
+}
+
 #[inline(never)]
 fn settle_running_non_send_materialization<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
@@ -6237,6 +6271,62 @@ impl Scheduler {
                         }
 
                         match iteration_result {
+                            Err(
+                                error @ (InterpError::OperandMaterializationRequested { .. }
+                                | InterpError::ListDeconstructionRequested { .. }
+                                | InterpError::TupleElementProjectionRequested { .. }
+                                | InterpError::UpdateRecordMaterializationRequested {
+                                    ..
+                                }
+                                | InterpError::PersistentTermSettlementRequested { .. }
+                                | InterpError::EtsSettlementRequested { .. }
+                                | InterpError::SelectValMaterializationRequested { .. }
+                                | InterpError::PutRecordMaterializationRequested { .. }
+                                | InterpError::ModuleInfoMaterializationRequested { .. }),
+                            ) => {
+                                let request = selected_simple_materialization_request(error);
+                                slot.restore_default_message_wakes(iteration_wakeups);
+                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                if let Some(elapsed) = iteration_elapsed {
+                                    operand_materialization_elapsed += elapsed;
+                                }
+                                match settle_running_non_send_materialization(
+                                    &mut active_kernel,
+                                    task,
+                                    &mut heap_scope,
+                                    slot,
+                                    request,
+                                ) {
+                                    PendingResidentMaterializationAttempt::Installed => continue,
+                                    PendingResidentMaterializationAttempt::Retry(request) => {
+                                        task.pending_resident_materialization.set(Some(request));
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    PendingResidentMaterializationAttempt::Fatal(error) => {
+                                        break (
+                                            Err(error),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed
+                                                .map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    _ => unreachable!(
+                                        "simple materialization retains its original install outcomes"
+                                    ),
+                                }
+                            }
                             Err(InterpError::LexicalSemanticWorkspaceRequested {
                                 resume_ip: _,
                             }) => {
@@ -6517,46 +6607,6 @@ impl Scheduler {
                                     }
                                 }
                             }
-                            Err(InterpError::OperandMaterializationRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_operand_materialization(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::Operand(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::OperandMaterializationFailed(failure)),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
                             Err(InterpError::GetMapElementsSettlementRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
@@ -6753,212 +6803,6 @@ impl Scheduler {
                             }
                         }
                             }
-                            Err(InterpError::ListDeconstructionRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_list_deconstruction(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::ListDeconstruction(
-                                                request,
-                                            ),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::ListDeconstructionFailed(failure)),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(InterpError::TupleElementProjectionRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_tuple_element_projection(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::TupleElement(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::TupleElementProjectionFailed(failure)),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(InterpError::UpdateRecordMaterializationRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_update_record_materialization(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::UpdateRecord(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::UpdateRecordMaterializationFailed(
-                                                failure,
-                                            )),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(InterpError::PersistentTermSettlementRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_persistent_term_settlement(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::PersistentTerm(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::PersistentTermSettlementFailed(
-                                                failure,
-                                            )),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(InterpError::EtsSettlementRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_ets_settlement(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::Ets(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::EtsSettlementFailed(failure)),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
                             Err(InterpError::ResidentNifInitSettlementRequested { request }) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
@@ -7037,132 +6881,6 @@ impl Scheduler {
                                     _ => unreachable!(
                                         "fresh NIF init retains its original settlement purposes"
                                     ),
-                                }
-                            }
-                            Err(InterpError::SelectValMaterializationRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_select_val_materialization(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::SelectVal(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::SelectValMaterializationFailed(
-                                                failure,
-                                            )),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(InterpError::PutRecordMaterializationRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_put_record_materialization(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::PutRecord(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::PutRecordMaterializationFailed(
-                                                failure,
-                                            )),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(InterpError::ModuleInfoMaterializationRequested { request }) => {
-                                slot.restore_default_message_wakes(iteration_wakeups);
-                                slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                                *slot.deleted_modules_scratch = iteration_deleted_modules;
-                                if let Some(elapsed) = iteration_elapsed {
-                                    operand_materialization_elapsed += elapsed;
-                                }
-                                match active_kernel.install_running_module_info_materialization(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                ) {
-                                    RunningResidentMaterialization::Installed => continue,
-                                    RunningResidentMaterialization::Retry(request) => {
-                                        task.pending_resident_materialization.set(Some(
-                                            PendingResidentMaterialization::ModuleInfo(request),
-                                        ));
-                                        break (
-                                            Err(InterpError::Yielded {
-                                                resume_ip: task.interp.ip,
-                                            }),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
-                                    RunningResidentMaterialization::Fatal(failure) => {
-                                        break (
-                                            Err(InterpError::ModuleInfoMaterializationFailed(
-                                                failure,
-                                            )),
-                                            slot.take_default_message_wakes(),
-                                            slot.take_default_signal_wakes(),
-                                            std::mem::take(slot.deleted_modules_scratch),
-                                            iteration_elapsed
-                                                .map(|_| operand_materialization_elapsed),
-                                        );
-                                    }
                                 }
                             }
                             Err(InterpError::SelectedTracePatternSourceRequested { request }) => {
