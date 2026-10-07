@@ -80,48 +80,44 @@ empty. The semantic young limit is 233 words; it is not the physical requested
 allocation. These current capacities rule out excess register or direct-heap
 backing on this worker, without asserting a historical allocation layout.
 
-## Source comparison for the retained birth ticket
+## Correction to the birth-ticket attribution
 
 The source snapshot attached to the October 6 density report is a source
-comparator, not proven source provenance for its measured executable. Its
-ordinary local BEAM spawn uses `admit_selected_local_beam_child` and seats
-`PendingPlan::Beam`. At that snapshot, `ResidentBody::new` extracts startup
-cleanup only from native host and fiber plans; an ordinary BEAM plan installs
-no startup cleanup ticket. The historical raw campaign records an executable
-hash, fixture hash and harness hash, but no source revision or resolved build
-features that bind that executable to this source snapshot.
+comparator, not proven provenance for its measured executable. Its raw campaign
+records executable, fixture and harness hashes, but no source revision or
+resolved features binding that executable to the snapshot. This limits exact
+historical layout attribution without invalidating its recorded observations.
 
-Current selected BEAM birth calls `SelectedBeamBirthReceipt::prepare`, which
-creates an `ExactChildCleanup` and its separate `Arc<StartupCloseTicket>`.
-`bind_beam_birth_cleanup` installs this original ticket in the child's resident
-body. Releasing the admitted drive gate removes its binding while retaining
-the ticket for exact accepted late-close arbitration. This is a newly retained
-allocation for ordinary BEAM children relative to the source comparator, even
-though the ticket type already exists there for native and fiber startup.
+The earlier prediction that ordinary local BEAM workers retain a new startup
+ticket generalized the routed birth receipt to a different admission path.
+The current single-scheduler `spawn_idle:spawn_ready/1` uses `spawn/3` and
+`admit_selected_local_beam_child`. That path installs `PendingPlan::Beam`
+without `SelectedBeamBirthReceipt::prepare` or `bind_beam_birth_cleanup`.
+`ResidentBody::new` extracts startup cleanup from native and fiber plans;
+ordinary `PendingPlan::Beam` takes its `(None, None)` branch. The routed birth
+receipt still owns its required ticket, but it does not describe this worker.
 
-This source finding identifies a candidate beyond the measured parked cleanup
-Vec, register capacities and direct B5 allocation. It supplies neither the
-ticket's allocator usable size nor an attribution of the full density gap.
-The direct Task field list is unchanged across these source boundaries; the
-new cold materialization variants do not retain backing in the observed
-parked worker's zero-capacity seat. The next bounded attribution is the same
-qualified worker's original ticket backing and retained claims. Removing
-required late-close authority, choosing packing policy or inventing an
-acceptance margin does not follow from this evidence.
+A qualified observation of the current ordinary default executable, binary
+SHA256 `2b5f0676b26b49ce65023c4f011c2f649d13b5956abed24e57229c7b684b7e04`,
+reads the original Current resident lender when `spawn_idle:idle_park/0`
+parks at resume IP 288. Its selected `Option<ExactChildCleanup>::None` unit
+and constructor rendering prove `startup_cleanup=None`. The
+[script](../evidence/c1-authority-density-2026-10-07/ticket-current.gdb.gz),
+[observation](../evidence/c1-authority-density-2026-10-07/ticket-current.log.gz)
+and execution result (local artifact)
+bind that separate diagnostic. No inferior function executes. The observation
+qualifies this current worker, not an older executable or a population census.
 
-A read-only [DWARF type observation](../evidence/c1-owner-exit-density-2026-10-07/ticket-layout.log.gz)
-uses the same frozen density executable. Its `StartupCloseTicket` payload is
-192 nominal bytes. This excludes the Arc header, allocator rounding and any
-separate retained backing. It does not measure a particular parked ticket or
-explain the full campaign difference.
+The historical read-only
+[DWARF type observation](../evidence/c1-owner-exit-density-2026-10-07/ticket-layout.log.gz)
+reports a nominal 192-byte `StartupCloseTicket` payload. It excludes the Arc
+header, allocator rounding and separate backing. The current capture also
+reports nominal ticket size 192, `ExactChildCleanup` size 80 and terminal
+cleanup element size 4,800 bytes. Type sizes do not establish allocation usable
+sizes or prove a ticket is installed; the selected None above disproves its
+retention on this worker.
 
-Current source retains the released BEAM child's exact PID, generation, birth
-intent and startup ticket in `ExactChildCleanup`, with no native runtime slot.
-Gate release drops only its drive-gate binding. In the uncomplicated live
-path the ticket is still armed and incomplete, with no selected result or
-retained lifecycle reason. This is a source expectation, not an observation of
-a particular parked ticket or its Arc strong count. Generic claimed-close
-selection still qualifies the original ticket by pointer identity, and
-physical close completes it. Completing or deleting that ticket at gate
-release would alter those consumers; no complete authority handoff supporting
-such deletion is proved. This finding does not close the resource gate.
+The mistaken ticket prediction supplies no explanation for the historical
+about 2 KiB per-worker difference. That difference and the C1 resource gate
+remain open. No required late-close authority is deleted, no runtime policy
+changes, and no numeric acceptance margin follows from this correction.

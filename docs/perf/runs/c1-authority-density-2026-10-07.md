@@ -61,8 +61,15 @@ nested-map/Fragment/binary-manifest lifetime through ordinary full GC, alive
 live-root shrink, detached output, and final owner death. Existing focused Miri
 collection evidence also passes. These establish ownership and requested/usable
 allocation laws described in [the GC scope](../../crates/dreamvm-gc.md), not
-aggregate RSS, a population floor, or a shrink ratio. Pending birth-ticket
-attribution is not part of this packet.
+aggregate RSS, a population floor, or a shrink ratio.
+
+A separate qualified parked-worker observation proves the current ordinary
+local worker has `startup_cleanup=None`. The earlier retained-ticket prediction
+confused local admission with the routed birth receipt; the
+[owner-exit report correction](c1-owner-exit-density-2026-10-07.md#correction-to-the-birth-ticket-attribution)
+records the exact source path, executable binding and diagnostic limits.
+Nominal ticket size is not retained memory on this worker and does not explain
+the historical density difference. Resource acceptance remains open.
 
 ## Replay
 
