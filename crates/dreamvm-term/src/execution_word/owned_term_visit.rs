@@ -305,6 +305,20 @@ pub trait OwnedTermBoundedVisitor {
         false
     }
 
+    /// Select retention using the original qualified binary geometry.
+    ///
+    /// These scalars come from the same Fragment observation before retained
+    /// range normalization. Declining preserves ordinary bounded binary events
+    /// without preparing a normalized range. The default preserves existing
+    /// consumers' retention opt-in.
+    fn wants_retained_binary_with_source_geometry(
+        &self,
+        _byte_aligned: bool,
+        _bit_len: u64,
+    ) -> bool {
+        self.wants_retained_binary()
+    }
+
     /// Consume one retained binary leaf instead of ordinary binary events.
     /// The default keeps the balanced ordinary semantic event stream.
     fn retain_binary(&mut self, _range: crate::RetainedBinaryRange) -> Result<bool, Self::Error> {
@@ -1457,7 +1471,9 @@ impl OwnedTermVisitCursor {
                                 }),
                                 work_charged
                             );
-                            if visitor.wants_retained_binary() {
+                            if visitor
+                                .wants_retained_binary_with_source_geometry(byte_aligned, bit_len)
+                            {
                                 let range = match owner.retained_binary_range(resolved) {
                                     Ok(range) => range,
                                     Err(

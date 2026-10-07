@@ -149,13 +149,13 @@ enum SelectedEtfRuntime {
         size: usize,
     },
     EncodeReady {
-        chunks: VecDeque<Box<[u8]>>,
+        chunks: VecDeque<dreamvm_etf::EncodedEtfChunk>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
         next: usize,
         total: usize,
     },
     EncodeFlatten {
-        chunks: VecDeque<Box<[u8]>>,
+        chunks: VecDeque<dreamvm_etf::EncodedEtfChunk>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
         bytes: Vec<u8>,
         chunk_offset: usize,
@@ -1818,7 +1818,7 @@ impl SelectedEtfContinuation {
                     let chunk = chunks.front().expect("nonempty encoded chunk queue");
                     let take = (chunk.len() - chunk_offset).min(byte_budget - copied);
                     let end = chunk_offset + take;
-                    bytes.extend_from_slice(&chunk[chunk_offset..end]);
+                    bytes.extend_from_slice(&chunk.as_ref()[chunk_offset..end]);
                     copied += take;
                     chunk_offset = end;
                     if chunk_offset == chunk.len() {

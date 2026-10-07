@@ -3013,7 +3013,7 @@ pub(crate) struct PendingSelectedPortTraceFlatten {
 }
 
 pub(crate) enum SelectedPortTraceWireSegment {
-    Header(Box<[u8]>),
+    Encoded(dreamvm_etf::EncodedEtfChunk),
     FirstOwned(usize),
     SecondOwned(usize),
 }
@@ -3313,17 +3313,17 @@ impl PendingSelectedPortTrace {
         while work_charged < work_budget.max(1) && flatten.segment_index < flatten.segments.len() {
             let segment = &flatten.segments[flatten.segment_index];
             let bytes: &[u8] = match segment {
-                SelectedPortTraceWireSegment::Header(bytes) => bytes,
-                SelectedPortTraceWireSegment::FirstOwned(index) => &self
+                SelectedPortTraceWireSegment::Encoded(bytes) => bytes.as_ref(),
+                SelectedPortTraceWireSegment::FirstOwned(index) => self
                     .first
                     .as_ref()
                     .expect("one referenced first role is encoded")
-                    .chunks()[*index],
-                SelectedPortTraceWireSegment::SecondOwned(index) => &self
+                    .chunks()[*index].as_ref(),
+                SelectedPortTraceWireSegment::SecondOwned(index) => self
                     .second
                     .as_ref()
                     .expect("one referenced second role is encoded")
-                    .chunks()[*index],
+                    .chunks()[*index].as_ref(),
             };
             let remaining = bytes.len() - flatten.segment_offset;
             let count = remaining.min(work_budget.max(1) - work_charged);
@@ -3787,7 +3787,7 @@ impl PendingSelectedPortTrace {
         let mut total = 0usize;
         for segment in &segments {
             let length = match segment {
-                SelectedPortTraceWireSegment::Header(bytes) => bytes.len(),
+                SelectedPortTraceWireSegment::Encoded(bytes) => bytes.len(),
                 SelectedPortTraceWireSegment::FirstOwned(index) => self
                     .first
                     .as_ref()
@@ -3883,8 +3883,8 @@ fn push_port_trace_header(
     segments
         .try_reserve(1)
         .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
-    segments.push(SelectedPortTraceWireSegment::Header(
-        chunk.into_boxed_slice(),
+    segments.push(SelectedPortTraceWireSegment::Encoded(
+        chunk.into_boxed_slice().into(),
     ));
     Ok(())
 }
@@ -3930,8 +3930,8 @@ fn push_port_trace_unsigned(
     for chunk in &chunks {
         let body = if version {
             version = false;
-            debug_assert_eq!(chunk.first(), Some(&131));
-            &chunk[1..]
+            debug_assert_eq!(chunk.as_ref().first(), Some(&131));
+            &chunk.as_ref()[1..]
         } else {
             chunk.as_ref()
         };
@@ -3950,7 +3950,7 @@ fn push_port_trace_scalar(
     segments
         .try_reserve(chunks.len())
         .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
-    segments.extend(chunks.into_iter().map(SelectedPortTraceWireSegment::Header));
+    segments.extend(chunks.into_iter().map(SelectedPortTraceWireSegment::Encoded));
     Ok(())
 }
 

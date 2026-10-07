@@ -914,3 +914,9 @@ Fragment detachment preserves these copied-arena subwindows under the same
 owner-kind rule as resident validation, including small visible windows.
 Both boundaries check the actual owner extent and binary alignment; native
 resource small values retain their separate whole-value requirement.
+
+Bounded owned-term visitors can qualify retained-binary opt-in using the
+original Fragment's bit length and byte alignment before normalized range
+preparation. Declining follows the original scalar/chunk event stream without
+allocating a normalized range. The default forwards the existing retention
+opt-in, preserving its owner, work-budget and refusal contract.

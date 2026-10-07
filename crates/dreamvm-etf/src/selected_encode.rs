@@ -6,6 +6,7 @@ use dreamvm_term::{
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
     OwnedTermVisitCursorRejection, VmIdentityDomain,
 };
+use erly_etf::EncodedEtfChunk;
 use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 use flate2::{Compress, Compression, FlushCompress, Status};
 
@@ -246,7 +247,7 @@ pub enum SelectedEtfEncodeEvent {
 #[doc(hidden)]
 pub fn selected_encode_scalar_body(
     event: SelectedEtfEncodeEvent,
-) -> Result<Vec<Box<[u8]>>, SelectedEtfEncodeFailure> {
+) -> Result<Vec<EncodedEtfChunk>, SelectedEtfEncodeFailure> {
     if !matches!(
         &event,
         SelectedEtfEncodeEvent::Small(_)
@@ -511,7 +512,7 @@ enum SelectedEtfScalar {
 }
 
 struct SelectedEtfChunkVisitor {
-    chunks: Vec<Box<[u8]>>,
+    chunks: Vec<EncodedEtfChunk>,
     frames: Vec<SelectedEtfFrame>,
     scalar: Option<SelectedEtfScalar>,
     total_len: usize,
@@ -612,7 +613,8 @@ impl SelectedEtfChunkVisitor {
         debug_assert!(total_len <= self.max_len);
         if let SelectedEtfSegment::Bytes(bytes) = segment {
             debug_assert!(self.chunks.len() < self.chunks.capacity());
-            self.chunks.push(bytes.into_boxed_slice());
+            self.chunks
+                .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
         }
         self.total_len = total_len;
         Ok(())
@@ -903,10 +905,15 @@ impl SelectedEtfChunkVisitor {
             })?;
         if !self.size_only {
             if small_header {
-                self.chunks[header_chunk][1] = u8::try_from(digits)
+                self.chunks[header_chunk]
+                    .owned_bytes_mut()
+                    .expect("ETF headers retain copied storage")[1] = u8::try_from(digits)
                     .expect("small bignum header was selected only for a u8 digit count");
             } else {
-                self.chunks[header_chunk][1..5].copy_from_slice(&digits.to_be_bytes());
+                self.chunks[header_chunk]
+                    .owned_bytes_mut()
+                    .expect("ETF headers retain copied storage")[1..5]
+                    .copy_from_slice(&digits.to_be_bytes());
             }
         }
         Ok(())
@@ -1185,7 +1192,10 @@ impl SelectedEtfChunkVisitor {
                 reason: "local fun body exceeds the ETF u32 width",
             })?;
             if !self.size_only {
-                self.chunks[header_chunk][1..5].copy_from_slice(&size.to_be_bytes());
+                self.chunks[header_chunk]
+                    .owned_bytes_mut()
+                    .expect("ETF headers retain copied storage")[1..5]
+                    .copy_from_slice(&size.to_be_bytes());
             }
         }
         Ok(())
@@ -1200,14 +1210,77 @@ impl SelectedEtfChunkVisitor {
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<Box<[u8]>>, EtfError> {
+    fn finish(self) -> Result<Vec<EncodedEtfChunk>, EtfError> {
         self.validate_complete()?;
         Ok(self.chunks)
     }
 }
 
+// The shared wire owner borrows the already qualified immutable range.
+// No source projection or normalization happens during transport writes.
+struct SelectedEtfRetainedBinary(dreamvm_term::RetainedBinaryRange);
+
+impl AsRef<[u8]> for SelectedEtfRetainedBinary {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
     type Error = EtfError;
+
+    fn wants_retained_binary_with_source_geometry(&self, byte_aligned: bool, bit_len: u64) -> bool {
+        byte_aligned && bit_len % 8 == 0
+    }
+
+    fn retain_binary_with_source_alignment(
+        &mut self,
+        range: dreamvm_term::RetainedBinaryRange,
+        byte_aligned: bool,
+    ) -> Result<bool, Self::Error> {
+        if !byte_aligned || range.bit_len() % 8 != 0 {
+            return Ok(false);
+        }
+        if self.scalar.is_some() {
+            return Err(projection("ETF scalar streams overlapped"));
+        }
+        let byte_len = range.bytes().len();
+        let wire_len = byte_len
+            .checked_add(5)
+            .ok_or_else(|| storage("ETF binary wire width overflow"))?;
+        u32::try_from(byte_len).map_err(|_| EtfError::UnsupportedTermShape {
+            reason: "binary exceeds the ETF u32 byte width",
+        })?;
+        // Admit both the original header and payload before either becomes
+        // visible. A refusal leaves the cursor's complete source unadvanced.
+        self.admit_segment(wire_len)?;
+        if self.size_only {
+            self.total_len += wire_len;
+            return Ok(true);
+        }
+        self.chunks
+            .try_reserve(if byte_len == 0 { 1 } else { 2 })
+            .map_err(|_| storage("ETF binary segment table allocation rejected"))?;
+        let mut header = self.allocate_segment(5, "ETF binary header allocation rejected")?;
+        header.push(TAG_BINARY_EXT);
+        header.extend_from_slice(&(byte_len as u32).to_be_bytes());
+        // Empty binaries have only their original header. Shared frame
+        // chunks are nonempty; the cursor still retains the complete source.
+        let payload = if byte_len == 0 {
+            None
+        } else {
+            Some(
+                EncodedEtfChunk::try_from_owner(SelectedEtfRetainedBinary(range))
+                    .map_err(|_source| storage("ETF retained binary owner allocation rejected"))?,
+            )
+        };
+        self.append(header)?;
+        if let Some(payload) = payload {
+            self.chunks.push(payload);
+        }
+        self.total_len += byte_len;
+        Ok(true)
+    }
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
@@ -1477,8 +1550,8 @@ impl SelectedEtfEncodeStream {
     )]
     pub fn push_preencoded_owned_body(
         &mut self,
-        chunks: Vec<Box<[u8]>>,
-    ) -> Result<(), (SelectedEtfEncodeFailure, Vec<Box<[u8]>>)> {
+        chunks: Vec<EncodedEtfChunk>,
+    ) -> Result<(), (SelectedEtfEncodeFailure, Vec<EncodedEtfChunk>)> {
         if chunks.is_empty() || self.visitor.scalar.is_some() {
             return Err((
                 SelectedEtfEncodeFailure::Etf(projection(
@@ -1791,7 +1864,7 @@ impl SelectedEtfEncodeStream {
 
 enum SelectedEtfEncodeFinishState {
     Flatten {
-        chunks: Vec<Box<[u8]>>,
+        chunks: Vec<EncodedEtfChunk>,
         chunk_index: usize,
         chunk_offset: usize,
         body: Vec<u8>,
@@ -1852,7 +1925,7 @@ pub enum SelectedEtfEncodeFinishProgress {
 /// Complete versioned ETF bytes plus unexecuted MagicRef publications.
 #[doc(hidden)]
 pub struct SelectedEtfEncodedTerm {
-    chunks: Vec<Box<[u8]>>,
+    chunks: Vec<EncodedEtfChunk>,
     deferred_magic: SelectedEtfMagicSaveCursor,
     iovec_segments: Vec<SelectedEtfIovecSegment>,
 }
@@ -1865,7 +1938,7 @@ impl SelectedEtfEncodedTerm {
     }
 
     /// Consume the terminal into versioned chunks and its publication cursor.
-    pub fn into_parts(self) -> (Vec<Box<[u8]>>, SelectedEtfMagicSaveCursor) {
+    pub fn into_parts(self) -> (Vec<EncodedEtfChunk>, SelectedEtfMagicSaveCursor) {
         (self.chunks, self.deferred_magic)
     }
 
@@ -1875,7 +1948,7 @@ impl SelectedEtfEncodedTerm {
     pub fn into_iovec_parts(
         self,
     ) -> (
-        Vec<Box<[u8]>>,
+        Vec<EncodedEtfChunk>,
         SelectedEtfMagicSaveCursor,
         Vec<SelectedEtfIovecSegment>,
     ) {
@@ -1886,7 +1959,7 @@ impl SelectedEtfEncodedTerm {
 impl SelectedEtfEncodeFinishSession {
     fn ready_chunks(
         self,
-        chunks: Vec<Box<[u8]>>,
+        chunks: Vec<EncodedEtfChunk>,
         work_charged: usize,
     ) -> SelectedEtfEncodeFinishProgress {
         let wire_len = chunks
@@ -1923,7 +1996,7 @@ impl SelectedEtfEncodeFinishSession {
                     body,
                 } => {
                     while work_charged < byte_budget && *chunk_index < chunks.len() {
-                        let chunk = &chunks[*chunk_index];
+                        let chunk = chunks[*chunk_index].as_ref();
                         let available = chunk.len() - *chunk_offset;
                         let take = available.min(byte_budget - work_charged);
                         if body.try_reserve(take).is_err() {
@@ -2001,7 +2074,10 @@ impl SelectedEtfEncodeFinishSession {
                     match self.options.compression {
                         SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0) => {
                             return self.ready_chunks(
-                                vec![Box::from([VERSION_BYTE]), complete_body.into_boxed_slice()],
+                                vec![
+                                    EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE])),
+                                    EncodedEtfChunk::from(complete_body.into_boxed_slice()),
+                                ],
                                 work_charged,
                             );
                         }
@@ -2091,15 +2167,25 @@ impl SelectedEtfEncodeFinishSession {
                         .saturating_add(compressed.len());
                     if compressed_len > body.len() {
                         let body = std::mem::take(body).into_boxed_slice();
-                        return self
-                            .ready_chunks(vec![Box::from([VERSION_BYTE]), body], work_charged);
+                        return self.ready_chunks(
+                            vec![
+                                EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE])),
+                                EncodedEtfChunk::from(body),
+                            ],
+                            work_charged,
+                        );
                     }
                     let mut header = Vec::with_capacity(6);
                     header.extend_from_slice(&[VERSION_BYTE, TAG_COMPRESSED]);
                     header.extend_from_slice(&uncompressed_len.to_be_bytes());
                     let compressed = std::mem::take(compressed).into_boxed_slice();
-                    return self
-                        .ready_chunks(vec![header.into_boxed_slice(), compressed], work_charged);
+                    return self.ready_chunks(
+                        vec![
+                            EncodedEtfChunk::from(header.into_boxed_slice()),
+                            EncodedEtfChunk::from(compressed),
+                        ],
+                        work_charged,
+                    );
                 }
             }
         }
@@ -2110,7 +2196,7 @@ impl SelectedEtfEncodeFinishSession {
 #[doc(hidden)]
 pub struct SelectedOwnedEtfTerm {
     source: OwnedTerm,
-    chunks: Vec<Box<[u8]>>,
+    chunks: Vec<EncodedEtfChunk>,
     deferred_magic: Vec<DeferredMagicReferenceSave>,
 }
 
@@ -2118,7 +2204,7 @@ impl SelectedOwnedEtfTerm {
     /// Borrow completed version-free segments while retaining their source
     /// and deferred MagicRef publications through destination admission.
     #[must_use]
-    pub fn chunks(&self) -> &[Box<[u8]>] {
+    pub fn chunks(&self) -> &[EncodedEtfChunk] {
         &self.chunks
     }
 
@@ -2137,7 +2223,13 @@ impl SelectedOwnedEtfTerm {
 
     /// Consume the terminal into the exact source, retained wire chunks, and
     /// still-unpublished MagicRef recovery hooks.
-    pub fn into_parts(self) -> (OwnedTerm, Vec<Box<[u8]>>, Vec<DeferredMagicReferenceSave>) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        OwnedTerm,
+        Vec<EncodedEtfChunk>,
+        Vec<DeferredMagicReferenceSave>,
+    ) {
         (self.source, self.chunks, self.deferred_magic)
     }
 }
@@ -2312,12 +2404,12 @@ mod tests {
         TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
     };
 
-    fn decode_chunks(chunks: Vec<Box<[u8]>>) -> Term {
+    fn decode_chunks(chunks: Vec<EncodedEtfChunk>) -> Term {
         let len = 1 + chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
         let mut bytes = Vec::with_capacity(len);
         bytes.push(131);
         for chunk in chunks {
-            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(chunk.as_ref());
         }
         erly_etf::decode_with_prefix(&bytes).expect("segmented ETF body decodes")
     }
@@ -2418,6 +2510,47 @@ mod tests {
     }
 
     #[test]
+    fn retained_binary_window_preserves_backing_and_preadmits_full_wire_width() {
+        let backing: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![0x5a; 4096]);
+        let whole = dreamvm_term::RetainedBinaryRange::try_from_shared_bytes(backing).unwrap();
+        let range = whole.checked_byte_subrange(17, 1024).unwrap();
+        let original = range.bytes().as_ptr();
+        let mut refused = SelectedEtfChunkVisitor::new(1028);
+        assert!(
+            refused
+                .retain_binary_with_source_alignment(range.clone(), true)
+                .is_err()
+        );
+        assert!(refused.chunks.is_empty());
+        assert_eq!(refused.total_len, 0);
+        assert_eq!(range.bytes().as_ptr(), original);
+        let mut visitor = SelectedEtfChunkVisitor::new(1029);
+        assert!(
+            visitor
+                .retain_binary_with_source_alignment(range, true)
+                .unwrap()
+        );
+        let chunks = visitor.finish().unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].as_ref().as_ptr(), original);
+        assert_eq!(chunks[1].len(), 1024);
+        assert_eq!(decode_chunks(chunks), Term::Binary(vec![0x5a; 1024]));
+
+        let empty = whole.checked_byte_subrange(0, 0).unwrap();
+        let mut visitor = SelectedEtfChunkVisitor::new(5);
+        assert!(
+            visitor
+                .retain_binary_with_source_alignment(empty, true)
+                .unwrap()
+        );
+        let chunks = visitor.finish().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+        assert_eq!(chunks[0].as_ref(), &[TAG_BINARY_EXT, 0, 0, 0, 0]);
+        assert_eq!(decode_chunks(chunks), Term::Binary(Vec::new()));
+    }
+
+    #[test]
     fn deep_event_stream_advances_one_admitted_edge_at_a_time() {
         const DEPTH: usize = 1_024;
         let mut visitor = SelectedEtfChunkVisitor::new(u32::MAX as usize);
@@ -2481,7 +2614,10 @@ mod tests {
                 SelectedEtfEncodeFinishProgress::Ready { encoded, .. } => {
                     let (chunks, saves) = encoded.into_parts();
                     assert_eq!(saves.remaining(), 0);
-                    return chunks.into_iter().flatten().collect();
+                    return chunks
+                        .iter()
+                        .flat_map(|chunk| chunk.as_ref().iter().copied())
+                        .collect();
                 }
                 SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
                     panic!("selected encode failed: {error:?}")
@@ -2838,7 +2974,10 @@ mod tests {
         };
         assert!(charges <= BUDGET);
         assert_eq!(chunks.len(), 2);
-        let encoded: Vec<u8> = chunks.into_iter().flatten().collect();
+        let encoded: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.as_ref().iter().copied())
+            .collect();
         assert_eq!(encoded.get(1), Some(&TAG_LOCAL_EXT));
 
         let options = SelectedEtfEncodeOptions::new(
@@ -3006,7 +3145,10 @@ mod tests {
                 }
             }
         };
-        let flattened: Vec<u8> = chunks.into_iter().flatten().collect();
+        let flattened: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.as_ref().iter().copied())
+            .collect();
         assert_eq!(flattened.len(), 75);
         assert_eq!(
             segments,

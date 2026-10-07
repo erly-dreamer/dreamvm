@@ -179,6 +179,8 @@ impl Default for DecodeLimits {
 }
 
 /// Re-exported from `erly-etf`: the ETF `minor_version` selector.
+#[doc(hidden)]
+pub use erly_etf::EncodedEtfChunk;
 pub use erly_etf::MinorVersion;
 pub use error::EtfError;
 #[doc(hidden)]

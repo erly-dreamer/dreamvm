@@ -791,3 +791,10 @@ types; Tokio remains confined to the transport adapter. The direct
 applied `HostOp::QuiescenceFence`; it is a downward layer 9 to layer 7 edge and
 the substrate has no production dependency back to this crate. Layering is
 enforced by `cargo xtask check-layers` and `just gate`.
+
+The selected outbound ETF producer retains fully aligned immutable binary byte
+ranges through the prepared frame's existing segment cursor. Its work budget
+charges semantic traversal rather than constructing a separate copied segment
+for every scalar binary chunk. The original message, token, and deferred
+publications remain with their existing send head until frame admission and
+retirement. Unaligned and partial-byte binaries keep bounded scalar encoding.

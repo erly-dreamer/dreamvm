@@ -28,6 +28,15 @@ passes between decode, callback completion, and mailbox publication.
   The aggregate count uses the host's unsigned width, as OTP's `Uint` size
   traversal does; individual ETF fields keep their wire limits.
 - `SelectedOwnedEtfEncodeSession` encodes detached immutable ownership.
+  Fully byte-aligned binary occurrences retain their qualified immutable
+  range as one shared `EncodedEtfChunk` payload after the ETF header. The
+  original source geometry is qualified before any range normalization;
+  unaligned or partial-byte occurrences retain the bounded scalar traversal.
+  Header and complete payload width are admitted before cursor advancement.
+  Completed segments retain their original source through frame admission,
+  transport refusal, and terminal retirement. Lexical framing, local hashing,
+  and compression borrow these same segments and copy only their existing
+  bounded byte slices; MagicRef publication remains deferred to the consumer.
 - `SelectedEtfEncodeStream::push_preencoded_owned_body` joins one completed
   version-free owned body to an enclosing semantic stream. Capacity and arity
   checks precede mutation; the caller retains the source and deferred MagicRef

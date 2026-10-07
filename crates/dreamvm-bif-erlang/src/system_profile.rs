@@ -439,7 +439,7 @@ impl SelectedProfileEvent {
         let (chunks, deferred_magic) = encoded.into_parts();
         debug_assert_eq!(deferred_magic.remaining(), 0);
         for chunk in chunks {
-            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(chunk.as_ref());
         }
         Ok(bytes)
     }

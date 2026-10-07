@@ -28,10 +28,11 @@ use dreamvm_term::Pid as DreamPid;
 use dreamvm_term::{DeferredMagicReferenceSave, OwnedTerm, Ref as DreamRef};
 
 use erly_erldist::{
-    PreencodedEtfTerm, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailureKind,
-    PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailureKind,
-    PreparedDistSpawnRequest, PreparedDistSpawnRequestFailureKind,
-    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, SpawnReplyFlags, SpawnResult,
+    EncodedEtfChunk, PreencodedEtfTerm, PreparedDistFrame, PreparedDistSend,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnReply,
+    PreparedDistSpawnReplyFailureKind, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailureKind, PreparedFrameAdmissionFailureKind,
+    PreparedFrameCommitFailure, SpawnReplyFlags, SpawnResult,
 };
 use erly_symbols::NodeName;
 
@@ -95,7 +96,7 @@ pub(crate) struct DetachedOwnedDistSend {
 
 struct SelectedEncodedOwnedSource {
     source: OwnedTerm,
-    chunks: Vec<Box<[u8]>>,
+    chunks: Vec<EncodedEtfChunk>,
     saves: Vec<DeferredMagicReferenceSave>,
 }
 
@@ -605,7 +606,7 @@ impl SelectedDistSendHead {
                     chunks: message_chunks,
                     saves: message_saves,
                 } = message;
-                let message = match PreencodedEtfTerm::try_from_chunks(message_chunks) {
+                let message = match PreencodedEtfTerm::try_from_segments(message_chunks) {
                     Ok(message) => message,
                     Err(error) => {
                         let (_, chunks) = error.into_parts();
@@ -625,7 +626,7 @@ impl SelectedDistSendHead {
                             chunks,
                             saves,
                         } = token.label;
-                        match PreencodedEtfTerm::try_from_wrapped_chunks(
+                        match PreencodedEtfTerm::try_from_wrapped_segments(
                             token.prefix,
                             chunks,
                             token.suffix,
@@ -1094,7 +1095,7 @@ impl SelectedDistSpawnHead {
                     chunks: option_chunks,
                     saves: option_saves,
                 } = options;
-                let options = match PreencodedEtfTerm::try_from_chunks(option_chunks) {
+                let options = match PreencodedEtfTerm::try_from_segments(option_chunks) {
                     Ok(options) => options,
                     Err(error) => {
                         let (_, chunks) = error.into_parts();
@@ -1109,7 +1110,7 @@ impl SelectedDistSpawnHead {
                     chunks: argument_chunks,
                     saves: argument_saves,
                 } = arguments;
-                let arguments = match PreencodedEtfTerm::try_from_chunks(argument_chunks) {
+                let arguments = match PreencodedEtfTerm::try_from_segments(argument_chunks) {
                     Ok(arguments) => arguments,
                     Err(error) => {
                         let (_, chunks) = error.into_parts();

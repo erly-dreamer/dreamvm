@@ -261,7 +261,7 @@ pub enum SelectedNativeApplyOutcome {
 pub struct SelectedNativeApplyReply {
     outcome: SelectedNativeApplyOutcome,
     source: Option<dreamvm_term::OwnedTerm>,
-    chunks: Vec<Box<[u8]>>,
+    chunks: Vec<dreamvm_etf::EncodedEtfChunk>,
     deferred_magic: Vec<dreamvm_term::DeferredMagicReferenceSave>,
 }
 
@@ -410,7 +410,7 @@ impl SelectedNativeApplyReply {
             .map_err(|_| NativeCallbackProjectionError::BufferAllocation)?;
         bytes.push(131);
         for chunk in &self.chunks {
-            bytes.extend_from_slice(chunk);
+            bytes.extend_from_slice(chunk.as_ref());
         }
         erly_etf::decode_with_prefix(&bytes).map_err(NativeCallbackProjectionError::Decode)
     }
@@ -1237,7 +1237,7 @@ mod tests {
         let malformed = SelectedNativeApplyReply {
             outcome: SelectedNativeApplyOutcome::Return,
             source: Some(source),
-            chunks: vec![Box::from([0xff])],
+            chunks: vec![Box::<[u8]>::from([0xff]).into()],
             deferred_magic,
         };
         let (sender, mut receiver) = callback_channel();

@@ -9876,6 +9876,15 @@ mod tests {
             fn wants_retained_binary(&self) -> bool {
                 true
             }
+            fn wants_retained_binary_with_source_geometry(
+                &self,
+                byte_aligned: bool,
+                bit_len: u64,
+            ) -> bool {
+                assert!(byte_aligned);
+                assert_eq!(bit_len, 8);
+                self.wants_retained_binary()
+            }
             fn retain_binary(
                 &mut self,
                 range: crate::RetainedBinaryRange,
