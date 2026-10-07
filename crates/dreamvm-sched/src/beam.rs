@@ -4853,7 +4853,8 @@ impl Scheduler {
         generation: dreamvm_process::DirectoryGeneration,
         receipt: &dreamvm_term::Ref,
     ) -> bool {
-        self.kernel.selected_dist_fiber_receipt_matches(pid, generation, receipt)
+        self.kernel
+            .selected_dist_fiber_receipt_matches(pid, generation, receipt)
     }
 
     /// Copy the directory generation of one currently published resident.
@@ -9054,6 +9055,19 @@ mod tests {
         payload: OwnedTerm,
         kind: dreamvm_timer::DeliveryKind,
     ) -> DreamRef {
+        if matches!(
+            kind,
+            dreamvm_timer::DeliveryKind::ReceiveTimeout
+                | dreamvm_timer::DeliveryKind::AwaitTimeout
+                | dreamvm_timer::DeliveryKind::FiberWake
+        ) {
+            // Scheduler deadlines own no message payload. Use the same
+            // resident-deadline producer as receive and native await.
+            return sched
+                .kernel
+                .state_mut()
+                .arm_resident_deadline(&pid, deadline, kind);
+        }
         let reference = sched.kernel.state().reserve_selected_timer_ref();
         let payload = if kind == dreamvm_timer::DeliveryKind::Wrapped {
             // The selected wheel receives the complete envelope from its
@@ -15290,7 +15304,8 @@ mod tests {
         let dreamvm_node_substrate::HostOp::Resident {
             op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, .. },
             ..
-        } = &mut op else {
+        } = &mut op
+        else {
             unreachable!("the fixture retains its original selected send envelope");
         };
         *dest = dreamvm_node_substrate::SendDest::LocalPid(target.clone());

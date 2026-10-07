@@ -92865,6 +92865,12 @@ mod tests {
         // fold publishes the mailbox message. Preserve FIFO while driving
         // the same retained fold through its admission retries.
         for _ in 0..64 {
+            if kernel.resident_has_staged_ingress(&observer) {
+                assert!(matches!(
+                    kernel.drain_selected_resident_staging(&observer, None),
+                    ResidentStagedDrainOutcome::Drained { .. }
+                ));
+            }
             if kernel
                 .with_resident(&observer, |process| {
                     process.inbox.signal_len() == 0
