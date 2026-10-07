@@ -14673,6 +14673,12 @@ mod tests {
     }
 
     fn publish_native_test_message(scheduler: &mut Scheduler, target: &DreamPid, value: i64) {
+        // Direct mailbox publication opens the same resident lease as a slot.
+        // These fixtures have reached their final thread before invoking it.
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("native fixture publication uses the original scheduler home");
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
             let value = builder.small(value)?;
             builder.select_result(value)
