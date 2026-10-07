@@ -9664,6 +9664,16 @@ mod tests {
         };
 
         scheduler.terminate_process(&placed, ExitReason::Normal);
+        for _ in 0..16 {
+            if !scheduler.kernel.contains_resident(&placed) {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        assert!(
+            !scheduler.kernel.contains_resident(&placed),
+            "the exact selected exit completes before placement reuse"
+        );
         assert_eq!(
             scheduler.migration_override().get(&placed),
             None,
@@ -13740,8 +13750,15 @@ mod tests {
                 selected_test_off_vm_call_source(1),
             )
             .expect("the off-VM call enters selected ingress");
-        let _ = sched.run_one();
-        let mut monitors = sched.dist_outbox().take_off_vm_channel_monitors();
+        // The original call crosses ingress, sealing, build, and publication.
+        let mut monitors = Vec::new();
+        for _ in 0..16 {
+            let _ = sched.run_one();
+            monitors = sched.dist_outbox().take_off_vm_channel_monitors();
+            if !monitors.is_empty() {
+                break;
+            }
+        }
         assert_eq!(monitors.len(), 1);
         let call = monitors.pop().unwrap();
         assert_eq!(call.ref_, channel_ref);
