@@ -4923,3 +4923,8 @@ or pre-callback trace pass keeps the existing native continuation retry alive
 until the original callback source is consumed. The public runnable observation
 uses that same continuation predicate, including pending trace-delivered work;
 no separate readiness latch survives the holder.
+
+Native-only `ProcessKernel` exposes retained native work separately from
+process runnable membership. It observes the same HostOp cutoff and active
+attachment receive sources used by BEAM composition, with no second readiness
+state. Runtime owners retain their existing bounded wait between retry passes.

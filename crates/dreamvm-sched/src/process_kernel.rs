@@ -70515,7 +70515,6 @@ impl ProcessKernel {
     }
 
     /// Observe retained native receive custody without creating a work latch.
-    #[cfg(feature = "beam")]
     pub(crate) fn selected_rust_host_receive_continuation_pending(&self) -> bool {
         self.host_attachments
             .selected_receive_continuation_pending(|pid| {
@@ -70533,6 +70532,24 @@ impl ProcessKernel {
                     .expect("an active host keeps qualified resident receive custody")
                     .unwrap_or(false)
             })
+    }
+
+    /// Whether original native call or receive custody needs another turn.
+    ///
+    /// This observes retained HostOp and Rust-host receive holders. A runtime
+    /// driver uses its bounded retry wait before trying those holders again;
+    /// this does not assert that a process can execute or that a reservation
+    /// refusal has already cleared.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an active host has inconsistent resident owner authority.
+    #[cfg(not(feature = "beam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_retained_native_work(&self) -> bool {
+        self.selected_host_op_cutoff_active()
+            || self.selected_rust_host_receive_continuation_pending()
     }
 
     /// Whether one retained Rust-host send blocks every later HostOp.

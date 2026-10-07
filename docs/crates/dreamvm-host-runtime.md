@@ -1275,3 +1275,8 @@ send or callback. It observes the scheduler's existing runnable-work predicate
 and uses a bounded retry before the ordinary idle backstop. The original
 semantic source, build and publication holders remain the only authority;
 no independent wake flag or request copy participates.
+
+Native-only dedicated drivers use the same bounded retry wait for original
+HostOp and Rust-host receive custody. A drained compute pass does not make an
+unfinished native mailbox detach idle; the existing holder observation keeps
+its next pass eligible without turning a reservation refusal into busy work.

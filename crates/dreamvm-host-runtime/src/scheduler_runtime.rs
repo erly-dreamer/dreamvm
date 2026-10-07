@@ -1474,8 +1474,8 @@ fn scheduler_has_retained_work(scheduler: &Scheduler) -> bool {
 }
 
 #[cfg(not(feature = "beam"))]
-fn scheduler_has_retained_work(_scheduler: &Scheduler) -> bool {
-    false
+fn scheduler_has_retained_work(scheduler: &Scheduler) -> bool {
+    scheduler.has_retained_native_work()
 }
 
 #[cfg(feature = "beam")]

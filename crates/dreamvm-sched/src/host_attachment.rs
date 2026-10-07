@@ -1310,7 +1310,6 @@ impl HostAttachmentStore {
     }
 
     /// Observe the original active host's retained pre-callback receive work.
-    #[cfg(feature = "beam")]
     pub(crate) fn selected_receive_continuation_pending(
         &self,
         mut has_detach: impl FnMut(&Pid) -> bool,
