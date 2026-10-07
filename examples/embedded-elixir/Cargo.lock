@@ -1010,6 +1010,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-error",
  "dreamvm-term",
+ "dreamvm-trace",
  "erly-symbols",
  "inventory",
  "num-bigint",
