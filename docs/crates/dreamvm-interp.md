@@ -2615,3 +2615,13 @@ The hot Label dispatcher routes an exact retained runtime debugger notification
 back through the existing callee-marker replay. Its original IP, module owner,
 entry label, arity and notify function still qualify before result consumption;
 the loaded private fallback cannot advance past an admitted local request.
+
+Instrumented `DebugLine` calls the loaded `erts_internal:breakpoint/4` body.
+Before changing arguments or dispatch ownership it admits the continuation and
+register storage, then saves the compiler's live X extent in the canonical Y
+inventory. The original return frame retains only bank coordinates and its
+caller owner, IP and stack watermark. Entry tracing settles through the same
+selected call admission before the helper's first opcode. Normal helper return
+restores live X before releasing the bank; exception unwinding discards the
+abandoned bank without overwriting exception arguments. Ordinary source and
+coverage markers do not enter this protocol.

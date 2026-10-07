@@ -3368,6 +3368,15 @@ pub struct ReturnFrame {
     /// prevents a stale or unrelated apply sentinel from consuming a parked
     /// fold holder after nested callbacks or exception unwinding.
     resident_ets_fold: Option<ResidentEtsFoldSentinel>,
+    /// Original live X words remain in the canonical Y inventory until resume.
+    debugger_saved_x: Option<DebuggerSavedX>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DebuggerSavedX {
+    start: usize,
+    live: usize,
+    entry_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19135,7 +19144,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .catch_stack
             .iter()
             .map(|frame| frame.y_stack_depth as usize)
-            .chain(self.call_stack.iter().map(|frame| frame.caller_y_top))
+            .chain(self.call_stack.iter().map(|frame| {
+                frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
+                    frame.caller_y_top.max(bank.start + bank.live)
+                })
+            }))
             .fold(self.y_top, usize::max);
         debug_assert!(retained_y_ceiling <= self.y_stack.len());
         if retained_y_ceiling < self.y_stack.len() {
@@ -44361,6 +44374,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 caller_stack_words: self.stack_words,
                 return_trace: None,
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
         } else if let Some(frame) = self
             .call_stack
@@ -44466,6 +44480,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 caller_stack_words: self.stack_words,
                 return_trace: None,
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
         } else if let Some(frame) = self
             .call_stack
@@ -47053,7 +47068,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .catch_stack
                     .iter()
                     .map(|frame| frame.y_stack_depth as usize)
-                    .chain(self.call_stack.iter().map(|frame| frame.caller_y_top))
+                    .chain(self.call_stack.iter().map(|frame| {
+                        frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
+                            frame.caller_y_top.max(bank.start + bank.live)
+                        })
+                    }))
                     .fold(target_y_depth, usize::max);
                 if retained_y_ceiling < self.y_stack.len() {
                     self.scrub_abandoned_y_slots(retained_y_ceiling, self.y_stack.len());
@@ -54988,6 +55007,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace,
 
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
         }
         self.process.ip = entry_ip;
@@ -55125,6 +55145,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: None,
 
                     resident_ets_fold: None,
+                    debugger_saved_x: None,
                 });
             }
             self.process.ip = ip;
@@ -55252,6 +55273,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: None,
 
                     resident_ets_fold: None,
+                    debugger_saved_x: None,
                 });
             }
             self.process.ip = ip;
@@ -55469,6 +55491,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // TestHeap/PutList/CallOnly/CallExt/IsNil) -- the union covers ~100% of
         // both workloads' dispatches. Keep these inline in `run`; route the rest
         // to `dispatch_cold`.
+        if self.debugger_entry_pending() {
+            self.with_canonical_dispatch(ip, fcalls, |this| this.finish_debugger_entry(module))?;
+        }
         match instr {
             // --- trivial straight-line handlers: pure local `*ip += 1` ---
             Instruction::Label { .. } => {
@@ -55489,12 +55514,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
 
-            // `line` markers are trivial `*ip += 1` UNLESS a debugger is
-            // attached with a line breakpoint installed: the handler gates on a
-            // single relaxed atomic load, so the no-debugger hot path is
-            // unchanged. See [`Self::op_line_marker`].
-            Instruction::Line { .. } | Instruction::DebugLine { .. } => {
-                self.op_line_marker(module, ip)
+            // Source and coverage markers only advance. Instrumented body
+            // markers enter the loaded debugger helper.
+            Instruction::Line { .. } => self.op_line_marker(module, ip),
+            Instruction::DebugLine { live, .. } => {
+                self.with_canonical_dispatch(ip, fcalls, |this| this.op_debug_line(module, *live))
             }
 
             Instruction::Move { src, dst } => self.op_move_local(src, dst, ip),
@@ -58179,9 +58203,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match instr {
             Instruction::Label { .. }
             | Instruction::Line { .. }
-            | Instruction::DebugLine { .. }
             | Instruction::NifStart
             | Instruction::OnLoad => self.op_marker(module),
+            Instruction::DebugLine { live, .. } => self.op_debug_line(module, *live),
 
             Instruction::NifStartBifIntercept { bif, arity } => {
                 self.op_nif_start_bif_intercept(*bif, *arity)
@@ -59097,6 +59121,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// return
     /// Opcode helper for [`Instruction::Return`].
     fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
+        if let Some(bank) = self
+            .process
+            .call_stack
+            .last()
+            .and_then(|frame| frame.debugger_saved_x)
+        {
+            self.process
+                .x_regs
+                .try_reserve(bank.live.saturating_sub(self.process.x_regs.len()))
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        }
         self.selected_return_trace_preflight()?;
         match self.process.call_stack.pop() {
             Some(mut frame) => {
@@ -59185,6 +59220,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map(|m| m.module().module_name().as_str()),
                     "return",
                 );
+                if let Some(bank) = frame.debugger_saved_x {
+                    if self.process.x_regs.len() < bank.live {
+                        self.process
+                            .x_regs
+                            .resize(bank.live, self.process.nil_value());
+                    }
+                    for index in 0..bank.live {
+                        self.process.x_regs[index] = self.process.y_stack[bank.start + index];
+                    }
+                    self.process.record_gc_live(
+                        u32::try_from(bank.live).expect("validated debugger X extent"),
+                    );
+                }
                 self.process.ip = frame.return_ip;
                 // Restore the caller's Y-stack watermark. In OTP, the CP stored on
                 // the stack between frames ensures E is always rewound to the caller's
@@ -59663,6 +59711,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_ip: usize,
         tail_call: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
+        self.selected_call_trace_preflight_surface(callee_module, target_ip, tail_call, false)
+    }
+
+    fn selected_call_trace_preflight_surface(
+        &mut self,
+        callee_module: &ExecutionModuleDispatchBorrow,
+        target_ip: usize,
+        tail_call: bool,
+        include_global: bool,
+    ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         let function = callee_module
             .function_at_ip(target_ip)
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
@@ -59708,7 +59766,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // A callback/new site retires only the rootless completed-admission
         // record. Parent native marks remain on their actual trace frame.
-        self.selected_call_trace_preflight_mfa(module, name, function.arity, true, false, tail_call)
+        self.selected_call_trace_preflight_mfa(
+            module,
+            name,
+            function.arity,
+            true,
+            include_global,
+            tail_call,
+        )
     }
 
     fn advance_selected_match_source(&mut self) -> Result<(), InterpError> {
@@ -60544,6 +60609,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 caller_stack_words: self.process.stack_words,
                 return_trace: mark,
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
         }
         self.process.selected_completed_call_trace_entry = Some(SelectedCompletedCallTraceEntry {
@@ -60614,6 +60680,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_trace: return_trace_mark,
 
             resident_ets_fold: None,
+            debugger_saved_x: None,
         });
         self.process.ip = target_ip;
         if let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip) {
@@ -65268,6 +65335,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace,
 
                     resident_ets_fold: None,
+                    debugger_saved_x: None,
                 });
             }
             self.process.ip = entry_ip;
@@ -66634,6 +66702,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 caller_stack_words: self.process.stack_words,
                 return_trace: None,
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
         }
         self.process.ip = entry_ip;
@@ -66746,6 +66815,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: None,
 
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
         }
         self.process.ip = entry_ip;
@@ -69238,6 +69308,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         caller_stack_words: self.process.stack_words,
                         return_trace: None,
                         resident_ets_fold: Some(sentinel),
+                        debugger_saved_x: None,
                     });
                     match self.selected_call_fun_exception(Register::X(2), 2) {
                         Ok(Some(request)) => return Some(Err(request)),
@@ -70451,6 +70522,195 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    fn debugger_entry_pending(&self) -> bool {
+        self.process.call_stack.last().is_some_and(|frame| {
+            frame
+                .debugger_saved_x
+                .is_some_and(|bank| bank.entry_pending)
+        }) || self
+            .process
+            .selected_completed_call_trace_entry
+            .as_ref()
+            .is_some_and(|entry| {
+                entry.trace_frame_depth.is_some_and(|depth| {
+                    depth + 1 == self.process.call_stack.len()
+                        && depth > 0
+                        && self.process.call_stack[depth - 1]
+                            .debugger_saved_x
+                            .is_some_and(|bank| bank.entry_pending)
+                })
+            })
+    }
+
+    fn finish_debugger_entry(
+        &mut self,
+        module: &ExecutionModuleDispatchBorrow,
+    ) -> Result<DispatchStep, InterpError> {
+        let mark =
+            self.selected_call_trace_preflight_surface(module, self.process.ip, false, true)?;
+        let frame = self
+            .process
+            .call_stack
+            .last_mut()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let bank = frame
+            .debugger_saved_x
+            .as_mut()
+            .filter(|bank| bank.entry_pending)
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        frame.return_trace = mark;
+        bank.entry_pending = false;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Enter the loaded debugger helper while retaining live X in ordinary Y.
+    fn op_debug_line(
+        &mut self,
+        module: &ExecutionModuleDispatchBorrow,
+        live: u32,
+    ) -> Result<DispatchStep, InterpError> {
+        if !dreamvm_bif_erlang::debugger::attached()
+            || !dreamvm_bif_erlang::debugger::any_line_breakpoint()
+        {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
+        let Some((_, line)) = module
+            .module()
+            .line_map
+            .location_at_ip_borrowed(self.process.ip)
+        else {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        };
+        let module_atom = module.atom(module.module().name).atom();
+        if !dreamvm_bif_erlang::debugger::is_line_breakpoint(module_atom, line) {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
+        let Some(function) = module.module().function_at_ip(self.process.ip) else {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        };
+        let function_atom = module.atom(function.name).atom();
+        if module_atom.as_str() == "erts_internal"
+            && function_atom.as_str() == "breakpoint"
+            && function.arity == 4
+        {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
+        let (helper_module, helper_function, resolution, arguments) = {
+            let context = self
+                .proc_ctx
+                .as_deref()
+                .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+            let helper_module = context
+                .atom_table
+                .intern("erts_internal")
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let helper_function = context
+                .atom_table
+                .intern("breakpoint")
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let resolution = resolve_dynamic_mfa_target(
+                self.cur_module.owner(),
+                context.module_table.as_ref(),
+                context.code_server.as_deref(),
+                &helper_module,
+                &helper_function,
+                4,
+            );
+            let terms = context
+                .term_context
+                .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+            let arguments = [
+                terms
+                    .atom_word(module.atom(module.module().name))
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                terms
+                    .atom_word(module.atom(function.name))
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                terms
+                    .small_word(i64::from(function.arity))
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                terms
+                    .small_word(i64::from(line))
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            ];
+            (helper_module, helper_function, resolution, arguments)
+        };
+        let (owner, entry_ip) = match resolution {
+            DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => (owner, entry_ip),
+            DirectMfaTargetResolution::Absent
+                if !self.process.autoload_already_failed(&helper_module) =>
+            {
+                return self.signal_stock_autoload("debug_line", helper_module, helper_function, 4);
+            }
+            _ => {
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
+        };
+        let live =
+            usize::try_from(live).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        if live > X_REG_COUNT {
+            return Err(ResidentStatelessBifFailure::TerminalInstall.into());
+        }
+        let extent = live.max(4);
+        let start = self.process.y_stack.len();
+        let end = start
+            .checked_add(live)
+            .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
+        if !dreamvm_gc::request_young_capacity(live.saturating_add(1)) && self.preemptible {
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
+        }
+        self.process
+            .x_regs
+            .try_reserve(extent.saturating_sub(self.process.x_regs.len()))
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        self.process
+            .y_stack
+            .try_reserve(live)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        self.process
+            .call_stack
+            .try_reserve(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        let caller_y_top = self.process.y_top;
+        let caller_stack_words = self.process.stack_words;
+        let nil = self.process.nil_value();
+        if self.process.x_regs.len() < extent {
+            self.process.x_regs.resize(extent, nil);
+        }
+        for index in 0..live {
+            self.process.y_stack.push(self.process.x_regs[index]);
+        }
+        self.process.y_top = end;
+        self.process
+            .grow_stack_words(end.saturating_sub(caller_y_top).saturating_add(1));
+        let caller = self.cur_module.replace(owner);
+        self.process.call_stack.push(ReturnFrame {
+            return_ip: self.process.ip + 1,
+            return_module: Some(caller),
+            caller_y_top,
+            caller_stack_words,
+            return_trace: None,
+            resident_ets_fold: None,
+            debugger_saved_x: Some(DebuggerSavedX {
+                start,
+                live,
+                entry_pending: true,
+            }),
+        });
+        self.process.x_regs[..4].copy_from_slice(&arguments);
+        self.process.record_gc_live(4);
+        self.process.ip = entry_ip;
+        Ok(DispatchStep::Continue)
+    }
+
     /// Advance a source marker without changing process state.
     ///
     /// Instrumented body markers retain their live register extent separately
@@ -70948,6 +71208,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: None,
 
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
             self.process.ip = entry_ip;
             self.process.x_regs[0] = target_module;
@@ -72762,6 +73023,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: return_trace_mark,
 
                     resident_ets_fold: None,
+                    debugger_saved_x: None,
                 });
                 self.process.ip = entry_ip;
                 true
@@ -72893,6 +73155,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: None,
 
                     resident_ets_fold: None,
+                    debugger_saved_x: None,
                 });
                 self.process.ip = entry_ip;
                 true
@@ -76647,6 +76910,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return_trace: None,
 
                         resident_ets_fold: None,
+                        debugger_saved_x: None,
                     });
                 }
                 self.process.ip = entry_ip;
@@ -76790,6 +77054,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: return_trace_mark,
 
                 resident_ets_fold: None,
+                debugger_saved_x: None,
             });
         }
         self.process.ip = entry_ip;
@@ -76895,6 +77160,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_trace: Some(mark),
 
             resident_ets_fold: None,
+            debugger_saved_x: None,
         });
     }
 
@@ -76993,6 +77259,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return_trace,
 
                             resident_ets_fold: None,
+                            debugger_saved_x: None,
                         });
                         self.process.ip = entry_ip;
                         Ok(DispatchStep::Continue)
@@ -81851,6 +82118,7 @@ mod tests {
             caller_stack_words: 0,
             return_trace: None,
             resident_ets_fold: None,
+            debugger_saved_x: None,
         });
 
         let error = dispatch_pdict_with_retirement(&mut process, &caller, &bifs)
