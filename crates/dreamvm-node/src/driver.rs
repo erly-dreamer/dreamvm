@@ -3969,6 +3969,87 @@ mod selected_tests {
             1,
             "later cancellation leaves the earlier resident unchanged"
         );
+
+        // Use the same real native sender and transport boundary to prove that
+        // a cold send binds once, then cannot migrate to a replacement socket.
+        use erly_erldist_tokio::{
+            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+        };
+        let peer = NodeName::parse("selected-cid-peer@127.0.0.1").unwrap();
+        let identity =
+            HandshakeIdentity::new(peer.clone(), 1, HandshakeRole::Acceptor, DFlags::default());
+        let mut listener = bind_without_epmd(
+            &identity,
+            "cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .unwrap();
+        node = node.with_erl_dist_port(Some(listener.local_addr().port()));
+        let remote = DreamPid::external(erly_symbols::Pid::new(peer.as_atom().clone(), 9, 0, 1));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let acknowledged = accepted.clone();
+        let fiber = FiberFuture::from_body(
+            FiberBuild {
+                label: "selected-dist-cid".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                fiber.send(remote, vec![17u64; 256]).unwrap();
+                acknowledged.fetch_add(1, Ordering::Relaxed);
+                let _ = fiber.recv::<u64>();
+                selected_normal_completion()
+            },
+        )
+        .unwrap();
+        let _sender = spawn_fiber(&mut scheduler, fiber);
+        let batch = take_original_send(&mut scheduler);
+        assert_eq!(batch.sends[0].original_connection_id, None);
+        let (first_socket, connected) = tokio::join!(listener.accept(), node.connect(&peer));
+        let first_socket = first_socket.unwrap();
+        connected.unwrap();
+        let original = node
+            .identity_domain()
+            .connected_node_entry(peer.as_atom())
+            .unwrap()
+            .connection_id;
+        node.flush_dist_send_batch(batch).await;
+        node.drive_selected_dist_send_once(&mut scheduler);
+        node.drive_selected_dist_send_once(&mut scheduler);
+        let head = node.selected_dist_send_head.as_ref().unwrap();
+        assert_eq!(head.original_connection_id, Some(u64::from(original)));
+        assert!(
+            matches!(
+                head.stage,
+                Some(SelectedDistSendStage::EncodingMessage { .. })
+            ),
+            "the original large list must retain an encoding continuation"
+        );
+        assert_eq!(accepted.load(Ordering::Relaxed), 0);
+
+        let (replacement_socket, connected) = tokio::join!(listener.accept(), node.connect(&peer));
+        let replacement_socket = replacement_socket.unwrap();
+        connected.unwrap();
+        assert_ne!(
+            node.identity_domain()
+                .connected_node_entry(peer.as_atom())
+                .unwrap()
+                .connection_id,
+            original,
+        );
+        node.drive_selected_dist_send_once(&mut scheduler);
+        assert!(node.selected_dist_send_head.is_none());
+        assert_eq!(node.dist_peer_queue_size(&peer), Some(0));
+        for _ in 0..100 {
+            let _ = scheduler.run_one();
+        }
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        node.drive_selected_dist_send_once(&mut scheduler);
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        drop((first_socket, replacement_socket));
     }
 
     #[test]

@@ -15769,6 +15769,99 @@ mod tests {
             }),
             "a traced native gen_server reply must emit a send event; got {events:?}"
         );
+
+        // The same admitted Rust host also replies through the canonical
+        // [alias | Ref] capability. This reaches the ordinary postloan channel
+        // phase, rather than the off-VM sender shortcut.
+        let alias = sched
+            .eval_handle()
+            .mint_alias()
+            .expect("original reply alias");
+        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&outcomes);
+        assert!(sched.test_insert_channel_alias(
+            alias.clone(),
+            dreamvm_process::CompletionSender::new_owned(move |value| {
+                captured
+                    .lock()
+                    .expect("original callback results")
+                    .push(dreamvm_etf::owned_to_etf(value).expect("the exact reply projects"));
+            }),
+        ));
+        let reference = alias.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+            let marker = builder.atom(erly_symbols::Atom::known("alias"))?;
+            let reference = builder.reference(reference)?;
+            let tag = builder.cons(marker, reference)?;
+            builder.select_result(tag)
+        })
+        .expect("the original alias tag is a qualified graph");
+        let (tag, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            sched.kernel.state().term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
+        )
+        .expect("the exact reply capability owns its tag");
+        assert!(!incident);
+        let capability = dreamvm_messaging::ReplyTo::from_selected_parts(
+            caller.clone(),
+            alias.clone(),
+            tag,
+            true,
+        );
+        let (target, source) = capability
+            .into_unscoped_node_reply_source(84_i64)
+            .unwrap_or_else(|_| panic!("the original alias reply remains unscoped"));
+        sched
+            .host_op_sender()
+            .send_selected_reply_source(sender.clone(), target, source)
+            .unwrap_or_else(|_| panic!("the same native sender admits its alias reply"));
+        for _ in 0..400 {
+            let _ = sched.run_one();
+        }
+        let channel_reply = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::List {
+                elements: vec![erly_etf::Term::Atom(erly_symbols::Atom::known("alias"))],
+                tail: Box::new(erly_etf::Term::Reference(alias.to_erly())),
+            },
+            erly_etf::Term::SmallInteger(84),
+        ]);
+        assert_eq!(
+            *outcomes.lock().expect("original callback results"),
+            vec![channel_reply.clone()]
+        );
+        assert!(
+            !sched.has_channel_alias(&alias),
+            "the original channel completes once"
+        );
+        assert!(
+            !sched.kernel.selected_host_op_cutoff_active(),
+            "the original host reply retires its cutoff"
+        );
+        let mut channel_events = Vec::new();
+        for _ in 0..64 {
+            match sched.test_take_mailbox_message(&tracer) {
+                Ok(Some(message)) => {
+                    channel_events.push(dreamvm_etf::owned_to_etf(message).unwrap())
+                }
+                Ok(None) => break,
+                Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => {}
+                Err(failure) => panic!("original channel trace observation refused: {failure:?}"),
+            }
+        }
+        assert_eq!(
+            channel_events,
+            vec![erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("trace")),
+                erly_etf::Term::Pid(sender.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("send")),
+                channel_reply,
+                erly_etf::Term::Reference(alias.to_erly()),
+            ])],
+            "the original channel reply emits its exact trace once"
+        );
     }
 
     /// A `HostOp::Register` binds the name in the scheduler's own name table so
