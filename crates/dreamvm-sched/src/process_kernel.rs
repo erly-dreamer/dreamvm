@@ -66872,12 +66872,13 @@ impl ProcessKernel {
             return Ok(ResidentTerminalStart::Missing);
         }
 
+        // Exiting is a liveness verdict, not an admitted terminal owner.
+        // Parked max-heap GC sets it before requesting the original killed
+        // fanout. Only a retained purpose/reason or completed physical exit
+        // can make this selection a duplicate.
         if lease.body().pending_owner_exit.is_some()
             || lease.body().process.has_pending_owner_exit_reason()
-            || matches!(
-                lease.process().status,
-                ProcessStatus::Exiting(_) | ProcessStatus::Exited
-            )
+            || matches!(lease.process().status, ProcessStatus::Exited)
         {
             if let Some(incident) = preclose_panic.take() {
                 crate::host_attachment::retire_panic_contained(incident);

@@ -666,6 +666,12 @@ selected startup runtime, and resident-body destruction are each contained;
 chronologically first panic is returned for late resume. Production exit,
 halt, host, fiber, and shutdown paths all converge on this composite close.
 
+A parked collection may mark a max-heap target `Exiting` before selecting its
+`killed` terminal. That status suppresses execution but does not own fanout.
+Terminal selection still admits the original reason and cleanup unless an
+actual pending terminal or reason already owns them, or physical exit has
+completed. The pending owner-exit index then drives the same close transaction.
+
 The scheduler's resident callback context is the store-backed half of
 `dreamvm-process`'s `ResidentOwner` seam, so the exit and halt walks share the
 same body as the standalone `ProcessTable` implementation. Writing one

@@ -124,7 +124,8 @@ fn assert_run(run: &Run, engine: &str) {
     assert_eq!(
         compact_term(&run.stdout),
         EXPECTED,
-        "{engine} max-heap mailbox accounting drifted"
+        "{engine} max-heap mailbox accounting drifted\nstderr:\n{}",
+        run.stderr
     );
 }
 
