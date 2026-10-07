@@ -77917,6 +77917,9 @@ impl ProcessKernel {
                     Some(false) => return Some(Outcome::TargetGone),
                     None => return Some(Outcome::Retired),
                 }
+                if sessions.get(request.session_id).is_none() {
+                    return Some(Outcome::MissingSession);
+                }
                 if let Some(probe) = probe
                     && !sessions.selected_port_tracee_snapshot_matches(
                         &probe.snapshot,
