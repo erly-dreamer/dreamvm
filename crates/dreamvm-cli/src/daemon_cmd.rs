@@ -4574,6 +4574,9 @@ async fn run_node(
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("IEX_BOOT_PHASE boot_begin");
+    }
     run_boot_script(
         &mut scheduler,
         &args,
@@ -4582,6 +4585,10 @@ async fn run_node(
         &bundle,
         early_distribution.as_mut(),
     )?;
+
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("IEX_BOOT_PHASE boot_done");
+    }
 
     // Phase 6.0: auto-start apps via `application:ensure_all_started/1`.
     // The list is the union of `dream.toml [boot] start_apps` (file rung) and

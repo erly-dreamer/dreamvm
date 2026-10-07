@@ -701,11 +701,19 @@ impl YieldingBifContinuation for TtyInitContinuation {
         let Ok(state) = Arc::downcast::<ShellState>(resource.clone_any_arc()) else {
             return Self::badarg(context, work);
         };
+        eprintln!("IEX_TTY_INIT admitted raw={input_raw}");
         let future = Box::pin(async move {
-            let reply =
-                tokio::task::spawn_blocking(move || selected_tty_init_effect(&state, input_raw))
-                    .await
-                    .unwrap_or(TtyInitReply::HostFailure);
+            eprintln!("IEX_TTY_INIT polled raw={input_raw}");
+            let reply = tokio::task::spawn_blocking(move || {
+                eprintln!("IEX_TTY_INIT effect_begin raw={input_raw}");
+                selected_tty_init_effect(&state, input_raw)
+            })
+            .await
+            .unwrap_or(TtyInitReply::HostFailure);
+            eprintln!(
+                "IEX_TTY_INIT reply raw={input_raw} kind={:?}",
+                core::mem::discriminant(&reply)
+            );
             dreamvm_error::TrapCompletion::Resume(Box::new(TtyInitResumeRecipe { reply }))
         });
         Ok(YieldingBifStep::Trap {
