@@ -2334,7 +2334,15 @@ pub(crate) struct PendingSelectedRootlessTrace {
     terminal_incident: Option<crate::host_attachment::HostPanic>,
     port_birth: Option<dreamvm_trace::registry::PreparedSelectedPortTraceBirth>,
     port_call: Option<dreamvm_interp::ResidentPortSettlementRequest>,
-    unpublished_port_trace: Option<PreparedSelectedRelationshipTrace>,
+    port_trace_phase: SelectedPortBirthTracePhase,
+}
+
+#[cfg(feature = "beam")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectedPortBirthTracePhase {
+    None,
+    Unpublished,
+    Published,
 }
 
 #[cfg(feature = "beam")]
@@ -2359,7 +2367,7 @@ impl PendingSelectedRootlessTrace {
             terminal_incident: None,
             port_birth: Some(birth),
             port_call: call,
-            unpublished_port_trace: None,
+            port_trace_phase: SelectedPortBirthTracePhase::Unpublished,
         }
     }
 
@@ -2374,9 +2382,6 @@ impl PendingSelectedRootlessTrace {
 
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
         let mut first = self.terminal_incident.take();
-        if let Some(unpublished) = self.unpublished_port_trace.take() {
-            retain_first_panic(unpublished.retire(), &mut first);
-        }
         if let Some(birth) = self.port_birth.take() {
             retain_first_panic(birth.retire(), &mut first);
         }
@@ -37544,7 +37549,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 terminal_incident: None,
                                 port_birth: None,
                                 port_call: None,
-                                unpublished_port_trace: None,
+                                port_trace_phase: SelectedPortBirthTracePhase::None,
                             },
                             trace_arguments,
                             reply_tag,
@@ -37587,7 +37592,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         terminal_incident: None,
                         port_birth: None,
                         port_call: None,
-                        unpublished_port_trace: None,
+                        port_trace_phase: SelectedPortBirthTracePhase::None,
                     },
                 ),
             ));
@@ -38038,7 +38043,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         terminal_incident: None,
                         port_birth: None,
                         port_call: None,
-                        unpublished_port_trace: None,
+                        port_trace_phase: SelectedPortBirthTracePhase::None,
                     },
                 ),
             ));
@@ -38101,7 +38106,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         terminal_incident: None,
                         port_birth: None,
                         port_call: None,
-                        unpublished_port_trace: None,
+                        port_trace_phase: SelectedPortBirthTracePhase::None,
                     },
                 ),
             ));
@@ -43999,6 +44004,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         });
         let mut trace_birth = None;
         let mut trace_header = None;
+        let mut link_header = None;
         if trace_sessions
             .as_ref()
             .is_some_and(|sessions| sessions.has_selected_new_port_trace())
@@ -44046,13 +44052,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
+            if !birth.routes().is_empty() {
+                let (owner, _) = admission
+                    .trace_open_metadata()
+                    .expect("original Open metadata qualified");
+                let owner = owner.clone();
+                match prepare_selected_port_lifecycle_trace(
+                    self.context.state,
+                    table,
+                    &trace_port,
+                    birth.routes(),
+                    SelectedPortLifecycleTrace::Process {
+                        operation: &erly_symbols::Atom::known("getting_linked"),
+                        peer: &owner,
+                    },
+                    self.tracer_scheduler_id,
+                ) {
+                    Ok(header) => link_header = Some(header),
+                    Err(()) => {
+                        let mut trace = PendingSelectedRootlessTrace::port_birth(
+                            birth,
+                            trace_header.take(),
+                            None,
+                        );
+                        trace.cohorts[1] = link_header.take();
+                        pending.trace = Some(trace);
+                        drop(trace_sessions);
+                        return RunningResidentMaterialization::Retry(pending);
+                    }
+                }
+            }
             trace_birth = Some(birth);
         } else {
             drop(trace_sessions.take());
         }
-        let birth_head = if trace_header
-            .as_ref()
-            .is_some_and(|trace| trace.has_module())
+        let birth_head = if [trace_header.as_ref(), link_header.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|trace| trace.has_module())
         {
             match PreparedSelectedPortBirthHead::prepare(self.port_birth_trace_head.as_deref_mut())
             {
@@ -44063,7 +44100,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         None,
                         None,
                     );
-                    trace.unpublished_port_trace = trace_header.take();
+                    trace.cohorts[0] = trace_header.take();
+                    trace.cohorts[1] = link_header.take();
                     pending.trace = Some(trace);
                     drop(trace_sessions);
                     return RunningResidentMaterialization::Retry(pending);
@@ -44079,7 +44117,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 pending.request = Some(request);
                 if let Some(birth) = trace_birth.take() {
                     let mut trace = PendingSelectedRootlessTrace::port_birth(birth, None, None);
-                    trace.unpublished_port_trace = trace_header.take();
+                    trace.cohorts[0] = trace_header.take();
+                    trace.cohorts[1] = link_header.take();
                     pending.trace = Some(trace);
                 }
                 drop(trace_sessions);
@@ -44120,21 +44159,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     weak.commit(locator.take().expect("one staged weak locator"));
                     drop(trace_sessions.take());
-                    if trace_header
-                        .as_ref()
-                        .is_some_and(|trace| !trace.has_module())
+                    if [trace_header.as_ref(), link_header.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .all(|trace| !trace.has_module())
                     {
-                        let header = trace_header.take().expect("one builtin Open event");
-                        trace_incident =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                publish_selected_relationship_trace(
-                                    &mut self.context,
-                                    Some(table),
-                                    header,
-                                )
-                            }))
-                            .and_then(|result| result)
-                            .err();
+                        for header in [trace_header.take(), link_header.take()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            retain_first_panic(
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    publish_selected_relationship_trace(
+                                        &mut self.context,
+                                        Some(table),
+                                        header,
+                                    )
+                                }))
+                                .and_then(|result| result),
+                                &mut trace_incident,
+                            );
+                        }
                     }
                     task.interp.finish_direct_port_return_build(
                         armed.take().expect("one original armed call"),
@@ -44153,9 +44198,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let mut trace = PendingSelectedRootlessTrace::port_birth(birth, None, None);
             if committed {
                 trace.cohorts[0] = trace_header;
+                trace.cohorts[1] = link_header;
+                trace.port_trace_phase = SelectedPortBirthTracePhase::Published;
                 trace.terminal_incident = trace_incident;
             } else {
-                trace.unpublished_port_trace = trace_header;
+                trace.cohorts[0] = trace_header;
+                trace.cohorts[1] = link_header;
             }
             if committed && let Some(head) = birth_head {
                 head.publish(trace);
@@ -44735,6 +44783,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     None
                 };
                 let mut trace = None;
+                let mut link_trace = None;
                 if let Some(admission) = birth.as_ref() {
                     if !admission.routes().is_empty() {
                         let name = prepared_open.trace_driver_name().as_bytes();
@@ -44771,7 +44820,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 } else {
                     drop(trace_sessions.take());
                 }
-                let birth_head = if trace.as_ref().is_some_and(|trace| trace.has_module()) {
+                if let Some(admission) = birth.as_ref()
+                    && !admission.routes().is_empty()
+                {
+                    match prepare_selected_port_lifecycle_trace(
+                        self.context.state,
+                        prepared_open.table_for_traces(),
+                        &port,
+                        admission.routes(),
+                        SelectedPortLifecycleTrace::Process {
+                            operation: &erly_symbols::Atom::known("getting_linked"),
+                            peer: &trace_owner,
+                        },
+                        self.tracer_scheduler_id,
+                    ) {
+                        Ok(prepared) => link_trace = Some(prepared),
+                        Err(()) => {
+                            let mut pending = PendingSelectedRootlessTrace::port_birth(
+                                birth.take().expect("original birth admission"),
+                                trace.take(),
+                                Some(pending_request.take().restore_recipe(recipe)),
+                            );
+                            pending.cohorts[1] = link_trace.take();
+                            drop(trace_sessions);
+                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                        }
+                    }
+                }
+                let birth_head = if [trace.as_ref(), link_trace.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|trace| trace.has_module())
+                {
                     match PreparedSelectedPortBirthHead::prepare(
                         self.port_birth_trace_head.as_deref_mut(),
                     ) {
@@ -44782,7 +44862,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 None,
                                 Some(pending_request.take().restore_recipe(recipe)),
                             );
-                            pending.unpublished_port_trace = trace.take();
+                            pending.cohorts[0] = trace.take();
+                            pending.cohorts[1] = link_trace.take();
                             drop(trace_sessions);
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
@@ -44804,7 +44885,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 None,
                                 Some(request),
                             );
-                            pending.unpublished_port_trace = trace.take();
+                            pending.cohorts[0] = trace.take();
+                            pending.cohorts[1] = link_trace.take();
                             task.pending_resident_materialization.set(Some(
                                 crate::task::PendingResidentMaterialization::RootlessTrace(pending),
                             ));
@@ -44831,7 +44913,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let request = task.interp.disarm_direct_port_call(armed);
                         let mut pending =
                             PendingSelectedRootlessTrace::port_birth(birth, None, Some(request));
-                        pending.unpublished_port_trace = trace.take();
+                        pending.cohorts[0] = trace.take();
+                        pending.cohorts[1] = link_trace.take();
                         pending.terminal_incident = Some(incident);
                         task.pending_resident_materialization.set(Some(
                             crate::task::PendingResidentMaterialization::RootlessTrace(pending),
@@ -44865,7 +44948,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         None,
                                         Some(request),
                                     );
-                                    pending.unpublished_port_trace = trace.take();
+                                    pending.cohorts[0] = trace.take();
+                                    pending.cohorts[1] = link_trace.take();
                                     task.pending_resident_materialization.set(Some(
                                         crate::task::PendingResidentMaterialization::RootlessTrace(
                                             pending,
@@ -44894,7 +44978,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Some(birth) => {
                                 let mut pending =
                                     PendingSelectedRootlessTrace::port_birth(birth, None, None);
-                                pending.unpublished_port_trace = trace;
+                                pending.cohorts[0] = trace;
+                                pending.cohorts[1] = link_trace;
                                 RunningSelectedPortSettlement::RootlessTrace(pending)
                             }
                             None => RunningSelectedPortSettlement::Continue,
@@ -44910,25 +44995,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     prepared_open.commit();
                 }
                 drop(trace_sessions);
-                let trace_incident = if trace.as_ref().is_some_and(|trace| !trace.has_module()) {
-                    let prepared = trace.take().expect("one prepared builtin open event");
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        publish_selected_relationship_trace(
-                            &mut self.context,
-                            Some(port_table),
-                            prepared,
-                        )
-                    }))
-                    .and_then(|result| result)
-                    .err()
-                } else {
-                    None
-                };
+                let mut trace_incident = None;
+                if [trace.as_ref(), link_trace.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .all(|trace| !trace.has_module())
+                {
+                    for prepared in [trace.take(), link_trace.take()].into_iter().flatten() {
+                        retain_first_panic(
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                publish_selected_relationship_trace(
+                                    &mut self.context,
+                                    Some(port_table),
+                                    prepared,
+                                )
+                            }))
+                            .and_then(|result| result),
+                            &mut trace_incident,
+                        );
+                    }
+                }
                 task.interp.finish_direct_port_return_build(armed, built);
                 let settlement = match birth {
                     Some(birth) => {
                         let mut pending =
                             PendingSelectedRootlessTrace::port_birth(birth, trace, None);
+                        pending.cohorts[1] = link_trace;
+                        pending.port_trace_phase = SelectedPortBirthTracePhase::Published;
                         pending.terminal_incident = trace_incident;
                         if let Some(head) = birth_head {
                             head.publish(pending);
@@ -60145,8 +60238,12 @@ impl ProcessKernel {
             }
         })??;
         let mut first = pending.terminal_incident.take();
-        if let Some(unpublished) = pending.unpublished_port_trace.take() {
-            retain_first_panic(unpublished.retire(), &mut first);
+        if pending.port_trace_phase == SelectedPortBirthTracePhase::Unpublished {
+            for cohort in &mut pending.cohorts {
+                if let Some(cohort) = cohort.take() {
+                    retain_first_panic(cohort.retire(), &mut first);
+                }
+            }
         }
         let mut total_work = 0usize;
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
@@ -72120,8 +72217,47 @@ impl ProcessKernel {
                 .take()
                 .expect("original birth head");
             let source = head.2.first_mut().expect("one original birth source");
+            assert!(source.port_trace_phase == SelectedPortBirthTracePhase::Published);
             let mut first = source.terminal_incident.take();
-            while first.is_none() && source.next < source.cohorts.len() {
+            let mut preparation_work = 0usize;
+            let mut arguments_ready = first.is_none();
+            use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+            // Both original birth events share the existing preparation budget.
+            // No earlier builtin event passes a later unprepared custom event.
+            'prepare: for cohort in source.cohorts.iter_mut().flatten() {
+                let cohort = &mut **cohort;
+                for event in &mut cohort.events {
+                    let PreparedSelectedRelationshipTraceEvent::Module(event) = event else {
+                        continue;
+                    };
+                    if preparation_work >= 64 {
+                        arguments_ready = false;
+                        break 'prepare;
+                    }
+                    match event.prepare(64 - preparation_work) {
+                        Ok(Progress::Pending { work }) => {
+                            cohort.work_charged = cohort.work_charged.saturating_add(work);
+                            arguments_ready = false;
+                            break 'prepare;
+                        }
+                        Ok(Progress::Complete { work }) => {
+                            preparation_work = preparation_work.saturating_add(work);
+                            cohort.work_charged = cohort.work_charged.saturating_add(work);
+                        }
+                        Err(failure) => {
+                            retain_first_panic(Err(Box::new(failure)), &mut first);
+                            arguments_ready = false;
+                            break 'prepare;
+                        }
+                    }
+                }
+            }
+            if !arguments_ready && first.is_none() {
+                source.terminal_incident = first;
+                self.pending_selected_host_relationship = Some(head);
+                return true;
+            }
+            while arguments_ready && first.is_none() && source.next < source.cohorts.len() {
                 let Some(event) = source.cohorts[source.next].as_mut() else {
                     source.next += 1;
                     continue;

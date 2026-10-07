@@ -4973,7 +4973,8 @@ destination publication has occurred. Activated and resident append sources
 retain their existing preparation paths.
 
 Ordinary selected Port birth preadmits future-Port trace associations and the
-original Open event before invoking the host constructor. The original trace
+original Open and initial getting_linked events before invoking the host
+constructor. The original trace
 write guard spans association publication and the original global Live commit.
 Built-in event delivery precedes caller result publication. The existing cold
 rootless trace purpose retains unpublished callback preparation and any refused
@@ -4987,11 +4988,20 @@ publication continuation, then independently retires the original session
 reservations and event owners. Caller cancellation cannot retire an accepted
 custom event.
 
+The same fixed rootless cohort slots retain Open followed by getting_linked.
+A typed birth phase records actual unpublished or published ownership; refused
+sources retire both cohorts without emitting either event. Published custom
+sources share the existing preparation budget before the earlier event can
+pass a later unprepared event. No separate unpublished event owner remains.
+Pinned OTP erl_bif_port.c emits the initial getting_linked after successful
+open_driver; connected acknowledgements remain separate SEND events.
+
 Future-Port masks remain inactive until the remaining lifecycle producers,
 cross-Home Port tracer delivery and physical shutdown fences are joined.
 
-Classic selected Port birth admits its trace association and Open delivery from
-the completed original resource before Live publication. The same lifecycle
+Classic selected Port birth admits its trace association, Open and initial
+getting_linked delivery from the completed original resource before Live
+publication. The same lifecycle
 permit and weak locator closure commit the association before global Live and
 the caller result. The original cold birth receipt retains unpublished trace
 sources on refusal. Accepted custom sources transfer to the same original Home
