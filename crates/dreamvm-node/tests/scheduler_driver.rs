@@ -18,11 +18,12 @@ async fn scheduler_drive_resolves_a_beam_connect_request() {
     .await
     .expect("start private EPMD");
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         erly_symbols::NodeName::parse("driver@localhost").unwrap(),
         "driver-cookie",
         scheduler.arc_atom_table(),
         epmd.address(),
+        scheduler.vm_identity_domain().clone(),
     )
     .expect("construct node");
 
@@ -56,11 +57,12 @@ async fn scheduler_drive_treats_the_local_node_as_connected_without_a_peer() {
     .expect("start private EPMD");
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let local_name = erly_symbols::NodeName::parse("driver_self@localhost").unwrap();
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         local_name.clone(),
         "driver-cookie",
         scheduler.arc_atom_table(),
         epmd.address(),
+        scheduler.vm_identity_domain().clone(),
     )
     .expect("construct node");
     let listen_port = node

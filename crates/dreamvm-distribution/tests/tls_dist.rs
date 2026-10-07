@@ -305,6 +305,9 @@ async fn tls_mutual_auth_roundtrip() {
         .accept_peer(&mut listener)
         .await
         .expect("TLS acceptor handshake must complete");
+    accepted
+        .bind_inbound_domain(inbox.identity_domain())
+        .expect("bind the accepted connection to its exact receiving VM");
     let mut peer = dialer.await.expect("dialer task must not panic");
 
     assert_eq!(peer.peer_creation, FINAL_CREATION);

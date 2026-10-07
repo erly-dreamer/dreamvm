@@ -11453,21 +11453,30 @@ mod tests {
             high_priority_opts(),
         );
 
-        let first = sched.run_one();
-        let second = sched.run_one();
+        let mut exited = Vec::new();
+        for _ in 0..100 {
+            match sched.run_one() {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, _) => {
+                    exited.push(pid);
+                    if exited.len() == 2 {
+                        break;
+                    }
+                }
+                RunResult::Yielded(pid) | RunResult::Waiting(pid) => {
+                    if exited.is_empty() {
+                        assert_eq!(pid, pid_high, "high must own every slot before its exit");
+                    }
+                }
+                other => panic!("unexpected scheduler result: {other:?}"),
+            }
+        }
+        assert_eq!(exited.len(), 2, "both normal terminals must complete");
+        let first_pid = &exited[0];
+        let second_pid = &exited[1];
 
-        let first_pid = match first {
-            RunResult::Exited(p, _, _) => p,
-            other => panic!("expected Exited, got {:?}", other),
-        };
-        let second_pid = match second {
-            RunResult::Exited(p, _, _) => p,
-            other => panic!("expected Exited, got {:?}", other),
-        };
-
-        assert_eq!(first_pid, pid_high, "high-priority process must run first");
+        assert_eq!(first_pid, &pid_high, "high-priority process must run first");
         assert_eq!(
-            second_pid, pid_normal,
+            second_pid, &pid_normal,
             "normal-priority process must run second"
         );
     }
@@ -12391,7 +12400,16 @@ mod tests {
             to: resident_pid(&sched, &pid),
             from: remote.clone(),
         });
-        let _ = sched.run_one();
+        for _ in 0..100 {
+            let _ = sched.run_one();
+            if sched
+                .test_with_resident(&pid, |process| process.selected_process_link_state(&remote))
+                .unwrap()
+                == (true, false)
+            {
+                break;
+            }
+        }
 
         sched
             .test_with_resident(&pid, |process| {
@@ -15225,19 +15243,56 @@ mod tests {
     // drain_host_ops tests (ADR 0015 C2)
     // -----------------------------------------------------------------------
 
+    /// Admit the real attached source for selected host-ingress effects.
+    fn admit_host_ingress_sender(sched: &mut Scheduler) -> DreamPid {
+        struct Sender;
+        impl dreamvm_rust_process::RustProcess for Sender {
+            fn handle_message_owned(
+                &mut self,
+                _message: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
+                Vec::new()
+            }
+        }
+        sched
+            .admit_root_rust_host(
+                Sender,
+                crate::RootRustHostConfig::new(SpawnOpts::default(), "test"),
+            )
+            .expect("the selected ingress source owns a real host attachment")
+    }
+
+    fn attached_bounded_test_send(
+        sched: &Scheduler,
+        sender: &DreamPid,
+        target: &DreamPid,
+        value: i64,
+    ) -> dreamvm_node_substrate::HostOp {
+        let mut op = selected_bounded_test_send(sched, sender, value);
+        let dreamvm_node_substrate::HostOp::Resident {
+            op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, .. },
+            ..
+        } = &mut op else {
+            unreachable!("the fixture retains its original selected send envelope");
+        };
+        *dest = dreamvm_node_substrate::SendDest::LocalPid(target.clone());
+        op
+    }
+
     /// A selected reply pushed onto the scheduler's `host_op_sender` delivers
-    /// the destination-built `{Tag, Reply}` term into the target's mailbox after one
-    /// `run_one`: the local analogue of erly's peer-transport
+    /// the destination-built `{Tag, Reply}` term into the target's mailbox after
+    /// its retained source settles: the local analogue of erly's peer-transport
     /// `gen_server:call` reply.
     ///
-    /// Mirrors `dist_inbox_drain_delivers_send_via_run_one`: the process is
-    /// admitted as a parked resident without a scheduler task, so
-    /// `run_one` returns `Drained` after the drain. The ordinary scheduler-task
-    /// wakeup contract is covered separately.
+    /// The recipient remains a parked resident without a scheduler task. The
+    /// source is a real attached Rust host; its selected reply settles across
+    /// bounded drain turns. The ordinary BEAM task wakeup contract is covered
+    /// separately.
     #[test]
     fn host_op_reply_delivers_into_mailbox() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
+        let sender = admit_host_ingress_sender(&mut sched);
 
         let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
             pid.clone(),
@@ -15249,7 +15304,7 @@ mod tests {
             .into_unscoped_node_reply_source(99_i64)
             .unwrap_or_else(|_| panic!("the fixture reply capability is unscoped"));
         let tx = sched.host_op_sender();
-        tx.send_selected_reply_source(pid.clone(), target, source)
+        tx.send_selected_reply_source(sender, target, source)
             .unwrap_or_else(|_| panic!("the exact resident generation accepts its reply"));
 
         assert!(
@@ -15263,6 +15318,16 @@ mod tests {
             "no runnable task -> Drained; got {result:?}"
         );
 
+        for _ in 0..100 {
+            if sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap()
+                == 1
+            {
+                break;
+            }
+            let _ = sched.run_one();
+        }
         assert_eq!(
             sched
                 .test_with_resident(&pid, |process| process.inbox.message_len())
@@ -15367,18 +15432,19 @@ mod tests {
         assert!(!sched.is_alive(&message_limited));
     }
 
-    /// A selected host send to `LocalPid` lands in the target mailbox after one
-    /// `run_one`, the fire-and-forget local-send mapping.
+    /// A selected host send to `LocalPid` lands in the target mailbox after
+    /// bounded source settlement, the fire-and-forget local-send mapping.
     #[test]
     fn host_op_send_local_pid_delivers() {
         use dreamvm_node_substrate::{SelectedHostSendSource, SendDest};
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
+        let sender = admit_host_ingress_sender(&mut sched);
 
         let tx = sched.host_op_sender();
         tx.send_selected_host_source(
-            pid.clone(),
+            sender,
             SendDest::LocalPid(pid.clone()),
             SelectedHostSendSource::from_typed(42_i64),
         )
@@ -15386,6 +15452,16 @@ mod tests {
 
         let _ = sched.run_one();
 
+        for _ in 0..100 {
+            if sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap()
+                == 1
+            {
+                break;
+            }
+            let _ = sched.run_one();
+        }
         assert_eq!(
             sched
                 .test_with_resident(&pid, |process| process.inbox.message_len())
@@ -15796,16 +15872,27 @@ mod tests {
     fn external_ingress_lane_drains_and_executes() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
+        let sender = admit_host_ingress_sender(&mut sched);
 
         // `host_op_bounded_sender` latches external ingress on and returns the
         // bounded producer half. `try_send` is under-capacity here, so it never
         // blocks the test thread.
         let tx = sched.host_op_bounded_sender();
-        tx.try_send(selected_bounded_test_send(&sched, &pid, 42))
+        tx.try_send(attached_bounded_test_send(&sched, &sender, &pid, 42))
             .expect("under-capacity send must not block");
 
         let _ = sched.run_one();
 
+        for _ in 0..100 {
+            if sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap()
+                == 1
+            {
+                break;
+            }
+            let _ = sched.run_one();
+        }
         assert_eq!(
             sched
                 .test_with_resident(&pid, |process| process.inbox.message_len())
@@ -15939,8 +16026,9 @@ mod tests {
         let tx = sched.kernel.replace_bounded_ingress_for_test(1);
 
         let pid = spawn_waiting_pid(&mut sched);
+        let sender = admit_host_ingress_sender(&mut sched);
 
-        let op = |n: i64| selected_bounded_test_send(&sched, &pid, n);
+        let op = |n: i64| attached_bounded_test_send(&sched, &sender, &pid, n);
 
         // Fill the single buffer slot.
         tx.send(op(1)).await.expect("first send fits the buffer");
@@ -15973,9 +16061,20 @@ mod tests {
             .expect("producer task must not panic")
             .expect("send must succeed once a permit is freed");
 
-        // Both external ops (op(1) drained above, op(3) buffered by the resumed
-        // producer) reach the target across the two drains; op(2) was rejected.
+        // Both accepted ops retain their order across canonical preparation
+        // and publication. Op(3) enters after a permit is freed; op(2) remains
+        // rejected and cannot reach the recipient.
         let _ = sched.run_one();
+        for _ in 0..100 {
+            if sched
+                .test_with_resident(&pid, |process| process.inbox.message_len())
+                .unwrap()
+                == 2
+            {
+                break;
+            }
+            let _ = sched.run_one();
+        }
         assert_eq!(
             sched
                 .test_with_resident(&pid, |process| process.inbox.message_len())

@@ -388,6 +388,8 @@ async fn real_cbeam_initiates_to_dream_acceptor() {
         .await
         .expect("DREAM acceptor must not error")
         .expect("DREAM must complete the acceptor handshake with C-BEAM");
+    peer.bind_inbound_domain(inbox.identity_domain())
+        .expect("bind the accepted connection to its exact receiving VM");
 
     let mut routed = 0usize;
     for _ in 0..100 {

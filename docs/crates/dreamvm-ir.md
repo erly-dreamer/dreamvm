@@ -331,6 +331,16 @@ instructions, standalone deallocations, and contradictory joins remain hard
 errors. A future call-return behavior fact or atomic execution IR can discharge
 this dependency without an MFA special case.
 
+Optional compiler analysis does not yet represent multiple path-qualified
+frame states at one terminal. The real `native_spawn_contract` fixture shares
+an X-only `badmatch(false)` terminal after paths with different Y-frame trims.
+Its native graph function therefore retains an explicit `IncompatibleJoin`
+analysis rejection while ordinary bytecode execution remains supported. The
+fixture coverage test verifies this exact terminal shape and rejects all other
+unexpected analysis failures. Extending these facts requires preserving each
+incoming frame, collector contract, and exception transfer, rather than choosing
+one predecessor's state. This is deferred compiler continuation work.
+
 ## Compiler execution overlay
 
 `FunctionFacts::compiler_execution_ir` projects the semantic facts into an

@@ -105,6 +105,9 @@ async fn inbound_dist_send_feeds_statistics_io() {
         .accept_peer(&mut listener)
         .await
         .expect("acceptor handshake must complete");
+    accepted
+        .bind_inbound_domain(inbox.identity_domain())
+        .expect("bind the accepted connection to its exact receiving VM");
     let mut peer_conn = initiator.await.expect("initiator task must not panic");
 
     let (in0, _out0) = io_accounting.totals();

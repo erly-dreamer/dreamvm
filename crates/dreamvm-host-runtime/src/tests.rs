@@ -1465,16 +1465,36 @@ fn supervised_task_abort_pushes_exactly_one_cancelled_outcome() {
 
 #[test]
 fn retired_supervised_watcher_route_is_inert() {
-    use std::time::Duration;
+    use dreamvm_sched::RootRustHostConfig;
 
     let runtime = Runtime::new().expect("multi-thread runtime");
-    let (mut table, host_pid, host_op_rx, route) = supervised_route_fixture();
-    table.remove_process_halted(&host_pid);
-    let replacement = table
-        .reserve_direct_process(SpawnOpts::default())
-        .expect("reserve exact test resident")
-        .publish(&mut table);
-    assert!(table.get(&replacement).is_some());
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let (host, _inbound) = crate::file_host::SupervisedFileHost::new();
+    let host_pid = scheduler
+        .admit_root_rust_host(
+            host,
+            RootRustHostConfig::new(SpawnOpts::default(), "file_server"),
+        )
+        .expect("admit the real host attachment");
+    let generation = scheduler
+        .test_resident_generation(&host_pid)
+        .expect("the original route binds one live generation");
+    let canonical_sender = scheduler.host_op_sender();
+    let route =
+        crate::supervise::HostExitRoute::terminal_producer(host_pid.clone(), canonical_sender);
+    scheduler.reap_failed_hosted_service_start(&host_pid);
+    assert!(!scheduler.test_contains_resident(&host_pid));
+    let (replacement_host, _replacement_inbound) = crate::file_host::SupervisedFileHost::new();
+    let replacement = scheduler
+        .admit_root_rust_host(
+            replacement_host,
+            RootRustHostConfig::new(SpawnOpts::default(), "file_server"),
+        )
+        .expect("admit replacement host");
+    let replacement_generation = scheduler
+        .test_resident_generation(&replacement)
+        .expect("replacement live generation");
+    assert_ne!(generation, replacement_generation);
 
     runtime.block_on(async {
         let (watcher, abort) = crate::supervise::spawn_supervised_abortable(
@@ -1487,11 +1507,19 @@ fn retired_supervised_watcher_route_is_inert() {
         watcher.await.expect("the stale watcher itself completes");
     });
 
-    assert!(
-        host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-        "a route captured before retirement cannot act after that resident is gone"
+    // The original route submits its captured PID and generation directly to
+    // the canonical consumer. No old generation has live or retained-close
+    // authority after the exact resident has physically retired.
+    assert_eq!(scheduler.test_resident_generation(&host_pid), None);
+    for _ in 0..100 {
+        let _ = scheduler.run_one();
+    }
+    assert!(!scheduler.test_contains_resident(&host_pid));
+    assert!(scheduler.test_contains_resident(&replacement));
+    assert_eq!(
+        scheduler.test_resident_generation(&replacement),
+        Some(replacement_generation)
     );
-    assert!(table.get(&replacement).is_some());
 }
 
 /// A supervised task that completes cleanly pushes no exit op even when handed

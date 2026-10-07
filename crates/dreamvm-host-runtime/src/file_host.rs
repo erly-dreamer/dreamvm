@@ -989,9 +989,13 @@ mod tests {
         let mut owner = schedulers.remove(0);
         let mut caller_home = schedulers.remove(0);
 
+        let (supervised, _supervisor_inbound) = SupervisedFileHost::new();
         let supervisor_pid = owner
-            .try_test_admit_resident(SpawnOpts::default())
-            .expect("supervisor process capacity");
+            .admit_root_rust_host(
+                supervised,
+                RootRustHostConfig::new(SpawnOpts::default(), "file_server"),
+            )
+            .expect("the real file supervisor owns its selected send attachment");
         let caller_pid = caller_home
             .try_test_admit_resident(SpawnOpts::default())
             .expect("caller process capacity");
@@ -1085,8 +1089,17 @@ mod tests {
 
         // Drain the reply at its source, then at the sibling home. The routed
         // reply can become observable only after the assertions above hold.
-        let _ = owner.run_one();
-        let _ = caller_home.run_one();
+        for _ in 0..100 {
+            let _ = owner.run_one();
+            let _ = caller_home.run_one();
+            if caller_home
+                .test_with_resident(&caller_pid, |process| process.inbox.message_len())
+                .expect("caller resident")
+                == 1
+            {
+                break;
+            }
+        }
         assert_eq!(
             caller_home
                 .test_with_resident(&caller_pid, |process| process.inbox.message_len())

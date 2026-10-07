@@ -258,6 +258,9 @@ async fn selected_acceptor_routes_typed_fifo_and_replies_to_spawn() {
         .accept_peer(&mut listener)
         .await
         .expect("selected acceptor handshake");
+    dream_peer
+        .bind_inbound_domain(inbox.identity_domain())
+        .expect("bind the accepted connection to its exact receiving VM");
     let mut peer = initiator.await.expect("initiator task must not panic");
 
     let remote_atom = erly_symbols::Atom::from_utf8(remote_node.as_bytes()).expect("remote atom");

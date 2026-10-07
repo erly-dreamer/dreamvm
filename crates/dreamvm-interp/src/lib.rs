@@ -17473,12 +17473,6 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
             ) {
                 return false;
             }
-            if matches!(
-                (func_name, arity),
-                ("module_loaded", 1) | ("loaded", 0) | ("check_old_code", 1)
-            ) {
-                return false;
-            }
             if (func_name, arity) == ("system_flag", 2) {
                 return true;
             }
@@ -17486,14 +17480,11 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
                 (func_name, arity),
                 ("trace_pattern", 2)
                     | ("trace_pattern", 3)
-                    | ("module_loaded", 1)
-                    | ("loaded", 0)
                     | ("get_module_info", 1)
                     | ("get_module_info", 2)
                     | ("finish_loading", 1)
                     | ("finish_after_on_load", 2)
                     | ("load_nif", 2)
-                    | ("check_old_code", 1)
                     | ("delete_module", 1)
                     | ("call_on_load_function", 1)
                     | ("list_to_existing_atom", 1)
@@ -80826,7 +80817,8 @@ mod tests {
     #[test]
     fn runtime_bif_guard_only_admits_runtime_intercepts() {
         assert!(runtime_bif_may_intercept("erlang", "system_info", 1));
-        assert!(runtime_bif_may_intercept("erlang", "module_loaded", 1));
+        // Canonical lexical visibility providers own these queries.
+        assert!(!runtime_bif_may_intercept("erlang", "module_loaded", 1));
         assert!(runtime_bif_may_intercept(
             "erts_internal",
             "scheduler_wall_time",

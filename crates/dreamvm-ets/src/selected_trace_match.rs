@@ -6805,13 +6805,23 @@ mod tests {
 
         let foreign_program = synthetic_program(
             list(vec![clause(
-                vec![atom("foreign")],
+                tuple(vec![vec![atom("foreign")]]),
                 Vec::new(),
                 vec![vec![atom("true")]],
             )]),
             TraceMatchSpecTarget::Call,
         );
         let mut foreign_eval = SelectedTraceMatchEvaluationWorkspace::new(foreign_program);
+        // Trace heads match the argument tuple. Qualify its shape through the
+        // original semantic request before obtaining the foreign literal node.
+        let describe = next_semantic(&mut foreign_eval, &mut work);
+        assert!(matches!(
+            describe.operation(),
+            SelectedTraceSemanticOperation::Describe { .. }
+        ));
+        foreign_eval
+            .accept_reply(describe.reply_shape(SelectedTraceValueShape::Tuple { arity: 1 }))
+            .unwrap();
         let literal = match next_semantic(&mut foreign_eval, &mut work).operation() {
             SelectedTraceSemanticOperation::ExactInputLiteral { literal, .. } => literal,
             _ => panic!("expected literal comparison"),

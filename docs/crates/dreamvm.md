@@ -242,7 +242,11 @@ ordinary scheduled BEAM regression for bounded host stack use and exact output.
 Offline native artifact inspection belongs to the Cranelift backend and xtask.
 
 Existing recursive call-out fixtures continue to check exact literal values and
-argument preservation under ordinary scheduler allocation pressure. The reload
+argument preservation under ordinary scheduler allocation pressure. They retain
+their short and deep list lengths and validate every constructed element, with
+repeated complete passes and scheduled calls sharing the same loaded module.
+Generated-code hotness warmup and long cache-collision repetitions are absent
+because the current executor does not compile those calls. The reload
 scenario uses the selected portable entry and observes the replacement module
 on the next external call. These tests install no generated-code hook.
 

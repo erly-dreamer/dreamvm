@@ -1049,6 +1049,15 @@ flake means the isolation is incomplete.
 
 ## v0.9 and pre-1.0 work
 
+- **Path-qualified compiler terminals.** The IR analyzer intentionally rejects
+  the real `native_spawn_contract:native_graph_contract/1` shared literal
+  failure terminal reached with different trimmed Y-frame extents. Ordinary
+  C1 bytecode and native graph execution do not consume compiler analysis.
+  Extend the IR/C5 continuation only when its consumer can retain each incoming
+  frame, collector roots, and exception transfer without publishing partial
+  facts. The existing real fixture test pins the typed rejection until that
+  contract is complete; see the [IR scope](../crates/dreamvm-ir.md).
+
 - **Boot startup follow-through.** The quiet-host comparison supports the exact
   202-entry Stored archive default and rejects BootImage activation. Production
   now leaves the image detached. Remove the dormant producer/carriage or

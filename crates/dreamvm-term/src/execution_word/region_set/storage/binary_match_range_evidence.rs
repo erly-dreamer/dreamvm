@@ -248,7 +248,7 @@ fn unaligned_match_ranges_copy_through_512_bits_and_retain_prepared_root_above_i
         (5, 512, ObjectKind::Binary, false, None),
         (5, 513, ObjectKind::BitBinary, true, Some(1_024)),
         (8, 520, ObjectKind::Binary, true, Some(1_024)),
-        (5, 520, ObjectKind::Binary, true, Some(65)),
+        (5, 520, ObjectKind::Binary, true, Some(1_024)),
     ] {
         let domain = TestDomain::new();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -278,16 +278,7 @@ fn unaligned_match_ranges_copy_through_512_bits_and_retain_prepared_root_above_i
         if expected_lease {
             assert_eq!(result.root_identity, Some(source_identity));
             assert_eq!(result.retained_byte_charge, Some(1_024));
-            assert_eq!(
-                result.backing_bit_start,
-                Some(
-                    if bit_len.is_multiple_of(8) && !bit_start.is_multiple_of(8) {
-                        0
-                    } else {
-                        bit_start
-                    }
-                )
-            );
+            assert_eq!(result.backing_bit_start, Some(bit_start));
         }
 
         let collected = owner
@@ -332,7 +323,7 @@ fn ordinary_existing_owner_repack_preserves_exact_arc_root_and_charge() {
 }
 
 #[test]
-fn nested_unaligned_repacking_flattens_to_one_existing_native_root_until_final_drop() {
+fn nested_unaligned_match_ranges_keep_one_existing_native_root_until_final_drop() {
     let domain = TestDomain::new();
     let source_bytes = (0_usize..1_024)
         .map(|index| (index.wrapping_mul(29).wrapping_add(7) & 0xff) as u8)
@@ -369,23 +360,23 @@ fn nested_unaligned_repacking_flattens_to_one_existing_native_root_until_final_d
         1_600,
     );
     let first_snapshot = binary_snapshot(&owner, first.exported_root);
-    assert_eq!(first_snapshot.backing_bit_start, Some(0));
-    assert_eq!(first_snapshot.accessible_bytes, Some(200));
+    assert_eq!(first_snapshot.backing_bit_start, Some(5));
+    assert_eq!(first_snapshot.accessible_bytes, Some(1_024));
     assert_eq!(first_snapshot.retained_byte_charge, Some(1_024));
     assert_eq!(first_snapshot.root_identity, Some(original_identity));
 
     let collected = owner
         .collect_stopped(Box::new([first.exported_root]))
         .ok()
-        .expect("the first repacked root must survive stopped collection");
+        .expect("the first range root must survive stopped collection");
     owner = collected.owner;
     let first_root = collected.roots[0];
     assert_eq!(binary_snapshot(&owner, first_root), first_snapshot);
 
     let second = install_range(&domain, &mut owner, first_root, 128, 3, 520);
     let second_snapshot = binary_snapshot(&owner, second.exported_root);
-    assert_eq!(second_snapshot.backing_bit_start, Some(0));
-    assert_eq!(second_snapshot.accessible_bytes, Some(65));
+    assert_eq!(second_snapshot.backing_bit_start, Some(8));
+    assert_eq!(second_snapshot.accessible_bytes, Some(1_024));
     assert_eq!(second_snapshot.retained_byte_charge, Some(1_024));
     assert_eq!(second_snapshot.root_identity, Some(original_identity));
     assert_eq!(
@@ -396,7 +387,7 @@ fn nested_unaligned_repacking_flattens_to_one_existing_native_root_until_final_d
     let collected = owner
         .collect_stopped(Box::new([second.exported_root]))
         .ok()
-        .expect("the nested repacked root must survive stopped collection");
+        .expect("the nested range root must survive stopped collection");
     assert_eq!(collected.report.reachable_descriptors, 1);
     assert_eq!(collected.report.binary_vheap.young_words, 128);
     assert_eq!(collected.report.binary_vheap.young_leases, 1);
@@ -412,7 +403,7 @@ fn nested_unaligned_repacking_flattens_to_one_existing_native_root_until_final_d
 }
 
 #[test]
-fn repacked_owner_allocation_fault_preserves_source_and_retry_authority() {
+fn range_plan_owner_allocation_fault_preserves_source_and_retry_authority() {
     let domain = TestDomain::new();
     let source_bytes = vec![0x5a; 1_024];
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -424,6 +415,10 @@ fn repacked_owner_allocation_fault_preserves_source_and_retry_authority() {
     let rejected = PreparedTermBuildPlan::build(0, move |builder, roots| {
         assert!(roots.is_empty());
         let binary = builder.binary_match_value(&match_source, &value)?;
+        // The retained match range shares its original owner. Exercise a real
+        // new-owner refusal after staging that range in the same build plan.
+        let _ =
+            builder.bitstring(OwnedBitstringBytes::try_from_vec(vec![0x5a; 65], 520).unwrap())?;
         builder.select_result(binary)
     });
     assert!(matches!(

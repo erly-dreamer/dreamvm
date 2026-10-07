@@ -4559,13 +4559,14 @@ fn incompatible_reachable_frame_join_is_not_pruned() {
 }
 
 #[test]
-fn every_lowered_real_fixture_function_has_semantic_facts() {
+fn lowered_real_fixture_functions_have_supported_facts_or_exact_terminal_rejection() {
     let mut analyzed_modules = 0usize;
     let mut analyzed_functions = 0usize;
     let mut failures = Vec::new();
     let mut unresolved_tail_calls = Vec::new();
     let mut unresolved_bs_match = Vec::new();
     let mut proven_catch_end_sites = 0usize;
+    let mut shared_terminal_rejection_seen = false;
 
     for &name in dreamvm_test_fixtures::list_fixtures() {
         let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
@@ -4647,6 +4648,40 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
                     }
                 }
                 Err(error) => {
+                    if name == "native_spawn_contract"
+                        && lowered.atom(function.name).unwrap().as_str() == "native_graph_contract"
+                        && function.arity == 1
+                        && let dreamvm_ir::AnalysisError::IncompatibleJoin { target } = &error
+                    {
+                        // This optional compiler analysis requires one exact
+                        // frame at each instruction. OTP shares an X-only
+                        // failure terminal after paths with different trims.
+                        // Ordinary bytecode execution owns its runtime frame;
+                        // accepting partial compiler facts would lose that law.
+                        assert!(!shared_terminal_rejection_seen);
+                        let range = lowered.function_instruction_range(function).unwrap();
+                        assert!(range.contains(&target.index()));
+                        let mut terminal = lowered.instructions[target.index()..range.end].iter();
+                        assert!(matches!(terminal.next(), Some(Instruction::Label { .. })));
+                        let raiser = terminal.find(|instruction| {
+                            !matches!(
+                                instruction,
+                                Instruction::Label { .. } | Instruction::Line { .. }
+                            )
+                        });
+                        let Some(Instruction::Badmatch {
+                            src: Operand::Literal(value),
+                        }) = raiser
+                        else {
+                            panic!("expected the shared literal badmatch terminal: {raiser:?}");
+                        };
+                        let dreamvm_ir::ModuleValue::Atom(atom) = value.as_ref() else {
+                            panic!("shared badmatch must preserve its atom literal");
+                        };
+                        assert_eq!(lowered.atom(*atom).unwrap().as_str(), "false");
+                        shared_terminal_rejection_seen = true;
+                        continue;
+                    }
                     let instruction_offset = match &error {
                         dreamvm_ir::AnalysisError::NonLocalControlTarget {
                             instruction, ..
@@ -4683,6 +4718,10 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
     assert!(
         analyzed_functions >= 300,
         "function coverage is unexpectedly small"
+    );
+    assert!(
+        shared_terminal_rejection_seen,
+        "path-qualified terminal support changed; update its explicit analysis contract"
     );
     assert!(
         failures.is_empty(),
