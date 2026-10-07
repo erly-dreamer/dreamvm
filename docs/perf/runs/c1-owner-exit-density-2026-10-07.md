@@ -79,3 +79,38 @@ words, no old words and one cold descriptor. Literal provenance storage is
 empty. The semantic young limit is 233 words; it is not the physical requested
 allocation. These current capacities rule out excess register or direct-heap
 backing on this worker, without asserting a historical allocation layout.
+
+## Source comparison for the retained birth ticket
+
+The source snapshot attached to the October 6 density report is a source
+comparator, not proven source provenance for its measured executable. Its
+ordinary local BEAM spawn uses `admit_selected_local_beam_child` and seats
+`PendingPlan::Beam`. At that snapshot, `ResidentBody::new` extracts startup
+cleanup only from native host and fiber plans; an ordinary BEAM plan installs
+no startup cleanup ticket. The historical raw campaign records an executable
+hash, fixture hash and harness hash, but no source revision or resolved build
+features that bind that executable to this source snapshot.
+
+Current selected BEAM birth calls `SelectedBeamBirthReceipt::prepare`, which
+creates an `ExactChildCleanup` and its separate `Arc<StartupCloseTicket>`.
+`bind_beam_birth_cleanup` installs this original ticket in the child's resident
+body. Releasing the admitted drive gate removes its binding while retaining
+the ticket for exact accepted late-close arbitration. This is a newly retained
+allocation for ordinary BEAM children relative to the source comparator, even
+though the ticket type already exists there for native and fiber startup.
+
+This source finding identifies a candidate beyond the measured parked cleanup
+Vec, register capacities and direct B5 allocation. It supplies neither the
+ticket's allocator usable size nor an attribution of the full density gap.
+The direct Task field list is unchanged across these source boundaries; the
+new cold materialization variants do not retain backing in the observed
+parked worker's zero-capacity seat. The next bounded attribution is the same
+qualified worker's original ticket backing and retained claims. Removing
+required late-close authority, choosing packing policy or inventing an
+acceptance margin does not follow from this evidence.
+
+A read-only [DWARF type observation](../evidence/c1-owner-exit-density-2026-10-07/ticket-layout.log.gz)
+uses the same frozen density executable. Its `StartupCloseTicket` payload is
+192 nominal bytes. This excludes the Arc header, allocator rounding and any
+separate retained backing. It does not measure a particular parked ticket or
+explain the full campaign difference.
