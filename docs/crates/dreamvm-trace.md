@@ -33,7 +33,10 @@ publication revision as process tracees. Their original Port identity is
 qualified before admission against the actual VM domain; the retained receipt
 continues to qualify terminal retirement after that domain is sealed. Birth
 prepares every session map seat, route and displaced-source slot under the
-same guard that publishes the original Live Port and result. Close preadmits
+same guard that publishes the original inheritance. Ordinary driver start
+publishes inheritance before Open/In callback suspension; later physical Live
+publication reacquires the trace-before-Live fence without replaying that
+original publication. Close preadmits
 withdrawal storage before irreversible mutation. Port route snapshots retain
 their exact session pins even when a destination is suppressed, and all pins
 and arbitrary module state retire independently after registry loans.
@@ -47,9 +50,11 @@ selection over that same original birth.
 Prepared Port birth preadmits retirement storage for publication and failed
 start withdrawal in the same owner. Failed-start cleanup qualifies the exact
 original session, admits revision advancement before mutation, and retains
-withdrawn associations for offguard retirement. The start consumer still needs
-to publish inheritance before callback suspension and pair this cleanup with
-its owed Out before that boundary is complete.
+withdrawn associations for offguard retirement after the original owed Out.
+The current consumer restores its original head before reporting revision
+exhaustion. That framework-panic disposition is not accepted: failed-birth
+removal needs no new publication stamp because row absence invalidates prior
+snapshots. Its narrow infallible withdrawal and snapshot proof remain next.
 
 Port send and receive routes retain the original session message program.
 Their consumer must apply that program and the module tracer callback before

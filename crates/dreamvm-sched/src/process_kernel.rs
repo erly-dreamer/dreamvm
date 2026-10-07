@@ -45455,7 +45455,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                     None => Vec::new(),
                 };
-                if !scheduling_routes.is_empty() {
+                if !scheduling_routes.is_empty() || trace.is_some() {
                     let RunningResidentStatelessBuild {
                         built,
                         retirement_incident,
@@ -45474,7 +45474,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         host_panicked: false,
                         incident: None,
                     };
-                    let entering = match prepare_selected_port_lifecycle_trace(
+                    let entering =
+                        if start.routes.is_empty() {
+                            None
+                        } else {
+                            Some(match prepare_selected_port_lifecycle_trace(
                         self.context.state,
                         prepared_open.table_for_traces(),
                         &port,
@@ -45505,37 +45509,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             );
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
-                    };
-                    start.out = match prepare_selected_port_lifecycle_trace(
-                        self.context.state,
-                        prepared_open.table_for_traces(),
-                        &port,
-                        &start.routes,
-                        SelectedPortLifecycleTrace::Schedule {
-                            entering: false,
-                            location: dreamvm_process::inbox::ResidentPortScheduleWhere::Operation(
-                                erly_symbols::Atom::known("open"),
-                            ),
-                        },
-                        self.tracer_scheduler_id,
-                        self.host_op_router.map(|router| router.senders.as_slice()),
-                    ) {
-                        Ok(event) => Some(event),
-                        Err(()) => {
-                            start.identity = Some(prepared_open.detach());
-                            let pending = PendingSelectedRootlessTrace::start_admission_refusal(
-                                birth.take().expect("original scheduling birth"),
-                                trace.take(),
-                                Some(entering),
-                                pending_request.take().restore_recipe(recipe),
-                                start,
-                            );
-                            drop(trace_sessions);
-                            report_running_resident_stateless_build_retirement(
-                                retirement_incident,
-                                "direct-port-open-start-admission",
-                            );
-                            return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                    })
+                        };
+                    start.out = if start.routes.is_empty() {
+                        None
+                    } else {
+                        match prepare_selected_port_lifecycle_trace(
+                            self.context.state,
+                            prepared_open.table_for_traces(),
+                            &port,
+                            &start.routes,
+                            SelectedPortLifecycleTrace::Schedule {
+                                entering: false,
+                                location:
+                                    dreamvm_process::inbox::ResidentPortScheduleWhere::Operation(
+                                        erly_symbols::Atom::known("open"),
+                                    ),
+                            },
+                            self.tracer_scheduler_id,
+                            self.host_op_router.map(|router| router.senders.as_slice()),
+                        ) {
+                            Ok(event) => Some(event),
+                            Err(()) => {
+                                start.identity = Some(prepared_open.detach());
+                                let pending = PendingSelectedRootlessTrace::start_admission_refusal(
+                                    birth.take().expect("original scheduling birth"),
+                                    trace.take(),
+                                    entering,
+                                    pending_request.take().restore_recipe(recipe),
+                                    start,
+                                );
+                                drop(trace_sessions);
+                                report_running_resident_stateless_build_retirement(
+                                    retirement_incident,
+                                    "direct-port-open-start-admission",
+                                );
+                                return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
+                            }
                         }
                     };
                     let mut start_exit = Vec::new();
@@ -45554,7 +45564,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 let pending = PendingSelectedRootlessTrace::start_admission_refusal(
                                     birth.take().expect("original scheduling birth"),
                                     trace.take(),
-                                    Some(entering),
+                                    entering,
                                     pending_request.take().restore_recipe(recipe),
                                     start,
                                 );
@@ -45574,7 +45584,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let pending = PendingSelectedRootlessTrace::start_admission_refusal(
                             birth.take().expect("original scheduling birth"),
                             trace.take(),
-                            Some(entering),
+                            entering,
                             pending_request.take().restore_recipe(recipe),
                             start,
                         );
@@ -45595,7 +45605,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let pending = PendingSelectedRootlessTrace::start_admission_refusal(
                                 birth.take().expect("original scheduling birth"),
                                 trace.take(),
-                                Some(entering),
+                                entering,
                                 request.restore_recipe(recipe),
                                 start,
                             );
@@ -45621,9 +45631,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         trace.take(),
                         None,
                     );
-                    pending.cohorts[1] = Some(entering);
+                    pending.cohorts[1] = entering;
                     pending.port_start = Some(start);
                     pending.port_trace_phase = SelectedPortBirthTracePhase::StartPrefix;
+                    // OTP start_trace publishes inheritance before Open/In.
+                    // Complete the same admitted publication before releasing
+                    // its original guard; callbacks never reuse map credits.
+                    trace_sessions
+                        .as_mut()
+                        .expect("original birth trace guard")
+                        .commit_selected_port_trace_birth(
+                            pending.port_birth.as_mut().expect("original birth"),
+                            &domain,
+                        );
                     drop(trace_sessions);
                     report_running_resident_stateless_build_retirement(
                         retirement_incident,
@@ -74135,6 +74155,7 @@ impl ProcessKernel {
                         source.port_trace_phase,
                         SelectedPortBirthTracePhase::StartPrefix
                             | SelectedPortBirthTracePhase::StartHost
+                            | SelectedPortBirthTracePhase::StartOut
                     )
                 })
             })
@@ -74182,6 +74203,144 @@ impl ProcessKernel {
             // The prefix is irrevocable. Keep the exact reservation, armed
             // continuation and original result root while host execution joins.
             source.port_trace_phase = SelectedPortBirthTracePhase::StartHost;
+        }
+        if source.port_trace_phase == SelectedPortBirthTracePhase::StartHost {
+            let start = source.port_start.as_mut().expect("same accepted start");
+            let identity = start.identity.take().expect("one exact-table reservation");
+            let prepared = match identity.attach(table) {
+                Ok(prepared) => prepared,
+                Err(identity) => {
+                    start.identity = Some(identity);
+                    self.pending_selected_host_relationship = Some(head);
+                    panic!("accepted start must rejoin its exact original table");
+                }
+            };
+            let vm = self
+                .vm_registries
+                .as_ref()
+                .expect("accepted start original VM")
+                .clone();
+            let handle = start.handle.as_ref().expect("original admitted runtime");
+            // Driver start is the original accepted effect. Earlier callback
+            // failures and caller cancellation cannot suppress or replay it.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match prepared.prepare_host(handle) {
+                    Ok(completed) => {
+                        let sessions = vm
+                            .trace
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // Inheritance was published under its original guard,
+                        // before callbacks. This guard fences only actual Live.
+                        let port = completed.commit();
+                        drop(sessions);
+                        Ok(port)
+                    }
+                    Err(error) => Err(error),
+                }
+            }));
+            match outcome {
+                Ok(Ok(_port)) => {
+                    source.cohorts = [start.out.take(), start.linked.take(), None];
+                }
+                Ok(Err(error)) => {
+                    start.error = Some(error);
+                    source.cohorts = [start.out.take(), None, None];
+                }
+                Err(incident) => {
+                    start.host_panicked = true;
+                    retain_first_panic(Err(incident), &mut start.incident);
+                    source.cohorts = [start.out.take(), None, None];
+                }
+            }
+            source.next = 0;
+            source.port_trace_phase = SelectedPortBirthTracePhase::StartOut;
+        }
+        if source.port_trace_phase == SelectedPortBirthTracePhase::StartOut {
+            while source.next < source.cohorts.len() {
+                let Some(event) = source.cohorts[source.next].as_mut() else {
+                    source.next += 1;
+                    continue;
+                };
+                match self.advance_rootless_trace_postlease(table, event) {
+                    Err(()) => {
+                        self.pending_selected_host_relationship = Some(head);
+                        return true;
+                    }
+                    Ok((_work, incident)) => retain_first_panic(
+                        incident,
+                        &mut source
+                            .port_start
+                            .as_mut()
+                            .expect("same accepted start")
+                            .incident,
+                    ),
+                }
+                let event = source.cohorts[source.next]
+                    .take()
+                    .expect("one completed Out event");
+                retain_first_panic(
+                    event.retire(),
+                    &mut source
+                        .port_start
+                        .as_mut()
+                        .expect("same accepted start")
+                        .incident,
+                );
+                source.next += 1;
+            }
+            let start = source.port_start.as_ref().expect("same completed start");
+            if start.error.is_some() || start.host_panicked {
+                let vm = self.vm_registries.as_ref().expect("same birth VM");
+                let mut sessions = vm
+                    .trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let withdrawn = sessions.retire_failed_selected_port_trace_birth(
+                    source.port_birth.as_mut().expect("same failed birth"),
+                    table.identity_domain(),
+                );
+                drop(sessions);
+                if withdrawn.is_err() {
+                    // This is nonwrapping identity exhaustion after an accepted
+                    // effect, not a capacity retry. Keep all original sources
+                    // installed before the framework terminal-clock failure.
+                    self.pending_selected_host_relationship = Some(head);
+                    panic!("accepted start retirement exhausted its revision clock");
+                }
+            }
+            let caller = start.caller.clone();
+            let resume_ip = start.resume_ip;
+            let mut completed = Some(head.2.pop().expect("one completed original start"));
+            let transferred = self.with_beam_task_mut(&caller, |task| {
+                use crate::task::PendingResidentMaterialization as Purpose;
+                let Some(Purpose::RootlessTrace(waiter)) = task.pending_resident_materialization.as_mut() else {
+                    return false;
+                };
+                if task.interp.ip != resume_ip || !matches!(waiter.port_trace_phase,
+                    SelectedPortBirthTracePhase::AwaitStartOut { resume_ip: original } if original == resume_ip) {
+                    return false;
+                }
+                let mut source = completed.take().expect("one original completed source");
+                // The preadmitted terminal endpoint is the same caller source;
+                // it survives the original wait-to-completion handoff.
+                source.start_exit = std::mem::take(&mut waiter.start_exit);
+                source.port_trace_phase = SelectedPortBirthTracePhase::StartComplete;
+                source.complete = true;
+                source.retired = false;
+                let old = task.pending_resident_materialization.take();
+                task.pending_resident_materialization.set(Some(Purpose::RootlessTrace(source)));
+                drop(old); // Empty scalar waiter, no term or callback owners.
+                true
+            }) == Some(true);
+            if transferred {
+                let _ = self.nominate_pending_resident_service(&caller, 0, 0);
+            } else if let Some(source) = completed.take() {
+                if let Err(incident) = source.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            return true;
         }
         self.pending_selected_host_relationship = Some(head);
         true

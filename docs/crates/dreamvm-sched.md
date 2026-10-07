@@ -6,18 +6,19 @@ The caller's source-free wait keeps its result in the interpreter inventory.
 Post-Out success or error completion consumes that same inventoried seat;
 remaining owners retire after the active loan. Initial scheduling admission
 constructs the original Home source before callbacks and leaves the caller
-with its inventoried result and scalar wait. The Home prefix/start/Out driver,
-trace inheritance publication before callback suspension, PORTS-only Open,
-and accepted owner-exit transfer still need their joins before this boundary
-is complete. Public trace masks remain held.
+with its inventoried result and scalar wait. The same Home driver runs the
+prefix, actual host start and owed Out before returning the completed source.
+Inheritance publishes before callback suspension; PORTS-only Open uses the
+same path without scheduling events. Real accepted-start cancellation and
+failure evidence remain open. Public trace masks remain held.
 
 An accepted start waiter preadmits its exact Port and original Home endpoint.
 Terminal withdrawal moves that endpoint through the existing callback
 retirement seat into the original classic owner-exit cohort after capacity
 admission. A linked Live snapshot deduplicates against that same endpoint;
 ordinary linked routes retain their Live checks. The original terminal reason
-and receipt follow the Home FIFO behind the accepted start. Actual host and
-Out progression still need their completion join.
+and receipt follow the Home FIFO behind the accepted start and owed Out.
+The complete consumer still requires real accepted-start terminal evidence.
 
 Fresh small writable-construction completion installs canonical inline output
 under the complete original running-root inventory. Refusal retains the same
@@ -5057,8 +5058,13 @@ retain their existing preparation paths.
 
 Ordinary selected Port birth preadmits future-Port trace associations and the
 original Open and initial getting_linked events before invoking the host
-constructor. The original trace
-write guard spans association publication and the original global Live commit.
+constructor. Inherited associations publish under their original uninterrupted
+trace guard before Open and scheduling In. The original accepted Home head
+then owns the exact-table reservation and captured runtime through the genuine
+host effect and owed Out, including earlier callback failure or caller exit.
+Actual Live publication uses the same trace-before-Live fence without reusing
+map reservations across callback suspension. Failed start withdraws only its
+original associations after Out into the birth's preadmitted retirement seats.
 Built-in event delivery precedes caller result publication. The existing cold
 rootless trace purpose retains unpublished callback preparation and any refused
 original call. A refused trace preparation has no host effect to replay.
@@ -5078,6 +5084,20 @@ sources share the existing preparation budget before the earlier event can
 pass a later unprepared event. No separate unpublished event owner remains.
 Pinned OTP erl_bif_port.c emits the initial getting_linked after successful
 open_driver; connected acknowledgements remain separate SEND events.
+
+Ordinary driver start keeps the built Port root in the original interpreter
+holder before any callback can collect. Its caller retains an exact waiting
+purpose while the Home head executes Open, In, host start, Out and successful
+getting_linked. Only the original caller/IP wait may receive that completed
+purpose; result and attributed error publication reuse the armed continuation.
+An accepted-start endpoint is preadmitted in that waiting purpose. Original
+terminal withdrawal transfers its scalar Port/Home cohort into the existing
+link-exit cohort after snapshot capacity admission, deduplicating a now-Live
+link. Only that admitted endpoint routes before Live; generic linked Ports
+retain both Live checks. The terminal owns the original reason and receipt,
+so caller exit queues behind the accepted start and owed Out. No terminal
+cleanup element gains another inline endpoint field. Operation backing extent
+and resource acceptance still require the ordinary density evidence.
 
 Future-Port masks remain inactive until the remaining lifecycle producers,
 cross-Home Port tracer delivery and physical shutdown fences are joined.
@@ -5320,8 +5340,8 @@ so they do not enter the synchronous episode. This preserves the current
 capability refusal rather than treating FORCE as an OTP queueing flag.
 OTP inet advertises soft busy support; its valid FORCE command behavior
 remains a separate unjoined capability and execution boundary.
-Driver start, ready callbacks and actual flush callbacks remain unjoined
-scheduling producers. The
+Ready callbacks and actual flush callbacks remain separate scheduling
+producer boundaries. The
 stop callback itself has no scheduling wrapper in OTP's `terminate_port`,
 so this boundary does not fabricate stop events. Existing preadmitted Port
 lifecycle and response recipes also require actual-boundary timestamp
