@@ -3975,7 +3975,7 @@ cargo test -p dreamvm-sched --features test-observability \
   wake_observation_reports_membership
 cargo test -p dreamvm-sched --features test-observability \
   --test gc_root_observation
-cargo test -p dreamvm-sched --test pinned_residency_source_guard
+cargo test -p dreamvm-sched --test pinned_residency_delivery
 ```
 
 Local BEAM spawn retains an inherited sequence-trace label as a detached

@@ -1404,7 +1404,7 @@ per-PID authority; the non-PID owner remains separate.
 - **Evidence:** the named sources;
   [scheduler migration](../scheduler/scheduler-migration.md);
   `crates/dreamvm-sched/tests/pinned_spawn_placement.rs`,
-  `pinned_residency_delivery.rs`, `pinned_residency_source_guard.rs`, and
+  `pinned_residency_delivery.rs`, and
   `shutdown_live_set.rs`.
 
 ## Inspection, collection, close, and teardown

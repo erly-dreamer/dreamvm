@@ -378,8 +378,8 @@ complete resident and inherited-resource transfer boundary.
 
 The current policy and selected later protocol are covered at several levels:
 
-- `pinned_residency_source_guard.rs` forbids the old request, payload, thief,
-  pack, install, transit-buffer, and dynamic-override authorities.
+- `pinned_residency_delivery.rs` executes dead-PID delivery and exact
+  closed-generation wake retirement on the fixed Home.
 - Store-lane tests prove that the cross-thread observer reports depth but
   cannot remove a token.
 - scheduler-online tests prove that a worker above the reported online count
