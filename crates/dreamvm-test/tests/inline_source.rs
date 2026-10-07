@@ -227,6 +227,17 @@ fn dream_evaluates_inline_erlang_expressions() {
         .eval_erl_with("lists:sum(Xs).", &[("Xs", xs)])
         .expect("eval with bindings");
     assert_small(&bound, 42);
+
+    // Key search compares numeric values with ==; member uses =:=.
+    let searched = vm
+        .eval_erl(
+            "false = lists:keymember(needle, 1, [{wrong, 1}]), \
+             {needle, 2} = lists:keyfind(needle, 1, [{wrong, 1}, {needle, 2}]), \
+             {1.0, ok} = lists:keyfind(1, 1, [{1.0, ok}]), \
+             false = lists:member(1, [1.0]), 42.",
+        )
+        .expect("rooted list search preserves immediate and numeric equality");
+    assert_small(&searched, 42);
 }
 
 /// A module compiled in-memory, then CALLED from an inline eval -- rungs 3 and 4

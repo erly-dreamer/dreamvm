@@ -2581,3 +2581,9 @@ The same clear-state exact-equality probe also observes the peer's qualified
 root class. An Atom or Nil against a different class is a terminal mismatch.
 Congruent classes, graph-backed atoms and other numeric comparisons retain the
 canonical graph path; no compound children are compared by this probe.
+
+Yielding root equality may finish from two Small, Atom or Nil projections after
+the original heap owner admits both roots. Any numeric graph retains the
+ordinary exact or equivalent comparison. The scalar answer allocates no graph
+workspace and changes neither the root holder nor the continuation's scan-work
+charge; it does not enter or replace a retained semantic-pair operation.

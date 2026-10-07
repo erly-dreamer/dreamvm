@@ -49600,9 +49600,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let left = roots.word(left)?;
         let right = roots.word(right)?;
         scope
-            .with_term_ref_pair(left, right, |left, right| match relation {
-                dreamvm_error::YieldingEquality::Exact => left.exact_equal(&right),
-                dreamvm_error::YieldingEquality::Equivalent => left.equivalent_equal(&right),
+            .with_term_ref_pair(left, right, |left, right| {
+                // Both words were admitted under the original heap owner before
+                // this lexical projection. Numeric graphs retain Equivalent's
+                // ordinary Small/Float/BigInt comparison semantics.
+                let left_small = left.as_small();
+                let right_small = right.as_small();
+                let left_atom = left.atom_registry_index();
+                let right_atom = right.atom_registry_index();
+                let left_nil = left.is_nil();
+                let right_nil = right.is_nil();
+                if (left_small.is_some() || left_atom.is_some() || left_nil)
+                    && (right_small.is_some() || right_atom.is_some() || right_nil)
+                {
+                    // Pair admission checks the tagged atom form, while this
+                    // lexical resolution preserves unknown-atom rejection.
+                    let left_atom = left.as_atom()?;
+                    let right_atom = right.as_atom()?;
+                    let equal = match (left_small, right_small) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => match (left_atom, right_atom) {
+                            (Some(left), Some(right)) => left == right,
+                            _ => left_nil && right_nil,
+                        },
+                    };
+                    return Ok(equal);
+                }
+                match relation {
+                    dreamvm_error::YieldingEquality::Exact => left.exact_equal(&right),
+                    dreamvm_error::YieldingEquality::Equivalent => left.equivalent_equal(&right),
+                }
             })
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
