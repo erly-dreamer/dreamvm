@@ -254,15 +254,7 @@ fn dream_frame_header_and_dict_id() {
             "frame_content_size",
             &[EtfTerm::Binary(frame.clone())],
         )
-        .unwrap_or_else(|error| {
-            let exception = uncaught(&error);
-            panic!(
-                "frame_content_size raised: class={:?} reason={:?} stacktrace={:?}",
-                exception.class(),
-                dreamvm_etf::owned_to_etf(exception.reason().clone()),
-                dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
-            );
-        });
+        .expect("frame_content_size");
     assert_eq!(
         content_size.as_portable_small(),
         Some(data.len() as i64),
