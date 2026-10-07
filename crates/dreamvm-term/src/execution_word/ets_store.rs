@@ -871,11 +871,12 @@ impl ResidentEtsObjectCursor {
         let Some(root) = self.objects.objects().get(self.next).cloned() else {
             return Ok(None);
         };
+        let object = ets_root_into_owned(root)?;
         self.next = self
             .next
             .checked_add(1)
             .ok_or(ResidentEtsSetStoreRejection::SystemLimit)?;
-        ets_root_into_owned(root).map(Some)
+        Ok(Some(object))
     }
 }
 
