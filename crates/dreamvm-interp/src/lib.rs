@@ -57797,6 +57797,55 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
+    /// Publish a literal immediate through this run slice's exact term lender.
+    /// A retained cohort always remains the original same-IP authority.
+    #[inline(always)]
+    fn try_publish_move_literal_immediate(
+        &mut self,
+        src: &Operand,
+        dst: Register,
+        resume_ip: usize,
+    ) -> Result<bool, InterpError> {
+        if self.process.resident_operand.is_some() {
+            return Ok(false);
+        }
+        let Operand::Literal(value) = src else {
+            return Ok(false);
+        };
+        let Some(context) = self.proc_ctx.as_deref() else {
+            return Ok(false);
+        };
+        let Some(terms) = context.term_context else {
+            return Ok(false);
+        };
+        let module = self.cur_module.activated_module();
+        if !module.belongs_to_vm(context.services.identity_domain()) {
+            return Ok(false);
+        }
+        let word = match value.as_ref() {
+            ModuleValue::Small(value) => terms.small_word(*value).ok(),
+            ModuleValue::Atom(locus) => module
+                .atom(*locus)
+                .and_then(|atom| terms.atom_word(atom).ok()),
+            // Nil was minted by the original process scope at admission and is
+            // already the canonical register-initialization immediate.
+            ModuleValue::Nil => Some(self.process.nil_word),
+            ModuleValue::Image(_) => None,
+        };
+        let Some(word) = word else {
+            // Preserve the existing typed qualification and range failures.
+            return Ok(false);
+        };
+        self.process.reserve_operand_destination(dst)?;
+        resume_ip
+            .checked_add(1)
+            .ok_or(OperandMaterializationFailure::DestinationReservation)?;
+        // Reservation precedes this sole write. No source owner, cohort, or
+        // retirement receipt is withdrawn for an immediate literal.
+        self.process.write_process_word(dst, word)?;
+        Ok(true)
+    }
+
     /// `move` straight-line handler, residency-local variant: advance `*ip`
     /// without touching `self.process.ip`.
     #[inline(always)]
@@ -57806,6 +57855,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dst: &Register,
         ip: &mut usize,
     ) -> Result<(), DispatchStop> {
+        match self.try_publish_move_literal_immediate(src, *dst, *ip) {
+            Ok(true) => {
+                *ip += 1;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.process.ip = *ip;
+                return Err(DispatchStop::Error(error));
+            }
+        }
         {
             let prepared = match self.process.prepare_operand(
                 src,
@@ -58522,6 +58582,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
+        if self.try_publish_move_literal_immediate(src, *dst, self.process.ip)? {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
         {
             let resume_ip = self.process.ip;
             let prepared = self.process.prepare_operand(

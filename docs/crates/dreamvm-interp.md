@@ -2469,6 +2469,15 @@ Selected call preflight uses those same identities without rebuilding atom
 strings. Retained trace receipts clone only their canonical atom handles.
 Same-IP replay, owner, export, meta, profile and autoload checks are unchanged.
 
+A fresh Move of Small, Atom or Nil qualifies the original activated module
+against the run slice's VM and publishes the canonical immediate through its
+lexical term lender. Atom lookup retains the exact module image locus. All
+fallible destination reservation and IP checks precede the sole register write;
+the ordinary instruction performs its original reduction and advance. Nil uses
+the original process scope's canonical register-initialization word. An existing
+materialization cohort always takes precedence, and images or unqualified
+immediates retain the same original transaction and typed refusal behavior.
+
 Move literal materialization lends its request's exact activated selection for
 surviving-origin reuse before preparing an import owner. The current request,
 module, generation, IP and destination are qualified by the same target
