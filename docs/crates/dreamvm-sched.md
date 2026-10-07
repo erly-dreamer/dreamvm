@@ -1,5 +1,10 @@
 # dreamvm-sched
 
+Exact routed suspension-release preparation admits and publishes the original
+trap candidate before withdrawing a hold. Both installed and extracted Store
+loans preserve the request on admission refusal. Clearing the final hold can
+therefore resume an already-ready trap through the existing candidate drain.
+
 Ordinary remote native-fiber sends acknowledge actual distribution frame
 admission, rather than merely scheduler outbox insertion. The original receipt
 stays in the fiber park until its same-VM completion follows the busy-controller

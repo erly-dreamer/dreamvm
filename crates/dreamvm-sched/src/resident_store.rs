@@ -3926,6 +3926,19 @@ impl ResidentStore {
         {
             return Err(request);
         }
+        if matches!(
+            request.cause(),
+            dreamvm_process::ResidentPostleaseReconcileCause::ReleaseSuspend { .. }
+        ) && self.resident_body(address).process.pending_trap.is_some()
+        {
+            let trap = match self.prepare_pending_pid(route_key.pid(), PendingResidentKind::Trap) {
+                Ok(trap) => trap,
+                Err(_) => return Err(request),
+            };
+            // Publish before hold withdrawal. The drain revalidates remaining
+            // holds, and commit cannot allocate after the semantic mutation.
+            self.commit_prepared_pending(trap);
+        }
         let (_, cause) = request.into_parts();
         Ok(PreparedResidentReconcile::Semantic { address, cause })
     }
@@ -8392,6 +8405,22 @@ impl ActiveBeamResidentScope<'_> {
             || address.route != Some(route_key.route_epoch())
         {
             return Err(request);
+        }
+        if matches!(
+            request.cause(),
+            dreamvm_process::ResidentPostleaseReconcileCause::ReleaseSuspend { .. }
+        ) && (if address == self.address {
+            self.process.pending_trap.is_some()
+        } else {
+            self.read_peer_body(address).process.pending_trap.is_some()
+        }) {
+            let trap = match self.prepare_pending_pid(route_key.pid(), PendingResidentKind::Trap) {
+                Ok(trap) => trap,
+                Err(_) => return Err(request),
+            };
+            // Publish before hold withdrawal. The drain revalidates remaining
+            // holds, and commit cannot allocate after the semantic mutation.
+            self.commit_pending(trap);
         }
         let (_, cause) = request.into_parts();
         Ok(PreparedResidentReconcile::Semantic { address, cause })

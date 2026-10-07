@@ -92861,7 +92861,30 @@ mod tests {
                 assert_ne!(process.status, ProcessStatus::Suspended);
             })
             .unwrap();
-        kernel.drain_native_process_signals(&observer);
+        // The original DOWN remains a signal until its bounded selected
+        // fold publishes the mailbox message. Preserve FIFO while driving
+        // the same retained fold through its admission retries.
+        for _ in 0..64 {
+            if kernel
+                .with_resident(&observer, |process| {
+                    process.inbox.signal_len() == 0
+                        && process.resident_signal_fold_request().is_none()
+                })
+                .unwrap()
+            {
+                break;
+            }
+            kernel.drain_native_process_signals(&observer);
+        }
+        assert!(
+            kernel
+                .with_resident(&observer, |process| {
+                    process.inbox.signal_len() == 0
+                        && process.resident_signal_fold_request().is_none()
+                })
+                .unwrap(),
+            "the original named DOWN fold settles"
+        );
         assert_eq!(
             kernel
                 .test_take_mailbox_message(&observer)
