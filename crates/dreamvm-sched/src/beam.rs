@@ -13160,7 +13160,25 @@ mod tests {
 
         // A reply and the target's monitor exit may arrive in one peer poll.
         // The reply wins by wire order; the later exit finds a spent alias.
-        let reply = selected_dist_test_message_with_priority(&sched, 42, true);
+        // Inbound wire messages retain the router's ETF recipe, including
+        // channel aliases whose one-shot consumer builds outside the VM.
+        let reply_message = |value| {
+            let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+                &erly_etf::Term::SmallInteger(value),
+                sched.vm_identity_domain(),
+                dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
+            )
+            .expect("the peer reply retains its validated ETF source");
+            dreamvm_resources::OwnedMessageEnvelope::from_etf_recipe(
+                recipe,
+                dreamvm_resources::StagedToken::Reset,
+                true,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                    "remote@host",
+                )),
+            )
+        };
+        let reply = reply_message(42);
         sched.dist_inbox_sender().push(DistEvent::AliasSend {
             alias: local_fixture_ref(&sched, &alias),
             message: reply,
@@ -13171,7 +13189,7 @@ mod tests {
             from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(target)),
             reason: dreamvm_resources::SelectedEtfExitReason::Normal,
         });
-        let late = selected_dist_test_message_with_priority(&sched, 99, true);
+        let late = reply_message(99);
         sched.dist_inbox_sender().push(DistEvent::AliasSend {
             alias: local_fixture_ref(&sched, &alias),
             message: late,
@@ -13439,12 +13457,24 @@ mod tests {
         let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
         let ref_ = make_local_ref(&primary, 94);
 
+        // Closing the original ingress requires the prepared terminal claim,
+        // not only the process status of an otherwise empty resident.
+        let selected = match sibling
+            .kernel
+            .select_resident_exit(&target, ExitReason::Normal)
+            .expect("the original owner selects the terminal")
+        {
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+            _ => panic!("the waiting sibling selects one original terminal"),
+        };
+        let prepared = sibling
+            .kernel
+            .prepare_selected_resident_terminal(selected)
+            .unwrap_or_else(|_| panic!("terminal admission uses the original owner"))
+            .expect("the selected terminal retains its resident");
         sibling
-            .test_with_resident_mut_rescheduled(&target, |process| {
-                process
-                    .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
-            })
-            .expect("sibling target remains resident");
+            .kernel
+            .park_prepared_selected_owner_exit_retry(prepared, 0, 0);
         primary.io.dist_inbox_routes = None;
         primary.dist_inbox_sender().push(DistEvent::MonitorP {
             peer_node: peer_node.clone(),
@@ -13525,12 +13555,24 @@ mod tests {
         sibling
             .test_with_resident_ops(|residents| residents.register_name(name, target.clone()))
             .expect("the sibling target owns the shared name");
+        // Closing the original ingress requires the prepared terminal claim,
+        // not only the process status of an otherwise empty resident.
+        let selected = match sibling
+            .kernel
+            .select_resident_exit(&target, ExitReason::Normal)
+            .expect("the original owner selects the terminal")
+        {
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
+            _ => panic!("the waiting sibling selects one original terminal"),
+        };
+        let prepared = sibling
+            .kernel
+            .prepare_selected_resident_terminal(selected)
+            .unwrap_or_else(|_| panic!("terminal admission uses the original owner"))
+            .expect("the selected terminal retains its resident");
         sibling
-            .test_with_resident_mut_rescheduled(&target, |process| {
-                process
-                    .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
-            })
-            .expect("sibling target remains resident");
+            .kernel
+            .park_prepared_selected_owner_exit_retry(prepared, 0, 0);
         let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
         let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
         let ref_ = make_local_ref(&primary, 96);
@@ -13886,9 +13928,22 @@ mod tests {
         let watcher = spawn_waiting_dist_beam(&mut sched);
         let name = sched.atom_table().intern("dead_named_target").unwrap();
         let node = sched.test_with_resident_ops(|residents| residents.local_node());
+        let node_index = sched.atom_table().intern(node.as_str()).unwrap();
         let noproc = sched.atom_table().intern("noproc").unwrap();
         let ref_ = make_local_ref(&sched, 91);
         let dead = absent_local_pid(&sched, &make_erl_pid_remote("nonode@nohost"));
+        sched
+            .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                process
+                    .try_reserve_selected_process_monitor_origin()
+                    .expect("the original watcher reserves its outgoing monitor");
+                process.commit_selected_process_name_monitor_origin(
+                    ref_.clone(),
+                    name.clone(),
+                    node_index.clone(),
+                );
+            })
+            .expect("the watcher owns the monitor before target delivery");
         while sched.env.atom_table().len() < sched.env.atom_table().capacity() {
             let suffix = sched.env.atom_table().len();
             sched
