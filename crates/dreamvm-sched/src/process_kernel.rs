@@ -81279,6 +81279,14 @@ impl ProcessKernel {
             host_attachments.drive_selected_with(
                 |pid, work| match work {
                     SelectedHostServiceWork::Drive(host) => {
+                        // Selected owner-exit custody outranks user callbacks even
+                        // while terminal preparation still retains a live seat.
+                        if residents
+                            .resident_has_pending_owner_exit(pid)
+                            .expect("an installed host retains qualified terminal authority")
+                        {
+                            return SelectedHostServiceOutcome::Drive(None);
+                        }
                         let Some(mut lease) = residents
                             .lease_pid(pid)
                             .expect("an installed Rust host has coherent resident authority")
@@ -85294,6 +85302,29 @@ mod tests {
         assert!(legacy_exits.is_empty());
         assert!(!kernel.selected_host_op_cutoff_active());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        // The original selected terminal may need complete-root preparation.
+        // Advance that same owner-exit purpose, as the scheduler service does.
+        for _ in 0..64 {
+            if kernel
+                .state()
+                .pid_directory_handle()
+                .directory_generation(&pid)
+                .is_none()
+            {
+                break;
+            }
+            let due = kernel
+                .pending_owner_exit_retry_deadline()
+                .expect("a retained fatal host owns its terminal retry");
+            match kernel.drive_due_pending_owner_exit(due) {
+                Some(PendingSelectedOwnerExitDrive::Prepared(terminal)) => {
+                    kernel.finish_prepared_selected_resident_terminal(terminal);
+                }
+                Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                _ => panic!("the original fatal owner terminal must remain driveable"),
+            }
+            assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        }
         assert_eq!(exits.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(retired_messages.load(Ordering::SeqCst), 1);

@@ -3344,6 +3344,12 @@ return their owner on restoration failure. A no-process send retires its
 prepared event batch outside the lease before completing the existing native
 continuation, preserving the first incident without replaying completion.
 
+Native callback admission checks the original qualified owner-exit purpose
+before acquiring a live resident loan. A fatal selected send can retain that
+purpose while terminal preparation retries; process status alone does not
+authorize another callback. The same terminal retry owns eventual attachment
+and argument retirement.
+
 The active BEAM cut now seals and folds its current arrival-owner claim under the
 complete running inventory, then moves the terminal directly into the
 pre-reserved owner-exit FIFO before releasing the outer lease. Off-slot exits
