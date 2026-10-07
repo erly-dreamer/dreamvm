@@ -70,7 +70,7 @@ fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
 
 #[test]
 fn debugger_autohit_restores_live_heap_roots_after_collection() {
-    // Pinned OTP 29.0.5 +D returns {{true,true,true,true,true,true},{true,true}}.
+    // Pinned OTP 29.0.5 +D returns all true root, trace and disable verdicts.
     // Its disassembly retains Live=3 before live_target/3 builds the tuple.
     let mut harness = Harness::new();
     harness.configure_debugger(true);
@@ -99,6 +99,7 @@ fn debugger_autohit_restores_live_heap_roots_after_collection() {
         result,
         Term::Tuple(vec![
             Term::Tuple(vec![atom("true"); 6]),
+            Term::Tuple(vec![atom("true"); 2]),
             Term::Tuple(vec![atom("true"); 2]),
         ]),
         "auto-hit preserves live roots and traces the loaded helper call and ok return"

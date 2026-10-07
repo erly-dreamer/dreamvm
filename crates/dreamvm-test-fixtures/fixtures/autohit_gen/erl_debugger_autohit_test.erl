@@ -110,7 +110,7 @@ traced_live_roots() ->
             end,
     _ = erlang:trace(new, false, [call]),
     1 = erlang:trace_pattern({erts_internal, breakpoint, 4}, false, []),
-    {Roots, Trace}.
+    {Roots, Trace, future_disable()}.
 
 helper_trace(Parent) ->
     receive
@@ -121,3 +121,20 @@ helper_trace(Parent) ->
                     Parent ! {helper_trace, self(), {true, true}}
             end
     end.
+
+future_disable() ->
+    Me = self(),
+    0 = erlang:trace(new_processes, true, [call, procs, {tracer, Me}]),
+    0 = erlang:trace(new_processes, false, [call]),
+    First = spawn(fun() -> receive stop -> ok end end),
+    WithoutTracer = erlang:trace_info(First, flags) =:= {flags, []}
+                    andalso erlang:trace_info(First, tracer) =:= {tracer, []},
+    First ! stop,
+    0 = erlang:trace(new_processes, true, [call, procs, {tracer, Me}]),
+    0 = erlang:trace(new_processes, false, [call, {tracer, Me}]),
+    Second = spawn(fun() -> receive stop -> ok end end),
+    WithTracer = erlang:trace_info(Second, flags) =:= {flags, [procs]}
+                 andalso erlang:trace_info(Second, tracer) =:= {tracer, Me},
+    Second ! stop,
+    0 = erlang:trace(new_processes, false, [procs]),
+    {WithoutTracer, WithTracer}.
