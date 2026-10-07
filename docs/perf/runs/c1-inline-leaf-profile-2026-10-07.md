@@ -29,7 +29,7 @@ Only one sample hits the dispatcher stack-probe loop, despite its 39-page
 frame. This capture does not support changing the dispatcher for probe cost.
 
 The scheduler slot closure has 66 samples at offset `0x22`, exactly inside
-its probe loop `[0x13, 0x27)`. It reserves 591 pages plus a remainder for a
+its probe loop `0x13, 0x27)`. It reserves 591 pages plus a remainder for a
 `0x24fad0`-byte frame, about 2.42 MiB. All these samples occur in the approximate
 tail window. The next source review targets this existing lexical slot
 boundary and its cold settlement arms, preserving original roots, reduction
@@ -42,3 +42,24 @@ carrier copying on ordinary instructions.
 The local perf report rejects `tid` as a sort key despite returning zero.
 Rendering is corrected to `comm,pid,dso,symbol` without rerunning the workload;
 the original metadata preserves that limitation.
+
+## Shared settlement follow-up
+
+A fresh capture follows reuse of the existing NIF and simple materialization
+installers. The affected interpreter, tuple, record and module-info oracles
+pass, as does scheduler clippy. The original module-loading test still fails.
+The [frozen metadata (local artifact),
+[raw capture](../evidence/c1-inline-leaf-profile-2026-10-07/simple-perf.data.gz),
+[leaf addresses](../evidence/c1-inline-leaf-profile-2026-10-07/simple-leaf-script.txt.gz),
+[test output](../evidence/c1-inline-leaf-profile-2026-10-07/simple-test.log.gz) and
+[runner](../evidence/c1-inline-leaf-profile-2026-10-07/simple-run.py.gz)
+retain the unchanged input and deadline.
+
+This capture has 3,583 samples with no reported loss. Its approximate final
+two-second scheduler window contains 951 samples. The slot probe receives
+58 samples in that window, about 6%; unresolved libc leaves receive 68.
+The emitted slot frame probes 560 pages, with total size `0x230fb0`.
+Intermediate frame comparisons use different feature compositions and do not
+isolate a timing benefit. Probing remains measurable but does not dominate
+this capture. Further changes require attribution of the copy source or a
+specific semantic boundary, rather than another speculative cold-arm cut.
