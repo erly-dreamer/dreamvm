@@ -2199,10 +2199,12 @@ impl Node {
             }
             None => {
                 eprintln!(
-                    "BLOCKING_EVAL_TIMEOUT phase=admission module={} function={} arity={}",
+                    "BLOCKING_EVAL_TIMEOUT phase=admission module={} function={} arity={} budget={:?} elapsed={:?}",
                     diagnostic_mfa.0.as_str(),
                     diagnostic_mfa.1.as_str(),
-                    diagnostic_mfa.2
+                    diagnostic_mfa.2,
+                    deadline.timeout,
+                    deadline.started.elapsed()
                 );
                 cancellation.cancel();
                 return Err(EvalError::Timeout);
@@ -2216,10 +2218,12 @@ impl Node {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 eprintln!(
-                    "BLOCKING_EVAL_TIMEOUT phase=completion module={} function={} arity={}",
+                    "BLOCKING_EVAL_TIMEOUT phase=completion module={} function={} arity={} budget={:?} elapsed={:?}",
                     diagnostic_mfa.0.as_str(),
                     diagnostic_mfa.1.as_str(),
-                    diagnostic_mfa.2
+                    diagnostic_mfa.2,
+                    deadline.timeout,
+                    deadline.started.elapsed()
                 );
                 cancellation.cancel();
                 Err(EvalError::Timeout)
