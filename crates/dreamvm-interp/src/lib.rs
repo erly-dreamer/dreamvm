@@ -74790,6 +74790,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::Send`].
     fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if matches!(
+            self.cur_module.module_name().as_str(),
+            "io" | "group" | "user_drv" | "standard_error"
+        ) {
+            eprintln!(
+                "IEX_IO_op_send phase=op_send pid={:?} module={} ip={} retained_send={}",
+                self.process.pid,
+                self.cur_module.module_name().as_str(),
+                self.process.ip,
+                self.process.selected_send.is_some(),
+            );
+        }
+
         if self.process.selected_send.is_some() {
             return self.selected_process_send_opcode(None, SelectedSendSite::Opcode, None);
         }
@@ -74993,6 +75006,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if matches!(
+            self.cur_module.module_name().as_str(),
+            "io" | "group" | "user_drv" | "standard_error"
+        ) {
+            eprintln!(
+                "IEX_IO_op_wait phase=op_wait pid={:?} module={} ip={} retained_send={}",
+                self.process.pid,
+                self.cur_module.module_name().as_str(),
+                self.process.ip,
+                self.process.selected_send.is_some(),
+            );
+        }
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Borrow (not clone) the caller pid for the signal drain: disjoint
@@ -75461,6 +75486,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if matches!(
+            self.cur_module.module_name().as_str(),
+            "io" | "group" | "user_drv" | "standard_error"
+        ) {
+            eprintln!(
+                "IEX_IO_op_wait_timeout phase=op_wait_timeout pid={:?} module={} ip={} retained_send={}",
+                self.process.pid,
+                self.cur_module.module_name().as_str(),
+                self.process.ip,
+                self.process.selected_send.is_some(),
+            );
+        }
 
         let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
         if let Some(ctx) = self.proc_ctx.as_mut() {

@@ -6809,7 +6809,25 @@ impl Scheduler {
                         .instructions
                         .get(task.interp.ip)
                         .map(|instruction| format!("{instruction:?}"));
+                    let target = match module.instructions.get(task.interp.ip) {
+                        Some(
+                            dreamvm_ir::Instruction::CallExt { dest, .. }
+                            | dreamvm_ir::Instruction::CallExtOnly { dest, .. }
+                            | dreamvm_ir::Instruction::CallExtLast { dest, .. },
+                        ) => Some(format!(
+                            "{}:{}/{}",
+                            module.atom(dest.module).atom().as_str(),
+                            module.atom(dest.function).atom().as_str(),
+                            dest.arity
+                        )),
+                        _ => None,
+                    };
                     (
+                        target,
+                        task.interp.has_pending_module_activation_retry(),
+                        task.interp.has_retained_load_binary_signal_barrier(),
+                        task.interp.pending_callable_admission_root_count(),
+                        task.interp.has_resident_yielding_bif(),
                         module.module_name().as_str().to_owned(),
                         instruction,
                         task.interp.ip,
