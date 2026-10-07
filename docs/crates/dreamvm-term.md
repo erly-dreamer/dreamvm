@@ -124,6 +124,10 @@ reads do not allocate an unrelated cold-record prefix.
 Callable metadata reuses the immutable source view for external-word validation,
 exact descriptor qualification, and its typed payload projection. It checks the
 selected slot and record without walking unrelated cold-directory entries.
+Callable arity and metadata projections borrow their term view's original
+published-source witness when present. Standalone views open the same reader;
+each projection retains its current-reference, liveness and payload checks.
+Arity classification still precedes metadata-dependent dispatch and exceptions.
 A callable environment projection likewise lends one immutable source for the
 fun and every captured child, qualifying each selected direct coordinate or
 cold record without scanning unrelated entries. It validates the exact output

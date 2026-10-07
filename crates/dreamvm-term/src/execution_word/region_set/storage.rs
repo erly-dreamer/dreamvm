@@ -12945,19 +12945,28 @@ impl RegionSetTermRef<'_> {
     /// or semantic projection scratch cannot be allocated.
     pub fn callable_arity(&self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
         if let Ok(DecodedExecutionWord::External(reference)) = self.word.decode() {
-            let source = LiveB5Source::open_region_set_detach(self.owner).map_err(|_| {
-                map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
-            })?;
+            let opened;
+            let source = match self.source {
+                Some(source) => source,
+                None => {
+                    opened = LiveB5Source::open_region_set_detach(self.owner).map_err(|_| {
+                        map_live_semantic_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        )
+                    })?;
+                    &opened
+                }
+            };
             source.marker().validate_domain_liveness().map_err(|_| {
                 map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
             let qualified =
-                LiveRegionSemanticSource::qualified_descriptor(self.owner, &source, reference)
+                LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)
                     .map_err(map_live_semantic_rejection)?;
             if qualified.kind == DescriptorRecordKind::ResidentFun {
                 let fun = self
                     .owner
-                    .project_fun_descriptor_in_source(qualified, Some(&source))
+                    .project_fun_descriptor_in_source(qualified, Some(source))
                     .map_err(|_| {
                         map_live_semantic_rejection(
                             PersistentMapRejection::InvalidFragmentProjection,
@@ -12991,9 +13000,16 @@ impl RegionSetTermRef<'_> {
         else {
             return Ok(None);
         };
-        let source = LiveB5Source::open_region_set_detach(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        self.fun_metadata_in_source(reference, &source)
+        let opened;
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                opened = LiveB5Source::open_region_set_detach(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            }
+        };
+        self.fun_metadata_in_source(reference, source)
     }
 
     fn fun_metadata_in_source(
