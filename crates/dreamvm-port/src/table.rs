@@ -261,6 +261,16 @@ pub struct PreparedClassicPortAdmission {
 }
 
 impl PreparedClassicPortAdmission {
+    /// Borrow the original owner and staged driver metadata before publication.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trace_open_metadata(&self) -> Option<(&DreamPid, &'static str)> {
+        self.staged_resource
+            .as_ref()?
+            .driver_metadata()
+            .map(|(driver, _)| (&self.owner, driver))
+    }
+
     /// Whether the original unpublished reservation still requires rollback.
     #[doc(hidden)]
     #[must_use]
@@ -3324,6 +3334,32 @@ impl PortTable {
         &mut self,
         admission: &mut PreparedClassicPortAdmission,
     ) -> Result<DreamPort, PortIdentityError> {
+        self.commit_classic_port_admission_with_inheritance(admission, || {})
+    }
+
+    /// Publish original trace inheritance before the same classic Port is Live.
+    /// The upper frame retains the original trace guard through this commit.
+    ///
+    /// # Errors
+    /// Returns the original table qualification refusal before any mutation.
+    #[doc(hidden)]
+    pub fn commit_prepared_classic_port_admission_with_trace(
+        &mut self,
+        admission: &mut PreparedClassicPortAdmission,
+        sessions: &mut dreamvm_trace::registry::SessionMap,
+        birth: &mut dreamvm_trace::registry::PreparedSelectedPortTraceBirth,
+    ) -> Result<DreamPort, PortIdentityError> {
+        let domain = self.identity_domain.clone();
+        self.commit_classic_port_admission_with_inheritance(admission, || {
+            sessions.commit_selected_port_trace_birth(birth, &domain);
+        })
+    }
+
+    fn commit_classic_port_admission_with_inheritance(
+        &mut self,
+        admission: &mut PreparedClassicPortAdmission,
+        inherit: impl FnOnce(),
+    ) -> Result<DreamPort, PortIdentityError> {
         let key = self.classic_admission_key(admission)?;
         assert!(
             admission.staged_resource.is_some(),
@@ -3360,6 +3396,7 @@ impl PortTable {
                 resource,
             },
         );
+        inherit();
         live_reservation.commit(key, &port, &admission.owner);
         Ok(port)
     }

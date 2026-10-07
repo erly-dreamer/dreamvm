@@ -43954,11 +43954,77 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(_) => return RunningResidentMaterialization::Retry(pending),
             };
+        let domain = admission.identity_domain().clone();
+        let trace_port = admission.port().clone();
+        let mut trace_sessions = self.vm_registries.map(|vm| {
+            vm.trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let mut trace_birth = None;
+        let mut trace_header = None;
+        if trace_sessions
+            .as_ref()
+            .is_some_and(|sessions| sessions.has_selected_new_port_trace())
+        {
+            let identity =
+                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&trace_port, &domain)
+                    .expect("original classic table VM qualification");
+            let birth = match trace_sessions
+                .as_mut()
+                .expect("original trace guard")
+                .prepare_selected_port_trace_birth(identity, &domain)
+            {
+                Ok(birth) => birth,
+                Err(_) => {
+                    drop(trace_sessions);
+                    return RunningResidentMaterialization::Retry(pending);
+                }
+            };
+            if !birth.routes().is_empty() {
+                let Some((owner, driver)) = admission.trace_open_metadata() else {
+                    pending.trace =
+                        Some(PendingSelectedRootlessTrace::port_birth(birth, None, None));
+                    drop(trace_sessions);
+                    return RunningResidentMaterialization::Retry(pending);
+                };
+                let owner = owner.clone();
+                let driver = erly_symbols::Atom::known(driver);
+                match prepare_selected_port_lifecycle_trace(
+                    self.context.state,
+                    table,
+                    &trace_port,
+                    birth.routes(),
+                    SelectedPortLifecycleTrace::Open {
+                        owner: &owner,
+                        driver: &driver,
+                    },
+                    self.tracer_scheduler_id,
+                ) {
+                    Ok(header) => trace_header = Some(header),
+                    Err(()) => {
+                        pending.trace =
+                            Some(PendingSelectedRootlessTrace::port_birth(birth, None, None));
+                        drop(trace_sessions);
+                        return RunningResidentMaterialization::Retry(pending);
+                    }
+                }
+            }
+            trace_birth = Some(birth);
+        } else {
+            drop(trace_sessions.take());
+        }
         let request = pending.request.take().expect("one original classic call");
         let armed = match task.interp.arm_direct_port_call(request) {
             Ok(armed) => armed,
             Err((failure, request)) => {
                 pending.request = Some(request);
+                if let Some(birth) = trace_birth.take() {
+                    let mut trace = PendingSelectedRootlessTrace::port_birth(birth, None, None);
+                    trace.unpublished_port_trace = trace_header.take();
+                    pending.trace = Some(trace);
+                }
+                drop(trace_sessions);
                 task.pending_resident_materialization.set(Some(
                     crate::task::PendingResidentMaterialization::ClassicBirth(pending),
                 ));
@@ -43979,16 +44045,39 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let port = admission.port().clone();
         let domain = admission.identity_domain().clone();
+        let mut trace_incident = None;
         let committed = route
             .with_prepared_classic_locator_publication(&port, &domain, |weak| {
                 let publish = || {
-                    if table
-                        .commit_prepared_classic_port_admission(admission)
-                        .is_err()
-                    {
+                    let committed = match trace_birth.as_mut() {
+                        Some(birth) => table.commit_prepared_classic_port_admission_with_trace(
+                            admission,
+                            trace_sessions.as_mut().expect("same trace guard"),
+                            birth,
+                        ),
+                        None => table.commit_prepared_classic_port_admission(admission),
+                    };
+                    if committed.is_err() {
                         return false;
                     }
                     weak.commit(locator.take().expect("one staged weak locator"));
+                    drop(trace_sessions.take());
+                    if trace_header
+                        .as_ref()
+                        .is_some_and(|trace| !trace.has_module())
+                    {
+                        let header = trace_header.take().expect("one builtin Open event");
+                        trace_incident =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                publish_selected_relationship_trace(
+                                    &mut self.context,
+                                    Some(table),
+                                    header,
+                                )
+                            }))
+                            .and_then(|result| result)
+                            .err();
+                    }
                     task.interp.finish_direct_port_return_build(
                         armed.take().expect("one original armed call"),
                         built.take().expect("one private original result"),
@@ -44001,6 +44090,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             })
             .unwrap_or(false);
+        drop(trace_sessions);
+        if let Some(birth) = trace_birth {
+            let mut trace = PendingSelectedRootlessTrace::port_birth(birth, None, None);
+            if committed {
+                trace.cohorts[0] = trace_header;
+                trace.terminal_incident = trace_incident;
+            } else {
+                trace.unpublished_port_trace = trace_header;
+            }
+            pending.trace = Some(trace);
+        }
         if !committed {
             pending.request = Some(
                 task.interp.disarm_direct_port_call(
@@ -44391,6 +44491,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(RunningSelectedPortSettlement::ClassicBirth(
                     crate::task::PendingResidentClassicBirth {
                         request: Some(pending_request.take()),
+                        trace: None,
                         phase,
                     },
                 ));
@@ -73511,6 +73612,11 @@ impl ProcessKernel {
             }
         })??;
         let mut activation_incident = None;
+        if !matches!(pending.phase, Phase::Published { .. }) {
+            if let Some(trace) = pending.trace.take() {
+                retain_first_panic(trace.retire(), &mut activation_incident);
+            }
+        }
         let phase = std::mem::replace(&mut pending.phase, Phase::Withdrawn);
         let nominate = match phase {
             Phase::AcceptAdmission {
@@ -73647,10 +73753,26 @@ impl ProcessKernel {
                     worker,
                     cancellation,
                 };
+                let trace = pending.trace.take();
                 let mut first =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| result.activate()))
                         .err();
                 retain_first_panic(pending.cancel_and_retire(table), &mut first);
+                if let Some(mut trace) = trace {
+                    if let Some(incident) = first.take() {
+                        if trace.terminal_incident.is_none() {
+                            trace.terminal_incident = Some(incident);
+                        } else {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    self.with_beam_task_mut(pid, |task| {
+                        assert!(task.pending_resident_materialization.is_none());
+                        task.pending_resident_materialization
+                            .set(Some(Purpose::RootlessTrace(trace)));
+                    })
+                    .expect("same original caller retains its trace purpose");
+                }
                 return Some(match first {
                     Some(incident) => Err(incident),
                     None => Ok(true),

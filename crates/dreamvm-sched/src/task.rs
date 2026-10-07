@@ -4261,6 +4261,7 @@ impl<P: SchedulingPolicy> Task<P> {
 /// HostOp lane. Cancellation first aborts that worker outside loans, then rolls
 /// back the original table and weak row before retiring these sources.
 pub(crate) struct PendingResidentClassicBirth {
+    pub(crate) trace: Option<crate::process_kernel::PendingSelectedRootlessTrace>,
     pub(crate) request: Option<dreamvm_interp::ResidentPortSettlementRequest>,
     pub(crate) phase: PendingResidentClassicBirthPhase,
 }
@@ -4371,6 +4372,7 @@ impl PendingResidentClassicBirth {
         });
         Self {
             request: Some(request),
+            trace: None,
             phase: PendingResidentClassicBirthPhase::Running {
                 admission,
                 lifecycle,
@@ -4452,6 +4454,9 @@ impl PendingResidentClassicBirth {
                     }
                 }
             };
+        }
+        if let Some(trace) = self.trace.take() {
+            retire!(trace.retire());
         }
         let phase = std::mem::replace(&mut self.phase, PendingResidentClassicBirthPhase::Withdrawn);
         let sources = match phase {
