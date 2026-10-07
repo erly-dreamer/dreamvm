@@ -11396,10 +11396,109 @@ struct PreparedClassicPortExitProgress {
     monitor_next: usize,
     pending_monitor: bool,
     awaiting: Option<dreamvm_port::PortOwnerExitReceipt>,
-    pending: Option<(
-        usize,
-        dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
-    )>,
+    pending: Option<(usize, PreparedPortOwnerExitPending)>,
+}
+
+// This terminal purpose retains only the two actual owner-exit operations.
+// The generic Home carrier exists only while submitting the original source.
+#[cfg(feature = "beam")]
+struct PreparedPortOwnerExitPending {
+    port: dreamvm_term::Port,
+    call: PreparedPortOwnerExitCall,
+    subject: DreamPid,
+    domain: dreamvm_term::VmIdentityDomain,
+    receipt: dreamvm_node_substrate::selected_port_home::SelectedPortOwnerExitCompletion,
+}
+
+#[cfg(feature = "beam")]
+enum PreparedPortOwnerExitCall {
+    Exit {
+        port: dreamvm_term::Port,
+        reason: OwnedTerm,
+    },
+    Demonitor {
+        reference: dreamvm_term::Ref,
+        options: dreamvm_port::ResidentPortDemonitorOptions,
+    },
+}
+
+#[cfg(feature = "beam")]
+impl PreparedPortOwnerExitPending {
+    fn from_request(
+        request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
+    ) -> Self {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall, SelectedPortHomeDestination,
+        };
+        let dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+            port,
+            resume_ip,
+            call,
+            completion,
+        } = request;
+        assert_eq!(resume_ip, 0, "owner-exit ingress has no caller instruction");
+        let call = match call {
+            SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit { port, reason }) => {
+                PreparedPortOwnerExitCall::Exit { port, reason }
+            }
+            SelectedPortHomeCall::Demonitor { reference, options } => {
+                PreparedPortOwnerExitCall::Demonitor { reference, options }
+            }
+            _ => unreachable!("owner-exit refusal preserves its original purpose"),
+        };
+        let SelectedPortHomeDestination::OwnerExit {
+            subject,
+            domain,
+            receipt,
+        } = completion
+        else {
+            unreachable!("owner-exit refusal preserves its original completion")
+        };
+        Self {
+            port,
+            call,
+            subject,
+            domain,
+            receipt,
+        }
+    }
+
+    fn into_request(self) -> dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+        use dreamvm_node_substrate::selected_port_home::{
+            SelectedPortHomeCall, SelectedPortHomeDestination, SelectedPortHomeRequest,
+        };
+        let Self {
+            port,
+            call,
+            subject,
+            domain,
+            receipt,
+        } = self;
+        SelectedPortHomeRequest {
+            port,
+            resume_ip: 0,
+            call: match call {
+                PreparedPortOwnerExitCall::Exit { port, reason } => {
+                    SelectedPortHomeCall::Call(dreamvm_port::ResidentPortCall::Exit {
+                        port,
+                        reason,
+                    })
+                }
+                PreparedPortOwnerExitCall::Demonitor { reference, options } => {
+                    SelectedPortHomeCall::Demonitor { reference, options }
+                }
+            },
+            completion: SelectedPortHomeDestination::OwnerExit {
+                subject,
+                domain,
+                receipt,
+            },
+        }
+    }
+
+    fn retire(self) -> std::thread::Result<()> {
+        self.into_request().retire()
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -11806,7 +11905,8 @@ impl PreparedSelectedResidentTerminal {
                         receipt: dreamvm_node_substrate::selected_port_home::SelectedPortOwnerExitCompletion(receipt),
                     },
                 };
-                self.prepared.cleanup.classic_exit.pending = Some((home, request));
+                self.prepared.cleanup.classic_exit.pending =
+                    Some((home, PreparedPortOwnerExitPending::from_request(request)));
             }
             let (home, request) = self
                 .prepared
@@ -11842,14 +11942,12 @@ impl PreparedSelectedResidentTerminal {
                 .pending
                 .take()
                 .expect("qualified exit ingress remains in its prepared terminal");
-            let receipt = match &request.completion {
-                SelectedPortHomeDestination::OwnerExit { receipt, .. } => receipt.0.clone(),
-                _ => unreachable!("owner cleanup retains its original completion"),
-            };
-            match kernel.enqueue_selected_port_home(home, request) {
+            let receipt = request.receipt.0.clone();
+            match kernel.enqueue_selected_port_home(home, request.into_request()) {
                 Ok(()) => self.prepared.cleanup.classic_exit.awaiting = Some(receipt),
                 Err(request) => {
-                    self.prepared.cleanup.classic_exit.pending = Some((home, request));
+                    self.prepared.cleanup.classic_exit.pending =
+                        Some((home, PreparedPortOwnerExitPending::from_request(request)));
                     return Ok(false);
                 }
             }

@@ -4767,6 +4767,13 @@ lease, retaining the first incident. The active original Port-home dispatcher
 preserves operation ordering through target acknowledgement for ordinary
 classic birth and subsequent socket operations.
 
+The parked Port owner-exit source retains only its actual Exit or Demonitor
+operation and original owner-exit completion. Submission moves those fields
+into the generic Home carrier; refused ingress moves them back unchanged.
+This terminal purpose never retains unrelated command or control payloads.
+Reason, receipt and identity retirement still uses the existing independent
+Home-request retirement after every owner loan ends.
+
 The original Port-home caller holder retains the original interpreter request,
 full Port and original result custody. The owner lane carries the sole
 prepared input, then sole executed result. Local classic mutation uses the same
