@@ -45387,8 +45387,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 Some(pending_request.take().restore_recipe(recipe)),
                             );
                             pending.cohorts[1] = link_trace.take();
-                            pending.terminal_incident = built.retirement_incident;
                             drop(trace_sessions);
+                            report_running_resident_stateless_build_retirement(
+                                built.retirement_incident,
+                                "direct-port-open-start-admission-refusal",
+                            );
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
                     },
@@ -45411,7 +45414,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         routes: scheduling_routes,
                         error: None,
                         host_panicked: false,
-                        incident: retirement_incident,
+                        incident: None,
                     };
                     let entering = match prepare_selected_port_lifecycle_trace(
                         self.context.state,
@@ -45438,6 +45441,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 start,
                             );
                             drop(trace_sessions);
+                            report_running_resident_stateless_build_retirement(
+                                retirement_incident,
+                                "direct-port-open-start-admission",
+                            );
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
                     };
@@ -45466,6 +45473,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 start,
                             );
                             drop(trace_sessions);
+                            report_running_resident_stateless_build_retirement(
+                                retirement_incident,
+                                "direct-port-open-start-admission",
+                            );
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
                     };
@@ -45483,6 +45494,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 start,
                             );
                             drop(trace_sessions);
+                            report_running_resident_stateless_build_retirement(
+                                retirement_incident,
+                                "direct-port-open-start-admission",
+                            );
                             return Ok(RunningSelectedPortSettlement::RootlessTrace(pending));
                         }
                     };
@@ -45502,6 +45517,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             crate::task::PendingResidentMaterialization::RootlessTrace(pending),
                         ));
                         drop(trace_sessions);
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "direct-port-open-start-admission",
+                        );
                         return Err(failure);
                     }
                     start.armed = match task.interp.arm_direct_port_call(pending_request.take()) {
@@ -45519,6 +45538,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 crate::task::PendingResidentMaterialization::RootlessTrace(pending),
                             ));
                             drop(trace_sessions);
+                            report_running_resident_stateless_build_retirement(
+                                retirement_incident,
+                                "direct-port-open-start-admission",
+                            );
                             return Err(failure);
                         }
                     };
@@ -45532,6 +45555,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     pending.port_start = Some(start);
                     pending.port_trace_phase = SelectedPortBirthTracePhase::StartPrefix;
                     drop(trace_sessions);
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "direct-port-open-start-admission",
+                    );
                     // Original Home custody begins before the first callback.
                     // Caller cancellation cannot retire the accepted start.
                     head.publish(pending);
