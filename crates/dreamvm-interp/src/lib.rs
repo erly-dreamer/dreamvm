@@ -18454,6 +18454,7 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
         Instruction::Allocate { live, .. } | Instruction::AllocateHeap { live, .. } => {
             *live as usize
         }
+        Instruction::DebugLine { live, .. } => *live as usize,
         Instruction::TestHeap { live, .. }
         | Instruction::GcBif1 { live, .. }
         | Instruction::GcBif2 { live, .. }
@@ -59126,17 +59127,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .call_stack
             .last()
             .and_then(|frame| frame.debugger_saved_x)
-        {
-            if self
+            && self
                 .process
                 .x_regs
                 .try_reserve(bank.live.saturating_sub(self.process.x_regs.len()))
                 .is_err()
-            {
-                return Ok(DispatchStep::Yield {
-                    resume_ip: self.process.ip,
-                });
-            }
+        {
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
         }
         self.selected_return_trace_preflight()?;
         match self.process.call_stack.pop() {
@@ -70668,7 +70667,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let end = start
             .checked_add(live)
             .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
-        if !dreamvm_gc::request_young_capacity(live.saturating_add(1)) && self.preemptible {
+        // OTP saves both the original continuation and the cleanup continuation.
+        // Physical Y tail retention does not add logical stack words.
+        self.process
+            .record_gc_live(u32::try_from(live).expect("validated debugger live extent"));
+        if !dreamvm_gc::request_young_capacity(live.saturating_add(2)) && self.preemptible {
             return Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,
             });
@@ -70695,8 +70698,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.y_stack.push(self.process.x_regs[index]);
         }
         self.process.y_top = end;
-        self.process
-            .grow_stack_words(end.saturating_sub(caller_y_top).saturating_add(1));
+        self.process.grow_stack_words(live.saturating_add(2));
         let caller = self.cur_module.replace(owner);
         self.process.call_stack.push(ReturnFrame {
             return_ip: self.process.ip + 1,
