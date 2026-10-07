@@ -1395,6 +1395,7 @@ static SELECTED_CALL_TRACE_PEER_BEAM: &[u8] =
 // Source: sources/selected_exception_trace.erl. Compiled against OTP 29.0.5.
 static SELECTED_EXCEPTION_TRACE_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_exception_trace.beam");
+static TRACE_PORT_LIFECYCLE_BEAM: &[u8] = include_bytes!("../fixtures/trace_port_lifecycle.beam");
 static TRACE_SESSION_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/trace_session_smoke.beam");
 static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
 static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
@@ -2633,6 +2634,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_call_trace_peer" => SELECTED_CALL_TRACE_PEER_BEAM,
         "selected_exception_trace" => SELECTED_EXCEPTION_TRACE_BEAM,
         // Session-scoped trace smoke (trace:* / erts_internal:trace/4).
+        "trace_port_lifecycle" => TRACE_PORT_LIFECYCLE_BEAM,
         "trace_session_smoke" => TRACE_SESSION_SMOKE_BEAM,
         // erlang:trace/3 flag validation + trace_info/2 MFA read-back.
         "trace_info_readback" => TRACE_INFO_READBACK_BEAM,
@@ -3279,6 +3281,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trace_o2_events",
         "trace_pattern_count",
         "trace_self_gc",
+        "trace_port_lifecycle",
         "trace_session_smoke",
         "trace_sol_events",
         "trace_sos_events",
