@@ -1230,7 +1230,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
     type Error = EtfError;
 
     fn wants_retained_binary_with_source_geometry(&self, byte_aligned: bool, bit_len: u64) -> bool {
-        byte_aligned && bit_len % 8 == 0
+        byte_aligned && bit_len.is_multiple_of(8)
     }
 
     fn retain_binary_with_source_alignment(
@@ -1238,7 +1238,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
         range: dreamvm_term::RetainedBinaryRange,
         byte_aligned: bool,
     ) -> Result<bool, Self::Error> {
-        if !byte_aligned || range.bit_len() % 8 != 0 {
+        if !byte_aligned || !range.bit_len().is_multiple_of(8) {
             return Ok(false);
         }
         if self.scalar.is_some() {
