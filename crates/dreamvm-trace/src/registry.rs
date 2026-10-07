@@ -3231,8 +3231,9 @@ impl SessionMap {
     /// destroyed or replaced session is left untouched; its original owners
     /// already belong to that session's retirement transaction.
     ///
-    /// # Errors
-    /// Returns revision exhaustion before withdrawing any association.
+    /// Removal invalidates the original Some registration without publishing
+    /// another registration. The monotonic publication clock is unchanged;
+    /// any later insertion still receives the next unused revision.
     ///
     /// # Panics
     /// Panics if the original birth belongs to another VM or was not published.
@@ -3240,7 +3241,7 @@ impl SessionMap {
         &mut self,
         prepared: &mut PreparedSelectedPortTraceBirth,
         domain: &dreamvm_term::VmIdentityDomain,
-    ) -> Result<(), SelectedTraceePublicationRejection> {
+    ) {
         assert!(prepared.identity.belongs_to_vm(domain));
         assert!(
             prepared
@@ -3248,23 +3249,6 @@ impl SessionMap {
                 .iter()
                 .all(|(_, publication)| publication.is_none())
         );
-        let count = prepared
-            .changes
-            .iter()
-            .filter(|(reservation, _)| {
-                self.0.get(&reservation.session_id).is_some_and(|row| {
-                    selected_tracee_reservation_matches(row, reservation)
-                        && row
-                            .selected_port_tracees
-                            .contains_key(prepared.identity.port())
-                })
-            })
-            .count();
-        let count = u64::try_from(count)
-            .map_err(|_| SelectedTraceePublicationRejection::IdentityExhausted)?;
-        self.2
-            .checked_add(count)
-            .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
         for (reservation, _) in &prepared.changes {
             let Some(row) = self.0.get_mut(&reservation.session_id) else {
                 continue;
@@ -3275,11 +3259,9 @@ impl SessionMap {
             if let Some((flags, association, _)) =
                 row.selected_port_tracees.remove(prepared.identity.port())
             {
-                self.2 += 1;
                 prepared.retired.push(Some((flags, association)));
             }
         }
-        Ok(())
     }
 
     /// Freeze original Port routes; callers run the retained message match
@@ -3760,6 +3742,82 @@ mod selected_proc_route_tests {
             revision + 1,
             "only the surviving row consumes a revision"
         );
+    }
+
+    #[test]
+    fn failed_port_birth_removal_invalidates_snapshot_without_a_new_revision() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let port = domain.mint_port(1).expect("original local port");
+        let identity = SelectedPortTraceIdentity::qualify(&port, &domain).unwrap();
+        let custom = session(1, "failed-port-birth", pid(2));
+        let weak = Arc::downgrade(&custom);
+        let id = custom.identity().id();
+        let mut sessions = SessionMap::default();
+        sessions.0.insert(
+            id,
+            TraceRegistry {
+                selected_session_handle: Some(weak.clone()),
+                selected_new_port_trace: Some((
+                    crate::flags::TRACE_PORTS,
+                    SelectedTraceeAssociation::Session(weak.clone()),
+                )),
+                ..TraceRegistry::default()
+            },
+        );
+        let mut birth = sessions
+            .prepare_selected_port_trace_birth(identity.clone(), &domain)
+            .unwrap();
+        sessions.commit_selected_port_trace_birth(&mut birth, &domain);
+        let reservation = sessions.reserve_selected_port_tracee(id, 0).unwrap();
+        let snapshot = sessions.snapshot_selected_port_tracee(reservation, &identity, &domain);
+        assert!(sessions.selected_port_tracee_snapshot_matches(&snapshot, &identity, &domain));
+        let next_unused = sessions.2;
+        let retired_capacity = birth.retired.capacity();
+        sessions.2 = u64::MAX;
+        sessions.retire_failed_selected_port_trace_birth(&mut birth, &domain);
+        assert_eq!(sessions.2, u64::MAX);
+        assert!(!sessions.selected_port_tracee_snapshot_matches(&snapshot, &identity, &domain));
+        assert_eq!(birth.retired.capacity(), retired_capacity);
+        assert!(
+            matches!(birth.retired.last(), Some(Some((_, SelectedTraceeAssociation::Session(source))))
+            if Weak::ptr_eq(source, &weak))
+        );
+
+        // Restore only the injected clock fault. A supported reinsertion uses
+        // the same next unused revision, never the removed registration's stamp.
+        sessions.2 = next_unused;
+        {
+            let reservation = sessions.reserve_selected_port_tracee(id, 1).unwrap();
+            let displaced = sessions
+                .publish_selected_port_tracee(
+                    &reservation,
+                    &identity,
+                    &domain,
+                    SelectedTraceePublication::Set {
+                        flags: crate::flags::TRACE_PORTS,
+                        association: SelectedTraceeAssociation::Session(weak.clone()),
+                    },
+                )
+                .unwrap();
+            assert!(displaced.is_none());
+            assert_eq!(
+                sessions.0[&id].selected_port_tracees[&port]
+                    .2
+                    .publication_revision,
+                next_unused
+            );
+            assert!(!sessions.selected_port_tracee_snapshot_matches(&snapshot, &identity, &domain));
+        }
+        drop(snapshot);
+        drop(custom);
+        assert!(
+            weak.upgrade().is_some(),
+            "original birth still pins its source"
+        );
+        birth
+            .retire()
+            .expect("retire the exact failed-birth source offguard");
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

@@ -74296,18 +74296,11 @@ impl ProcessKernel {
                     .trace
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let withdrawn = sessions.retire_failed_selected_port_trace_birth(
+                sessions.retire_failed_selected_port_trace_birth(
                     source.port_birth.as_mut().expect("same failed birth"),
                     table.identity_domain(),
                 );
                 drop(sessions);
-                if withdrawn.is_err() {
-                    // This is nonwrapping identity exhaustion after an accepted
-                    // effect, not a capacity retry. Keep all original sources
-                    // installed before the framework terminal-clock failure.
-                    self.pending_selected_host_relationship = Some(head);
-                    panic!("accepted start retirement exhausted its revision clock");
-                }
             }
             let caller = start.caller.clone();
             let resume_ip = start.resume_ip;

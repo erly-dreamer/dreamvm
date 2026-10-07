@@ -49,12 +49,10 @@ selection over that same original birth.
 
 Prepared Port birth preadmits retirement storage for publication and failed
 start withdrawal in the same owner. Failed-start cleanup qualifies the exact
-original session, admits revision advancement before mutation, and retains
-withdrawn associations for offguard retirement after the original owed Out.
-The current consumer restores its original head before reporting revision
-exhaustion. That framework-panic disposition is not accepted: failed-birth
-removal needs no new publication stamp because row absence invalidates prior
-snapshots. Its narrow infallible withdrawal and snapshot proof remain next.
+original session and retains withdrawn associations for offguard retirement
+after the original owed Out. This removal invalidates the actual stored
+registration without publishing another one. It does not consume the monotonic
+publication clock; any later insertion receives the next unused revision.
 
 Port send and receive routes retain the original session message program.
 Their consumer must apply that program and the module tracer callback before
