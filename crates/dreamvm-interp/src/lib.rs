@@ -83034,6 +83034,9 @@ mod tests {
                 .expect("dynamic opcode proof heap shares its lexical term domain");
         let dynamic_providers = ProcessBifTable::new();
         let dynamic_vm = dreamvm_bif_erlang::current_vm().expect("proof installed its VM");
+        // Preserve the exact source-bearing refusal while the proof services
+        // its original postlease retirement; boxing would change that handoff.
+        #[allow(clippy::result_large_err)]
         let mut dispatch_dynamic = |process: &mut Process| loop {
             let result = dynamic_heap.with_term_scope(|mut scope| {
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);

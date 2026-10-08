@@ -7445,15 +7445,16 @@ mod tests {
             );
         }
         let registries = sched.vm_registries();
-        let sessions = registries.trace.read().expect("trace observation");
-        assert!(
-            !sessions
-                .get(dreamvm_trace::registry::SESSION_DEFAULT)
-                .expect("default session")
-                .selected_port_tracees
-                .contains_key(&port)
-        );
-        drop(sessions);
+        {
+            let sessions = registries.trace.read().expect("trace observation");
+            assert!(
+                !sessions
+                    .get(dreamvm_trace::registry::SESSION_DEFAULT)
+                    .expect("default session")
+                    .selected_port_tracees
+                    .contains_key(&port)
+            );
+        }
         // Exercise the newly retained input phase through the same real Home
         // ingress. The installed OS driver closes only after RECEIVE has
         // published the original {Caller,close} input to a resident tracer.
@@ -8394,56 +8395,40 @@ mod tests {
                     if envelope == erly_etf::Term::Atom(Atom::known("tcp_outputv_done")) {
                         done = true;
                     } else {
-                        if let erly_etf::Term::Tuple(fields) = &envelope {
-                            if fields.len() == 4 {
-                                if matches!(&fields[2], erly_etf::Term::Atom(operation)
+                        if let erly_etf::Term::Tuple(fields) = &envelope
+                            && fields.len() == 4
+                        {
+                            if matches!(&fields[2], erly_etf::Term::Atom(operation)
                                     if operation.as_str() == "in" || operation.as_str() == "out")
-                                {
-                                    let location = match fields[3] {
-                                        erly_etf::Term::Integer(0)
-                                        | erly_etf::Term::SmallInteger(0) => {
-                                            erly_etf::Term::Integer(0)
-                                        }
-                                        _ => fields[3].clone(),
-                                    };
-                                    callback_order.push((fields[2].clone(), location));
-                                }
-                                if fields[3] == erly_etf::Term::Atom(Atom::known("command"))
-                                    && matches!(&fields[2], erly_etf::Term::Atom(operation)
+                            {
+                                let location = match fields[3] {
+                                    erly_etf::Term::Integer(0)
+                                    | erly_etf::Term::SmallInteger(0) => erly_etf::Term::Integer(0),
+                                    _ => fields[3].clone(),
+                                };
+                                callback_order.push((fields[2].clone(), location));
+                            }
+                            if fields[3] == erly_etf::Term::Atom(Atom::known("command"))
+                                && matches!(&fields[2], erly_etf::Term::Atom(operation)
                                         if operation.as_str() == "in" || operation.as_str() == "out")
-                                {
-                                    assert_eq!(
-                                        fields[0],
-                                        erly_etf::Term::Atom(Atom::known("trace"))
-                                    );
-                                    assert_eq!(fields[1], erly_etf::Term::Port(tcp_port.to_erly()));
-                                    command_schedule.push(fields[2].clone());
-                                }
-                                if let erly_etf::Term::Tuple(input) = &fields[3] {
-                                    if input.len() == 2 {
-                                        if let erly_etf::Term::Tuple(command) = &input[1] {
-                                            if command.first()
-                                                == Some(&erly_etf::Term::Atom(Atom::known(
-                                                    "command",
-                                                )))
-                                            {
-                                                assert_eq!(
-                                                    fields[1],
-                                                    erly_etf::Term::Port(tcp_port.to_erly())
-                                                );
-                                                assert_eq!(
-                                                    input[0],
-                                                    erly_etf::Term::Pid(tcp_actor.to_erly())
-                                                );
-                                                callback_order.push((
-                                                    erly_etf::Term::Atom(Atom::known("receive")),
-                                                    erly_etf::Term::Atom(Atom::known("command")),
-                                                ));
-                                                commands.push(observe(message));
-                                            }
-                                        }
-                                    }
-                                }
+                            {
+                                assert_eq!(fields[0], erly_etf::Term::Atom(Atom::known("trace")));
+                                assert_eq!(fields[1], erly_etf::Term::Port(tcp_port.to_erly()));
+                                command_schedule.push(fields[2].clone());
+                            }
+                            if let erly_etf::Term::Tuple(input) = &fields[3]
+                                && input.len() == 2
+                                && let erly_etf::Term::Tuple(command) = &input[1]
+                                && command.first()
+                                    == Some(&erly_etf::Term::Atom(Atom::known("command")))
+                            {
+                                assert_eq!(fields[1], erly_etf::Term::Port(tcp_port.to_erly()));
+                                assert_eq!(input[0], erly_etf::Term::Pid(tcp_actor.to_erly()));
+                                callback_order.push((
+                                    erly_etf::Term::Atom(Atom::known("receive")),
+                                    erly_etf::Term::Atom(Atom::known("command")),
+                                ));
+                                commands.push(observe(message));
                             }
                         }
                     }
@@ -17509,15 +17494,30 @@ mod tests {
         let mut seen = Vec::new();
         let mut completed = Vec::new();
         assert_eq!(
-            next_spawn_order_dispatch(&mut sched, &[observer_a.clone()], &mut seen, &mut completed),
+            next_spawn_order_dispatch(
+                &mut sched,
+                std::slice::from_ref(&observer_a),
+                &mut seen,
+                &mut completed
+            ),
             observer_a
         );
         assert_eq!(
-            next_spawn_order_dispatch(&mut sched, &[child_pid.clone()], &mut seen, &mut completed),
+            next_spawn_order_dispatch(
+                &mut sched,
+                std::slice::from_ref(&child_pid),
+                &mut seen,
+                &mut completed
+            ),
             child_pid
         );
         assert_eq!(
-            next_spawn_order_dispatch(&mut sched, &[observer_b.clone()], &mut seen, &mut completed),
+            next_spawn_order_dispatch(
+                &mut sched,
+                std::slice::from_ref(&observer_b),
+                &mut seen,
+                &mut completed
+            ),
             observer_b
         );
         finish_spawn_order_terminals(&mut sched, &seen, &mut completed);
@@ -17659,7 +17659,12 @@ mod tests {
         let mut seen = Vec::new();
         let mut completed = Vec::new();
         assert_eq!(
-            next_spawn_order_dispatch(&mut sched, &[driver.clone()], &mut seen, &mut completed),
+            next_spawn_order_dispatch(
+                &mut sched,
+                std::slice::from_ref(&driver),
+                &mut seen,
+                &mut completed
+            ),
             driver
         );
         let mut seen_children = std::collections::HashSet::new();
@@ -17705,7 +17710,12 @@ mod tests {
         );
 
         assert_eq!(
-            next_spawn_order_dispatch(&mut sched, &[b.clone()], &mut seen, &mut completed),
+            next_spawn_order_dispatch(
+                &mut sched,
+                std::slice::from_ref(&b),
+                &mut seen,
+                &mut completed
+            ),
             b
         );
         let mut seen_d = std::collections::HashSet::new();
@@ -17716,7 +17726,12 @@ mod tests {
         }
         assert_eq!(seen_d.len(), d_child_pids.len());
         assert_eq!(
-            next_spawn_order_dispatch(&mut sched, &[driver2.clone()], &mut seen, &mut completed),
+            next_spawn_order_dispatch(
+                &mut sched,
+                std::slice::from_ref(&driver2),
+                &mut seen,
+                &mut completed
+            ),
             driver2
         );
         finish_spawn_order_terminals(&mut sched, &seen, &mut completed);

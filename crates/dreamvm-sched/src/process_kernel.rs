@@ -78441,10 +78441,10 @@ impl ProcessKernel {
         }
         #[cfg(test)]
         let original_test_source = TEST_PORT_COMMAND_PRIOR_ARRIVAL.with(|arrival| {
-            if !arrival
+            if arrival
                 .borrow()
                 .as_ref()
-                .is_some_and(|(actor, _)| actor == pid)
+                .is_none_or(|(actor, _)| actor != pid)
             {
                 return None;
             }
