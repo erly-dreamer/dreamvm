@@ -1053,7 +1053,9 @@ fn trace_pattern_source_survives_major_gc_before_publication() {
             "source-session installation does not collect",
         );
         assert_eq!(
-            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&scheduler.vm_registries()),
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(
+                &scheduler.vm_registries()
+            ),
             generation_before,
             "source-session installation cannot publish the trace pattern",
         );
@@ -1074,7 +1076,10 @@ fn trace_pattern_source_survives_major_gc_before_publication() {
             _ => {}
         }
     }
-    assert!(detach_installed, "source detach exceeded its scheduler budget");
+    assert!(
+        detach_installed,
+        "source detach exceeded its scheduler budget"
+    );
     scheduler
         .test_with_resident_mut_preserving_membership(&entry, |process| {
             process.request_gc(GcRequest::Major);
