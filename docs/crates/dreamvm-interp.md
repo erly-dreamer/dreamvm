@@ -164,6 +164,12 @@ Existing trace/code incidents remain in their original retirement role. The inli
 trace and direct process-BIF backends without an original stateless cohort return
 an exact typed unsupported refusal.
 
+Completed scalar construction metadata owns no source. A plain completed
+cohort can retire under an independent loan of its exact module record.
+Tail-call completion keeps the original opcode loan through retirement even
+when return changes the current module. Owning source fields and failure
+paths retain postlease retirement.
+
 Explicit session destroy and readback reserve the canonical traversal extent
 of typed handle and optional original-row sources in their cold stateless cohort
 before weak upgrades or removal. Immutable minted weak IDs identify candidates

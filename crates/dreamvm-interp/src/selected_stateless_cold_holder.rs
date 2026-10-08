@@ -20,6 +20,20 @@ impl ResidentStatelessBifOwner {
     /// Consume only a plain lexical cohort while its exact module lender lives.
     /// A declined attempt returns the sole original owner unchanged.
     pub(super) fn try_retire_nonfinal(self, lender: &ExecutionModuleOwner) -> Result<(), Self> {
+        self.try_retire_nonfinal_qualified(|owner| owner.same_owner(lender))
+    }
+    /// Use the independent original opcode loan after a tail return changes
+    /// the current module. Exact dispatch-owner identity remains required.
+    pub(super) fn try_retire_nonfinal_dispatch(
+        self,
+        lender: &ExecutionModuleDispatchBorrow,
+    ) -> Result<(), Self> {
+        self.try_retire_nonfinal_qualified(|owner| owner.same_dispatch_owner(lender))
+    }
+    fn try_retire_nonfinal_qualified(
+        self,
+        same_lender: impl FnOnce(&ExecutionModuleDispatchBorrow) -> bool,
+    ) -> Result<(), Self> {
         let holder = self.0.first().expect("occupied stateless owner");
         // Exhaustive field classification makes a new owning field require an
         // explicit decision here. Words remain the original lexical seats.
@@ -57,7 +71,7 @@ impl ResidentStatelessBifOwner {
         } = holder;
         if !trace_session_retirement.is_empty()
             || retirement_incident.is_some()
-            || !owner.same_owner(lender)
+            || !same_lender(owner)
             || !retirement
                 .as_ref()
                 .is_some_and(|cleanup| cleanup.0.is_empty())

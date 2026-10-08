@@ -72390,9 +72390,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 process_bif: process_bif_hint,
             },
             |_| {},
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_resolved_mfa_after_preflight(
         &mut self,
         module: &Atom,
@@ -72401,6 +72403,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         site: DispatchSite,
         hints: MfaDispatchHints,
         before_body: impl FnOnce(&mut Self),
+        original_lender: Option<&ExecutionModuleDispatchBorrow>,
     ) -> MfaDispatchOutcome {
         let module_name = module.as_str();
         let func_name = function.as_str();
@@ -72664,6 +72667,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_label,
                 site,
                 is_tail,
+                original_lender,
             ));
         }
 
@@ -72776,6 +72780,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_label,
                 site,
                 is_tail,
+                original_lender,
             ));
         }
 
@@ -73246,6 +73251,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn finish_resident_stateless_bif_replay(&mut self) -> Result<DispatchStep, InterpError> {
+        self.finish_resident_stateless_bif_replay_with_lender(None)
+    }
+
+    fn finish_resident_stateless_bif_replay_with_lender(
+        &mut self,
+        original_lender: Option<&ExecutionModuleDispatchBorrow>,
+    ) -> Result<DispatchStep, InterpError> {
         if let Some(holder) = self.process.resident_stateless_bif.as_ref()
             && holder.target == ResidentBifTarget::RuntimeDebuggerNotify
             && holder.runtime_debugger_notify.is_some()
@@ -73448,16 +73460,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         drop(line_breakpoint);
         if let Some(owner) = owner {
             let retained = if matches!(&result, Ok(Ok(DispatchStep::Continue))) {
-                // Ordinary replay retains the move-only owner in cur_module.
-                // A saved terminal may instead have moved it back to Process.
-                match self
-                    .cur_module
-                    .0
-                    .as_ref()
-                    .or(self.process.dispatch_module.as_ref())
-                {
-                    Some(lender) => owner.try_retire_nonfinal(lender).err(),
-                    None => Some(owner),
+                if let Some(lender) = original_lender {
+                    owner.try_retire_nonfinal_dispatch(lender).err()
+                } else {
+                    // Ordinary replay retains the move-only owner in cur_module.
+                    // A saved terminal may instead have moved it back to Process.
+                    match self
+                        .cur_module
+                        .0
+                        .as_ref()
+                        .or(self.process.dispatch_module.as_ref())
+                    {
+                        Some(lender) => owner.try_retire_nonfinal(lender).err(),
+                        None => Some(owner),
+                    }
                 }
             } else {
                 Some(owner)
@@ -73484,6 +73500,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         trace_label: &'static str,
         site: DispatchSite,
         is_tail: bool,
+        original_lender: Option<&ExecutionModuleDispatchBorrow>,
     ) -> Result<DispatchStep, InterpError> {
         debug_assert_eq!(dest_arity, arity);
         trace_dispatch(
@@ -73559,7 +73576,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             arg_count,
         )?;
         debug_assert_eq!(site.is_tail(), is_tail);
-        self.finish_resident_stateless_bif_replay()
+        self.finish_resident_stateless_bif_replay_with_lender(original_lender)
     }
 
     /// IP-advance for an intercept / BIF that produced a value (non-trap):
@@ -74040,13 +74057,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Resolve the MFA through the shared dispatch choke-point (tail
         // site). On `FallThrough` run the CallExtOnly-specific user-module /
         // autoload Fallback 3 below.
-        match self.dispatch_resolved_mfa(
+        match self.dispatch_resolved_mfa_after_preflight(
             target_module.atom(),
             target_function.atom(),
             dest.arity,
             DispatchSite::CallExtOnly,
-            dest.bif_ref(),
-            dest.process_bif_index(),
+            MfaDispatchHints {
+                static_bif: dest.bif_ref(),
+                process_bif: dest.process_bif_index(),
+            },
+            |_| {},
+            Some(module),
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
