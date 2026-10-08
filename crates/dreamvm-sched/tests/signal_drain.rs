@@ -251,8 +251,13 @@ fn await_messages(scheduler: &mut Scheduler, receiver: &Pid, count: usize) -> Ve
 }
 
 fn await_return(scheduler: &mut Scheduler, caller: &Pid) -> erly_etf::Term {
-    for _ in 0..200 {
-        match scheduler.run_one() {
+    let mut last = None;
+    for step in 0..200 {
+        let outcome = scheduler.run_one();
+        if step == 199 {
+            last = Some(format!("{outcome:?}"));
+        }
+        match outcome {
             RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
                 if &pid == caller =>
             {
@@ -265,7 +270,19 @@ fn await_return(scheduler: &mut Scheduler, caller: &Pid) -> erly_etf::Term {
             _ => {}
         }
     }
-    panic!("real caller did not return within the existing producer bound");
+    let state = scheduler.test_with_resident(caller, |process| {
+        (
+            process.status.clone(),
+            process.pending_signal_len(),
+            process.has_pending_selected_system_tasks(),
+            process.has_pending_owner_exit_reason(),
+            process.pending_trap.is_some(),
+        )
+    });
+    let next_timer = scheduler.time_until_next_timer();
+    panic!(
+        "real caller did not return within the existing producer bound: last={last:?} caller_state={state:?} next_timer={next_timer:?}"
+    );
 }
 
 fn monitor_target(scheduler: &mut Scheduler, target: &Pid) -> (Pid, dreamvm_term::Ref) {

@@ -124,8 +124,13 @@ fn run(
         },
         SpawnOpts::default(),
     );
-    for _ in 0..1_000_000 {
-        match scheduler.run_one() {
+    let mut last = None;
+    for step in 0..1_000_000 {
+        let outcome = scheduler.run_one();
+        if step == 999_999 {
+            last = Some(format!("{outcome:?}"));
+        }
+        match outcome {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("project real tracer result");
             }
@@ -155,7 +160,19 @@ fn run(
             _ => {}
         }
     }
-    panic!("real custom tracer entry did not finish within its slot budget");
+    let state = scheduler.test_with_resident(&entry, |process| {
+        (
+            process.status.clone(),
+            process.pending_signal_len(),
+            process.has_pending_selected_system_tasks(),
+            process.has_pending_owner_exit_reason(),
+            process.pending_trap.is_some(),
+        )
+    });
+    let next_timer = scheduler.time_until_next_timer();
+    panic!(
+        "real custom tracer entry did not finish within its slot budget: last={last:?} caller_state={state:?} next_timer={next_timer:?}"
+    );
 }
 
 #[test]
