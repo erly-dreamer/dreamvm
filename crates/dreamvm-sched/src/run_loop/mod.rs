@@ -801,10 +801,13 @@ impl Encode for SelectedEmulatorErrorReportEncode {
         &self,
         context: &mut SelectedEncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        // Atom-key source work includes each key's bytes and visit. The
+        // canonical builder seals comparison and ordering work before sorting:
+        // inner: 3 * 13^2 + 13 + 4; metadata: 11 * 25^2 + 25 + 12.
         const INNER_MAP_BUDGET: CanonicalMapBuildBudget =
-            CanonicalMapBuildBudget::new(2, 4, 64, 1_024);
+            CanonicalMapBuildBudget::new(2, 4, 524, 1_024);
         const METADATA_MAP_BUDGET: CanonicalMapBuildBudget =
-            CanonicalMapBuildBudget::new(4, 16, 256, 4_096);
+            CanonicalMapBuildBudget::new(4, 16, 6_912, 4_096);
 
         let reason = context.owned_role(self.reason.clone())?;
         let source = context.pid(self.source.clone())?;

@@ -5518,3 +5518,9 @@ scheduler counts in a distinct runtime section. Each count is sampled once
 per construction attempt; these observations are not an atomic all-home
 byte-accounting snapshot. The allocator options describe the existing
 static Rust global allocator capability, not measured carrier counters.
+
+Emulator error-report metadata uses finite canonical-map work budgets
+derived from the exact atom keys and the builder's comparison and ordering
+bound. The exit reason remains the original single owned role, without
+graph traversal in map-key planning. Report preparation admits both maps
+before the original event reaches its configured logger.
