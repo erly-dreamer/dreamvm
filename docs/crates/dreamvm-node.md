@@ -107,8 +107,9 @@ The root module is the supported import path:
 It drains outbound work in signal order, polls peers into the distribution
 inbox, applies requested disconnects and node flags, reconciles backpressure,
 and publishes events from the current peer pool. Immediately before polling, a
-runnable process or pollable trap gives the peer read a short drain window. An
-idle scheduler keeps the full 50 ms window, capped by its nearest timer so
+runnable process, pollable trap, or retained outbound head gives the peer read
+a short drain window. An idle scheduler keeps the full 50 ms window, capped by
+its nearest timer so
 earlier drive work cannot make a BEAM timeout late. Tick and dead-peer handling
 precede the bounded read in every case.
 
@@ -586,9 +587,12 @@ all peers concurrently, then pushes typed distribution events into the
 scheduler's inbox. The scheduler remains the single owner that mutates process
 state and drains that inbox on its next slot. At the final boundary before the
 peer poll, the driver uses a short window while work is runnable or a trap
-needs polling. With neither, it uses the smaller of the normal 50 ms idle
+needs polling, or an original outbound head needs its next bounded turn. A
+parked caller does not make that head idle. With none, it uses the smaller of
+the normal 50 ms idle
 window and the time until the nearest timer. Only a scheduler with no runnable
-work, pollable trap, or nearer timer takes the full idle window.
+work, pollable trap, retained outbound head, or nearer timer takes the full
+idle window.
 
 The driver reaches the scheduler's parked outbound work through
 `Scheduler::dist_outbox`, claiming one category at a time in wire order. It

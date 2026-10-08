@@ -11907,7 +11907,8 @@ async fn run_until_signal(
         }
 
         // 5. Choose the wait. When BEAM still has runnable work or a blocking
-        //    BIF is parked awaiting its driver task, cooperatively yield to
+        //    BIF is parked awaiting its driver task, or an original outbound
+        //    head needs its next bounded turn, cooperatively yield to
         //    the tokio runtime (no delay) so socket reader + trap driver
         //    tasks make progress between reduction batches. Otherwise the
         //    node is idle: block on the dist-poll tick (or the shutdown
@@ -11920,7 +11921,9 @@ async fn run_until_signal(
         // the scheduler ran. Phoenix request handling needs millions of
         // reductions per request, so the timer cap turned every GET into a
         // ~minutes operation that never completed inside the test budget.
-        let busy = !drained || scheduler.has_pollable_traps();
+        let busy = !drained
+            || scheduler.has_pollable_traps()
+            || distribution.node().selected_dist_outbound_pending();
         if busy {
             // 1ms sleep: gives the tokio IO driver a real wakeup
             // window so spawned trap futures get polled and mio

@@ -430,8 +430,10 @@ which retires original sources and completes retained receipts through the
 existing control and fence consumers without further process dispatch.
 The CLI still supplies the surrounding scheduler batches, reconnect cadence, and
 process shutdown policy. Immediately before polling, the node step sizes a
-quiet-peer read from runnable work, pollable traps, and the nearest scheduler
-timer, retaining its full idle window only when none of those need the loop.
+quiet-peer read from runnable work, pollable traps, retained outbound heads,
+and the nearest scheduler timer. A retained head also keeps the CLI on its
+bounded busy cadence while its caller is parked, so each encoding or receipt
+phase can reach the next driver turn without an idle delay.
 Its seed and dropped-peer sweeps exclude peers held by the VM's
 distributed-spawn cleanup fence, so a new connection incarnation cannot arrive
 before scheduler-owned node-down cleanup finishes.

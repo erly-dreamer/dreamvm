@@ -69,11 +69,11 @@ enum PeerReadPolicy {
 }
 
 impl PeerReadPolicy {
-    fn resolve(self, scheduler: &mut Scheduler) -> Duration {
+    fn resolve(self, scheduler: &mut Scheduler, has_outbound_work: bool) -> Duration {
         match self {
             Self::Fixed(window) => window,
             Self::Adaptive => {
-                let has_runnable_work = scheduler.has_runnable_work();
+                let has_runnable_work = has_outbound_work || scheduler.has_runnable_work();
                 let has_pollable_traps = scheduler.has_pollable_traps();
                 let time_until_next_timer = if has_runnable_work || has_pollable_traps {
                     None
@@ -2471,7 +2471,7 @@ impl DreamNode {
         // Resolve adaptive timing only after every connection drain and
         // awaited outbound operation. Sampling at drive entry lets that work
         // consume a receive deadline before the quiet-peer read even starts.
-        let read_window = read_policy.resolve(scheduler);
+        let read_window = read_policy.resolve(scheduler, self.selected_dist_outbound_pending());
         let poll_result = self.poll_all_with_read_window(&inbox, read_window).await;
 
         for peer_name in
@@ -2914,8 +2914,13 @@ impl DreamNode {
         true
     }
 
+    /// Whether an original outbound head or suffix needs another driver turn.
+    ///
+    /// A parked process can leave bounded encoding or receipt work here. Retry
+    /// refusal still needs scheduler and transport progress between turns.
+    #[doc(hidden)]
     #[must_use]
-    pub(crate) fn selected_dist_outbound_pending(&self) -> bool {
+    pub fn selected_dist_outbound_pending(&self) -> bool {
         self.selected_dist_send_pending()
             || self.selected_dist_group_leader_pending()
             || self.selected_dist_spawn_pending()
@@ -4319,7 +4324,7 @@ mod selected_tests {
         // halt authority. Terminal retirement must not treat it as unpublished
         // or resume its native continuation after the final halt.
         let terminal_count = Arc::new(AtomicUsize::new(0));
-        let terminal_sender = |scheduler: &mut Scheduler| {
+        let terminal_sender = |scheduler: &mut Scheduler, items: usize| {
             let terminal_observed = terminal_count.clone();
             let terminal_target =
                 DreamPid::external(erly_symbols::Pid::new(peer.as_atom().clone(), 10, 0, 1));
@@ -4331,7 +4336,7 @@ mod selected_tests {
                     on_pre_ack_fault: None,
                 },
                 move |fiber| {
-                    fiber.send(terminal_target, vec![23u64; 256]).unwrap();
+                    fiber.send(terminal_target, vec![23u64; items]).unwrap();
                     terminal_observed.fetch_add(1, Ordering::Relaxed);
                     selected_normal_completion()
                 },
@@ -4339,9 +4344,9 @@ mod selected_tests {
             .unwrap();
             spawn_fiber(scheduler, terminal_fiber);
         };
-        terminal_sender(&mut scheduler);
+        terminal_sender(&mut scheduler, 1);
         let terminal_batch = take_original_send(&mut scheduler);
-        terminal_sender(&mut scheduler);
+        terminal_sender(&mut scheduler, 256);
         for _ in 0..200 {
             if !scheduler.pending_dist_sends().is_empty() {
                 break;
