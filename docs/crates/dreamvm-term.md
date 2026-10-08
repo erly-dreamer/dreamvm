@@ -934,3 +934,11 @@ old-generation leases promoted by collection. Source and enclosing-result
 scans use the same suffix boundary; newly imported old-generation leases
 remain an invariant rejection. Complete reachability and owner qualification
 are unchanged, and replacement accounting retains both original base totals.
+
+Rootless sealed Small and nil result plans retain the existing scalar writer
+and its exact owner/publication qualification. Their local precharge retains
+a conservative bounded scalar qualification and publication receipt,
+excluding placement, root and
+vacant-start scratch that the writer does not construct. Atom resolution and
+compound-plan charges retain their existing paths; the semantic plan remains
+the sole source through refusal and retry.

@@ -19794,6 +19794,18 @@ impl PreparedTermBuildPlan {
         }
     }
 
+    fn has_rootless_scalar_shape(&self) -> bool {
+        !(self.cohort_outputs.is_some()
+            || self.local_root_count != 0
+            || !self.nodes.is_empty()
+            || self.direct_words != 0
+            || self.allocation_words != 0
+            || self.cold_descriptors != 0
+            || self.young_binary_words != 0
+            || self.values.len() != 1
+            || self.root != 0)
+    }
+
     /// Resolve one sealed rootless scalar without allocating destination scratch.
     /// All other plans retain the ordinary preparation and installation path.
     ///
@@ -19805,16 +19817,7 @@ impl PreparedTermBuildPlan {
         &self,
         mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
     ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<ResolveError>> {
-        if self.cohort_outputs.is_some()
-            || self.local_root_count != 0
-            || !self.nodes.is_empty()
-            || self.direct_words != 0
-            || self.allocation_words != 0
-            || self.cold_descriptors != 0
-            || self.young_binary_words != 0
-            || self.values.len() != 1
-            || self.root != 0
-        {
+        if !self.has_rootless_scalar_shape() {
             return Ok(None);
         }
         let word = match &self.values[0] {
@@ -27919,6 +27922,20 @@ impl RegionSetOwner {
     ) -> Result<bool, RegionSetTermBuildRejection> {
         self.root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        // The existing rootless scalar writer creates no placement, root,
+        // vacant-start or destination scratch. Retain a bounded word
+        // qualification and publication receipt, preserving the atom path's
+        // resolution charge. The sealed plan remains the sole result source.
+        if pin_count == 0
+            && plan.has_rootless_scalar_shape()
+            && matches!(
+                plan.values[0],
+                TermBuildValue::Small(_) | TermBuildValue::Nil
+            )
+        {
+            charge(size_of::<ExecutionWord>().saturating_mul(2));
+            return Ok(true);
+        }
         // A single sealed FlatMap only resolves its ordered local children.
         // Its actual immutable extents bound the work without a fixed cohort cap.
         let single_flat_map = matches!(plan.nodes.as_slice(), [TermBuildNode::FlatMap { .. }])
@@ -81522,6 +81539,32 @@ mod tests {
             builder.select_result(result)
         })
         .unwrap();
+        let scalar = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.unsigned_integer(17)?;
+            builder.select_result(value)
+        })
+        .unwrap();
+        let mut scalar_charge = 0;
+        assert!(
+            owner
+                .charge_bounded_term_tail_attempt(&domain.lease, 0, &scalar, |work| {
+                    scalar_charge += work;
+                })
+                .unwrap()
+        );
+        assert!(
+            scalar_charge > 0,
+            "scalar publication retains a work receipt"
+        );
+        assert_eq!(
+            scalar
+                .prepare_rootless_scalar(|_: Atom| -> Result<AtomIndex, ()> {
+                    panic!("a Small result does not resolve an atom")
+                })
+                .unwrap(),
+            Some(ExecutionWord::small(17).unwrap()),
+        );
+        assert_eq!(owner_projection_state(&owner), before);
         let mut charged = 0_usize;
         owner
             .charge_term_build_attempt(&domain.lease, 3, &plan, |work| {
