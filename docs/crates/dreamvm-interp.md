@@ -2633,9 +2633,11 @@ receives and sentinel-to-exception translation remain ordinary bytecode.
 Classic TCP listen/connect and UDP open enter the canonical port request from
 the shared MFA funnel, after genuine wrapper readiness, same-IP call tracing
 and route-specific entry preparation. Direct inet_tcp and inet_udp aliases
-use the same qualification. Classic Port accept retains its original table
-identity; native Resource accept remains with its typed provider. Canonical
-Port UDP sends run the loaded OTP ancillary and caller-tag encoder before
+use the same qualification. The loaded `local_tcp` wrapper enters the same
+birth through a typed Unix family after its function-head guards; rejected
+heads keep their loaded BEAM exception frames. Classic Port accept retains its
+original table identity; native Resource accept remains with its typed provider.
+Canonical Port UDP sends run the loaded OTP ancillary and caller-tag encoder before
 the existing port command purpose. Dynamic apply and external fun calls use
 this same funnel. No alternate classic birth registry is published.
 

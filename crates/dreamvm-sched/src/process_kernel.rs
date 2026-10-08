@@ -45313,7 +45313,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentMaterialization::Retry(pending);
         };
         if table
-            .prepare_classic_port_resource(admission, prepared.resource(), route)
+            .prepare_classic_port_resource(
+                admission,
+                prepared.resource(),
+                route,
+                prepared.backend_override(),
+            )
             .is_err()
         {
             task.pending_resident_materialization.set(Some(
@@ -45937,7 +45942,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_interp::ResidentPortCallRecipe::ClassicBirthFailure(failure) => {
                         Phase::Failure { failure }
                     }
-                    dreamvm_interp::ResidentPortCallRecipe::ClassicAccept { listener, timeout } => {
+                    dreamvm_interp::ResidentPortCallRecipe::ClassicAccept {
+                        listener,
+                        timeout,
+                        backend_override,
+                    } => {
                         // Capture the original attributed caller before leaving its lease.
                         // The restored purpose resolves the global weak listener locator.
                         match (
@@ -45947,6 +45956,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             (Ok(context), Some(registry)) => Phase::AcceptAdmission {
                                 listener,
                                 timeout,
+                                backend_override,
                                 context,
                                 registry,
                             },
@@ -79982,6 +79992,7 @@ impl ProcessKernel {
             Phase::AcceptAdmission {
                 listener,
                 timeout,
+                backend_override,
                 context,
                 registry,
             } => {
@@ -79996,7 +80007,11 @@ impl ProcessKernel {
                         .ok_or(Failure::Error(erly_symbols::Atom::known("closed")))
                         .and_then(|resource| {
                             dreamvm_bif_inet::ClassicBirthPlan::tcp_accept(
-                                &resource, timeout, context, registry,
+                                &resource,
+                                timeout,
+                                context,
+                                registry,
+                                backend_override,
                             )
                         })
                 };

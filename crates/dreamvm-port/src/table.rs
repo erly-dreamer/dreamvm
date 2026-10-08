@@ -4479,6 +4479,7 @@ impl PortTable {
         admission: &mut PreparedClassicPortAdmission,
         resource: &dreamvm_term::ResourceRef,
         route: &dreamvm_bif_inet::ClassicBirthRegistry,
+        backend_override: Option<dreamvm_bif_inet::ClassicTcpFamily>,
     ) -> Result<(), PortIdentityError> {
         self.classic_admission_key(admission)?;
         if let Some(staged) = &admission.staged_resource {
@@ -4507,8 +4508,11 @@ impl PortTable {
         {
             return Err(PortIdentityError::NonLocalPort);
         }
-        let backend = classic
-            .backend_module()
+        let backend = backend_override
+            .map_or_else(
+                || classic.backend_module(),
+                |family| Some(family.backend_module()),
+            )
             .ok_or(PortIdentityError::NonLocalPort)?;
         admission.staged_backend_data =
             Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(backend)));

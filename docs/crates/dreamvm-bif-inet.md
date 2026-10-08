@@ -65,6 +65,15 @@ before the host effect and remains the active-message and passive-notice
 identity; the original resource handle remains the exact backing for table
 publication. Ordinary BEAM TCP and UDP births use this canonical Port boundary;
 Rust-native Resource providers keep their explicit typed-handle operations.
+The classic TCP plan carries the OTP-selected `inet_tcp`, `inet6_tcp`, or
+`local_tcp` family rather than treating local sockets as IPv4. For the local
+family, `any` and `undefined` leave the Unix socket unbound, while `loopback`
+and an explicit empty local address request the kernel's abstract autobind.
+An explicit path or abstract name uses the existing Unix address decoder.
+The actual bound Unix address is retained as the canonical endpoint. A direct
+backend `accept` carries only its original module name until Port publication;
+the Port datum then owns that `inet_db` backend identity, including direct
+cross-family accepts. No parallel resource backend flag is retained.
 
 Canonical classic backing construction also retains the original table activity
 source. Reader work reserves its original profile edges only after retaining

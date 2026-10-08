@@ -4497,6 +4497,7 @@ pub(crate) enum PendingResidentClassicBirthPhase {
     AcceptAdmission {
         listener: dreamvm_term::Port,
         timeout: Option<u64>,
+        backend_override: Option<dreamvm_bif_inet::ClassicTcpFamily>,
         context: dreamvm_bif_inet::ClassicBirthContext,
         registry: std::sync::Arc<dreamvm_bif_inet::TcpRegistry>,
     },

@@ -750,7 +750,7 @@ impl ClassicTcpBirthPlan {
 
 pub(crate) fn classic_tcp_listen_plan(
     args: BifArgs<'_>,
-    inet6: bool,
+    family: crate::classic_birth::ClassicTcpFamily,
 ) -> Result<ClassicTcpBirthPlan, ExceptionSpec> {
     let port = args
         .with_term_ref(0, selected_tcp_listen_port)
@@ -759,7 +759,7 @@ pub(crate) fn classic_tcp_listen_plan(
         .with_term_ref(1, |value| selected_tcp_listen_options(value, port))
         .map_err(|_| ExceptionSpec::RustPanic)??;
     // The wrapper already selected its backend and removed family options.
-    options.family = Some(inet6);
+    options.family = Some(family);
     options.bind_address()?;
     Ok(ClassicTcpBirthPlan(ClassicTcpBirthKind::Listen(options)))
 }
@@ -819,7 +819,7 @@ pub(crate) fn classic_tcp_accept_plan(
 pub(crate) fn classic_tcp_connect_plan(
     args: BifArgs<'_>,
     arity: usize,
-    inet6: bool,
+    family: crate::classic_birth::ClassicTcpFamily,
 ) -> Result<
     Option<(
         ClassicTcpBirthPlan,
@@ -879,7 +879,7 @@ pub(crate) fn classic_tcp_connect_plan(
                 .map_err(|_| ExceptionSpec::RustPanic)??;
             (SelectedTcpConnectTarget::Host(host, port), options, timeout)
         };
-    options.family = Some(inet6);
+    options.family = Some(family);
     options.bind_address()?;
     let context = crate::classic_birth::ClassicBirthContext::capture()?;
     let meta = SelectedTcpAcceptMeta {
@@ -1396,7 +1396,7 @@ enum SelectedTcpListenAddress {
 fn selected_tcp_ip(value: TermRef<'_>) -> Result<SelectedTcpListenAddress, ExceptionSpec> {
     if let Some(atom) = selected_tcp_atom(value)? {
         return match atom.as_str() {
-            "any" => Ok(SelectedTcpListenAddress::Any),
+            "any" | "undefined" => Ok(SelectedTcpListenAddress::Any),
             "loopback" => Ok(SelectedTcpListenAddress::Loopback),
             _ => Err(ExceptionSpec::ExitBadarg),
         };
@@ -1441,7 +1441,7 @@ fn selected_tcp_ip(value: TermRef<'_>) -> Result<SelectedTcpListenAddress, Excep
 
 struct SelectedTcpListenOptions {
     port: u16,
-    family: Option<bool>,
+    family: Option<crate::classic_birth::ClassicTcpFamily>,
     address: SelectedTcpListenAddress,
     soft: crate::resource::SoftOpts,
     active: ActiveMode,
@@ -1479,13 +1479,25 @@ impl SelectedTcpListenOptions {
     }
 
     fn bind_address(&self) -> Result<Option<SocketAddr>, ExceptionSpec> {
+        if self.family == Some(crate::classic_birth::ClassicTcpFamily::Local) {
+            return match self.address {
+                SelectedTcpListenAddress::Any
+                | SelectedTcpListenAddress::Loopback
+                | SelectedTcpListenAddress::Unix(_)
+                    if self.port == 0 =>
+                {
+                    Ok(None)
+                }
+                _ => Err(ExceptionSpec::ExitBadarg),
+            };
+        }
         if matches!(self.address, SelectedTcpListenAddress::Unix(_)) {
             return Ok(None);
         }
-        let inet6 = self.family.unwrap_or(matches!(
-            self.address,
-            SelectedTcpListenAddress::Ip(IpAddr::V6(_))
-        ));
+        let inet6 = self.family.map_or(
+            matches!(self.address, SelectedTcpListenAddress::Ip(IpAddr::V6(_))),
+            |family| family == crate::classic_birth::ClassicTcpFamily::Inet6,
+        );
         let ip = match (&self.address, inet6) {
             (SelectedTcpListenAddress::Any, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             (SelectedTcpListenAddress::Any, true) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -1523,8 +1535,12 @@ fn selected_tcp_listen_option(
 ) -> Result<(), ExceptionSpec> {
     if let Some(atom) = selected_tcp_atom(option)? {
         match atom.as_str() {
-            "inet" if config.family.is_none() => config.family = Some(false),
-            "inet6" if config.family.is_none() => config.family = Some(true),
+            "inet" if config.family.is_none() => {
+                config.family = Some(crate::classic_birth::ClassicTcpFamily::Inet)
+            }
+            "inet6" if config.family.is_none() => {
+                config.family = Some(crate::classic_birth::ClassicTcpFamily::Inet6)
+            }
             "inet" | "inet6" => {}
             "binary" => config.soft.binary_mode = 1,
             "list" => config.soft.binary_mode = 0,
@@ -1797,17 +1813,32 @@ fn prepare_classic_tcp_listen(
         Err(reason) => return SelectedTcpListenResult::Raise(reason),
     };
     let opened: std::io::Result<(ListenerKind, Endpoint)> = (|| {
-        if let SelectedTcpListenAddress::Unix(path) = &config.address {
+        if matches!(
+            config.family,
+            Some(crate::classic_birth::ClassicTcpFamily::Local)
+        ) || matches!(config.address, SelectedTcpListenAddress::Unix(_))
+        {
             if config.port != 0 {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
+            let path = match &config.address {
+                SelectedTcpListenAddress::Unix(path) => path.as_slice(),
+                SelectedTcpListenAddress::Any | SelectedTcpListenAddress::Loopback => &[],
+                SelectedTcpListenAddress::Ip(_) => unreachable!("local family was validated"),
+            };
             let socket = crate::resource::bound_unix_socket(path, socket2::Type::STREAM)?;
+            if matches!(config.address, SelectedTcpListenAddress::Loopback)
+                || matches!(&config.address, SelectedTcpListenAddress::Unix(path) if path.is_empty())
+            {
+                rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new_unnamed())?;
+            }
             socket.listen(config.backlog)?;
             let std_listener: std::os::unix::net::UnixListener = socket.into();
             let listener = tokio::net::UnixListener::from_std(std_listener)?;
+            let bound = crate::resource::unix_addr_path(&listener.local_addr()?);
             return Ok((
                 ListenerKind::Unix(Arc::new(listener)),
-                Endpoint::Unix(path.clone()),
+                Endpoint::Unix(bound),
             ));
         }
         let address = endpoint.expect("inet selected listen has bind address");
@@ -2637,11 +2668,16 @@ fn tcp_connect_in_progress(error: &std::io::Error) -> bool {
 async fn connect_unix(
     path: &[u8],
     local_path: Option<&[u8]>,
+    autobind: bool,
     kernel_opts: &[ConnectKernelOpt],
 ) -> Result<AcceptedStream, ConnectError> {
     let socket =
         crate::resource::bound_unix_socket(local_path.unwrap_or(&[]), socket2::Type::STREAM)
             .map_err(ConnectError::Io)?;
+    if autobind {
+        rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new_unnamed())
+            .map_err(|error| ConnectError::Io(error.into()))?;
+    }
     apply_connect_kernel_opts(kernel_opts, &socket).map_err(ConnectError::Io)?;
     let address = crate::resource::classic_unix_sockaddr(path).map_err(ConnectError::Io)?;
     let pending = match rustix::net::connect(&socket, &address) {
@@ -2823,7 +2859,11 @@ fn selected_tcp_local_bind(
     remote: SocketAddr,
 ) -> std::io::Result<Option<SocketAddr>> {
     let remote_v6 = remote.is_ipv6();
-    if config.family.is_some_and(|inet6| inet6 != remote_v6) {
+    if config.family.is_some_and(|family| match family {
+        crate::classic_birth::ClassicTcpFamily::Inet => remote_v6,
+        crate::classic_birth::ClassicTcpFamily::Inet6 => !remote_v6,
+        crate::classic_birth::ClassicTcpFamily::Local => true,
+    }) {
         return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
     }
     let ip = match &config.address {
@@ -2861,8 +2901,10 @@ async fn selected_tcp_connect_attempt(
                 .map_err(ConnectError::Io)
         }
         SelectedTcpConnectTarget::Host(ConnectHost::Unix(path), _) => {
+            let local_family = config.family == Some(crate::classic_birth::ClassicTcpFamily::Local);
             let local = match &config.address {
                 SelectedTcpListenAddress::Any => None,
+                SelectedTcpListenAddress::Loopback if local_family => None,
                 SelectedTcpListenAddress::Unix(path) => Some(path.as_slice()),
                 _ => {
                     return Err(ConnectError::Io(std::io::Error::from_raw_os_error(
@@ -2870,7 +2912,14 @@ async fn selected_tcp_connect_attempt(
                     )));
                 }
             };
-            connect_unix(&path, local, &config.kernel).await
+            connect_unix(
+                &path,
+                local,
+                matches!(config.address, SelectedTcpListenAddress::Loopback)
+                    || matches!(&config.address, SelectedTcpListenAddress::Unix(path) if path.is_empty()),
+                &config.kernel,
+            )
+            .await
         }
         SelectedTcpConnectTarget::Host(ConnectHost::Name(name), port) => {
             let addresses = tokio::net::lookup_host((name.as_str(), port))
@@ -2879,10 +2928,11 @@ async fn selected_tcp_connect_attempt(
             let mut last_error = None;
             let mut attempted = false;
             for address in addresses {
-                if config
-                    .family
-                    .is_some_and(|inet6| inet6 != address.is_ipv6())
-                {
+                if config.family.is_some_and(|family| match family {
+                    crate::classic_birth::ClassicTcpFamily::Inet => address.is_ipv6(),
+                    crate::classic_birth::ClassicTcpFamily::Inet6 => !address.is_ipv6(),
+                    crate::classic_birth::ClassicTcpFamily::Local => true,
+                }) {
                     continue;
                 }
                 attempted = true;

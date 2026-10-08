@@ -5,6 +5,30 @@ use dreamvm_resources::{io_accounting::IoAccounting, socket_delivery::SocketDeli
 use dreamvm_term::{Pid, Port, ResourceRef};
 use std::sync::Arc;
 
+/// The backend selected by the loaded OTP classic TCP wrapper.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassicTcpFamily {
+    /// IPv4 `inet_tcp` backend.
+    Inet,
+    /// IPv6 `inet6_tcp` backend.
+    Inet6,
+    /// Unix-domain `local_tcp` backend.
+    Local,
+}
+
+impl ClassicTcpFamily {
+    /// The module `inet_db` records for an accepted classic socket.
+    #[must_use]
+    pub const fn backend_module(self) -> &'static str {
+        match self {
+            Self::Inet => "inet_tcp",
+            Self::Inet6 => "inet6_tcp",
+            Self::Local => "local_tcp",
+        }
+    }
+}
+
 /// Exact caller and VM host routes captured before admitting socket birth.
 #[doc(hidden)]
 pub struct ClassicBirthContext {
@@ -133,6 +157,7 @@ pub struct ClassicBirthPlan {
     plan: BirthPlan,
     registry: ClassicBirthRegistry,
     context: ClassicBirthContext,
+    backend_override: Option<ClassicTcpFamily>,
 }
 
 enum PreparedBirth {
@@ -145,6 +170,7 @@ enum PreparedBirth {
 pub struct PreparedClassicBirth {
     prepared: PreparedBirth,
     deliveries: Arc<SocketDeliveryRegistry>,
+    backend_override: Option<ClassicTcpFamily>,
 }
 impl std::fmt::Debug for PreparedClassicBirth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -155,6 +181,11 @@ impl std::fmt::Debug for PreparedClassicBirth {
 }
 
 impl PreparedClassicBirth {
+    /// The direct accept callee's backend, consumed by the canonical Port datum.
+    #[must_use]
+    pub fn backend_override(&self) -> Option<ClassicTcpFamily> {
+        self.backend_override
+    }
     /// Borrow the same allocation that the canonical port seat will retain.
     ///
     /// # Panics
@@ -180,17 +211,18 @@ impl PreparedClassicBirth {
 }
 impl ClassicBirthPlan {
     /// Parse the selected classic TCP backend before reserving a descriptor.
-    /// `inet6` preserves the family selected by the original OTP wrapper.
+    /// `family` preserves the backend selected by the original OTP wrapper.
     ///
     /// # Errors
     /// Returns the existing selected provider validation or host-context failure.
-    pub fn tcp_listen(args: BifArgs<'_>, inet6: bool) -> Result<Self, ExceptionSpec> {
-        let plan = crate::tcp::classic_tcp_listen_plan(args, inet6)?;
+    pub fn tcp_listen(args: BifArgs<'_>, family: ClassicTcpFamily) -> Result<Self, ExceptionSpec> {
+        let plan = crate::tcp::classic_tcp_listen_plan(args, family)?;
         let context = ClassicBirthContext::capture()?;
         Ok(Self {
             plan: BirthPlan::Tcp(plan),
             registry: ClassicBirthRegistry::Tcp(crate::tcp::current_or_standalone_tcp_registry()),
             context,
+            backend_override: None,
         })
     }
     /// Parse `gen_tcp:connect/3,4`, preserving the existing sockaddr-map branch.
@@ -201,9 +233,9 @@ impl ClassicBirthPlan {
     pub fn tcp_connect(
         args: BifArgs<'_>,
         arity: usize,
-        inet6: bool,
+        family: ClassicTcpFamily,
     ) -> Result<Option<Self>, ExceptionSpec> {
-        let Some((plan, context)) = crate::tcp::classic_tcp_connect_plan(args, arity, inet6)?
+        let Some((plan, context)) = crate::tcp::classic_tcp_connect_plan(args, arity, family)?
         else {
             return Ok(None);
         };
@@ -211,6 +243,7 @@ impl ClassicBirthPlan {
             plan: BirthPlan::Tcp(plan),
             registry: ClassicBirthRegistry::Tcp(crate::tcp::current_or_standalone_tcp_registry()),
             context,
+            backend_override: None,
         }))
     }
     /// Prepare accept from the upper consumer's exact qualified listener backing.
@@ -224,12 +257,14 @@ impl ClassicBirthPlan {
         timeout: Option<u64>,
         context: ClassicBirthContext,
         registry: Arc<crate::tcp::TcpRegistry>,
+        backend_override: Option<ClassicTcpFamily>,
     ) -> Result<Self, ClassicBirthFailure> {
         let (plan, context) = crate::tcp::classic_tcp_accept_plan(listener, timeout, context)?;
         Ok(Self {
             plan: BirthPlan::Tcp(plan),
             registry: ClassicBirthRegistry::Tcp(registry),
             context,
+            backend_override,
         })
     }
     /// Parse the original accept timeout with the current selected provider law.
@@ -261,6 +296,7 @@ impl ClassicBirthPlan {
             plan: BirthPlan::Udp(plan),
             registry: ClassicBirthRegistry::Udp(crate::udp::current_or_standalone_udp_registry()),
             context,
+            backend_override: None,
         })
     }
     /// Retain the original weak lookup route before admitting its empty row.
@@ -303,6 +339,7 @@ impl ClassicBirthPlan {
         Ok(PreparedClassicBirth {
             prepared,
             deliveries,
+            backend_override: self.backend_override,
         })
     }
 }

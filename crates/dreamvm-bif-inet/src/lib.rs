@@ -95,7 +95,8 @@ mod classic_command;
 #[doc(hidden)]
 pub use classic_birth::{
     ClassicBirthContext, ClassicBirthFailure, ClassicBirthPlan, ClassicBirthRegistry,
-    ClassicLocatorAdmissionFailure, PreparedClassicBirth, PreparedClassicLocatorPublication,
+    ClassicLocatorAdmissionFailure, ClassicTcpFamily, PreparedClassicBirth,
+    PreparedClassicLocatorPublication,
 };
 #[doc(hidden)]
 pub use classic_command::{

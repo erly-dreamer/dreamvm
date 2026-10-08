@@ -8556,6 +8556,46 @@ fn selected_socket_backend_wrapper(
     .unwrap_or(false)
 }
 
+/// Leave failed `local_tcp` function heads to their loaded OTP clauses.
+/// These guards only decide whether the canonical host birth is reachable.
+fn selected_local_tcp_listen_head(args: BifArgs<'_>) -> bool {
+    args.with_term_ref(0, |port| port.as_small() == Some(0))
+        .unwrap_or(false)
+}
+
+fn selected_local_tcp_connect_head(args: BifArgs<'_>, arity: usize) -> bool {
+    let local_address = args
+        .with_term_ref(0, |address| {
+            address.tuple_arity().ok().flatten() == Some(2)
+                && address
+                    .with_tuple_element(0, |tag| {
+                        tag.as_atom()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|atom| atom.as_str() == "local")
+                    })
+                    .ok()
+                    .flatten()
+                    == Some(true)
+        })
+        .unwrap_or(false);
+    let zero_port = args
+        .with_term_ref(1, |port| port.as_small() == Some(0))
+        .unwrap_or(false);
+    let valid_timeout = arity != 4
+        || args
+            .with_term_ref(3, |timeout| {
+                timeout.as_small().is_some_and(|value| value >= 0)
+                    || timeout
+                        .as_atom()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|atom| atom.as_str() == "infinity")
+            })
+            .unwrap_or(false);
+    local_address && zero_port && valid_timeout
+}
+
 /// Parse classic birth under the existing qualified native argument lender.
 /// No descriptor is opened and no provider registry is published here.
 /// Modern module socket forms retain ordinary dispatcher ownership.
@@ -8566,24 +8606,39 @@ pub fn prepare_classic_birth_recipe(
     arity: usize,
     args: BifArgs<'_>,
 ) -> Option<ResidentPortCallRecipe> {
-    use dreamvm_bif_inet::{ClassicBirthFailure, ClassicBirthPlan};
+    use dreamvm_bif_inet::{ClassicBirthFailure, ClassicBirthPlan, ClassicTcpFamily};
     if selected_socket_backend_wrapper(module, function, arity, args) {
         return None;
     }
     let parsed = match (module, function, arity) {
-        ("inet_tcp" | "inet6_tcp", "listen", 2) => {
-            ClassicBirthPlan::tcp_listen(args, module == "inet6_tcp")
+        ("inet_tcp" | "inet6_tcp" | "local_tcp", "listen", 2) => {
+            if module == "local_tcp" && !selected_local_tcp_listen_head(args) {
+                return None;
+            }
+            let family = match module {
+                "inet6_tcp" => ClassicTcpFamily::Inet6,
+                "local_tcp" => ClassicTcpFamily::Local,
+                _ => ClassicTcpFamily::Inet,
+            };
+            ClassicBirthPlan::tcp_listen(args, family)
                 .map(Some)
                 .map_err(ClassicBirthFailure::Raise)
         }
-        ("inet_tcp" | "inet6_tcp", "connect", 3 | 4) => {
-            ClassicBirthPlan::tcp_connect(args, arity, module == "inet6_tcp")
-                .map_err(ClassicBirthFailure::Raise)
+        ("inet_tcp" | "inet6_tcp" | "local_tcp", "connect", 3 | 4) => {
+            if module == "local_tcp" && !selected_local_tcp_connect_head(args, arity) {
+                return None;
+            }
+            let family = match module {
+                "inet6_tcp" => ClassicTcpFamily::Inet6,
+                "local_tcp" => ClassicTcpFamily::Local,
+                _ => ClassicTcpFamily::Inet,
+            };
+            ClassicBirthPlan::tcp_connect(args, arity, family).map_err(ClassicBirthFailure::Raise)
         }
         ("gen_udp", "open", 1 | 2) | ("inet_udp", "open", 1 | 2) => {
             ClassicBirthPlan::udp_open(args, arity, module == "inet_udp").map(Some)
         }
-        ("gen_tcp" | "inet_tcp" | "inet6_tcp", "accept", 1 | 2) => {
+        ("gen_tcp" | "inet_tcp" | "inet6_tcp" | "local_tcp", "accept", 1 | 2) => {
             let listener = match args.with_term_ref(0, |value| value.as_port()) {
                 Ok(Ok(Some(port))) => port,
                 Ok(Ok(None)) => return None,
@@ -8605,7 +8660,17 @@ pub fn prepare_classic_birth_recipe(
             } else {
                 None
             };
-            return Some(ResidentPortCallRecipe::ClassicAccept { listener, timeout });
+            let backend_override = match module {
+                "inet_tcp" => Some(ClassicTcpFamily::Inet),
+                "inet6_tcp" => Some(ClassicTcpFamily::Inet6),
+                "local_tcp" => Some(ClassicTcpFamily::Local),
+                _ => None,
+            };
+            return Some(ResidentPortCallRecipe::ClassicAccept {
+                listener,
+                timeout,
+                backend_override,
+            });
         }
         _ => return None,
     };
@@ -8637,6 +8702,7 @@ pub enum ResidentPortCallRecipe {
     ClassicAccept {
         listener: dreamvm_term::Port,
         timeout: Option<u64>,
+        backend_override: Option<dreamvm_bif_inet::ClassicTcpFamily>,
     },
     /// Source-free parse failure, built by the original selected port terminal.
     ClassicBirthFailure(dreamvm_bif_inet::ClassicBirthFailure),
@@ -68689,9 +68755,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn is_direct_classic_birth_target(module: &str, function: &str, arity: u32) -> bool {
         matches!(
             (module, function, arity),
-            ("inet_tcp" | "inet6_tcp", "listen", 2)
-                | ("inet_tcp" | "inet6_tcp", "connect", 3 | 4)
-                | ("gen_tcp" | "inet_tcp" | "inet6_tcp", "accept", 1 | 2)
+            ("inet_tcp" | "inet6_tcp" | "local_tcp", "listen", 2)
+                | ("inet_tcp" | "inet6_tcp" | "local_tcp", "connect", 3 | 4)
+                | (
+                    "gen_tcp" | "inet_tcp" | "inet6_tcp" | "local_tcp",
+                    "accept",
+                    1 | 2
+                )
                 | ("gen_udp" | "inet_udp", "open", 1 | 2)
         )
     }
@@ -72477,6 +72547,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | "gen_udp"
                 | "inet_tcp"
                 | "inet6_tcp"
+                | "local_tcp"
                 | "inet_udp"
                 | "gen_sctp"
                 // remaining single-module arms.
