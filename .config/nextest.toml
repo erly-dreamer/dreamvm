@@ -120,6 +120,8 @@ binary(macro_tests)
 | binary(nif_ui)
 | binary(resource_ui)
 | binary(surface_ui)
+| binary(region_set_ui)
+| binary(root_scan_identity_ui)
 '''
 test-group = 'trybuild'
 
