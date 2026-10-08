@@ -8,18 +8,16 @@
 //! observable: a pattern installed at the top of a script covers a module on
 //! one engine and not the other, purely because one booted with it loaded.
 //!
-//! DREAM serves `io` and `rand` natively, so nothing dispatches through their
-//! `.beam` and the code server never loads them. OTP's boot does load both.
-//! Everything downstream of the load agrees exactly -- this is a boot module
-//! set difference, NOT a trace-layer or a natively-served-module defect, and
-//! the second half of this probe is what says so.
+//! The initial unloaded sets still differ. Ordinary boot now loads `rand`
+//! and `string` on DREAM; `io` is absent from the first captured set, but
+//! printing that set calls the real `io:format/2` wrapper and loads `io`.
+//! The subsequent pattern therefore covers `io` on both engines.
 //!
 //! ## What is compared
 //!
-//! **The disagreement, asserted to persist.** `code:is_loaded(io)` is `true` on
-//! OTP and `false` on DREAM at boot, and a `{io, format, 2}` pattern installed
-//! at that moment matches 1 on OTP and 0 on DREAM. Asserted to still differ, so
-//! closing the gap fails this test and retires the register row with the fix.
+//! **The recorded initial sets.** The fixed common-module sample captures
+//! unloaded modules before its first output call. Changes fail this snapshot
+//! so the parity register can describe the current difference accurately.
 //!
 //! **The agreement, asserted row for row.** After `code:ensure_loaded(io)` both
 //! engines match the same function count, install the same breakpoint, read
@@ -188,11 +186,11 @@ fn a_natively_served_module_is_traceable_once_loaded_but_boots_unloaded() {
     assert_eq!(row(&dream, "done"), "ok", "DREAM probe did not finish");
 
     // --- REGISTERED DIVERGENCE: DREAM's boot module set --------------------
-    // `io` and `rand` are served natively, so nothing dispatches through their
-    // `.beam` and the code server never loads them at boot.
+    // Capture the initial set before the probe's first io:format call.
+    // Ordinary wrapper resolution loads io before the later pattern rows.
     assert_eq!(
         row(&dream, "a_not_loaded_at_boot"),
-        "[array,base64,calendar,crypto,dict,digraph,io,math,rand,re,sofs,string,timer]",
+        "[array,base64,calendar,crypto,dict,digraph,io,math,re,sofs,timer]",
         "DREAM's unloaded-at-boot set changed. If a module LEFT the list the gap \
          narrowed -- update the register row. If one JOINED it, the gap widened \
          and needs a reason.\n{dream_text}"
@@ -203,23 +201,11 @@ fn a_natively_served_module_is_traceable_once_loaded_but_boots_unloaded() {
         "pinned OTP's unloaded-at-boot set changed; re-derive the difference \
          before editing the register row.\n{oracle_text}"
     );
-    assert_eq!(
-        row(&dream, "b_io_loaded_at_boot"),
-        "false",
-        "DREAM now boots with `io` loaded. That is good news: retire the boot \
-         module set row from docs/reference/otp-parity-gaps.md and fold these \
-         rows back into the comparison below.\n{dream_text}"
-    );
-    assert_eq!(
-        row(&dream, "c_pattern_before_load"),
-        "{matched,0,info,{call_count,false}}",
-        "DREAM's pattern-before-load answer changed shape. Re-characterise it \
-         before updating this expectation.\n{dream_text}"
-    );
-
     // --- AGREEMENT: nothing about serving a module natively makes it
     // untraceable. Once loaded, every row matches OTP exactly.
     for tag in [
+        "b_io_loaded_at_boot",
+        "c_pattern_before_load",
         "d_ensure_loaded",
         "e_io_loaded_after",
         "f_pattern_after_load",

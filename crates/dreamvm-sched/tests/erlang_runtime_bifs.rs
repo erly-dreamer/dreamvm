@@ -22,13 +22,15 @@ fn runtime_scheduler() -> Scheduler {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
-    let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
-        .expect("parse public erlang wrappers");
-    let erlang = lower(&erlang, scheduler.arc_environment().bifs.bif_table.as_ref())
-        .expect("lower public erlang wrappers");
-    scheduler
-        .activate_portable_module(std::sync::Arc::new(erlang))
-        .expect("activate public erlang wrappers");
+    for fixture in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse the pinned runtime wrappers");
+        let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower the pinned runtime wrappers");
+        scheduler
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate the exact runtime wrapper owner");
+    }
     scheduler
 }
 

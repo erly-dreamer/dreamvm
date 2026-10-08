@@ -83,24 +83,25 @@ fn run_fixture_entry(function: &str, expected: &str) {
         .expect("spawn erlc");
     assert!(status.success(), "erlc failed for the battery fixture");
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    for fixture in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse the pinned runtime wrappers");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower the pinned runtime wrappers");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate the exact runtime wrapper owner");
+    }
     sched.code_path_mut().add_pathz(dir.clone());
-
-    let helper_path = otp
-        .app_ebin("erts")
-        .expect("pinned OTP erts application")
-        .join("erts_internal.beam");
-    let helper_bytes = std::fs::read(helper_path).expect("read pinned erts_internal.beam");
-    let helper_repr = dreamvm_loader::parse_beam(&helper_bytes).expect("parse pinned flush helper");
-    let helper = lower(&helper_repr, &BifTable::new()).expect("lower pinned flush helper");
-    sched
-        .activate_portable_module(Arc::new(helper))
-        .expect("activate exact pinned flush helper owner");
 
     let bytes =
         std::fs::read(dir.join("monitor_link_signal_battery.beam")).expect("read fixture .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse fixture");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower fixture");
+    let module: DreamModule =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower fixture");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

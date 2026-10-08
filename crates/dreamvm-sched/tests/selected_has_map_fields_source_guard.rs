@@ -7,7 +7,9 @@ use dreamvm_ir::{Instruction, Operand, lower};
 fn pinned_fixture_lowers_dynamic_and_activated_membership_operands() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("map_ops_test"))
         .expect("parse the pinned map opcode fixture");
-    let module = lower(&repr, &BifTable::new()).expect("lower the pinned map opcode fixture");
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let module = lower(&repr, &bifs).expect("lower the pinned map opcode fixture");
     let keys = module
         .instructions
         .iter()

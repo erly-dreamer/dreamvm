@@ -95093,6 +95093,19 @@ mod tests {
             selected_trap_resident_snapshot(&mut kernel, &pid),
             (ProcessStatus::TrapWaiting, false, 0, Some(73))
         );
+        assert!(
+            kernel.resident_has_staged_ingress(&logger),
+            "the accepted warning remains in the logger's original ingress"
+        );
+        assert!(
+            matches!(
+                kernel.drain_selected_resident_staging(&logger, None),
+                ResidentStagedDrainOutcome::Drained {
+                    retirement_incident: false
+                }
+            ),
+            "the original logger consumer installs the warning once"
+        );
         assert_eq!(
             kernel
                 .with_resident(&logger, |process| process.inbox.message_len())

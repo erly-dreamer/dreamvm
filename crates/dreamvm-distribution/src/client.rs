@@ -3207,6 +3207,11 @@ mod tests {
             ));
         }
 
+        // A raw handshaked peer is not yet a Node-admitted controller. Supply
+        // the same canonical allocator seat before committing its NameMe owner.
+        let controller_ids = dreamvm_port::PortIdGenerator::new();
+        let controller_id = controller_ids.try_next().expect("one controller ID");
+        peer.retain_controller_id(controller_id);
         peer.set_dist_buf_busy_limit(17);
         assert_eq!(
             peer.activate_pending_local_identity(&domain, &owner)
@@ -3226,7 +3231,7 @@ mod tests {
         assert_eq!(suspends.len(), 1);
         assert_eq!(
             suspends[0].1.local_parts(&domain),
-            Some(61),
+            Some(controller_id),
             "the post-commit dist port retains exact VM provenance"
         );
 

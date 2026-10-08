@@ -542,6 +542,20 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     )
     .expect("valid initiator node name")
     .with_tls(tls);
+    // This standalone transport test has no Node or PortTable. Admit its
+    // controller with the canonical allocator and exact local VM identity.
+    let domain = VmIdentityDomain::new();
+    let owner = domain.begin_distribution_incarnation().unwrap();
+    let mut reservation = NodeIdentityReservation::exact(
+        NodeName::parse("dream_tls_busy_init@127.0.0.1").unwrap(),
+        client.local_creation(),
+    )
+    .unwrap();
+    domain
+        .activate_distribution(&owner, &mut reservation)
+        .unwrap();
+    let controller_ids = dreamvm_port::PortIdGenerator::new();
+    let controller_id = controller_ids.try_next().expect("one controller ID");
     let dialer = tokio::spawn(async move {
         client
             .connect_peer(&NodeName::parse("dream_tls_busy_acc@127.0.0.1").unwrap())
@@ -554,13 +568,11 @@ async fn tls_busy_dist_port_parks_then_resumes() {
         .expect("TLS acceptor handshake must complete");
     let mut peer = dialer.await.expect("dialer task must not panic");
     assert!(peer.is_tls());
+    peer.retain_controller_id(controller_id);
+    peer.bind_inbound_domain(&domain)
+        .expect("bind admitted TLS controller");
 
-    let sender = DreamPid::external(ErlPid::new(
-        "dream_tls_busy_init@127.0.0.1".parse().unwrap(),
-        22,
-        0,
-        0,
-    ));
+    let sender = domain.mint_pid(22, 0).expect("exact local TLS sender");
     let target = ErlPid::new("dream_tls_busy_acc@127.0.0.1".parse().unwrap(), 200, 0, 0);
     let frame = peer
         .prepare_selected_preencoded_send(PreparedDistSend::new(
@@ -586,6 +598,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     let parks = peer.take_busy_dist_parks();
     assert_eq!(parks.len(), 1, "selected TLS admission records one park");
     assert_eq!(parks[0].0, sender);
+    assert_eq!(parks[0].1.local_parts(&domain), Some(controller_id));
     assert!(peer.pending_write_bytes() > 0);
 
     let poll_result = tokio::time::timeout(

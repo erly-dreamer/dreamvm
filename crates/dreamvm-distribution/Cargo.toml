@@ -44,6 +44,8 @@ tracing             = { workspace = true }
 x509-parser         = { workspace = true }
 
 [dev-dependencies]
+# Standalone transport fixtures admit controllers from the canonical allocator.
+dreamvm-port = { path = "../dreamvm-port" }
 # Shared private-EPMD test harness (EpmdGuard + initiator helpers); replaces
 # the per-crate `tests/common/mod.rs` duplicate that lived alongside this one
 # under dreamvm-node.

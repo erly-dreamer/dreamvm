@@ -197,6 +197,16 @@ fn sibling_owned_process_reads_dead_after_exit() {
 
     // Exit P through its owner's composite resident close path.
     scheds[SCHED_1].terminate_process(&p, ExitReason::Normal);
+    for _ in 0..1_000 {
+        if !scheds[SCHED_1].test_resident_pids().contains(&p) {
+            break;
+        }
+        let _ = scheds[SCHED_1].run_one();
+    }
+    assert!(
+        !scheds[SCHED_1].test_resident_pids().contains(&p),
+        "the original owner exit must finish within the slot budget"
+    );
 
     // The sibling must now observe it dead.
     assert!(
