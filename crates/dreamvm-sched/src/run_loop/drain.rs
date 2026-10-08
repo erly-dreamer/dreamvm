@@ -16513,6 +16513,81 @@ mod selected_apply_route_fail_close_tests {
         scheduler
     }
 
+    #[test]
+    fn final_halt_preserves_interrupted_plain_trap_until_terminal_retirement() {
+        struct CountedTrap {
+            polls: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl std::future::Future for CountedTrap {
+            type Output = TrapCompletion;
+
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::Pending
+            }
+        }
+
+        impl Drop for CountedTrap {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut scheduler = scheduler();
+        let target = scheduler.test_admit_resident(SpawnOpts::default());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        scheduler
+            .test_with_resident_mut_rescheduled(&target, |process| {
+                process.status = ProcessStatus::TrapWaiting;
+                process.pending_trap = Some(Box::pin(CountedTrap {
+                    polls: Arc::clone(&polls),
+                    drops: Arc::clone(&drops),
+                }));
+            })
+            .expect("the original trap owner remains resident");
+        scheduler.request_global_halt(0, crate::environment::HaltKind::Immediate);
+
+        // This is the direct signal-interruption consumer, separate from the
+        // completed-trap cohort drain and ordinary process dispatch.
+        scheduler.interrupt_trap_with_exit_signal(&target);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            scheduler.kernel.with_resident(&target, |process| {
+                process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            scheduler.kernel.pids_with_pending_traps(),
+            vec![target.clone()]
+        );
+        assert!(scheduler.kernel.publish_pending_trap(&target));
+
+        // Final halt drives control slots without physically removing this
+        // resident. Its original owner retains the future until owner drop.
+        for _ in 0..64 {
+            scheduler.run_one();
+        }
+        assert!(scheduler.test_contains_resident(&target));
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            scheduler.kernel.pids_with_pending_traps(),
+            vec![target.clone()]
+        );
+        assert!(scheduler.kernel.publish_pending_trap(&target));
+        drop(scheduler);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
     fn register_route(
         scheduler: &mut Scheduler,
         transient: &DreamPid,
