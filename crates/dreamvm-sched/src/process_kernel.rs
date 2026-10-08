@@ -27654,6 +27654,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
         use dreamvm_interp::OperandMaterializationFailure;
 
+        // These observers report parts of one attempted transaction. Charge
+        // its incremental rounded work immediately, including before refusal,
+        // without rounding each callback into an independent reduction.
+        let mut work_remainder = 0_usize;
+        let mut work_reductions = |work: usize| {
+            let remainder_sum = work_remainder + work % 32;
+            let units = work / 32 + remainder_sum.div_ceil(32) - usize::from(work_remainder != 0);
+            work_remainder = remainder_sum % 32;
+            u32::try_from(units).unwrap_or(u32::MAX)
+        };
         let transaction = (|| {
             let prepared_target = task.interp.prepare_resident_operand_target(&request)?;
 
@@ -27664,9 +27674,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     1,
                     |index| request.literal_selection(index),
                     |work| {
-                        task.interp.charge_resident_yielding_reductions(
-                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
+                        task.interp
+                            .charge_resident_yielding_reductions(work_reductions(work));
                     },
                 )
                 .map_err(|failure| match failure.rejection {
@@ -27690,9 +27699,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 term_lease,
                 literals,
                 |work| {
-                    task.interp.charge_resident_yielding_reductions(
-                        u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                    );
+                    task.interp
+                        .charge_resident_yielding_reductions(work_reductions(work));
                 },
             ) {
                 Ok(Ok(built)) => return Ok((prepared_target, built)),
