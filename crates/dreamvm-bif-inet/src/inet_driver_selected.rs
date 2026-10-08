@@ -370,6 +370,9 @@ impl InetDriverPort {
             let value = match id {
                 20 => self.local_options.buffer as u32,
                 21 => self.local_options.header,
+                // inet_start initializes INET_PASSIVE. This linked descriptor
+                // has no admitted active-mode setter or receive callback.
+                22 => 0,
                 23 => self.local_options.packet as u32,
                 24 => self.local_options.mode as u32,
                 25 => self.local_options.deliver as u32,

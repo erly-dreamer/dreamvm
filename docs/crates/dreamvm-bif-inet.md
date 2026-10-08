@@ -23,6 +23,13 @@ effect declaration and current caller identity. The process crate does not
 depend on this provider; the scheduler joins its admitted request to the file
 provider and existing blocking workers.
 
+Linked inet GETOPTS reports the initial passive receive mode of its original
+linked descriptor, which has no admitted active-mode setter. OTP
+`inet_drv.c::inet_start` initializes this mode to `INET_PASSIVE`, and
+`inet_fill_opts` encodes it for option 22.
+Active receive setters remain unsupported at their existing admission
+boundary.
+
 Selected classic `inet:getstat/1,2` validates the complete requested name list
 before observing current TCP, listener or UDP resource state. It preserves
 request order and duplicates, then builds the result in bounded destination
