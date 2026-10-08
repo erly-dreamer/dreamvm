@@ -580,6 +580,138 @@ fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
         matches!(&value, Term::Atom(atom) if atom.as_str() == "ok"),
         "load-binary on_load terminal matrix failed: {value:?}"
     );
+    // Reuse the same real failed candidate and successful predecessor. The
+    // supervisor observes physical terminal delivery, not an injected result.
+    let fatal_caller = format!(
+        "-module(load_binary_hook_fatal_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             B0 = <<{}>>, B1 = <<{}>>, B2 = <<{}>>, B3 = <<{}>>,\n\
+             {{module, load_binary_hook_target}} = code:load_binary(load_binary_hook_target, \"zero.beam\", B0),\n\
+             {{module, load_binary_hook_target}} = code:load_binary(load_binary_hook_target, \"one.beam\", B1),\n\
+             {{module, load_binary_hook_target}} = code:load_binary(load_binary_hook_target, \"success.beam\", B2),\n\
+             Parent = self(),\n\
+             {{Worker, Ref}} = spawn_monitor(fun() ->\n\
+                 true = register(load_binary_failed_client, self()),\n\
+                 Result = code:load_binary(load_binary_hook_target, failed_compiled, B3),\n\
+                 Parent ! {{after_load, Result}}\n\
+             end),\n\
+             Reason = receive {{'DOWN', Ref, process, Worker, Why}} -> Why end,\n\
+             After = receive {{after_load, _}} -> sent after 0 -> none end,\n\
+             {{Reason, After, load_binary_hook_target:value(),\n\
+               persistent_term:get({{load_binary_hook_target, failed}}),\n\
+               persistent_term:get({{load_binary_hook_target, count}})}}.\n",
+        beam_binary_literal(&versions[0]),
+        beam_binary_literal(&versions[1]),
+        beam_binary_literal(&versions[2]),
+        beam_binary_literal(&versions[3]),
+    );
+    compile(&erlc, &dir, "load_binary_hook_fatal_caller", &fatal_caller);
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    activate_code_wrappers(&mut sched);
+    sched.code_path_mut().add_pathz(dir.clone());
+    let bytes =
+        std::fs::read(dir.join("load_binary_hook_fatal_caller.beam")).expect("read fatal caller");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse fatal caller");
+    let module = lower(&repr, &bifs).expect("lower fatal caller");
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate fatal caller");
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let supervisor = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let client_name = sched
+        .atom_table()
+        .intern("load_binary_failed_client")
+        .expect("intern client name");
+    let mut injected = false;
+    let mut terminal = None;
+    for _ in 0..4_000 {
+        if !injected {
+            let client = sched.test_with_resident_ops(|ops| ops.whereis_name(&client_name));
+            if let Some(dreamvm_process::RegName::Pid(client)) = client {
+                let waiting_client = sched
+                    .test_with_resident(&client, |process| {
+                        process.status == dreamvm_process::ProcessStatus::TrapWaiting
+                            && process
+                                .rare_opt()
+                                .is_none_or(|rare| rare.pending_purge_scan.is_none())
+                            && (process.has_pending_system_task_signal()
+                                || process.has_staged_arrival_system_task_request())
+                    })
+                    .unwrap_or(false);
+                let coordinator_wait = waiting_client
+                    && sched.test_resident_pids().iter().any(|pid| {
+                        sched
+                            .test_with_resident(pid, |process| {
+                                process
+                                    .rare_opt()
+                                    .and_then(|rare| rare.pending_purge_scan.as_ref())
+                                    .is_some_and(|scan| {
+                                        scan.module.atom().as_str() == "load_binary_hook_target"
+                                            && scan.replies.iter().any(|(target, wait)| {
+                                                target == &client && !wait.is_ready()
+                                            })
+                                    })
+                            })
+                            .unwrap_or(false)
+                    });
+                if coordinator_wait {
+                    // The failed coordinator already owns this unfinished CPC.
+                    // A genuine high-priority kill must not strand its reply.
+                    sched
+                        .dist_inbox_sender()
+                        .push(dreamvm_resources::DistEvent::Exit {
+                            to: client,
+                            from: supervisor.clone(),
+                            envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                                dreamvm_resources::SelectedEtfExitReason::Kill,
+                                None,
+                            ),
+                            link_exit: false,
+                        });
+                    injected = true;
+                }
+            }
+        }
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == supervisor => {
+                terminal = Some(owned_to_etf(value).expect("decode fatal supervisor result"));
+                break;
+            }
+            RunResult::Exception(pid, error) if pid == supervisor => {
+                panic!("fatal on-load supervisor raised: {error:?}");
+            }
+            RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+    assert!(
+        injected,
+        "fatal must arrive before the failed coordinator's CPC settles"
+    );
+    let expected = Term::Tuple(vec![
+        Term::Atom(erly_symbols::Atom::known("killed")),
+        Term::Atom(erly_symbols::Atom::known("none")),
+        Term::SmallInteger(2),
+        Term::Atom(erly_symbols::Atom::known("ran")),
+        Term::SmallInteger(1),
+    ]);
+    assert_eq!(
+        terminal,
+        Some(expected),
+        "fatal on-load control dependency did not settle"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

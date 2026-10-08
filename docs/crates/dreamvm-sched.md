@@ -5536,6 +5536,13 @@ requests when no trap-interrupting exit is pending. A failed on-load
 coordinator can require a CPC reply from that same client before producing
 the load result. Polling only the original trap would deadlock that cohort.
 The existing parked consumer preserves the client continuation and complete
-root inventory. A fatal-before-CPC final-barrier case remains unfinished:
-its original fatal signal must stay deferred until the accepted load result,
-while the exact internal code-check reply still needs a qualified consumer.
+root inventory.
+
+A retained final load client also settles the failed coordinator's exact
+internal CPC while fatal signals remain queued. The active operation claim,
+client PID, coordinator destination, failed-purge phase, module and prepared
+reply destination qualify that control dependency. Its original boxed request
+stays installed through the saved-frame scan; the existing prepared liveness
+reply publishes after resident and task loans end. Public SystemTasks and
+unrelated control requests stay installed, and no target bytecode runs before
+the independently owned code result resolves the fatal-defer barrier.

@@ -2383,3 +2383,10 @@ canonical launcher clock mode.
 The typed system-information VM query includes a diagnostic-text request.
 Its result is built through the original resident return transaction; no
 new memory-accounting owner is introduced.
+
+Retained code-load control service may withdraw only the internal CPC for its
+qualified coordinator and module. The request remains in its original inbox
+or internal pending holder until the scheduler completes the saved-frame
+scan. Public SystemTasks and fatal or relationship signals keep their owners
+and relative arrival order; the existing prebuilt liveness reply is the sole
+publication source.

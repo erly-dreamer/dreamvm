@@ -58881,7 +58881,12 @@ impl ProcessKernel {
                                 == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary
                     })
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || self
+                .with_beam_task(target, |task| {
+                    task.interp.has_retained_load_binary_signal_barrier()
+                })
+                .unwrap_or(false);
         if !qualified {
             return ResidentStagedDrainOutcome::Missing;
         }
@@ -85368,6 +85373,59 @@ impl ProcessKernel {
             retain_first_panic(result, &mut first);
         }
         Ok(Some((stats, reductions, kill, first)))
+    }
+
+    /// Settle the exact root-free CPC dependency without folding a fatal exit.
+    ///
+    /// The caller qualifies its retained code operation before entering. The
+    /// original boxed request remains installed until its non-fallible saved
+    /// frame scan completes; then its prebuilt reply publishes off all loans.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_retained_load_code_check(
+        &mut self,
+        pid: &DreamPid,
+        module: &erly_symbols::Atom,
+        coordinator: &DreamPid,
+        code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+    ) -> Option<SelectedSystemCodeCheckCompletion> {
+        if !self
+            .with_resident(pid, |process| {
+                process.has_retained_load_code_check(module, coordinator)
+            })
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let old = code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .old_code_scan_identity(module);
+        let (result, reductions) = self.with_beam_task(pid, |task| match old.as_ref() {
+            Some(old) => {
+                let current = task
+                    .interp
+                    .current_dispatch_matches_old_code(&task.module, old);
+                let scan = dreamvm_interp::scan_process_code(&task.interp, current, old);
+                (scan.has_live_frame, scan.reductions)
+            }
+            None => (false, dreamvm_interp::process_code_lookup_reductions()),
+        })?;
+        let reply = self
+            .with_resident_mut(pid, |process| {
+                process.take_retained_load_code_check(module, coordinator)
+            })
+            .flatten()?;
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let publication =
+            ResidentCallbackContext::publish_process_liveness_reply(&mut context, reply, result);
+        Some(SelectedSystemCodeCheckCompletion {
+            reductions,
+            publication_incident: publication.err(),
+        })
     }
 
     /// Publish selected code-check results for one parked BEAM resident.

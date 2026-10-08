@@ -15398,6 +15398,46 @@ impl Inbox {
         Some(fence)
     }
 
+    pub(crate) fn has_retained_load_code_check(
+        &self,
+        module: &erly_symbols::Atom,
+        coordinator: &dreamvm_term::Pid,
+    ) -> bool {
+        self.signal_iter().any(|signal| {
+            matches!(signal,
+            Signal::InternalSystemTask {
+                kind: SystemTaskKind::CheckProcessCode { module: requested },
+                reply,
+            } if requested.atom() == module && reply.destination_pid() == coordinator)
+        })
+    }
+
+    /// Select only the internal CPC reply owed to a retained load coordinator.
+    /// Fatal and relationship signals retain their original relative order.
+    pub(crate) fn take_retained_load_code_check(
+        &mut self,
+        module: &erly_symbols::Atom,
+        coordinator: &dreamvm_term::Pid,
+    ) -> Option<crate::PreparedResidentSignalDelivery> {
+        let index = self.entries.iter().position(|entry| match entry {
+            InboxEntry::Signal(signal) => matches!(&**signal,
+                Signal::InternalSystemTask {
+                    kind: SystemTaskKind::CheckProcessCode { module: requested },
+                    reply,
+                } if requested.atom() == module && reply.destination_pid() == coordinator),
+            InboxEntry::Message { .. } => false,
+        })?;
+        let InboxEntry::Signal(signal) = self.remove_entry(index) else {
+            unreachable!("the retained control request keeps its original slot");
+        };
+        self.signal_count -= 1;
+        let Signal::InternalSystemTask { reply, .. } = *signal else {
+            unreachable!("the retained control request keeps its original kind");
+        };
+        self.debug_assert_signal_floor();
+        Some(reply)
+    }
+
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`
     /// (backs `demonitor(Ref, [flush])`'s in-flight-DOWN scrub). Down signals
     /// are never high-priority, so only the arrival-ordered deque is scanned.

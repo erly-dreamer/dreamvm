@@ -15920,6 +15920,46 @@ impl Scheduler {
                 .kernel
                 .with_resident(pid, dreamvm_process::Process::has_pending_fatal_exit)
                 .unwrap_or(false);
+            if surviving_load_binary_final
+                && let Some((module, coordinator)) = self.retained_load_code_check_coordinator(pid)
+            {
+                // This control dependency belongs to the accepted code load,
+                // not to a user SystemTask. Keep its original request installed
+                // until the saved-frame scan can settle its prebuilt reply.
+                // Fatal and relationship signals remain at their FIFO positions.
+                let outcome = self.kernel.drain_retained_load_binary_control_staging(
+                    pid,
+                    &mut self.io.port_table,
+                    &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+                    self.id.0,
+                );
+                match outcome {
+                    crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                        self.kernel.finish_resident_staged_fatal(pid, fatal);
+                        return;
+                    }
+                    crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                        retirement_incident: true,
+                    } => {
+                        tracing::error!(target: "dreamvm_sched::staged_delivery",
+                            "retained load control prefix retired a contained owner panic");
+                    }
+                    _ => {}
+                }
+                if let Some(completion) = self.kernel.complete_retained_load_code_check(
+                    pid, &module, &coordinator, &self.env.code_server,
+                ) {
+                    self.charge_parked_system_reductions(pid, completion.reductions);
+                    if let Some(incident) = completion.publication_incident {
+                        // The existing exit selector preserves the independent
+                        // code-load barrier while retaining terminal effects.
+                        self.terminate_process_immediately_with_incident(
+                            pid, ExitReason::SystemLimit, incident,
+                        );
+                        return;
+                    }
+                }
+            }
             if surviving_purge_in_flight && fatal {
                 // The independent load candidate must settle before this
                 // caller's fatal signal. Its exact CPC reply fences can

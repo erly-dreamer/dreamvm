@@ -8907,6 +8907,53 @@ impl Process {
         })
     }
 
+    /// Probe the original internal CPC without withdrawing its reply source.
+    #[doc(hidden)]
+    pub fn has_retained_load_code_check(
+        &self,
+        module: &erly_symbols::Atom,
+        coordinator: &Pid,
+    ) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            rare.pending_internal_system_code_checks
+                .iter()
+                .any(|request| {
+                    matches!(&request.kind,
+                    SystemTaskKind::CheckProcessCode { module: requested }
+                    if requested.atom() == module)
+                        && request.reply.destination_pid() == coordinator
+                })
+        }) || self.inbox.has_retained_load_code_check(module, coordinator)
+    }
+
+    /// Withdraw only the root-free CPC owed to an exact retained load runner.
+    ///
+    /// The scheduler first qualifies the original load operation and scans its
+    /// saved execution. Public SystemTasks and unrelated internal requests stay
+    /// installed. Publication needs no new result or graph allocation.
+    #[doc(hidden)]
+    pub fn take_retained_load_code_check(
+        &mut self,
+        module: &erly_symbols::Atom,
+        coordinator: &Pid,
+    ) -> Option<crate::PreparedResidentSignalDelivery> {
+        if let Some(rare) = self.rare_opt_mut()
+            && let Some(index) =
+                rare.pending_internal_system_code_checks
+                    .iter()
+                    .position(|request| {
+                        matches!(&request.kind,
+                    SystemTaskKind::CheckProcessCode { module: requested }
+                    if requested.atom() == module)
+                            && request.reply.destination_pid() == coordinator
+                    })
+        {
+            return Some(rare.pending_internal_system_code_checks.remove(index).reply);
+        }
+        self.inbox
+            .take_retained_load_code_check(module, coordinator)
+    }
+
     /// Snapshot canonical internal code-check modules before consuming replies.
     #[doc(hidden)]
     pub fn prepare_internal_system_code_check_modules(
