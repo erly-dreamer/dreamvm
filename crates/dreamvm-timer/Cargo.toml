@@ -10,8 +10,18 @@ description = "Deadline-ordered BEAM process timers for DREAM"
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(loom)'] }
+
+# Mirror the workspace doc contracts when using the narrow necessary-FFI seam.
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Time"] }

@@ -107,8 +107,13 @@ clock owner and generation-qualified update. The window uses reported host
 resolution, excludes wall-clock steps, and limits frequency corrections using
 pinned `erl_time_sup.c` rules. Its publication remains part of the original
 prepared update, so rejected proposals cannot advance drift history.
-Windows host qualification remains unfinished and returns
-`UnsupportedPlatform`; its safe sampler must qualify the counter resolution
-before ordinary VM construction switches to this owner. Unix drift and
-platform sampling are prerequisites until the complete reader and monitor
-cutover, rather than a selectable second production clock.
+Windows uses the isolated necessary-FFI `windows_clock` adapter under ADR
+0021. The crate denies unsafe code elsewhere. Standard clock APIs do not
+expose QPC frequency, rustix has no Windows clock adapter, and the existing
+safe dependency provides no timer wrapper. Checked Windows ABI calls supply
+QPC/QPF and OTP's GetSystemTime/SystemTimeToFileTime pairing. Counter samples
+discard the same ten low bits as pinned `sys/win32/sys_time.c`; wall-clock
+resolution follows that source's 100 Hz qualification, independently of
+FILETIME representation. Windows remains an uncorrected host and uses the
+same VM-owned drift estimator. Native Windows compilation and replay are
+required to qualify that platform; Linux-only checks cannot establish them.

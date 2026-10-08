@@ -32,6 +32,8 @@ pub enum TimeOffsetState {
 pub enum ClockError {
     /// This platform has no qualified corrected host-clock adapter.
     UnsupportedPlatform,
+    /// A qualified operating-system clock call failed.
+    HostRead,
     /// The host reported a nonpositive clock resolution.
     InvalidResolution,
     /// A time value or arithmetic result is not representable.
@@ -47,6 +49,7 @@ impl std::fmt::Display for ClockError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::UnsupportedPlatform => "host clock correction is not qualified on this platform",
+            Self::HostRead => "operating-system clock observation failed",
             Self::InvalidResolution => "host clock resolution is invalid",
             Self::Range => "clock value is outside the supported range",
             Self::MonotonicBackwards => "host monotonic clock moved backwards",
@@ -724,11 +727,24 @@ fn host_resolution() -> Result<i64, ClockError> {
     };
     Ok(ns(clock_getres(ClockId::Monotonic))?.max(ns(clock_getres(ClockId::Realtime))?))
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "windows_clock.rs"]
+mod windows_host;
+
+#[cfg(windows)]
+fn host_sample() -> Result<HostSample, ClockError> {
+    windows_host::sample()
+}
+#[cfg(windows)]
+fn host_resolution() -> Result<i64, ClockError> {
+    windows_host::resolution()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn host_sample() -> Result<HostSample, ClockError> {
     Err(ClockError::UnsupportedPlatform)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn host_resolution() -> Result<i64, ClockError> {
     Err(ClockError::UnsupportedPlatform)
 }
