@@ -448,7 +448,7 @@ fn global_locker_round_trip_completes_under_tight_rpc_budget() {
         return;
     };
 
-    let _ = lab.await_peer_mesh(n1, n2, Duration::from_secs(6));
+    let peer_mesh_ready = lab.await_peer_mesh(n1, n2, Duration::from_secs(6));
 
     // One register/sync/whereis round with a 2s per-RPC budget. The lock
     // round-trip must complete promptly; a per-hop idle stall would diverge.
@@ -462,10 +462,9 @@ fn global_locker_round_trip_completes_under_tight_rpc_budget() {
         }
         ProbeOutcome::Divergent => {
             panic!(
-                "global locker round-trip did NOT complete under a 4s per-RPC \
-                 budget: the cross-node `global:set_lock` multi_call stalled \
-                 (idle inbound-frame wakeup regressed -- a frame sat unread in \
-                 a peer socket until the idle backstop)."
+                "global locker round-trip probe reports divergence under its \
+                 existing 4s per-RPC budget. Original peer-mesh observation: \
+                 {peer_mesh_ready}; see the original probe output above."
             );
         }
         ProbeOutcome::Unreachable => {
@@ -473,7 +472,8 @@ fn global_locker_round_trip_completes_under_tight_rpc_budget() {
             // the convergence test's self-skip convention.
             eprintln!(
                 "SKIP global_locker_round_trip: the cluster did not answer the \
-                 probe (likely a sandboxed-loopback environment)."
+                 probe (likely a sandboxed-loopback environment). \
+                 Original peer-mesh observation: {peer_mesh_ready}."
             );
         }
     }

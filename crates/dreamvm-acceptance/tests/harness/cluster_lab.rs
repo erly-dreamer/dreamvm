@@ -963,6 +963,12 @@ impl ClusterLab {
         if stdout.contains("converged") {
             ProbeOutcome::Converged
         } else if stdout.contains("divergent") {
+            eprintln!(
+                "global-converge divergence: status={} stdout={} stderr={}",
+                out.status,
+                stdout,
+                String::from_utf8_lossy(&out.stderr),
+            );
             ProbeOutcome::Divergent
         } else {
             // No classified stdout: a connect failure (cluster never formed)
