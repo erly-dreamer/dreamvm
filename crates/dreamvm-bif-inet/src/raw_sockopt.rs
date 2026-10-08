@@ -533,6 +533,99 @@ pub(crate) fn sendmsg_ordinal(
     }
 }
 
+/// One fully projected message for the Linux `sendmmsg(2)` batch.
+///
+/// Every borrowed byte slice and address remains owned by the caller until
+/// the synchronous syscall returns. Empty binary cells have already been
+/// counted by the lexical reader and need no host vector entry.
+#[cfg(target_os = "linux")]
+pub(crate) struct SendMmsgMessage<'a> {
+    pub chunks: &'a [Vec<u8>],
+    pub address: Option<&'a socket2::SockAddr>,
+    pub control: &'a [u8],
+}
+
+/// Distinguish pre-syscall storage refusal from an errno returned by the
+/// kernel. Retrying a host `ENOMEM` as if no syscall had run would change the
+/// private NIF result.
+#[cfg(target_os = "linux")]
+pub(crate) enum SendMmsgFailure {
+    Allocation,
+    Io(io::Error),
+}
+
+/// Submit one nonblocking message batch on an existing descriptor ordinal.
+///
+/// The returned byte counts name only messages updated by this syscall. All
+/// header, vector, and result storage is allocated before the host effect so
+/// the caller can retain the exact outcome across destination retries.
+#[cfg(target_os = "linux")]
+pub(crate) fn sendmmsg_ordinal(
+    fd: i32,
+    messages: &[SendMmsgMessage<'_>],
+    flags: i32,
+) -> Result<Vec<usize>, SendMmsgFailure> {
+    let count = u32::try_from(messages.len())
+        .map_err(|_| SendMmsgFailure::Io(io::ErrorKind::InvalidInput.into()))?;
+    let mut vectors = Vec::new();
+    vectors
+        .try_reserve_exact(messages.len())
+        .map_err(|_| SendMmsgFailure::Allocation)?;
+    for message in messages {
+        let mut parts = Vec::new();
+        parts
+            .try_reserve_exact(message.chunks.len())
+            .map_err(|_| SendMmsgFailure::Allocation)?;
+        for chunk in message.chunks {
+            parts.push(libc::iovec {
+                iov_base: chunk.as_ptr().cast_mut().cast(),
+                iov_len: chunk.len(),
+            });
+        }
+        vectors.push(parts);
+    }
+    let mut headers = Vec::new();
+    headers
+        .try_reserve_exact(messages.len())
+        .map_err(|_| SendMmsgFailure::Allocation)?;
+    for (message, parts) in messages.iter().zip(&mut vectors) {
+        // SAFETY: zero is the C ABI representation of absent msghdr optional
+        // fields and a zero message length. Every populated pointer below
+        // names initialized caller or local storage alive through the syscall.
+        let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        if let Some(address) = message.address {
+            header.msg_hdr.msg_name = address.as_ptr().cast_mut().cast();
+            header.msg_hdr.msg_namelen = address.len();
+        }
+        header.msg_hdr.msg_iov = parts.as_mut_ptr();
+        header.msg_hdr.msg_iovlen = parts.len();
+        if !message.control.is_empty() {
+            header.msg_hdr.msg_control = message.control.as_ptr().cast_mut().cast();
+            header.msg_hdr.msg_controllen = message.control.len();
+        }
+        headers.push(header);
+    }
+    let mut written = Vec::new();
+    written
+        .try_reserve_exact(messages.len())
+        .map_err(|_| SendMmsgFailure::Allocation)?;
+    written.resize(messages.len(), 0);
+    // SAFETY: each mmsghdr points only into initialized, stable caller or
+    // local storage. The descriptor stays under the caller's socket-state
+    // lock, and the kernel retains no pointer after this synchronous call.
+    let updated = unsafe { libc::sendmmsg(fd, headers.as_mut_ptr(), count, flags) };
+    if updated < 0 {
+        return Err(SendMmsgFailure::Io(io::Error::last_os_error()));
+    }
+    let updated = usize::try_from(updated)
+        .map_err(|_| SendMmsgFailure::Io(io::ErrorKind::InvalidData.into()))?;
+    for (length, header) in written.iter_mut().zip(&headers).take(updated) {
+        *length = header.msg_len as usize;
+    }
+    written.truncate(updated);
+    Ok(written)
+}
+
 /// Apply the pinned modern IPv4 membership ABI to the current descriptor
 /// ordinal. Only the kernel owns descriptor validation; no Rust borrow is
 /// fabricated for a nonowning adopted descriptor.

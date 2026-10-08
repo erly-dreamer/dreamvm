@@ -1159,9 +1159,17 @@ descriptor; arbitrary metadata retains its separate rooted continuation.
 
 `sendv`, `sendmmsg`, and the stream halves of `sendmsg` / `recvmsg` complete
 the send and receive surface. `sendv` gathers an `erlang:iovec()` into one
-send and reports the unsent tail as an I/O vector; `sendmmsg` sends whole
-messages until the host stops taking them and reports how many it took, so the
-caller resends the tail. On a connected stream `sendmsg` is a gather write that
+send and reports the unsent tail as an I/O vector. `sendmmsg` checks the full
+outer message list before projecting the first 1024 maps for one nonblocking
+host call. A flat binary I/O vector is inspected only through the host element
+limit. The private result is `ok` when every updated message is full, even if
+the kernel accepts fewer messages than requested; short messages are returned
+as `{ok, [{Index, Written}]}` for the OTP wrapper to slice. The admitted writer
+and exact host result survive destination retries without another send.
+Each resume validates at most 64 outer cells or projects one message. The
+reused address, control, and binary projectors still perform synchronous work
+proportional to that individual field, as on selected `sendmsg`.
+On a connected stream `sendmsg` is a gather write that
 also carries ancillary data, and a short write reports the byte tail exactly as
 `send/4` does; `recvmsg` returns `#{iov, ctrl, flags}` with no `addr`, because a
 stream's peer is fixed, and reports end of stream as `{error, closed}`. Both
@@ -1522,9 +1530,7 @@ claims that the behavior is permanently out of scope.
   iterator, which refuses to run at all once the kernel set `MSG_CTRUNC`. A
   buffer that fits nothing (the common shape) therefore matches OTP exactly,
   and a partially-truncating one reports an empty `ctrl` list where OTP reports
-  the messages that fit. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
-  ioctl, the libsctp helper entry points, modern Unix-domain datagram
-  sockets, and opening an existing host descriptor are not implemented.
+  the messages that fit. That partial control-list case remains a parity gap.
   The selected `prim_socket:nif_sendmsg/5` producer checks the exact socket
   resource, reference, message-map shape, and C-integer flags before the
   descriptor state and writer FIFO. Address, binary IOV prefix, and control

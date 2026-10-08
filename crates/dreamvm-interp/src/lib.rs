@@ -49378,7 +49378,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope
             .with_term_ref(word, |term| term.socket_message_address())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map_err(|rejection| match rejection {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
     }
 
     /// Project a bounded I/O-vector prefix from one retained socket message.
@@ -49401,7 +49406,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope
             .with_term_ref(word, |term| term.socket_message_iov_prefix(max_cells))
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map_err(|rejection| match rejection {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
     }
 
     /// Project one retained socket message control list under its root ID.
@@ -49423,7 +49433,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope
             .with_term_ref(word, |term| term.socket_message_controls())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map_err(|rejection| match rejection {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
     }
 
     /// Project canonical ETF identity without exposing its resident slot.

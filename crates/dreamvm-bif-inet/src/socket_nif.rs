@@ -81,6 +81,8 @@ mod socket_options_selected;
 mod socket_recvfrom_selected;
 #[path = "socket_sendfile_selected.rs"]
 mod socket_sendfile_selected;
+#[path = "socket_sendmmsg_selected.rs"]
+mod socket_sendmmsg_selected;
 #[path = "socket_setopt_host_selected.rs"]
 mod socket_setopt_host_selected;
 
