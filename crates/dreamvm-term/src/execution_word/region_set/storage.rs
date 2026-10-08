@@ -26953,6 +26953,7 @@ impl RegionSetOwner {
                         | TermBuildNode::Pid { .. }
                         | TermBuildNode::Ref { .. }
                         | TermBuildNode::MagicRef { .. }
+                        | TermBuildNode::BigInt { .. }
                 )
             })
             || plan.nodes.iter().any(|node| {
@@ -27024,6 +27025,7 @@ impl RegionSetOwner {
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
+                TermBuildNode::BigInt { .. } => Some(DescriptorRecordKind::ResidentBigInt),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::BinaryView { .. }
@@ -27099,6 +27101,29 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let record = match node {
+                TermBuildNode::BigInt { sign, limbs } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let mut copied_limbs = Vec::new();
+                    copied_limbs
+                        .try_reserve_exact(limbs.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    if !has_exact_capacity(&copied_limbs, limbs.len()) {
+                        return Err(RegionSetTermBuildRejection::Allocation);
+                    }
+                    copied_limbs.extend_from_slice(limbs);
+                    Some(ResidentDescriptorInput::BigInt(
+                        ResidentBigIntDescriptor::new(
+                            *sign,
+                            finish_exact_box(copied_limbs, limbs.len())
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    ))
+                }
                 TermBuildNode::BinaryView {
                     expected,
                     source: value,
@@ -28157,6 +28182,7 @@ impl RegionSetOwner {
                         | TermBuildNode::Binary { .. }
                         | TermBuildNode::BinaryView { .. }
                         | TermBuildNode::MatchContext { .. }
+                        | TermBuildNode::BigInt { .. }
                 )
             })
         {
@@ -28166,6 +28192,8 @@ impl RegionSetOwner {
         let mut map_records = 0_usize;
         let mut context_records = 0_usize;
         let mut binary_records = 0_usize;
+        let mut bigint_records = 0_usize;
+        let mut bigint_limbs = 0_usize;
         let mut binary_words = 0_usize;
         let mut inline_bytes = 0_usize;
         for node in &plan.nodes {
@@ -28184,6 +28212,10 @@ impl RegionSetOwner {
                 map_records += 1;
             }
             match node {
+                TermBuildNode::BigInt { limbs, .. } => {
+                    bigint_records += 1;
+                    bigint_limbs = bigint_limbs.saturating_add(limbs.len());
+                }
                 TermBuildNode::Binary { payload, .. } => match payload {
                     Some(TermBuildBinaryPayload::Inline(bytes)) => {
                         inline_bytes = inline_bytes
@@ -28230,6 +28262,7 @@ impl RegionSetOwner {
         if map_records
             .saturating_add(context_records)
             .saturating_add(binary_records)
+            .saturating_add(bigint_records)
             != plan.cold_descriptors
             || binary_words != plan.young_binary_words
         {
@@ -28288,6 +28321,14 @@ impl RegionSetOwner {
                     .saturating_add(size_of::<Option<PreparedTermBuildTailRecord>>()),
             )
             .saturating_add(inline_bytes);
+        let bigint_work = bigint_records
+            .saturating_mul(
+                size_of::<ResidentBigIntDescriptor>()
+                    .saturating_add(size_of::<ColdDescriptorSlot>())
+                    .saturating_add(size_of::<DescriptorRecordPlan>())
+                    .saturating_add(size_of::<Option<PreparedTermBuildTailRecord>>()),
+            )
+            .saturating_add(bigint_limbs.saturating_mul(size_of::<u64>().saturating_add(8)));
         charge(
             slots
                 .saturating_add(atom_bytes)
@@ -28298,6 +28339,7 @@ impl RegionSetOwner {
                         .saturating_add(binary_bytes)
                         .saturating_mul(128),
                 )
+                .saturating_add(bigint_work)
                 .saturating_add(
                     plan.nodes
                         .len()
@@ -87460,6 +87502,20 @@ mod tests {
             TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
         )
         .unwrap();
+        let before = owner_projection_state(&owner);
+        let plan = match owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[],
+            plan,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 31,
+                old_binary_words: 47,
+            },
+        ) {
+            Ok(Err(plan)) => plan,
+            _ => panic!("a header-only owner preserves the bigint plan on capacity miss"),
+        };
+        assert_eq!(owner_projection_state(&owner), before);
         let commit = owner
             .install_prepared_term_build(
                 &domain.lease,
@@ -87487,6 +87543,67 @@ mod tests {
                 assert_eq!(descriptor.limbs.as_ref(), expected_limbs.as_slice());
             }
             _ => panic!("a built arbitrary-precision integer owns one bigint descriptor"),
+        }
+        let grown = owner
+            .grow_stopped(
+                Box::new([commit.exported_root]),
+                B5Growth {
+                    young_capacity: 16,
+                    old_capacity: 0,
+                    cold_capacity: 4,
+                },
+            )
+            .unwrap_or_else(|_| panic!("prepare genuine vacant bigint tail capacity"));
+        let mut owner = grown.owner;
+        let old_root = grown.roots[0];
+        let before = owner.root_scan_identity(&domain.lease).unwrap();
+        let base_before = owner.live_base_and_layout().unwrap();
+        let next = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let old = builder.existing(roots.get(0).unwrap())?;
+            let next =
+                builder.bigint((NumBigInt::from(1_u8) << 131_u32) + NumBigInt::from(19_u8))?;
+            let tuple = builder.tuple(&[old, next])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let appended = match owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[old_root],
+            next,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 31,
+                old_binary_words: 47,
+            },
+        ) {
+            Ok(Ok(commit)) => commit,
+            _ => panic!("a bigint and enclosing tuple fit without moving the original root"),
+        };
+        assert_eq!(owner.live_base_and_layout().unwrap(), base_before);
+        assert!(before.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+        assert!(appended.rewritten_existing_roots.is_none());
+        owner.shallow_validate_root_word(&before, old_root).unwrap();
+        owner
+            .with_owner_term_ref(appended.exported_root, |tuple| {
+                tuple
+                    .with_tuple_element(0, |value| assert_eq!(value.word, old_root))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        let reference = owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        match owner.project_descriptor(reference).unwrap() {
+            ResidentDescriptorView::BigInt(descriptor) => {
+                assert_eq!(descriptor.sign, ResidentBigIntSign::Positive);
+                assert_eq!(descriptor.limbs.as_ref(), &[19, 0, 8]);
+            }
+            _ => panic!("the fitting tail publishes its exact bigint descriptor"),
         }
         owner.close();
     }

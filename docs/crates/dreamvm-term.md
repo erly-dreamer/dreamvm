@@ -34,6 +34,12 @@ owner lease, result shape, and PID domain; a capacity miss returns the
 unmodified prepared plan. The ordinary moving installer still requires its
 complete root cohort.
 
+Fitting sealed term tails admit normalized BigInt nodes through the existing
+typed cold descriptor writer. Exact limb storage, cold slots, record extents,
+placements and output words prepare before the single vacant-tail publication.
+Capacity misses retain the original prepared plan for complete moving-root
+installation. Existing roots and publication identity stay unchanged on a fit.
+
 Shallow record updates can try the existing tuple writer over qualified local
 inputs. Selected activated-literal batches can also append canonical inline
 binary and bitstring windows into vacant direct capacity. Their sealed packed
