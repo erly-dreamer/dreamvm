@@ -48,9 +48,10 @@
 #![cfg(unix)]
 
 use dreamvm_test_toolchain::free_port;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Two passing cases and one failure, so the tally has a non-trivial shape that
 /// a partial or fabricated result cannot accidentally match. `tc_ok1` writes a
@@ -111,6 +112,9 @@ struct ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
+        let group = rustix::process::Pid::from_raw(self.child.id() as i32)
+            .expect("spawned child has a positive pid");
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -120,6 +124,7 @@ fn start_epmd(otp_root: &Path, port: u16) -> std::io::Result<ChildGuard> {
     let child = Command::new(otp_root.join("bin/epmd"))
         .env("ERL_EPMD_PORT", port.to_string())
         .args(["-port", &port.to_string()])
+        .process_group(0)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
@@ -223,9 +228,52 @@ entry(Text, Node) ->
     end.
 "#;
 
-fn stdout_of(cmd: &mut Command) -> String {
-    let out = cmd.output().expect("spawn failed");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+fn stdout_of(cmd: &mut Command, deadline: Instant) -> String {
+    use std::io::Read;
+
+    assert!(
+        Instant::now() < deadline,
+        "CTmaster transaction deadline elapsed before {cmd:?}"
+    );
+    let program = format!("{cmd:?}");
+    let child = cmd
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn failed");
+    let mut guard = ChildGuard { child };
+    let mut stdout = guard.child.stdout.take().expect("piped stdout");
+    let mut stderr = guard.child.stderr.take().expect("piped stderr");
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let status = loop {
+        match guard.child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => break Err("shared transaction deadline elapsed".to_owned()),
+            Err(error) => break Err(format!("wait failed: {error}")),
+        }
+    };
+    // Reap and close descendants' inherited pipes before joining readers.
+    drop(guard);
+    let stdout = stdout.join().expect("stdout reader").expect("read stdout");
+    let stderr = stderr.join().expect("stderr reader").expect("read stderr");
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "CTmaster program {program} failed: {status:?}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+    String::from_utf8_lossy(&stdout).into_owned()
 }
 
 fn ctm_lines(out: &str) -> Vec<String> {
@@ -241,27 +289,33 @@ fn run_engine(
     otp_root: &Path,
     epmd_port: u16,
     cookie: &str,
-    node_short: &str,
-    master_short: &str,
+    names: (&str, &str),
     dir: &Path,
+    deadline: Instant,
 ) -> Option<Vec<String>> {
+    let (node_short, master_short) = names;
     std::fs::write(dir.join("ctm_SUITE.erl"), SUITE_ERL).expect("write suite");
     std::fs::write(dir.join("ctm_scrape.erl"), SCRAPE_ERL).expect("write scraper");
     std::fs::create_dir_all(dir.join("nodelogs")).expect("nodelogs");
     std::fs::create_dir_all(dir.join("masterlogs")).expect("masterlogs");
     for src in ["ctm_SUITE.erl", "ctm_scrape.erl"] {
-        let status = Command::new(otp_root.join("bin/erlc"))
-            .current_dir(dir)
-            .arg(src)
-            .status()
-            .expect("spawn erlc");
-        assert!(status.success(), "compiling {src} failed");
+        stdout_of(
+            Command::new(otp_root.join("bin/erlc"))
+                .current_dir(dir)
+                .arg(src),
+            deadline,
+        );
     }
 
     // The test node: a plain node of the engine under test, alive for the whole
     // run. `ct_master` spawns its controller onto this node.
     let mut node_cmd = engine_command(engine, otp_root);
+    assert!(
+        Instant::now() < deadline,
+        "CTmaster transaction deadline before node start"
+    );
     let node = node_cmd
+        .process_group(0)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         // Only the test node knows where the probe goes, so a probe file can
         // only have been written by a case that really ran there.
@@ -283,7 +337,9 @@ fn run_engine(
         .spawn()
         .ok()?;
     let _node = ChildGuard { child: node };
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(
+        Duration::from_millis(2500).min(deadline.saturating_duration_since(Instant::now())),
+    );
 
     let host = stdout_of(
         Command::new(otp_root.join("bin/erl"))
@@ -292,8 +348,8 @@ fn run_engine(
                 "-noshell",
                 "-eval",
                 "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
-            ])
-            .stderr(Stdio::null()),
+            ]),
+        deadline,
     );
     let host = host
         .lines()
@@ -314,14 +370,16 @@ fn run_engine(
                 ".",
                 "-eval",
                 &master_eval_src(master_short, &test_node, cookie, dir),
-            ])
-            .stderr(Stdio::null()),
+            ]),
+        deadline,
     );
     Some(ctm_lines(&out))
 }
 
 #[test]
 fn ct_master_run_reaches_the_node_tally_like_otp() {
+    // One budget covers both engines and cleanup before nextest's 180s cap.
+    let deadline = Instant::now() + Duration::from_secs(170);
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
@@ -350,9 +408,9 @@ fn ct_master_run_reaches_the_node_tally_like_otp() {
         &otp_root,
         epmd_port,
         cookie,
-        "ctmnode_otp",
-        "ctmmaster_otp",
+        ("ctmnode_otp", "ctmmaster_otp"),
         &otp_dir.path,
+        deadline,
     ) else {
         eprintln!("SKIP: could not start the OTP test node");
         return;
@@ -385,9 +443,9 @@ fn ct_master_run_reaches_the_node_tally_like_otp() {
         &otp_root,
         epmd_port,
         cookie,
-        "ctmnode_drm",
-        "ctmmaster_drm",
+        ("ctmnode_drm", "ctmmaster_drm"),
         &dream_dir.path,
+        deadline,
     ) else {
         eprintln!("SKIP: could not start the DREAM test node");
         return;
