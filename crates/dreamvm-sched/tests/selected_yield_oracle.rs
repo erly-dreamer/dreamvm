@@ -314,17 +314,43 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
         "the call instruction and one selected yield callback each charge once before the caller returns to the runnable queue",
     );
 
-    let second = ordered_exit(&mut scenario.scheduler, &peer);
-    let RunResult::Exited(second_pid, SchedulerExitReason::Normal, second_value) = second else {
-        panic!("the same-priority peer must run before the yielder resumes: {second:?}")
-    };
-    assert_eq!(second_pid, peer);
+    // Explicit yield puts the caller behind its runnable peer. A peer's
+    // result construction may itself yield, so terminal completion does not
+    // establish the order of their first subsequent dispatches.
+    let second = scenario.next_for(&[&yielder, &peer]);
+    assert!(
+        matches!(&second, RunResult::Yielded(pid) | RunResult::Waiting(pid)
+            | RunResult::Exited(pid, _, _) if pid == &peer),
+        "the same-priority peer must dispatch before the yielder resumes: {second:?}",
+    );
+    let mut peer_value = None;
+    let mut third_value = None;
+    let mut replay_yields = 0;
+    let mut next = Some(second);
+    for _ in 0..DRIVE_BUDGET {
+        let result = next
+            .take()
+            .unwrap_or_else(|| scenario.next_for(&[&yielder, &peer]));
+        match result {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == peer => {
+                peer_value = Some(value);
+            }
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == yielder => {
+                third_value = Some(value);
+            }
+            RunResult::Yielded(pid) if pid == yielder => replay_yields += 1,
+            RunResult::Yielded(_) | RunResult::Waiting(_) => {}
+            result => panic!("selected yield fixture did not exit normally: {result:?}"),
+        }
+        if peer_value.is_some() && third_value.is_some() {
+            break;
+        }
+    }
     assert_eq!(
-        decode(second_value),
+        decode(peer_value.expect("the peer exits within its existing drive budget")),
         vec![Token::Atom("peer_ran".to_owned())]
     );
-
-    let (third_value, replay_yields) = scenario.drive_to_exit(&yielder);
+    let third_value = third_value.expect("the yielder exits within its existing drive budget");
     assert_eq!(replay_yields, 0, "the non-tail callback must not replay");
     assert_eq!(
         decode(third_value),
