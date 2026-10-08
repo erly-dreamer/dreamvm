@@ -9587,7 +9587,7 @@ pub struct ArrivalWakeNotice {
 }
 
 impl ArrivalWakeClaim {
-    fn retire_claimed(&self) -> Vec<StagedEntry> {
+    pub(crate) fn retire_claimed(&self) -> Vec<StagedEntry> {
         let mut state = self
             .ingress
             .staged
@@ -9616,19 +9616,17 @@ impl ArrivalWakeClaim {
     }
 
     /// Publish this generation against the exact route which selected ingress.
-    pub(crate) fn into_notice(
+    pub(crate) fn into_notice_recover(
         self,
         route: crate::ResolvedPidRoute,
         action: PreparedArrivalOwnerAction,
         storage: PreparedArrivalOwnerClaimStorage,
-    ) -> Option<ArrivalWakeNotice> {
+    ) -> Result<ArrivalWakeNotice, Self> {
         if action.route != route {
-            drop(self.retire_claimed());
-            return None;
+            return Err(self);
         }
         if !route.same_arrival_ingress(&self.ingress) {
-            drop(self.retire_claimed());
-            return None;
+            return Err(self);
         }
         let mut state = self
             .ingress
@@ -9640,17 +9638,30 @@ impl ArrivalWakeClaim {
             ArrivalWakeState::Claimed(generation) if generation == self.generation
         ) {
             drop(state);
-            drop(self.retire_claimed());
-            return None;
+            return Err(self);
         }
         state.wake = ArrivalWakeState::Posted(self.generation);
         drop(state);
-        Some(ArrivalWakeNotice {
+        Ok(ArrivalWakeNotice {
             route,
             claim: Some(self),
             action: Some(action),
             storage: Some(storage),
         })
+    }
+    pub(crate) fn into_notice(
+        self,
+        route: crate::ResolvedPidRoute,
+        action: PreparedArrivalOwnerAction,
+        storage: PreparedArrivalOwnerClaimStorage,
+    ) -> Option<ArrivalWakeNotice> {
+        match self.into_notice_recover(route, action, storage) {
+            Ok(notice) => Some(notice),
+            Err(claim) => {
+                drop(claim.retire_claimed());
+                None
+            }
+        }
     }
 }
 
@@ -10689,6 +10700,8 @@ pub struct GuardedResidentStagedPublication<'drain> {
 )]
 pub enum ResidentStagedFrontPreparation<'drain> {
     Prepared(GuardedResidentStagedPublication<'drain>),
+    /// Persistent origin withdrawn before any destination graph is installed.
+    Discard(GuardedResidentStagedFront<'drain>),
     Retry(GuardedResidentStagedFront<'drain>),
     Fatal(GuardedResidentStagedFront<'drain>),
 }
@@ -11013,6 +11026,27 @@ impl GuardedResidentStagedFront<'_> {
             .owner
             .take()
             .expect("an unfinished arrival drain retains its owner claim")
+    }
+
+    /// Complete only this withdrawn notification and return its original source
+    /// for retirement after the resident loan. The suffix keeps its owner claim.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the original source or arrival owner claim is absent.
+    #[must_use]
+    pub fn discard_and_take_owner_claim(mut self) -> (StagedEntry, ArrivalOwnerClaim) {
+        let entry = self
+            .entry
+            .take()
+            .expect("discard retains its exact source front");
+        self.commit_state();
+        let owner = self
+            .drain
+            .owner
+            .take()
+            .expect("discard keeps the original suffix claim");
+        (entry, owner)
     }
 
     /// Seal admission and retire the current source plus untouched suffix.

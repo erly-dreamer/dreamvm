@@ -434,8 +434,9 @@ pub use table::{
 
 #[doc(hidden)]
 pub use table::{
-    PendingDistGroupLeader, PendingOwnedDistSend, PreparedDistNameMonitorBindFailure,
-    PreparedDistRelationshipNoproc, PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
+    DeferredTimeOffsetDelivery, PendingDistGroupLeader, PendingOwnedDistSend,
+    PreparedDistNameMonitorBindFailure, PreparedDistRelationshipNoproc,
+    PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
     PreparedResidentCallTraceFailure, PreparedResidentDeliveryRoute,
     PreparedResidentExitTraceFailure, PreparedResidentLinkDeliveryCommit, PreparedResidentPortExit,
     PreparedResidentPortExitCommit, PreparedResidentPortExitDelivery,
@@ -445,7 +446,7 @@ pub use table::{
     PreparedSelectedChannelMonitorDown, PreparedSelectedDistDemonitorAdmission,
     PreparedSelectedDistLinkAdmission, PreparedSelectedDistMonitorAdmission,
     PreparedSelectedDistSpawnLateReply, PreparedSelectedDistSpawnReply,
-    PreparedSelectedDistUnlinkAdmission, PreparedSelectedOwnerExit,
+    PreparedSelectedDistUnlinkAdmission, PreparedSelectedOwnerExit, PreparedTimeOffsetDelivery,
     ResidentPostleaseReconcileCause, SelectedDistSpawnReplyAdmission, SelectedExitTraceRequest,
     SelectedFiberEvalFreshRootAuthority, SelectedFiberResolverFreshRootAuthority,
     SelectedInboundAliasExitTarget, SelectedMonitoredChannelAliasAdmissionFailure,
@@ -455,7 +456,9 @@ pub use table::{
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
     commit_prepared_resident_link_delivery_with, commit_prepared_resident_port_exit,
     commit_prepared_resident_signal_delivery, commit_prepared_selected_owner_exit_lifecycle,
-    commit_selected_owner_exit, contain_prepared_selected_owner_exit, prepare_selected_owner_exit,
+    commit_selected_owner_exit, contain_prepared_selected_owner_exit,
+    enqueue_prepared_time_offset_delivery, prepare_selected_owner_exit,
+    prepare_time_offset_delivery,
 };
 
 #[doc(hidden)]

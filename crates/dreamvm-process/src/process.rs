@@ -5414,6 +5414,12 @@ impl Process {
         placeholder: ExecutionWord,
         mut front: crate::GuardedResidentStagedFront<'drain>,
     ) -> crate::ResidentStagedFrontPreparation<'drain> {
+        if front
+            .time_offset_reference()
+            .is_some_and(|reference| !self.has_time_offset_monitor(reference))
+        {
+            return crate::ResidentStagedFrontPreparation::Discard(front);
+        }
         if let Some(reference) = front.untagged_down_ref()
             && let Some(tag) = self
                 .rare_opt()

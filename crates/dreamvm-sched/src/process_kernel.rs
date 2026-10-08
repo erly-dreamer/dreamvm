@@ -4619,6 +4619,7 @@ fn prepare_selected_introspect_plan(
                                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                             for monitor in &process.monitors {
                                 let inner = match monitor {
+                                    dreamvm_process::OutgoingMonitorTarget::TimeOffset => builder.atom(erly_symbols::Atom::known("clock_service"))?,
                                     dreamvm_process::OutgoingMonitorTarget::Pid(pid) => {
                                         builder.pid(pid.clone())?
                                     }
@@ -4632,7 +4633,7 @@ fn prepare_selected_introspect_plan(
                                         builder.tuple(&[name, node])?
                                     }
                                 };
-                                let kind = builder.atom(erly_symbols::Atom::known("process"))?;
+                                let kind = builder.atom(erly_symbols::Atom::known(if matches!(monitor, dreamvm_process::OutgoingMonitorTarget::TimeOffset) { "time_offset" } else { "process" }))?;
                                 values.push(builder.tuple(&[kind, inner])?);
                             }
                             for monitor in &process.port_monitors {
@@ -4985,7 +4986,8 @@ fn finish_selected_staged_action_lease(
         return lease.restore_origin();
     }
     match transaction {
-        ResidentStagedDrainTransaction::Parked => lease.restore_origin(),
+        ResidentStagedDrainTransaction::Parked
+        | ResidentStagedDrainTransaction::Discarded { .. } => lease.restore_origin(),
         ResidentStagedDrainTransaction::Fatal(_)
         | ResidentStagedDrainTransaction::NativeSystemTaskRejected { .. }
         | ResidentStagedDrainTransaction::NativeIntrospectRejected { .. } => lease.restore_origin(),
@@ -8218,6 +8220,9 @@ pub(crate) enum ResidentStagedDrainOutcome {
 
 #[cfg(feature = "beam")]
 enum ResidentStagedDrainTransaction {
+    Discarded {
+        source: StagedEntry,
+    },
     Drained {
         retirement_incident: bool,
     },
@@ -15388,6 +15393,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     persistent_term_table: Option<&'scope dreamvm_persistent_term::PersistentTermTable>,
     terminal: &'scope mut Option<PreparedBeamTerminal>,
     port_birth_trace_head: Option<&'scope mut Option<PendingSelectedHostRelationship>>,
+    arrival_retirement: Option<&'scope mut Option<StagedEntry>>,
 }
 
 #[cfg(feature = "beam")]
@@ -16119,6 +16125,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
+            arrival_retirement: _,
             port_birth_trace_head: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -16307,6 +16314,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
+            arrival_retirement,
             port_birth_trace_head: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -16348,6 +16356,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let mut transaction = match preparation {
                 dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => {
                     transaction
+                }
+                dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                    let (source, owner) = front.discard_and_take_owner_claim();
+                    resident.process_mut().restore_arrival_owner_claim(owner);
+                    let retirement = arrival_retirement
+                        .as_deref_mut()
+                        .expect("active arrival retains its original slot retirement seat");
+                    assert!(retirement.is_none(), "one slot discards one original front");
+                    *retirement = Some(source);
+                    return ActiveSelectedStagingDrain::Parked { preclose_panic };
                 }
                 dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
                     let owner = front.restore_and_take_owner_claim();
@@ -18191,6 +18209,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                 };
                 match target {
+                    OutgoingMonitorTarget::TimeOffset => {
+                        let registry = self.context.state.clock_monitor_registry();
+                        let mut cohort = registry.lock();
+                        match cohort.prepare_remove(&observer, &reference) {
+                            Ok(true) => {}
+                            Ok(false) | Err(_) => {
+                                return RunningResidentFiberRelationshipSettlement::Retry(
+                                    Pending::Demonitor { reference },
+                                );
+                            }
+                        }
+                        let locator = cohort.remove_prepared(&observer, &reference);
+                        let active = ResidentCallbackContext::commit_selected_process_demonitor(
+                            &mut self.context,
+                            &observer,
+                            None,
+                            &reference,
+                            false,
+                        );
+                        drop(cohort);
+                        drop(locator);
+                        RunningResidentFiberRelationshipSettlement::Ready(
+                            FiberDeliver::Demonitored(active),
+                        )
+                    }
+
                     OutgoingMonitorTarget::Pid(target)
                         if target.local_parts(self.identity_domain()).is_none() =>
                     {
@@ -42272,10 +42316,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ));
                 }
                 drop(cohort);
+                let mut first_incident = None;
                 for delivery in deferred {
-                    if let Err(incident) = delivery.finish(&mut self.context) {
-                        crate::host_attachment::retire_panic_contained(incident);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        delivery.finish(&mut self.context)
+                    })) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(incident)) | Err(incident) => {
+                            retain_first_panic(Err(incident), &mut first_incident);
+                        }
                     }
+                }
+                if let Some(incident) = first_incident {
+                    std::panic::resume_unwind(incident);
                 }
                 return Ok(RunningSelectedProcessBifSettlement::Continue);
             }
@@ -49142,6 +49195,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 None
             };
             let dist_target = match &origin {
+                OutgoingMonitorTarget::TimeOffset => unreachable!(
+                    "clock target returns before process resolution and distribution admission"
+                ),
                 OutgoingMonitorTarget::Pid(pid) => {
                     dreamvm_process::DistMonitorTarget::Pid(pid.clone())
                 }
@@ -51748,6 +51804,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
+            arrival_retirement: _,
             port_birth_trace_head: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -57445,6 +57502,7 @@ impl ProcessKernel {
             return Ok(None);
         }
         let mut terminal = None;
+        let mut arrival_retirement = None;
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             lease.with_active_beam(|scope| {
                 let (task, heap_scope, store_roots, resident) = scope.into_parts();
@@ -57459,6 +57517,7 @@ impl ProcessKernel {
 
                     heap_scope,
                     resident: ActiveBeamKernelResidentScope {
+                        arrival_retirement: Some(&mut arrival_retirement),
                         port_birth_trace_head: Some(pending_selected_host_relationship),
                         tracer_scheduler_id: selected_tracer_runtime.as_ref().map(|(_, id)| *id),
                         dist_buf_busy_limit: Some(dist_buf_busy_limit),
@@ -57484,6 +57543,16 @@ impl ProcessKernel {
                 })
             })
         }));
+        let driven = match retire_selected_send_values(arrival_retirement.take()) {
+            None => driven,
+            Some(incident) => match driven {
+                Err(first) => {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    Err(first)
+                }
+                Ok(_) => Err(incident),
+            },
+        };
         let value = match driven {
             Ok(Ok(value)) => value,
             Ok(Err(kind)) => {
@@ -58640,6 +58709,9 @@ impl ProcessKernel {
             reason = "a refused or completed arrival retains its exact terminal inline without allocating after effects"
         )]
         enum Step {
+            Discarded {
+                source: StagedEntry,
+            },
             Published {
                 retirement_incident: bool,
                 introspect_boundary: bool,
@@ -58715,6 +58787,11 @@ impl ProcessKernel {
                         dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => {
                             transaction
                         }
+                        dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                            let (source, owner) = front.discard_and_take_owner_claim();
+                            process.restore_arrival_owner_claim(owner);
+                            return Step::Discarded { source };
+                        }
                         dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
                             let owner = front.restore_and_take_owner_claim();
                             process.restore_arrival_owner_claim(owner);
@@ -58789,6 +58866,9 @@ impl ProcessKernel {
                 Err(_) => break ResidentStagedDrainOutcome::Parked,
             };
             match step {
+                Step::Discarded { source } => {
+                    retirement_incident |= retire_selected_send_values(source).is_some();
+                }
                 Step::Published {
                     retirement_incident: incident,
                     introspect_boundary,
@@ -59415,6 +59495,11 @@ impl ProcessKernel {
                                     dreamvm_process::ResidentStagedFrontPreparation::Prepared(
                                         transaction,
                                     ) => transaction,
+                                    dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                                        let (source, owner) = front.discard_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::Discarded { source };
+                                    }
                                     dreamvm_process::ResidentStagedFrontPreparation::Retry(
                                         front,
                                     ) => {
@@ -59604,6 +59689,12 @@ impl ProcessKernel {
                                         dreamvm_process::ResidentStagedFrontPreparation::Prepared(
                                             transaction,
                                         ) => transaction,
+                                        dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                                            let (source, owner) = front.discard_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Discarded { source });
+                                        }
                                         dreamvm_process::ResidentStagedFrontPreparation::Retry(
                                             front,
                                         ) => {
@@ -59867,6 +59958,12 @@ impl ProcessKernel {
                                         dreamvm_process::ResidentStagedFrontPreparation::Prepared(
                                             transaction,
                                         ) => transaction,
+                                        dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                                            let (source, owner) = front.discard_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Discarded { source });
+                                        }
                                         dreamvm_process::ResidentStagedFrontPreparation::Retry(
                                             front,
                                         ) => {
@@ -60125,6 +60222,12 @@ impl ProcessKernel {
             };
 
             return match transaction {
+                ResidentStagedDrainTransaction::Discarded { source } => {
+                    if let Some(incident) = retire_selected_send_values(source) {
+                        std::panic::resume_unwind(incident);
+                    }
+                    continue;
+                }
                 ResidentStagedDrainTransaction::Drained {
                     retirement_incident,
                 } => ResidentStagedDrainOutcome::Drained {
@@ -61540,7 +61643,34 @@ impl ProcessKernel {
             return Ok(false);
         };
 
+        if matches!(&target, OutgoingMonitorTarget::TimeOffset) {
+            let registry = self.state.clock_monitor_registry();
+            let mut cohort = registry.lock();
+            if !cohort.prepare_remove(observer, reference).map_err(|_| ())? {
+                return Err(());
+            }
+            let locator = cohort.remove_prepared(observer, reference);
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            let active = ResidentCallbackContext::commit_selected_process_demonitor(
+                &mut context,
+                observer,
+                None,
+                reference,
+                false,
+            );
+            drop(cohort);
+            drop(locator);
+            return Ok(active);
+        }
         let cleanup_target = match target {
+            OutgoingMonitorTarget::TimeOffset => {
+                unreachable!("clock target withdrawn under its original cohort above")
+            }
+
             OutgoingMonitorTarget::Pid(target)
                 if target.local_parts(self.state.identity_domain()).is_none() =>
             {
@@ -88133,6 +88263,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                arrival_retirement: None,
                 port_birth_trace_head: None,
                 tracer_scheduler_id: None,
                 dist_buf_busy_limit: None,
@@ -88198,6 +88329,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                arrival_retirement: None,
                 port_birth_trace_head: None,
                 tracer_scheduler_id: None,
                 dist_buf_busy_limit: None,
@@ -88724,6 +88856,11 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn service_vm_clock_correction(&mut self) -> Result<(), ()> {
         let vm = Arc::clone(self.vm_registries.as_ref().ok_or(())?);
+        // Synthetic time advances only through its original test controls.
+        // Host correction must not make a frozen VM poll or change its epoch.
+        if vm.virtual_clock.is_enabled() {
+            return Ok(());
+        }
         let Some(update) = vm.clock.prepare_update().map_err(|_| ())? else {
             return Ok(());
         };
@@ -88764,10 +88901,19 @@ impl ProcessKernel {
                 ));
             }
             drop(cohort);
+            let mut first_incident = None;
             for delivery in deferred {
-                if let Err(incident) = delivery.finish(owner) {
-                    crate::host_attachment::retire_panic_contained(incident);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    delivery.finish(owner)
+                })) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(incident)) | Err(incident) => {
+                        retain_first_panic(Err(incident), &mut first_incident);
+                    }
                 }
+            }
+            if let Some(incident) = first_incident {
+                std::panic::resume_unwind(incident);
             }
             Ok(())
         })

@@ -7433,6 +7433,224 @@ pub fn prepare_time_offset_delivery<O: ResidentOwner>(
         })
 }
 
+/// Original notification terminal, completed only after releasing cohort locks.
+#[doc(hidden)]
+#[must_use]
+pub struct DeferredTimeOffsetDelivery {
+    accepted: bool,
+    local: Option<(
+        ResolvedPidRoute,
+        crate::PreparedArrivalOwnerAction,
+        crate::inbox::PreparedArrivalOwnerClaimStorage,
+        Option<crate::ArrivalWakeClaim>,
+    )>,
+    home: Option<usize>,
+    activity: bool,
+    signal: Option<crate::inbox::PreparedResidentSignalBatch>,
+    rejected_local: Option<crate::PreparedOwnerLocalArrivalBatch>,
+    claim: Option<crate::ArrivalWakeClaim>,
+    notices: Option<PreparedOwnedBatch<crate::ArrivalWakeNotice>>,
+    storage: Option<crate::PreparedOwnerLocalArrivalStorage>,
+    incident: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl DeferredTimeOffsetDelivery {
+    fn empty() -> Self {
+        Self {
+            accepted: false,
+            local: None,
+            home: None,
+            activity: false,
+            signal: None,
+            rejected_local: None,
+            claim: None,
+            notices: None,
+            storage: None,
+            incident: None,
+        }
+    }
+
+    /// Complete the original wake and independently retire unused sources offlocks.
+    pub fn finish(mut self, owner: &mut impl ResidentOwner) -> std::thread::Result<bool> {
+        let mut first = self.incident.take();
+        if let Some((route, action, storage, claim)) = self.local.take() {
+            let qualified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                qualify_selected_local_arrival(owner, route, action, storage, claim)
+            }));
+            match qualified {
+                Ok(result) => retain_first_selected_incident(result, &mut first),
+                Err(incident) => retain_first_selected_incident::<()>(Err(incident), &mut first),
+            }
+        }
+        let home = self.home.take();
+        if self.activity || home.is_some() {
+            let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                owner.state().cross_sched.as_ref().and_then(|outbox| {
+                    outbox.record_activity();
+                    home.and_then(|home| outbox.finish_prepared_arrival_notice(home))
+                })
+            }));
+            match notified {
+                Ok(Some(incident)) | Err(incident) => {
+                    retain_first_selected_incident::<()>(Err(incident), &mut first)
+                }
+                Ok(None) => {}
+            }
+        }
+        if let Some(signal) = self.signal.take() {
+            if let Some(entry) = signal.into_uncommitted_entry() {
+                retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+            }
+        }
+        if let Some(batch) = self.rejected_local.take() {
+            for entry in batch.into_entries() {
+                retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+            }
+        }
+        if let Some(claim) = self.claim.take() {
+            for entry in claim.retire_claimed() {
+                retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+            }
+        }
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.notices.take()))),
+            &mut first,
+        );
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.storage.take()))),
+            &mut first,
+        );
+        first.map_or(Ok(self.accepted), Err)
+    }
+}
+
+impl Drop for DeferredTimeOffsetDelivery {
+    fn drop(&mut self) {
+        // Accepted tokens must be finished by the synchronous update owner
+        // after unlocking, including on its incident path. This fallback only
+        // contains remaining sources; it cannot discharge a local Action.
+        macro_rules! retire {
+            ($field:ident) => {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(self.$field.take())
+                    }))
+                {
+                    std::mem::forget(secondary);
+                }
+            };
+        }
+        retire!(local);
+        retire!(signal);
+        retire!(rejected_local);
+        retire!(claim);
+        retire!(notices);
+        retire!(storage);
+        retire!(incident);
+    }
+}
+
+/// Enqueue the original preadmitted CHANGE source without invoking wake callbacks.
+#[doc(hidden)]
+pub fn enqueue_prepared_time_offset_delivery<O: ResidentOwner>(
+    owner: &mut O,
+    prepared: PreparedTimeOffsetDelivery<O::PreparedOwnerLocalArrival>,
+) -> DeferredTimeOffsetDelivery {
+    let PreparedTimeOffsetDelivery {
+        delivery,
+        local,
+        mut storage,
+    } = prepared;
+    let PreparedResidentSignalDelivery { route, batch } = delivery;
+    let mut deferred = DeferredTimeOffsetDelivery::empty();
+    match route {
+        PreparedResidentDeliveryTarget::OwnerLocal(_) => {
+            let result = owner.commit_prepared_owner_local_arrival(
+                local.expect("original clock local seat remains admitted"),
+                batch.into_owner_local(),
+                &mut storage,
+            );
+            deferred.storage = storage;
+            match result {
+                Ok(crate::OwnerLocalArrivalCommit::Accepted) => deferred.accepted = true,
+                Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)) => {
+                    deferred.rejected_local = Some(batch)
+                }
+                Err(incident) => deferred.incident = Some(incident),
+            }
+        }
+        PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
+            producer,
+            wake,
+        }) => {
+            let PreparedResidentDeliveryBatch::Signal(signal) = batch else {
+                unreachable!("clock delivery keeps one signal recipe");
+            };
+            match wake {
+                SelectedOwnerExitWake::Local {
+                    route,
+                    action,
+                    storage,
+                } => match producer.begin_prepared_resident_signal_commit(signal) {
+                    Ok(commit) => {
+                        deferred.accepted = true;
+                        deferred.local = Some((route, action, storage, commit.commit()));
+                    }
+                    Err(signal) => deferred.signal = Some(signal),
+                },
+                SelectedOwnerExitWake::Routed {
+                    home,
+                    route,
+                    action,
+                    storage,
+                    batch,
+                } => {
+                    let sender = owner
+                        .state()
+                        .cross_sched
+                        .as_ref()
+                        .and_then(|outbox| outbox.arrival_sender(home));
+                    let Some(sender) = sender else {
+                        deferred.signal = Some(signal);
+                        deferred.notices = Some(batch);
+                        return deferred;
+                    };
+                    match sender.begin_prepared_commit(batch) {
+                        Err(batch) => {
+                            deferred.signal = Some(signal);
+                            deferred.notices = Some(batch);
+                        }
+                        Ok(mut notice_commit) => {
+                            match producer.begin_prepared_resident_signal_commit(signal) {
+                                Err(signal) => {
+                                    deferred.signal = Some(signal);
+                                }
+                                Ok(commit) => {
+                                    deferred.accepted = true;
+                                    deferred.activity = true;
+                                    if let Some(claim) = commit.commit() {
+                                        match claim.into_notice_recover(route, action, storage) {
+                                            Err(claim) => deferred.claim = Some(claim),
+                                            Ok(notice) => {
+                                                notice_commit.try_push_prepared(notice).unwrap_or_else(|_| panic!("original clock notice owns its exact FIFO seat"));
+                                                notice_commit.commit();
+                                                deferred.home = Some(home);
+                                                return deferred;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // An uncommitted notice batch is source-free and empty.
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deferred
+}
+
 /// Commit one stable selected delivery and its wake as one admission unit.
 #[doc(hidden)]
 pub fn commit_prepared_resident_signal_delivery(
