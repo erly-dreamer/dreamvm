@@ -113,6 +113,8 @@ fn erl_atom(name: &str) -> ErlAtom {
 /// (`runtime.block_on(pg.get_members(..))`), so the test thread cannot also be
 /// the thing calling `run_one`. Typed commands carry only detached requests and
 /// replies across that boundary; the scheduler remains on its owner thread.
+/// The owner also advances its connected node continuously, so observations
+/// do not become the clock for retained distribution work.
 struct PumpedScheduler {
     commands: Sender<SchedulerCommand>,
     atom_table: Arc<AtomTable>,
@@ -334,6 +336,18 @@ fn run_scheduler_owner(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break 'owner,
             }
+        }
+        if let Some(node) = node.as_mut() {
+            // Observations do not clock the runtime. Advance the same selected
+            // outbound FIFO beside its scheduler even while the test waits on
+            // a PG query. Explicit Accept commands keep the listener custody.
+            let acceptor = node.detach_acceptor();
+            let result = runtime.block_on(node.drive_scheduler_boot_once(&mut scheduler));
+            if let Some(acceptor) = acceptor {
+                node.reattach_acceptor(acceptor)
+                    .expect("restore explicit inbound accept custody");
+            }
+            result.expect("same-owner background distribution drive");
         }
         if matches!(scheduler.run_one(), RunResult::Drained) {
             match commands.recv_timeout(Duration::from_millis(1)) {
