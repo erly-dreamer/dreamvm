@@ -7514,7 +7514,7 @@ mod tests {
     // Both sources enter the real Home FIFO before either reads the Port row.
     // The second probe must observe the first accepted publication, including
     // when the original service actor no longer has a resident body.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn port_trace_home_serializes_original_requests_before_probing() {
         use dreamvm_bif_traits::SelectedTraceAdmissionCohort;
         use dreamvm_error::{
@@ -8430,17 +8430,36 @@ mod tests {
 
             // Public gen_tcp defaults belong to the real inet_db process, normally
             // initialized by kernel boot before any socket request.
+            // inet_config requires the genuine application environment owner.
+            let atoms = sched.arc_atom_table();
+            let kernel_keys = crate::kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+                .expect("kernel.app on the genuine OTP code path");
+            let packed_kernel = crate::pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+                .expect("pack the original kernel application descriptor");
             crate::BootExecutor::new(&mut sched)
                 .run(&dreamvm_code_server::BootScript {
                     name: "inet-db-private-trace-startup".into(),
                     version: "1.0".into(),
-                    instructions: vec![dreamvm_code_server::BootInstruction::Apply(
-                        dreamvm_code_server::ApplyEntry {
-                            module: Atom::from_utf8(b"inet_db").expect("module atom"),
-                            function: Atom::from_utf8(b"start").expect("function atom"),
-                            args: vec![],
-                        },
-                    )],
+                    instructions: vec![
+                        dreamvm_code_server::BootInstruction::KernelProcess(
+                            dreamvm_code_server::KernelProcessEntry {
+                                name: erly_symbols::Atom::from_utf8(b"application_controller")
+                                    .expect("AC atom"),
+                                module: erly_symbols::Atom::from_utf8(b"application_controller")
+                                    .expect("AC atom"),
+                                function: erly_symbols::Atom::from_utf8(b"start")
+                                    .expect("start atom"),
+                                args: vec![packed_kernel],
+                            },
+                        ),
+                        dreamvm_code_server::BootInstruction::Apply(
+                            dreamvm_code_server::ApplyEntry {
+                                module: Atom::from_utf8(b"inet_db").expect("module atom"),
+                                function: Atom::from_utf8(b"start").expect("function atom"),
+                                args: vec![],
+                            },
+                        ),
+                    ],
                 })
                 .expect("initialize genuine inet defaults before original traced TCP admission");
 

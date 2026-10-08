@@ -121,17 +121,33 @@ fn tcp_client_active_probe() {
     let _guard = runtime.handle().enter();
 
     // Initialize the genuine default-module owner before spawning the socket probe.
+    // inet_config requires the genuine application environment owner.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = dreamvm_sched::kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+        .expect("kernel.app on the genuine OTP code path");
+    let packed_kernel = dreamvm_sched::pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the original kernel application descriptor");
     dreamvm_sched::BootExecutor::new(&mut sched)
         .run(&dreamvm_code_server::BootScript {
             name: "inet-db-startup".into(),
             version: "1.0".into(),
-            instructions: vec![dreamvm_code_server::BootInstruction::Apply(
-                dreamvm_code_server::ApplyEntry {
+            instructions: vec![
+                dreamvm_code_server::BootInstruction::KernelProcess(
+                    dreamvm_code_server::KernelProcessEntry {
+                        name: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        module: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        function: erly_symbols::Atom::from_utf8(b"start").expect("start atom"),
+                        args: vec![packed_kernel],
+                    },
+                ),
+                dreamvm_code_server::BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
                     module: erly_symbols::Atom::from_utf8(b"inet_db").expect("module atom"),
                     function: erly_symbols::Atom::from_utf8(b"start").expect("function atom"),
                     args: vec![],
-                },
-            )],
+                }),
+            ],
         })
         .expect("inet_db initializes the original TCP defaults");
 

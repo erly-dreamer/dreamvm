@@ -50,11 +50,27 @@ fn tcp_active_once_probe() {
         .expect("tokio runtime");
     let _guard = runtime.handle().enter();
 
+    // inet_config requires the genuine application environment owner.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = dreamvm_sched::kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+        .expect("kernel.app on the genuine OTP code path");
+    let packed_kernel = dreamvm_sched::pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the original kernel application descriptor");
     let script = BootScript {
         name: "tcp_active_once_probe".into(),
         version: "1.0".into(),
         // The public TCP wrapper reads its default module from real inet_db.
         instructions: vec![
+            dreamvm_code_server::BootInstruction::KernelProcess(
+                dreamvm_code_server::KernelProcessEntry {
+                    name: erly_symbols::Atom::from_utf8(b"application_controller")
+                        .expect("AC atom"),
+                    module: erly_symbols::Atom::from_utf8(b"application_controller")
+                        .expect("AC atom"),
+                    function: erly_symbols::Atom::from_utf8(b"start").expect("start atom"),
+                    args: vec![packed_kernel],
+                },
+            ),
             BootInstruction::Apply(ApplyEntry {
                 module: atom("inet_db"),
                 function: atom("start"),
