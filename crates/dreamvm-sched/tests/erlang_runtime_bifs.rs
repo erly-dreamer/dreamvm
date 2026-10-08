@@ -4050,3 +4050,127 @@ fn exact_reductions_and_run_queue_read_current_vm_owners() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The selected allocation query observes each original Home once. Stop at
+/// its actual parked trap before the sibling can contribute, then read the
+/// published heap extents directly, independently of the query consumer.
+#[cfg(feature = "test-observability")]
+#[test]
+fn allocated_areas_observes_original_caller_and_sibling_backings_once() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("allocated-areas-two-homes");
+    compile(
+        &erlc,
+        &dir,
+        "allocated_areas_homes",
+        "-module(allocated_areas_homes).\n\
+         -export([run/0, idle/0]).\n\
+         run() -> erlang:system_info(allocated_areas).\n\
+         idle() -> receive stop -> ok end.\n",
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("query completion runtime");
+    let _runtime = runtime.enter();
+    let mut primary = runtime_scheduler();
+    let module = install_module(&mut primary, &dir, "allocated_areas_homes");
+    let mut siblings = SchedulerSet::build_siblings_for(&mut primary, 2);
+    let mut sibling = siblings.remove(0);
+    let idle = sibling.atom_table().intern("idle").expect("idle atom");
+    let entry = sibling
+        .prepare_selected_direct_entry(idle, &[])
+        .expect("idle entry");
+    let idle_pid = sibling.spawn_activated_module(module.clone(), entry, SpawnOpts::default());
+    for _ in 0..50_000 {
+        sibling.run_one();
+        if sibling.test_at_receive_boundary(&idle_pid, "allocated_areas_homes", "idle", 0) {
+            break;
+        }
+    }
+    assert!(sibling.test_at_receive_boundary(&idle_pid, "allocated_areas_homes", "idle", 0));
+    let mut quiescent = false;
+    for _ in 0..50_000 {
+        let primary_idle = matches!(primary.run_one(), RunResult::Drained);
+        let sibling_idle = matches!(sibling.run_one(), RunResult::Drained);
+        if primary_idle && sibling_idle {
+            quiescent = true;
+            break;
+        }
+    }
+    assert!(
+        quiescent,
+        "original scheduler helpers must settle before observation"
+    );
+    let run = primary.atom_table().intern("run").expect("run atom");
+    let entry = primary
+        .prepare_selected_direct_entry(run, &[])
+        .expect("query entry");
+    let caller = primary.spawn_activated_module(module, entry, SpawnOpts::default());
+    for _ in 0..50_000 {
+        match primary.run_one() {
+            RunResult::Exception(pid, error) if pid == caller => entry_exception(error),
+            RunResult::Exited(pid, _, _) if pid == caller => {
+                panic!("query completed before sibling observation")
+            }
+            _ => {}
+        }
+        if primary.test_has_parked_direct_process_bif_trap(&caller) {
+            break;
+        }
+    }
+    assert!(primary.test_has_parked_direct_process_bif_trap(&caller));
+    let caller_bytes = primary
+        .test_selected_process_heap_observation(&caller)
+        .expect("original parked caller heap")
+        .allocated_backing_bytes;
+    let sibling_bytes = sibling
+        .test_selected_process_heap_observation(&idle_pid)
+        .expect("original parked sibling heap")
+        .allocated_backing_bytes;
+    assert!(caller_bytes > 0 && sibling_bytes > 0);
+    let mut expected = 0usize;
+    // Include any original scheduler helper residents rather than presuming
+    // that the scheduler assembly contains only these two BEAM processes.
+    for scheduler in [&mut primary, &mut sibling] {
+        for pid in scheduler.test_resident_pids() {
+            expected = expected
+                .checked_add(
+                    scheduler
+                        .test_selected_process_heap_observation(&pid)
+                        .expect("original published resident heap")
+                        .allocated_backing_bytes,
+                )
+                .expect("bounded requested-backing sum");
+        }
+    }
+    assert!(expected >= caller_bytes + sibling_bytes);
+    let mut result = None;
+    for _ in 0..50_000 {
+        sibling.run_one();
+        match primary.run_one() {
+            RunResult::Exited(pid, _, value) if pid == caller => {
+                result = Some(dreamvm_etf::owned_to_etf(value).expect("allocation row ETF"));
+                break;
+            }
+            RunResult::Exception(pid, error) if pid == caller => entry_exception(error),
+            _ => {}
+        }
+    }
+    let expected = Term::List {
+        elements: vec![Term::Tuple(vec![
+            Term::Atom(erly_symbols::Atom::from_utf8(b"process_heap").expect("area atom")),
+            Term::Integer(i32::try_from(expected).expect("bounded byte sum")),
+        ])],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(
+        result,
+        Some(expected),
+        "each original heap contributes once"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
