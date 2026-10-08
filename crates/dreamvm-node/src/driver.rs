@@ -4370,6 +4370,20 @@ mod selected_tests {
                 break;
             }
         }
+        let terminal_stage = node
+            .selected_dist_send_head
+            .as_ref()
+            .and_then(|head| head.stage.as_ref())
+            .map(|stage| match stage {
+                SelectedDistSendStage::Initial { .. } => "initial",
+                SelectedDistSendStage::EncodingMessage { .. } => "encoding-message",
+                SelectedDistSendStage::EncodingTokenLabel { .. } => "encoding-token",
+                SelectedDistSendStage::Encoded { .. } => "encoded",
+                SelectedDistSendStage::FrameSource { .. } => "frame-source",
+                SelectedDistSendStage::Prepared { .. } => "prepared",
+                SelectedDistSendStage::TerminalReceipt { .. } => "terminal-receipt",
+                SelectedDistSendStage::Installed { .. } => "installed",
+            });
         assert!(
             matches!(
                 node.selected_dist_send_head
@@ -4377,7 +4391,7 @@ mod selected_tests {
                     .and_then(|head| head.stage.as_ref()),
                 Some(SelectedDistSendStage::Installed { .. })
             ),
-            "the real frame must be admitted before terminal retirement"
+            "the real frame must be admitted before terminal retirement: stage={terminal_stage:?}"
         );
         assert_eq!(terminal_count.load(Ordering::Relaxed), 0);
         assert!(scheduler.request_global_halt(0, dreamvm_sched::HaltKind::Immediate));
