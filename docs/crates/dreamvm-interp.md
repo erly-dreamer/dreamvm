@@ -2743,3 +2743,10 @@ No graph holder or result-build owner is opened for that scalar terminal.
 Local public-provider resolution preserves the canonical Port UDP send wrapper
 exclusion used for external calls. The entered loaded function retains its
 original frame and IP; Resource arguments still resolve the native provider.
+
+Explicit first-option `{inet_backend, socket}` TCP births execute the loaded
+OTP `gen_tcp` wrapper rather than the classic Port birth parser. Subsequent
+`$inet` module-socket handles retain that wrapper for backend dispatch, including
+local and tail calls. Default classic births and native Resource sockets retain
+their existing selected consumers. The wrapper owns argument validation and
+backend selection; this routing adds no socket owner or provider registry.

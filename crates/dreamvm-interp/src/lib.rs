@@ -8484,6 +8484,82 @@ pub struct ResidentProcessBifCompletion {
     effect: Option<dreamvm_process::SelectedProcessBifEffect>,
 }
 
+// OTP gen_tcp selects an explicit backend from the first option. Preserve
+// that wrapper decision before the classic native provider parses options.
+fn selected_socket_backend_wrapper(
+    module: &str,
+    function: &str,
+    arity: usize,
+    args: BifArgs<'_>,
+) -> bool {
+    if !matches!(module, "gen_tcp" | "inet") {
+        return false;
+    }
+    let atom_is = |value: dreamvm_bif_traits::TermRef<'_>, expected: &str| {
+        value
+            .as_atom()
+            .ok()
+            .flatten()
+            .is_some_and(|atom| atom.as_str() == expected)
+    };
+    let module_socket = args
+        .with_term_ref(0, |value| {
+            value.tuple_arity().ok().flatten() == Some(3)
+                && value
+                    .with_tuple_element(0, |tag| atom_is(tag, "$inet"))
+                    .ok()
+                    .flatten()
+                    == Some(true)
+                && value
+                    .with_tuple_element(1, |handler| handler.as_atom().ok().flatten().is_some())
+                    .ok()
+                    .flatten()
+                    == Some(true)
+        })
+        .unwrap_or(false);
+    if module_socket {
+        return true;
+    }
+    let index = match (module, function, arity) {
+        ("gen_tcp", "listen", 2) => 1,
+        ("gen_tcp", "connect", 3)
+            if args
+                .with_term_ref(0, |value| {
+                    matches!(
+                        value.class(),
+                        Ok(dreamvm_term::LexicalTermClass::Map { .. })
+                    )
+                })
+                .unwrap_or(false) =>
+        {
+            1
+        }
+        ("gen_tcp", "connect", 3 | 4) => 2,
+        _ => return false,
+    };
+    args.with_term_ref(index, |options| {
+        let mut socket = false;
+        let _ = options.visit_list(1, |item| {
+            if let dreamvm_bif_traits::TermRefListItem::Element(option) = item {
+                socket = option.tuple_arity().ok().flatten() == Some(2)
+                    && option
+                        .with_tuple_element(0, |name| atom_is(name, "inet_backend"))
+                        .ok()
+                        .flatten()
+                        == Some(true)
+                    && option
+                        .with_tuple_element(1, |backend| atom_is(backend, "socket"))
+                        .ok()
+                        .flatten()
+                        == Some(true);
+            }
+            false
+        });
+        socket
+    })
+    .unwrap_or(false)
+}
+
 /// Parse classic birth under the existing qualified native argument lender.
 /// No descriptor is opened and no provider registry is published here.
 /// Modern module socket forms retain ordinary dispatcher ownership.
@@ -8495,6 +8571,9 @@ pub fn prepare_classic_birth_recipe(
     args: BifArgs<'_>,
 ) -> Option<ResidentPortCallRecipe> {
     use dreamvm_bif_inet::{ClassicBirthFailure, ClassicBirthPlan};
+    if selected_socket_backend_wrapper(module, function, arity, args) {
+        return None;
+    }
     let parsed = match (module, function, arity) {
         ("gen_tcp" | "inet_tcp", "listen", 2) => ClassicBirthPlan::tcp_listen(args)
             .map(Some)
@@ -61323,10 +61402,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// external calls. Private NIF providers remain confined to the loader's
     /// actual nif_start binding. Enter the callee before lending its arguments
     /// so exceptions and parked completions retain the exact callee identity.
+    fn uses_socket_backend_wrapper(&self, module: &str, function: &str, arity: usize) -> bool {
+        let Some(context) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
+            return false;
+        };
+        let Some(arguments) = self.process.x_regs.get(..arity) else {
+            return false;
+        };
+        let backend = DirectProcessBifTermBackend { arguments, context };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        selected_socket_backend_wrapper(module, function, arity, args)
+    }
+
     fn local_public_bif(&self, arity: u32, label: Label, target_ip: usize) -> Option<BifRef> {
         let module = self.cur_module.owner().dispatch_borrow();
         let function = module.function_at_ip(target_ip)?;
         if function.entry != label || function.arity != arity {
+            return None;
+        }
+        if self.uses_socket_backend_wrapper(
+            module.module().module_name().as_str(),
+            module.atom(function.name).atom().as_str(),
+            arity as usize,
+        ) {
             return None;
         }
         // Canonical UDP sends use the loaded wrapper for tuple destinations,
@@ -72459,6 +72558,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return FallThrough;
                 }
             }
+        }
+
+        if self.uses_socket_backend_wrapper(module_name, func_name, arity as usize) {
+            return FallThrough;
         }
 
         // The loaded classic UDP wrapper owns the exact ancillary encoder and

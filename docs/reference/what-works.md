@@ -120,6 +120,11 @@ Connected TCP sockets report `connected` and `open`; UDP sockets report
 multiple-accept cohort. The current backend does not report transient
 connecting or driver busy states.
 
+For the modern TCP backend, put `{inet_backend, socket}` first in the
+options passed to `gen_tcp:listen/2` or `gen_tcp:connect/3,4`. OTP's loaded
+wrappers select that backend and route its module socket handles through
+`gen_tcp` and `inet`; classic sockets continue to use Port handles.
+
 Setting `line_delimiter` changes line framing, while querying it with
 `inet:getopts(Socket, [line_delimiter])` returns `{error, einval}`, as in OTP.
 An IPv4 UDP ancillary TOS value must fit in a byte; an out-of-range value
