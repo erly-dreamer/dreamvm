@@ -132,6 +132,29 @@ fn httpc_surface_matches_c_beam() {
     // gen_server message-passing chain (httpc_manager -> httpc_handler ->
     // responder -> back). The default 1M slot budget is too tight; 100M matches
     // inets_probe.rs and completes well under a minute in debug.
+    // Admit the main driver only after the canonical init relay and kernel
+    // I/O services exist, so it inherits a real group leader. Kernel user_sup
+    // owns user registration, as in the ordinary boot path.
+    let io_bootstrap = BootScript {
+        name: "httpc_surface_kernel_io".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_init_relay"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dreamvm_user_io"),
+                function: atom("ensure_kernel_io_no_user"),
+                args: vec![],
+            }),
+        ],
+    };
+    BootExecutor::new(&mut sched)
+        .run(&io_bootstrap)
+        .expect("canonical init relay and kernel I/O bootstrap");
+
     let outcome = BootExecutor::new(&mut sched)
         .with_apply_slot_budget(100_000_000)
         .run(&script);
