@@ -750,13 +750,17 @@ impl ClassicTcpBirthPlan {
 
 pub(crate) fn classic_tcp_listen_plan(
     args: BifArgs<'_>,
+    inet6: bool,
 ) -> Result<ClassicTcpBirthPlan, ExceptionSpec> {
     let port = args
         .with_term_ref(0, selected_tcp_listen_port)
         .map_err(|_| ExceptionSpec::RustPanic)??;
-    let options = args
+    let mut options = args
         .with_term_ref(1, |value| selected_tcp_listen_options(value, port))
         .map_err(|_| ExceptionSpec::RustPanic)??;
+    // The wrapper already selected its backend and removed family options.
+    options.family = Some(inet6);
+    options.bind_address()?;
     Ok(ClassicTcpBirthPlan(ClassicTcpBirthKind::Listen(options)))
 }
 
@@ -815,6 +819,7 @@ pub(crate) fn classic_tcp_accept_plan(
 pub(crate) fn classic_tcp_connect_plan(
     args: BifArgs<'_>,
     arity: usize,
+    inet6: bool,
 ) -> Result<
     Option<(
         ClassicTcpBirthPlan,
@@ -825,7 +830,7 @@ pub(crate) fn classic_tcp_connect_plan(
     let shape = args
         .with_term_ref(0, |value| selected_tcp_projection(value.class()))
         .map_err(|_| ExceptionSpec::RustPanic)??;
-    let (target, options, timeout) =
+    let (target, mut options, timeout) =
         if arity == 3 && matches!(shape, dreamvm_term::LexicalTermClass::Map { .. }) {
             let Some(address) = args
                 .with_term_ref(0, selected_tcp_sockaddr_map)
@@ -874,6 +879,8 @@ pub(crate) fn classic_tcp_connect_plan(
                 .map_err(|_| ExceptionSpec::RustPanic)??;
             (SelectedTcpConnectTarget::Host(host, port), options, timeout)
         };
+    options.family = Some(inet6);
+    options.bind_address()?;
     let context = crate::classic_birth::ClassicBirthContext::capture()?;
     let meta = SelectedTcpAcceptMeta {
         activity: None,

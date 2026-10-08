@@ -179,12 +179,13 @@ impl PreparedClassicBirth {
     }
 }
 impl ClassicBirthPlan {
-    /// Parse `gen_tcp:listen/2` before reserving a port or opening a descriptor.
+    /// Parse the selected classic TCP backend before reserving a descriptor.
+    /// `inet6` preserves the family selected by the original OTP wrapper.
     ///
     /// # Errors
     /// Returns the existing selected provider validation or host-context failure.
-    pub fn tcp_listen(args: BifArgs<'_>) -> Result<Self, ExceptionSpec> {
-        let plan = crate::tcp::classic_tcp_listen_plan(args)?;
+    pub fn tcp_listen(args: BifArgs<'_>, inet6: bool) -> Result<Self, ExceptionSpec> {
+        let plan = crate::tcp::classic_tcp_listen_plan(args, inet6)?;
         let context = ClassicBirthContext::capture()?;
         Ok(Self {
             plan: BirthPlan::Tcp(plan),
@@ -197,8 +198,13 @@ impl ClassicBirthPlan {
     ///
     /// # Errors
     /// Returns the existing selected provider validation or host-context failure.
-    pub fn tcp_connect(args: BifArgs<'_>, arity: usize) -> Result<Option<Self>, ExceptionSpec> {
-        let Some((plan, context)) = crate::tcp::classic_tcp_connect_plan(args, arity)? else {
+    pub fn tcp_connect(
+        args: BifArgs<'_>,
+        arity: usize,
+        inet6: bool,
+    ) -> Result<Option<Self>, ExceptionSpec> {
+        let Some((plan, context)) = crate::tcp::classic_tcp_connect_plan(args, arity, inet6)?
+        else {
             return Ok(None);
         };
         Ok(Some(Self {

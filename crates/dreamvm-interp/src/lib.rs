@@ -8536,16 +8536,19 @@ pub fn prepare_classic_birth_recipe(
         return None;
     }
     let parsed = match (module, function, arity) {
-        ("inet_tcp", "listen", 2) => ClassicBirthPlan::tcp_listen(args)
-            .map(Some)
-            .map_err(ClassicBirthFailure::Raise),
-        ("inet_tcp", "connect", 3 | 4) => {
-            ClassicBirthPlan::tcp_connect(args, arity).map_err(ClassicBirthFailure::Raise)
+        ("inet_tcp" | "inet6_tcp", "listen", 2) => {
+            ClassicBirthPlan::tcp_listen(args, module == "inet6_tcp")
+                .map(Some)
+                .map_err(ClassicBirthFailure::Raise)
+        }
+        ("inet_tcp" | "inet6_tcp", "connect", 3 | 4) => {
+            ClassicBirthPlan::tcp_connect(args, arity, module == "inet6_tcp")
+                .map_err(ClassicBirthFailure::Raise)
         }
         ("gen_udp", "open", 1 | 2) | ("inet_udp", "open", 1 | 2) => {
             ClassicBirthPlan::udp_open(args, arity, module == "inet_udp").map(Some)
         }
-        ("gen_tcp" | "inet_tcp", "accept", 1 | 2) => {
+        ("gen_tcp" | "inet_tcp" | "inet6_tcp", "accept", 1 | 2) => {
             let listener = match args.with_term_ref(0, |value| value.as_port()) {
                 Ok(Ok(Some(port))) => port,
                 Ok(Ok(None)) => return None,
@@ -68383,9 +68386,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn is_direct_classic_birth_target(module: &str, function: &str, arity: u32) -> bool {
         matches!(
             (module, function, arity),
-            ("inet_tcp", "listen", 2)
-                | ("inet_tcp", "connect", 3 | 4)
-                | ("gen_tcp" | "inet_tcp", "accept", 1 | 2)
+            ("inet_tcp" | "inet6_tcp", "listen", 2)
+                | ("inet_tcp" | "inet6_tcp", "connect", 3 | 4)
+                | ("gen_tcp" | "inet_tcp" | "inet6_tcp", "accept", 1 | 2)
                 | ("gen_udp" | "inet_udp", "open", 1 | 2)
         )
     }
