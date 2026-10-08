@@ -832,8 +832,8 @@ fn erlang_halt_in_otp_ho_wrapper_stops_callback_loop() {
         "-module(ho_halt_caller).\n\
          -export([run/0, child/0]).\n\
          run() ->\n\
-             spawn(ho_halt_caller, child, []),\n\
-             erlang:yield(),\n\
+             {Child, Ref} = spawn_monitor(ho_halt_caller, child, []),\n\
+             receive {'DOWN', Ref, process, Child, normal} -> ok end,\n\
              lists:filtermap(fun erlang:halt/1, [0, bad]),\n\
              error(after_halt_ran).\n\
          child() ->\n\
@@ -897,7 +897,7 @@ fn erlang_halt_in_otp_ho_wrapper_stops_callback_loop() {
     );
     assert_eq!(
         exited, 1,
-        "the explicit pre-halt yield lets the child exit once; no process slot \
+        "the exact pre-halt DOWN establishes the child exit once; no process slot \
          or further callback may run after the Immediate halt"
     );
 

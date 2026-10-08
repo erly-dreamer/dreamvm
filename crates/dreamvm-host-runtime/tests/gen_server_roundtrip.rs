@@ -515,6 +515,17 @@ fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
     send_exit_reason(&mut sched, &trapping_pid, &trapping_peer, "peer_failed");
 
     let deadline = Instant::now() + Duration::from_secs(1);
+    // The original exit targets the linked peer. Its terminal progression
+    // publishes the server's EXIT; an empty server signal queue before that
+    // progression does not establish that handle_info has run.
+    while sched.test_contains_resident(&trapping_peer) {
+        assert!(
+            Instant::now() < deadline,
+            "linked peer did not complete its original exit"
+        );
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(1));
+    }
     while sched
         .test_with_resident(&trapping_pid, |process| process.has_pending_signals())
         .expect("trapping process survives its linked exit")
