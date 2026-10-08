@@ -730,62 +730,7 @@ impl FragmentCopyPlan {
                 FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
             ));
         }
-        let previous_extent = previous.map_or(0, |(sources, plans)| {
-            sources
-                .iter()
-                .zip(plans)
-                .fold(0_usize, |work, (source, plan)| {
-                    work.saturating_add(1).saturating_add(
-                        plan.objects().len().saturating_mul(
-                            source
-                                .detached_module_literal_origins()
-                                .len()
-                                .saturating_add(1),
-                        ),
-                    )
-                })
-        });
-        let prequalification_lookup_work = previous_extent.saturating_add(1).saturating_mul(128);
-        let mut all_reused = source.module_literal_source_origin().is_some();
-        let mut prequalification_lookups = 0_usize;
-        for index in 0..source.root_count() {
-            if !all_reused {
-                break;
-            }
-            let root = source
-                .resolve_root(index)
-                .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
-            if !matches!(
-                root.shape(),
-                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
-            ) {
-                break;
-            }
-            prequalification_lookups = prequalification_lookups.saturating_add(1);
-            let coordinate = resident
-                .lookup_literal_origin_charging(vm, source, root, &mut *charge)
-                .and_then(|coordinate| match coordinate {
-                    Some(coordinate) => Ok(Some(coordinate)),
-                    None => match previous {
-                        Some(previous) => {
-                            LiveB5Source::lookup_planned_literal_origin(vm, source, root, previous)
-                        }
-                        None => Ok(None),
-                    },
-                });
-            let coordinate = match coordinate {
-                Ok(coordinate) => coordinate,
-                Err(failure) => {
-                    charge(prequalification_lookups.saturating_mul(prequalification_lookup_work));
-                    return Err(failure);
-                }
-            };
-            all_reused = coordinate.is_some();
-        }
-        // Root setup and each attempted lookup remain work even when the
-        // selected roots already have qualified resident origins.
         charge(source.root_count().saturating_mul(128));
-        charge(prequalification_lookups.saturating_mul(prequalification_lookup_work));
         Self::prepare_with_map_mode(
             source,
             first_direct_index,
@@ -1030,29 +975,6 @@ impl FragmentCopyPlan {
                 )
                 && let Some((resident, vm, previous)) = reuse
             {
-                if let Some(charge) = charge.as_mut() {
-                    let previous_extent = previous.map_or(0, |(sources, plans)| {
-                        sources
-                            .iter()
-                            .zip(plans)
-                            .fold(0_usize, |work, (source, plan)| {
-                                work.saturating_add(1).saturating_add(
-                                    plan.objects().len().saturating_mul(
-                                        source
-                                            .detached_module_literal_origins()
-                                            .len()
-                                            .saturating_add(1),
-                                    ),
-                                )
-                            })
-                    });
-                    charge(
-                        previous_extent
-                            .saturating_add(source.detached_module_literal_origins().len())
-                            .saturating_add(1)
-                            .saturating_mul(128),
-                    );
-                }
                 let coordinate = match resident.lookup_literal_origin_charging(
                     vm,
                     source,
@@ -1065,9 +987,28 @@ impl FragmentCopyPlan {
                 )? {
                     Some(coordinate) => Some(coordinate),
                     None => match previous {
-                        Some(previous) => LiveB5Source::lookup_planned_literal_origin(
-                            vm, source, frame.root, previous,
-                        )?,
+                        Some(previous) => {
+                            if let Some(charge) = charge.as_mut() {
+                                let (sources, plans) = previous;
+                                let work = sources.iter().zip(plans).fold(
+                                    0_usize,
+                                    |work, (source, plan)| {
+                                        work.saturating_add(1).saturating_add(
+                                            plan.objects().len().saturating_mul(
+                                                source
+                                                    .detached_module_literal_origins()
+                                                    .len()
+                                                    .saturating_add(1),
+                                            ),
+                                        )
+                                    },
+                                );
+                                charge(work.saturating_mul(128));
+                            }
+                            LiveB5Source::lookup_planned_literal_origin(
+                                vm, source, frame.root, previous,
+                            )?
+                        }
                         None => None,
                     },
                 };
@@ -1309,29 +1250,6 @@ impl FragmentCopyPlan {
                     }
                     continue;
                 }
-                if let Some(charge) = charge.as_mut() {
-                    let previous_extent = previous.map_or(0, |(sources, plans)| {
-                        sources
-                            .iter()
-                            .zip(plans)
-                            .fold(0_usize, |work, (source, plan)| {
-                                work.saturating_add(1).saturating_add(
-                                    plan.objects().len().saturating_mul(
-                                        source
-                                            .detached_module_literal_origins()
-                                            .len()
-                                            .saturating_add(1),
-                                    ),
-                                )
-                            })
-                    });
-                    charge(
-                        previous_extent
-                            .saturating_add(source.detached_module_literal_origins().len())
-                            .saturating_add(1)
-                            .saturating_mul(128),
-                    );
-                }
                 let coordinate =
                     match resident.lookup_literal_origin_charging(vm, source, *root, |work| {
                         if let Some(charge) = charge.as_mut() {
@@ -1340,9 +1258,28 @@ impl FragmentCopyPlan {
                     })? {
                         Some(coordinate) => Some(coordinate),
                         None => match previous {
-                            Some(previous) => LiveB5Source::lookup_planned_literal_origin(
-                                vm, source, *root, previous,
-                            )?,
+                            Some(previous) => {
+                                if let Some(charge) = charge.as_mut() {
+                                    let (sources, plans) = previous;
+                                    let work = sources.iter().zip(plans).fold(
+                                        0_usize,
+                                        |work, (source, plan)| {
+                                            work.saturating_add(1).saturating_add(
+                                                plan.objects().len().saturating_mul(
+                                                    source
+                                                        .detached_module_literal_origins()
+                                                        .len()
+                                                        .saturating_add(1),
+                                                ),
+                                            )
+                                        },
+                                    );
+                                    charge(work.saturating_mul(128));
+                                }
+                                LiveB5Source::lookup_planned_literal_origin(
+                                    vm, source, *root, previous,
+                                )?
+                            }
                             None => None,
                         },
                     };
