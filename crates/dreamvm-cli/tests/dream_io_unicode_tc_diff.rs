@@ -44,7 +44,13 @@ fn run_dream(otp_root: &Path, expr: &str) -> Output {
 
 const CAUGHT_PROBE: &str = r#"
 Top = fun
-    ([{M,F,A,Loc}|_]) -> {M,F,A,proplists:get_value(error_info,Loc,undefined)}
+    ([{M,F,A,Loc}|_]) ->
+        Info = proplists:get_value(error_info,Loc,undefined),
+        OrderedInfo = case Info of
+            Map when is_map(Map) -> lists:sort(maps:to_list(Map));
+            Other -> Other
+        end,
+        {M,F,A,OrderedInfo}
 end,
 Run = fun(Label, F) ->
     Result = try F() of
@@ -83,8 +89,8 @@ fn dream_unicode_tc_device_semantics_match_otp() {
             "OTP sanity probe did not expose device badarg for {label}:\n{otp_stdout}"
         );
         assert!(
-            otp_stdout.contains("cause => {device,format}")
-                && otp_stdout.contains("module => erl_stdlib_errors"),
+            otp_stdout.contains("{cause,{device,format}}")
+                && otp_stdout.contains("{module,erl_stdlib_errors}"),
             "OTP sanity probe did not expose the EEP-54 device cause:\n{otp_stdout}"
         );
     }
@@ -179,7 +185,10 @@ fn dream_unhandled_eval_errors_exit_instead_of_entering_the_serve_loop() {
         assert!(otp.stdout.is_empty(), "OTP error emitted stdout: {otp:?}");
 
         let dream = run_dream_bounded(&otp_root, expr, None);
-        assert!(!dream.timed_out, "DREAM error entered serve loop: {expr}");
+        assert!(
+            !dream.timed_out,
+            "DREAM unhandled eval exceeded its exit deadline: {expr}; {dream:?}"
+        );
         assert_eq!(
             dream.output.status.code(),
             otp.status.code(),
@@ -220,7 +229,7 @@ fn dream_named_unhandled_eval_errors_exit_with_exact_otp_diagnostic() {
         let dream = run_dream_bounded(&otp_root, expr, Some(&name));
         assert!(
             !dream.timed_out,
-            "DREAM named eval failure entered serve loop: {expr}"
+            "DREAM named unhandled eval exceeded its exit deadline: {expr}; {dream:?}"
         );
         assert_eq!(dream.output.status.code(), Some(1), "{expr}: {dream:?}");
         assert!(dream.output.stdout.is_empty(), "{expr}: {dream:?}");
