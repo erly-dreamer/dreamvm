@@ -4458,30 +4458,15 @@ async fn run_node(
         })?;
     }
 
-    // v0.8 (the reachability unblock): install the native child-spawn seam, which
-    // is what makes `dreamvm:spawn_native/2,3` -- and so every native-process
-    // substrate behind it (the gen_server / supervisor / async / thread homes) --
-    // reachable from BEAM code running in THIS daemon. Without it the substrates
-    // exist only for the Rust embedding API's own in-process Scheduler, and an
-    // Elixir app deployed here cannot put a Rust process in its supervision tree
-    // at all. The BIF answers `{error, notsup}` when this install has not run.
-    //
-    // It MUST precede `run_boot_script` / `run_start_apps`, and that ordering is
-    // load-bearing rather than tidy: an application's supervision tree is started
-    // BY those calls, and a native child spec (`{:dreamvm, :spawn_native, ...}`)
-    // is evaluated during the supervisor's own init. Installed after them, the
-    // seam exists but every supervised native child has already failed with
-    // `notsup` and taken its application down with it -- which is precisely what
-    // the Tokenboard acceptance demo hit. Supervision from the Elixir tree is the
-    // seam's PRIMARY consumer, so "installed at boot" has to mean "installed
-    // before BEAM code runs", not merely "before the daemon serves traffic".
-    //
-    // Unlike the native HOSTS installed further below (file_server_2, erpc, io,
-    // code_server, global), this install spawns no process and registers no name
-    // it only sets an `Arc<dyn NativeSpawner>` hook on ProcessState, so
-    // it has no dependency on the kernel applications being up and nothing to
-    // gain from waiting.
-    ;
+    // Install the VM's compiled native child factories before boot scripts or
+    // application startup can evaluate a supervised dreamvm:spawn_native call.
+    // This publishes only the selected factory capability and its runtime
+    // handle. Child admission, argument custody and initialization remain on
+    // the scheduler's original native-spawn path.
+    dreamvm_host_runtime::install_compiled_native_child_factories(
+        &scheduler,
+        &tokio::runtime::Handle::current(),
+    );
 
     // OTP's `-master` boot is distribution-dependent before `kernel` can
     // finish. `kernel:init/1` deliberately starts its master-mode file server
