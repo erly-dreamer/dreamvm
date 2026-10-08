@@ -364,7 +364,7 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
     let release = run_payload(&mut scheduler, &module, "release_signal");
     let receiver = spawn_entry(&mut scheduler, &module, "inbox_shrink");
     assert!(scheduler.test_deliver_owned_message(&receiver, keep));
-    let wait_for_collection = |scheduler: &mut Scheduler| {
+    let wait_for_collection = |scheduler: &mut Scheduler, function: &str, arity: u32| {
         for _ in 0..200 {
             let outcome = scheduler.run_one();
             assert!(
@@ -375,12 +375,9 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
                 "receiver must stay alive at collection boundary: {outcome:?}"
             );
             let settled = PHASES.lock().unwrap()[4].is_some();
-            if settled
-                && scheduler.test_with_resident(&receiver, |process| {
-                    matches!(process.status, dreamvm_process::ProcessStatus::Waiting)
-                        && process.inbox.message_len() == 0
-                }) == Some(true)
-            {
+            // A service wait during transient construction or the GC wrapper
+            // is not the fixture's receive boundary after its explicit Full.
+            if settled && scheduler.test_at_receive_boundary(&receiver, FIXTURE, function, arity) {
                 return std::mem::take(&mut *PHASES.lock().unwrap())
                     .map(|phase| phase.expect("complete ordinary Full"));
             }
@@ -388,7 +385,7 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
         panic!("receiver did not reach its live full-GC boundary");
     };
     *PHASES.lock().unwrap() = [None; 5];
-    let peak = wait_for_collection(&mut scheduler);
+    let peak = wait_for_collection(&mut scheduler, "peak_phase", 2);
     let peak_heap = scheduler
         .test_selected_process_heap_observation(&receiver)
         .unwrap();
@@ -402,7 +399,7 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
         "scope-born usable requests cover source/candidate coexistence"
     );
     assert!(scheduler.test_deliver_owned_message(&receiver, shrink));
-    let shrunk = wait_for_collection(&mut scheduler);
+    let shrunk = wait_for_collection(&mut scheduler, "shrink_phase", 1);
     let shrunk_usable = AllocatorObservation::capture();
     let shrunk_heap = scheduler
         .test_selected_process_heap_observation(&receiver)

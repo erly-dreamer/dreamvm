@@ -86061,6 +86061,74 @@ impl ProcessKernel {
         .flatten()
     }
 
+    /// Qualify an ordinary receive park in an exact activated fixture function.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_at_receive_boundary(
+        &self,
+        pid: &DreamPid,
+        module_name: &str,
+        function_name: &str,
+        arity: u32,
+    ) -> bool {
+        if self.residents.resident_has_pending_action(pid) != Ok(false)
+            || self.with_resident(pid, |process| {
+                matches!(process.status, dreamvm_process::ProcessStatus::Waiting)
+                    && process.pending_trap.is_none()
+                    && !process.has_pending_system_gc()
+                    && !process.has_pending_system_code_checks()
+                    && !process.has_pending_internal_system_code_checks()
+                    && !process.has_pending_system_task_signal()
+                    && !process.has_staged_arrival()
+                    && process.inbox.message_len() == 0
+            }) != Some(true)
+        {
+            return false;
+        }
+        self.with_beam_task(pid, |task| {
+            if task.pending_resident_materialization.is_some()
+                || task.pending_post_dispatch_gc.is_some()
+                || task.pending_hibernate_collection.is_some()
+                || task.interp.has_resident_yielding_bif()
+            {
+                return false;
+            }
+            let Some(owner) = task.interp.current_dispatch_activated_module() else {
+                return false;
+            };
+            let module = owner.module();
+            let Some(function) = module.function_at_ip(task.interp.ip) else {
+                return false;
+            };
+            if owner
+                .atom(module.name)
+                .map(|atom| atom.atom().as_str() == module_name)
+                != Some(true)
+                || owner
+                    .atom(function.name)
+                    .map(|atom| atom.atom().as_str() == function_name)
+                    != Some(true)
+                || function.arity != arity
+            {
+                return false;
+            }
+            // Wait parks at its original receive-start label. Skip only the
+            // loader's label and line markers, never an executable operation.
+            module.instructions[task.interp.ip..]
+                .iter()
+                .find(|instruction| {
+                    !matches!(
+                        instruction,
+                        dreamvm_ir::Instruction::Label { .. }
+                            | dreamvm_ir::Instruction::Line { .. }
+                    )
+                })
+                .is_some_and(|instruction| {
+                    matches!(instruction, dreamvm_ir::Instruction::LoopRec { .. })
+                })
+        })
+        .unwrap_or(false)
+    }
+
     /// Observe only the scalar heap state of one selected resident.
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_selected_process_heap_observation(

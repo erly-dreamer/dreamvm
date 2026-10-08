@@ -5036,6 +5036,20 @@ impl Scheduler {
         self.kernel.test_selected_map_size_badmap_observation(pid)
     }
 
+    /// Observe an exact activated function's ordinary receive park.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_at_receive_boundary(
+        &self,
+        pid: &DreamPid,
+        module: &str,
+        function: &str,
+        arity: u32,
+    ) -> bool {
+        self.kernel
+            .test_at_receive_boundary(pid, module, function, arity)
+    }
+
     /// Observe only scalar heap state for one selected resident.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
