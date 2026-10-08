@@ -436,7 +436,9 @@ bounded busy cadence while its caller is parked, so each encoding or receipt
 phase can reach the next driver turn without an idle delay.
 The CLI rechecks canonical scheduler readiness after that drive too. An empty
 process batch can still retain native callback or terminal work that needs
-another bounded scheduler turn.
+another bounded scheduler turn. Unnamed primary and sibling workers, including
+dynamic distribution siblings, use that same readiness predicate to select a
+short busy park or the ordinary idle cap.
 Its seed and dropped-peer sweeps exclude peers held by the VM's
 distributed-spawn cleanup fence, so a new connection incarnation cannot arrive
 before scheduler-owned node-down cleanup finishes.
