@@ -4,6 +4,8 @@ A committed system collection retains its original reply cohort until delivery
 preparation succeeds. General service completes those replies under the parked
 task's same resident lease and complete root inventory when no collection
 request remains; refusal retains the service and does not repeat collection.
+A running task parked behind that original GC service restores `Waiting`,
+rather than retaining a `Running` status that rejects its continuation wake.
 
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw

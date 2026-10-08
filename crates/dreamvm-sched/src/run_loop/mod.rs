@@ -5292,6 +5292,12 @@ impl Scheduler {
                             } else {
                                 observed_status
                             };
+                        } else if active_kernel.process().has_pending_system_gc() {
+                            // General service owns the accepted GC reply while
+                            // this task is parked. Unlike introspection, GC has
+                            // no observed-status snapshot to restore. Keeping
+                            // Running here would veto its saved continuation wake.
+                            active_kernel.process_mut().status = ProcessStatus::Waiting;
                         }
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
