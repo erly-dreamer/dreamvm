@@ -130,9 +130,20 @@ fn run_fixture_entry(function: &str, expected: &str) {
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("fixture entry {function} exited abnormally: {reason:?}")
             }
-            RunResult::Exception(pid, err) if pid == entry => {
-                panic!("fixture entry {function} raised (DREAM diverged from OTP): {err:?}")
-            }
+            RunResult::Exception(pid, err) if pid == entry => match err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stack) = exception.into_parts();
+                    let reason = dreamvm_etf::owned_to_etf(reason);
+                    let stack = dreamvm_etf::owned_to_etf(stack);
+                    panic!(
+                        "fixture entry {function} raised (DREAM diverged from OTP): \
+                         class={class:?}, reason={reason:?}, stack={stack:?}"
+                    );
+                }
+                other => {
+                    panic!("fixture entry {function} raised (DREAM diverged from OTP): {other:?}")
+                }
+            },
             RunResult::Drained => {
                 consecutive_drains += 1;
                 if consecutive_drains >= 200 {
