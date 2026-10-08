@@ -556,7 +556,9 @@ timestamps or complete connect scheduling, so public masks remain held.
 
 Ordinary channel-alias sends retain their existing prepared send purpose
 through all ordered trace callbacks. Their possible remote demonitor seat is
-admitted before alias reservation. The original postloan send progression
+admitted before alias reservation and renewed before postloan trace and reply
+publication. Refusal retains the exact ready payload, traces and completion
+without publication. The original postloan send progression
 then consumes only the same payload's qualified ready phase, established after
 original completion/prepublication admission. It commits traces and the one-shot reply and its established-monitor
 cleanup, invokes the owned callback, and independently retires the token and

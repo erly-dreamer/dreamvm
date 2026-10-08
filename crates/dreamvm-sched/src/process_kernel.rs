@@ -65896,7 +65896,7 @@ impl ProcessKernel {
     fn commit_selected_channel_reply_after_loan(
         &mut self,
         pending: &mut crate::task::PendingResidentSend,
-    ) -> std::thread::Result<bool> {
+    ) -> Result<bool, Option<crate::host_attachment::HostPanic>> {
         use crate::task::{PendingResidentSend as Send, PendingResidentSendPayload as Payload};
         if !Self::selected_channel_reply_ready(pending) {
             return Ok(false);
@@ -65910,6 +65910,12 @@ impl ProcessKernel {
         else {
             unreachable!("the exact original channel send is prepared");
         };
+        let Payload::ChannelReplyReady { reservation, .. } = payload else {
+            unreachable!("the original channel reply remains ready");
+        };
+        self.state
+            .prepare_selected_channel_reply_cleanup(reservation.alias())
+            .map_err(|()| None)?;
         {
             let mut context = ResidentCallbackContext {
                 state: &mut self.state,
@@ -65920,7 +65926,8 @@ impl ProcessKernel {
                 &mut context,
                 std::mem::take(ordinary),
                 seq_trace.take(),
-            )?;
+            )
+            .map_err(Some)?;
         }
         let Payload::ChannelReplyReady {
             reservation,
@@ -65946,10 +65953,12 @@ impl ProcessKernel {
             retire_selected_send_values(request).map_or(Ok(()), Err),
             &mut first,
         );
-        first.map_or(Ok(true), Err)
+        first.map_or(Ok(true), |incident| Err(Some(incident)))
     }
 
     /// Withdraw and restore the same send holder around its postloan channel reply.
+    /// Returns true when this turn handles the ready reply, including capacity
+    /// refusal that restores the original source for service retry.
     #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_send_channel_reply(
         &mut self,
@@ -65993,7 +66002,11 @@ impl ProcessKernel {
         let Some(Purpose::Send(mut original)) = pending else {
             return Ok(false);
         };
-        let result = self.commit_selected_channel_reply_after_loan(&mut original);
+        let result = match self.commit_selected_channel_reply_after_loan(&mut original) {
+            Ok(progressed) => Ok(progressed),
+            Err(None) => Ok(true),
+            Err(Some(incident)) => Err(incident),
+        };
         let mut source = Some(original);
         let restored = self.resident_is_alive(pid)
             && self
@@ -77283,10 +77296,7 @@ impl ProcessKernel {
     ) -> Result<(), Option<crate::host_attachment::HostPanic>> {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
-        if self
-            .commit_selected_channel_reply_after_loan(pending)
-            .map_err(Some)?
-        {
+        if self.commit_selected_channel_reply_after_loan(pending)? {
             return Ok(());
         }
         let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {

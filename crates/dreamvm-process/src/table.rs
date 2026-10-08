@@ -10479,6 +10479,23 @@ impl ProcessState {
         &mut self,
         alias: &DreamRef,
     ) -> Result<Option<crate::SelectedChannelAliasReservation>, ()> {
+        self.prepare_selected_channel_reply_cleanup(alias)?;
+        self.reserve_selected_channel_alias(alias)
+    }
+
+    /// Admit cleanup capacity for the reply's current established monitor.
+    ///
+    /// A retained reply calls this again immediately before its synchronous
+    /// commit because other replies may consume earlier spare capacity.
+    ///
+    /// # Errors
+    /// Returns refusal without consuming the reply or changing monitor state.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "cleanup admission refusal retains the original selected reply"
+    )]
+    pub fn prepare_selected_channel_reply_cleanup(&mut self, alias: &DreamRef) -> Result<(), ()> {
         if alias.exact_local_identity_key().is_some_and(|key| {
             self.established_off_vm_remote_channel_monitors
                 .contains_key(&key)
@@ -10487,7 +10504,7 @@ impl ProcessState {
                 .try_reserve(1)
                 .map_err(|_| ())?;
         }
-        self.reserve_selected_channel_alias(alias)
+        Ok(())
     }
 
     /// Commit a reserved reply and withdraw its original remote request.
@@ -10496,8 +10513,10 @@ impl ProcessState {
     /// Panics if the original preadmitted demonitor seat was consumed before
     /// the same synchronous reply transaction commits.
     ///
-    /// Cleanup storage is admitted by `prepare_selected_channel_reply` before
-    /// the reply builds. The returned request retires outside resident loans.
+    /// Cleanup storage is admitted by `prepare_selected_channel_reply_cleanup`
+    /// immediately before this synchronous transaction. A retained reply must
+    /// renew its admission after yielding. The returned request retires outside
+    /// resident loans.
     #[doc(hidden)]
     pub fn commit_selected_channel_reply(
         &mut self,
@@ -17373,6 +17392,87 @@ mod selected_tests {
                 .expect_err("monitor exit completes with an error reason")
                 .as_portable_atom(),
             Some(&Atom::known("noproc"))
+        );
+        drop(outcomes);
+
+        // Another alias can consume all earlier spare cleanup capacity while
+        // this exact reply reservation remains retained between scheduler turns.
+        let retained_alias = state.identity_domain().mint_ref([45, 0, 0]).unwrap();
+        let retained_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let retained_outcomes_w = Arc::clone(&retained_outcomes);
+        assert!(state.insert_channel_alias(
+            retained_alias.clone(),
+            CompletionSender::new_owned(move |message| {
+                retained_outcomes_w.lock().unwrap().push(message);
+            }),
+        ));
+        let install_monitor = |state: &mut ProcessState, alias: &DreamRef| {
+            let monitor = PendingOffVmRemoteChannelMonitor {
+                ref_: alias.clone(),
+                wire_watcher: state.identity_domain().mint_pid(0, 44).unwrap(),
+                target: OffVmRemoteChannelTarget::Pid(Pid::external(ErlPid::new(
+                    Atom::known("peer@host"),
+                    44,
+                    0,
+                    0,
+                ))),
+                action: OffVmRemoteAction::MonitorOnly,
+            };
+            state.establish_off_vm_remote_channel_monitor(&monitor);
+        };
+        install_monitor(&mut state, &retained_alias);
+        let retained = state
+            .prepare_selected_channel_reply(&retained_alias)
+            .unwrap()
+            .unwrap();
+        let earlier_capacity = state.pending_off_vm_remote_channel_demonitors.capacity();
+        assert!(earlier_capacity > 0);
+        for index in 0..earlier_capacity {
+            let alias = state
+                .identity_domain()
+                .mint_ref([100 + index as u32, 0, 0])
+                .unwrap();
+            assert!(state.insert_channel_alias(alias.clone(), CompletionSender::new_owned(drop)));
+            install_monitor(&mut state, &alias);
+            let reply = state
+                .prepare_selected_channel_reply(&alias)
+                .unwrap()
+                .unwrap();
+            let (sender, request) = state.commit_selected_channel_reply(reply);
+            assert!(request.is_none());
+            sender
+                .unwrap()
+                .send_owned(OwnedTerm::portable_atom(Atom::known("other_reply")));
+        }
+        assert_eq!(
+            state.pending_off_vm_remote_channel_demonitors.len(),
+            earlier_capacity
+        );
+        assert_eq!(
+            state.pending_off_vm_remote_channel_demonitors.capacity(),
+            earlier_capacity
+        );
+        assert!(retained_outcomes.lock().unwrap().is_empty());
+        state
+            .prepare_selected_channel_reply_cleanup(retained.alias())
+            .unwrap();
+        let (sender, request) = state.commit_selected_channel_reply(retained);
+        assert!(request.is_none());
+        sender
+            .unwrap()
+            .send_owned(OwnedTerm::portable_atom(Atom::known("reply")));
+        let replies = retained_outcomes.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].as_portable_atom(), Some(&Atom::known("reply")));
+        assert!(!state.has_channel_alias(&retained_alias));
+        let cleanup = state.take_pending_off_vm_remote_channel_demonitors();
+        assert_eq!(cleanup.len(), earlier_capacity + 1);
+        assert_eq!(
+            cleanup
+                .iter()
+                .filter(|entry| entry.ref_ == retained_alias)
+                .count(),
+            1
         );
     }
 }
