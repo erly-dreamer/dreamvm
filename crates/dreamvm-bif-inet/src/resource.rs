@@ -2922,6 +2922,14 @@ pub fn spawn_socket_reader(
             let read_result = tokio::select! {
                 biased;
                 () = &mut closed => {
+                    // Directional read shutdown only wakes the original reader.
+                    // It must observe host EOF through the ordinary read path;
+                    // a wake alone has no terminal notice to publish.
+                    if !inner.closed.load(std::sync::atomic::Ordering::Acquire)
+                        && !inner.read_is_terminal()
+                    {
+                        continue;
+                    }
                     let Some(_activity) = admit_active_reader_work(&inner).await else { break; };
                     if publish_active_terminal(&inner, &tx) {
                         waker.wake();

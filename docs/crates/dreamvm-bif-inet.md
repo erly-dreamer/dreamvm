@@ -579,6 +579,11 @@ continue to observe `closed` while the write direction remains available. An
 active reader publishes one close only while it has delivery credit; exhausted
 `active, once` and `active, N` readers retain the close for the next passive
 receive.
+A directional read-shutdown wake keeps the original active reader alive until
+its host read observes EOF. Only explicit close or an already prepared terminal
+can end that reader directly from the shared shutdown notification. The
+ordinary EOF transition then publishes the original close event to the TLS
+transport and other active consumers.
 
 Read-side resets follow the same active-credit boundary. With
 `exit_on_close` disabled, a visible reset is reported as `econnreset` once and
