@@ -1593,6 +1593,13 @@ pub(super) struct ResolvedFragmentRoot {
 }
 
 impl ResolvedFragmentRoot {
+    pub(super) fn compare_origin_key(self, other: Self) -> std::cmp::Ordering {
+        self.location
+            .0
+            .cmp(&other.location.0)
+            .then_with(|| (self.shape as u8).cmp(&(other.shape as u8)))
+    }
+
     pub(super) const fn root_location(self) -> FragmentRootLocation {
         self.location
     }

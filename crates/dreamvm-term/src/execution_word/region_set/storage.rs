@@ -14365,7 +14365,8 @@ impl RegionSetTermRef<'_> {
             return Ok(None);
         }
         self.with_published_source(|source| {
-            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)? else {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)?
+            else {
                 return Ok(None);
             };
             if index >= arity {
@@ -14952,7 +14953,8 @@ impl RegionSetTermRef<'_> {
             return Ok(None);
         }
         self.with_published_source(|source| {
-            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)? else {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)?
+            else {
                 return Ok(None);
             };
             if index >= arity {
@@ -22255,13 +22257,31 @@ impl<'owner> LiveB5Source<'owner> {
         root: ResolvedFragmentRoot,
         mut charge: impl FnMut(usize),
     ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
-        let Some(entry) = self.literal_origins.iter().find(|entry| {
+        let first = self.literal_origins.partition_point(|entry| {
             charge(128);
-            entry.source_root == root
-                && entry
+            entry
+                .origin
+                .compare_fragment(fragment)
+                .then_with(|| entry.source_root.compare_origin_key(root))
+                .is_lt()
+        });
+        let Some(entry) = self.literal_origins[first..]
+            .iter()
+            .take_while(|entry| {
+                charge(128);
+                entry
                     .origin
-                    .matches_borrowed_literal(qualification, vm, fragment)
-        }) else {
+                    .compare_fragment(fragment)
+                    .then_with(|| entry.source_root.compare_origin_key(root))
+                    .is_eq()
+            })
+            .find(|entry| {
+                entry.source_root == root
+                    && entry
+                        .origin
+                        .matches_borrowed_literal(qualification, vm, fragment)
+            })
+        else {
             return Ok(None);
         };
         let location = RelocationWordLocation::Root(0);
@@ -22297,9 +22317,22 @@ impl<'owner> LiveB5Source<'owner> {
                 FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
             ));
         }
-        let Some(entry) = self
-            .literal_origins
+        let first = self.literal_origins.partition_point(|entry| {
+            entry
+                .origin
+                .compare_origin(origin)
+                .then_with(|| entry.source_root.compare_origin_key(source_root))
+                .is_lt()
+        });
+        let Some(entry) = self.literal_origins[first..]
             .iter()
+            .take_while(|entry| {
+                entry
+                    .origin
+                    .compare_origin(origin)
+                    .then_with(|| entry.source_root.compare_origin_key(source_root))
+                    .is_eq()
+            })
             .find(|entry| entry.source_root == source_root && entry.origin.same_source(origin))
         else {
             return Ok(None);
@@ -22449,11 +22482,21 @@ impl<'owner> LiveB5Source<'owner> {
                 else {
                     continue;
                 };
-                origins.push(ResidentLiteralOrigin {
-                    origin: origin.clone(),
-                    source_root,
-                    word: fragment_root_word(plan, object.root, destination_base, destination)?,
+                let insertion = origins.partition_point(|entry| {
+                    entry
+                        .origin
+                        .compare_origin(origin)
+                        .then_with(|| entry.source_root.compare_origin_key(source_root))
+                        .is_le()
                 });
+                origins.insert(
+                    insertion,
+                    ResidentLiteralOrigin {
+                        origin: origin.clone(),
+                        source_root,
+                        word: fragment_root_word(plan, object.root, destination_base, destination)?,
+                    },
+                );
             }
         }
         Ok(())

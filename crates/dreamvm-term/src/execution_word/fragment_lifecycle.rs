@@ -3908,6 +3908,26 @@ pub(in crate::execution_word) struct ModuleLiteralSourceOrigin {
 }
 
 impl ModuleLiteralSourceOrigin {
+    pub(in crate::execution_word) fn compare_fragment(
+        &self,
+        fragment: UniqueFragmentIdentity,
+    ) -> std::cmp::Ordering {
+        self.fragment
+            .fragment_generation
+            .get()
+            .cmp(&fragment.fragment_generation.get())
+            .then_with(|| {
+                self.fragment
+                    .manifest_generation
+                    .get()
+                    .cmp(&fragment.manifest_generation.get())
+            })
+    }
+
+    pub(in crate::execution_word) fn compare_origin(&self, other: &Self) -> std::cmp::Ordering {
+        self.compare_fragment(other.fragment)
+    }
+
     pub(in crate::execution_word) fn matches_borrowed_literal(
         &self,
         qualification: &Arc<()>,
