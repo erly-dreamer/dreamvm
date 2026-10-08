@@ -1,5 +1,10 @@
 # dreamvm-sched
 
+RustHost send trace admission reads sensitivity from the same original live
+resident or deferred closing claim before borrowing the trace registry.
+Terminal callbacks retain their original sender and close transaction; they
+do not requalify suppression through a live PID lookup.
+
 Selected message trace admission checks the original resident sensitive flag
 before snapshotting registry routes. Already admitted trace sources retain
 their original replay and retirement protocol.

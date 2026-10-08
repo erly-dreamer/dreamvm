@@ -76681,34 +76681,41 @@ impl ProcessKernel {
             };
         };
         let sender = match purpose {
-            crate::host_attachment::RustHostEffectPurpose::Live => {
-                self.with_resident(pid, |process| process.pid.clone())
-            }
+            crate::host_attachment::RustHostEffectPurpose::Live => self
+                .with_resident(pid, |process| {
+                    (process.pid.clone(), process.flags.sensitive)
+                }),
             crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
                 claim_deferred_selected_owner_exit(&mut self.residents, pid)
                     .ok()
                     .flatten()
                     .map(|claim| {
-                        claim
-                            .prepared
+                        let prepared = claim.prepared.as_ref().expect("callback retains its close");
+                        let process = &claim
+                            .lease
                             .as_ref()
-                            .expect("callback retains its close")
-                            .pid()
-                            .clone()
+                            .expect("callback retains its original resident")
+                            .body()
+                            .process;
+                        (prepared.pid().clone(), process.flags.sensitive)
                     })
             }
         };
-        let Some(sender) = sender else {
+        let Some((sender, sensitive)) = sender else {
             return RustHostResidentSendPreflightOutcome::Fatal {
                 target,
                 failure: Failure::StaleRequest,
             };
         };
-        let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
-            vm,
-            &sender,
-            dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-        ) {
+        let routes = match if sensitive {
+            Ok(Vec::new())
+        } else {
+            dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                vm,
+                &sender,
+                dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+            )
+        } {
             Ok(routes) => routes,
             Err(_) => return RustHostResidentSendPreflightOutcome::Retry(target),
         };
