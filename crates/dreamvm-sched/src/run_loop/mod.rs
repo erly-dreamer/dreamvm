@@ -71,6 +71,41 @@ const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 
 const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
+#[cfg(feature = "test-observability")]
+pub(crate) mod direct_yield_observation {
+    use std::cell::RefCell;
+    use dreamvm_term::Pid;
+
+    thread_local! {
+        static ACTIVE: RefCell<Option<(Pid, usize)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record(pid: &Pid) {
+        ACTIVE.with_borrow_mut(|active| {
+            if let Some((target, count)) = active && target == pid {
+                *count += 1;
+            }
+        });
+    }
+
+    pub(crate) fn observe<R>(pid: &Pid, action: impl FnOnce() -> R) -> (R, usize) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTIVE.with_borrow_mut(|active| *active = None);
+            }
+        }
+        ACTIVE.with_borrow_mut(|active| {
+            assert!(active.is_none(), "direct yield observation cannot nest");
+            *active = Some((pid.clone(), 0));
+        });
+        let _reset = Reset;
+        let result = action();
+        let count = ACTIVE.with_borrow(|active| active.as_ref().expect("armed observer").1);
+        (result, count)
+    }
+}
+
 /// Return user-mode CPU for the current scheduler thread, never wall/system time.
 pub(crate) fn thread_user_cpu_us() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]

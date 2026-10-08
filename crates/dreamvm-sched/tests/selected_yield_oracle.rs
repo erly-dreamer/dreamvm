@@ -325,33 +325,34 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
     );
     let mut peer_value = None;
     let mut third_value = None;
-    let mut replay_yields = 0;
-    let mut next = Some(second);
-    for _ in 0..DRIVE_BUDGET {
-        let result = next
-            .take()
-            .unwrap_or_else(|| scenario.next_for(&[&yielder, &peer]));
-        match result {
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == peer => {
-                peer_value = Some(value);
+    let (third_value, replay_callbacks) = Scheduler::test_observe_direct_yields(&yielder, || {
+        let mut next = Some(second);
+        for _ in 0..DRIVE_BUDGET {
+            let result = next
+                .take()
+                .unwrap_or_else(|| scenario.next_for(&[&yielder, &peer]));
+            match result {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == peer => {
+                    peer_value = Some(value);
+                }
+                RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == yielder => {
+                    third_value = Some(value);
+                }
+                RunResult::Yielded(_) | RunResult::Waiting(_) => {}
+                result => panic!("selected yield fixture did not exit normally: {result:?}"),
             }
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == yielder => {
-                third_value = Some(value);
+            if peer_value.is_some() && third_value.is_some() {
+                break;
             }
-            RunResult::Yielded(pid) if pid == yielder => replay_yields += 1,
-            RunResult::Yielded(_) | RunResult::Waiting(_) => {}
-            result => panic!("selected yield fixture did not exit normally: {result:?}"),
         }
-        if peer_value.is_some() && third_value.is_some() {
-            break;
-        }
-    }
-    assert_eq!(
-        decode(peer_value.expect("the peer exits within its existing drive budget")),
-        vec![Token::Atom("peer_ran".to_owned())]
-    );
-    let third_value = third_value.expect("the yielder exits within its existing drive budget");
-    assert_eq!(replay_yields, 0, "the non-tail callback must not replay");
+        assert_eq!(
+            decode(peer_value.expect("the peer exits within its existing drive budget")),
+            vec![Token::Atom("peer_ran".to_owned())]
+        );
+        let third_value = third_value.expect("the yielder exits within its existing drive budget");
+        third_value
+    });
+    assert_eq!(replay_callbacks, 0, "the non-tail callback must not replay");
     assert_eq!(
         decode(third_value),
         vec![
@@ -378,7 +379,10 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
         Some((2, ProcessStatus::Runnable)),
         "the tail call instruction and one callback each charge once before the caller returns to the runnable queue",
     );
-    let second = ordered_exit(&mut tail_scenario.scheduler, &tail);
+    let (second, replay_callbacks) = Scheduler::test_observe_direct_yields(&tail, || {
+        ordered_exit(&mut tail_scenario.scheduler, &tail)
+    });
+    assert_eq!(replay_callbacks, 0, "the tail callback must not replay");
     let RunResult::Exited(exit_pid, SchedulerExitReason::Normal, value) = second else {
         panic!("the deferred tail return must exit directly without replay: {second:?}")
     };
@@ -393,7 +397,9 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
     };
     assert_eq!(
         {
-            let (value, yields) = tail_scenario.run_to_exit("dynamic_non_tail", dynamic_args());
+            let pid = tail_scenario.spawn("dynamic_non_tail", dynamic_args());
+            let ((value, _), yields) =
+                Scheduler::test_observe_direct_yields(&pid, || tail_scenario.drive_to_exit(&pid));
             assert_eq!(yields, 1, "dynamic non-tail yield runs exactly once");
             decode(value)
         },
@@ -407,7 +413,9 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
     );
     assert_eq!(
         {
-            let (value, yields) = tail_scenario.run_to_exit("dynamic_tail", dynamic_args());
+            let pid = tail_scenario.spawn("dynamic_tail", dynamic_args());
+            let ((value, _), yields) =
+                Scheduler::test_observe_direct_yields(&pid, || tail_scenario.drive_to_exit(&pid));
             assert_eq!(yields, 1, "dynamic tail yield runs exactly once");
             decode(value)
         },

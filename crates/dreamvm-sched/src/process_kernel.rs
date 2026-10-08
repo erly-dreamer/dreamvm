@@ -43194,6 +43194,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // Yield and self-GC have no carrier to prepare or publish. Retain only
         // their scalar disposition until the synchronous return terminal has
         // committed below.
+        #[cfg(feature = "test-observability")]
+        let explicit_yield = matches!(&effect, Some(dreamvm_process::SelectedProcessBifEffect::Yield));
         let (effect, force_yield, self_gc) = match effect {
             Some(dreamvm_process::SelectedProcessBifEffect::Yield) => (None, true, None),
             Some(dreamvm_process::SelectedProcessBifEffect::SelfGc { mode }) => {
@@ -43583,6 +43585,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Ok(RunningSelectedProcessBifSettlement::SelfGcYield { resume_ip });
                 }
                 if force_yield {
+                    #[cfg(feature = "test-observability")]
+                    if explicit_yield {
+                        crate::run_loop::direct_yield_observation::record(&self.process().pid);
+                    }
                     let resume_ip = task.interp.ip;
                     report_running_resident_stateless_build_retirement(
                         retirement_incident,

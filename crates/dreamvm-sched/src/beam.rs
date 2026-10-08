@@ -4715,6 +4715,16 @@ impl Scheduler {
         self.kernel.test_has_resident_yielding_bif(pid)
     }
 
+    /// Count exact direct yield completions for one PID within a test scope.
+    ///
+    /// Construction yields are excluded. The thread-local scalar observation
+    /// clears on return or unwind and exposes no task or term authority.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_observe_direct_yields<R>(pid: &DreamPid, action: impl FnOnce() -> R) -> (R, usize) {
+        crate::run_loop::direct_yield_observation::observe(pid, action)
+    }
+
     /// Observe whether one selected BEAM task retains a completed return.
     ///
     /// This scalar test projection exposes no task or value authority.
