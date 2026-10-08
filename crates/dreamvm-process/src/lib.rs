@@ -284,8 +284,7 @@ pub use process::{
     PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose, PendingPurgeScan,
     PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process, ProcessFlags,
     ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission, SpawnDefaults,
-    SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture, set_time_warp_mode,
-    time_warp_mode_atom_name,
+    SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
 };
 
 #[doc(hidden)]

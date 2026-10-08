@@ -228,6 +228,7 @@ fn bif_system_info_selected<'call>(
         Ok(Ok(Some(key))) => match key.as_str() {
             "creation" => Query::Vm(Vm::Creation),
             "time_warp_mode" => Query::Vm(Vm::TimeWarpMode),
+            "time_correction" => Query::Vm(Vm::TimeCorrection),
             "info" => Query::Vm(Vm::DiagnosticInfo),
             "otp_release" => Query::Identity(Identity::OtpRelease),
             "system_version" => Query::Identity(Identity::SystemVersion),
@@ -363,7 +364,6 @@ fn bif_system_info_selected<'call>(
             | "start_time"
             | "taints"
             | "thread_progress"
-            | "time_correction"
             | "tolerant_timeofday"
             | "total_scheduling_statistics"
             | "ultrasparc_read_pic1"

@@ -3096,6 +3096,23 @@ fn effective_sys_config_logger_level(
     }
 }
 
+/// Qualify the original clock with immutable boot policy before scheduler creation.
+fn prepare_vm_clock(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<Arc<dreamvm_bif_erlang::vm_registries::VmClock>, DaemonError> {
+    let clock_flags = collect_vm_args_flags(args, effective_vm_args)?;
+    let clock_mode = match clock_flags.time_warp_mode.map(|mode| mode.as_atom_name()) {
+        Some("no_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::No,
+        Some("single_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Single,
+        _ => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Multi,
+    };
+    Ok(Arc::new(
+        dreamvm_bif_erlang::vm_registries::VmClock::new(clock_mode)
+            .map_err(|error| DaemonError::load(error.to_string()))?,
+    ))
+}
+
 /// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
 /// any inline `--` erl-flags, returning a parsed [`VmFlags`].
 ///
@@ -4179,16 +4196,7 @@ async fn run_node(
             .ok()?;
         Some(dreamvm_jit_cranelift::native_code_service_factory().build(plan))
     });
-    let clock_flags = collect_vm_args_flags(&args, effective_vm_args)?;
-    let clock_mode = match clock_flags.time_warp_mode.map(|mode| mode.as_atom_name()) {
-        Some("no_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::No,
-        Some("single_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Single,
-        _ => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Multi,
-    };
-    let clock = Arc::new(
-        dreamvm_bif_erlang::vm_registries::VmClock::new(clock_mode)
-            .map_err(|error| DaemonError::load(error.to_string()))?,
-    );
+    let clock = prepare_vm_clock(&args, effective_vm_args)?;
     let mut scheduler = Scheduler::with_environment_clock_and_native_code_service(
         atom_table,
         bif_table,
@@ -16389,6 +16397,7 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             crate::build_bif_table(),
         )
+        .expect("qualified test VM clock")
     }
 
     #[test]
@@ -18740,46 +18749,39 @@ mod tests {
         );
     }
 
-    /// `+C <mode>` via inline erl_flags installs the node's time-warp mode into
-    /// the shared `dreamvm_process` cell that `system_info(time_warp_mode)` reads.
-    ///
-    /// OTP source: `erl_init.c::early_init` parses `+C` into the time-offset mode
-    /// (default `multi_time_warp`). This single test owns the process-global cell
-    /// and restores the default, so it does not leak into sibling tests.
+    /// `+C` enters the original clock before scheduler construction. Later
+    /// flag application cannot mutate that owner's policy or a sibling VM.
     #[test]
     fn configure_vm_flags_plus_c_sets_time_warp_mode() {
+        use dreamvm_bif_erlang::vm_registries::TimeWarpMode;
+        let ordinary = test_scheduler();
         for (flag, expected) in [
-            ("no_time_warp", "no_time_warp"),
-            ("single_time_warp", "single_time_warp"),
-            ("multi_time_warp", "multi_time_warp"),
+            ("no_time_warp", TimeWarpMode::No),
+            ("single_time_warp", TimeWarpMode::Single),
+            ("multi_time_warp", TimeWarpMode::Multi),
         ] {
             let mut args = bare_daemon_args();
             args.erl_flags = vec!["+C".to_string(), flag.to_string()];
-            let mut sched = test_scheduler();
-
+            let clock = prepare_vm_clock(&args, None).expect("qualified boot clock");
+            let mut sched = Scheduler::with_environment_clock_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                crate::build_bif_table(),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                None,
+                Arc::clone(&clock),
+            );
             configure_vm_flags(&mut sched, &args, None)
                 .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
-
-            assert_eq!(
-                dreamvm_process::time_warp_mode_atom_name(),
-                expected,
-                "+C {flag} must install the time-warp mode"
-            );
+            assert!(Arc::ptr_eq(&clock, &sched.vm_registries().clock));
+            assert_eq!(sched.vm_registries().clock.mode(), expected);
+            assert_eq!(ordinary.vm_registries().clock.mode(), TimeWarpMode::Multi);
         }
-
-        // Absent leaves the stored mode unchanged (the last value set above).
-        let args = bare_daemon_args();
-        let mut sched = test_scheduler();
-        configure_vm_flags(&mut sched, &args, None)
-            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
         assert_eq!(
-            dreamvm_process::time_warp_mode_atom_name(),
-            "multi_time_warp",
-            "+C absent must not change the stored mode"
+            prepare_vm_clock(&bare_daemon_args(), None)
+                .expect("qualified boot clock")
+                .mode(),
+            TimeWarpMode::Multi,
         );
-
-        // Restore the OTP default so we do not leak into sibling tests.
-        dreamvm_process::set_time_warp_mode("multi_time_warp");
     }
 
     /// `+C` is classified `Supported`, not `RaiseNotYet` -- a real OTP release's

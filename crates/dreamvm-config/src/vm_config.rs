@@ -1215,10 +1215,8 @@ pub enum PrintableRange {
 /// Selects the mode `erlang:system_info(time_warp_mode)` reports and tightens
 /// the monotonic-time / time-offset guarantees. OTP 29's default (no `+C`) is
 /// `multi_time_warp` (`set_default_time_adj` sets
-/// `ERTS_MULTI_TIME_WARP_MODE`). DREAM's offset is stable at boot, which
-/// every mode permits, so DREAM honours the selected label and derives the
-/// coupled `time_offset` / `tolerant_timeofday` states from it in
-/// `dreamvm-interp`.
+/// `ERTS_MULTI_TIME_WARP_MODE`). The launcher supplies this immutable policy
+/// to the original paired VM clock before scheduler construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeWarpMode {
     /// `+C no_time_warp`, the offset is fixed for the node's lifetime

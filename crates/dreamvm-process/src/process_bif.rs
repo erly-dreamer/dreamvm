@@ -422,6 +422,8 @@ pub enum SelectedSystemInfoVmQuery {
     DiagnosticInfo,
     /// Current node clock mode from its canonical launcher configuration.
     TimeWarpMode,
+    /// Whether this VM corrects its monotonic clock against host observations.
+    TimeCorrection,
     /// Current node creation from the calling VM's distribution identity.
     Creation,
     /// Configured distribution buffer busy limit in bytes from this VM.

@@ -41291,7 +41291,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
                 Query::TimeWarpMode => builder.atom(erly_symbols::Atom::known(
-                    dreamvm_process::time_warp_mode_atom_name(),
+                    match vm.clock.mode() {
+                        dreamvm_timer::TimeWarpMode::No => "no_time_warp",
+                        dreamvm_timer::TimeWarpMode::Single => "single_time_warp",
+                        dreamvm_timer::TimeWarpMode::Multi => "multi_time_warp",
+                    },
+                ))?,
+                Query::TimeCorrection => builder.atom(erly_symbols::Atom::known(
+                    if vm.clock.has_time_correction() { "true" } else { "false" },
                 ))?,
                 Query::DiagnosticInfo => {
                     // OTP break.c::info prints memory and allocator sections;
