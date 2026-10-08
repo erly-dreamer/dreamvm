@@ -79,6 +79,8 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 }
 
 fn selected_bifs() -> BifTable {
+    // Genuine gen startup invokes the canonical native lists:keyfind provider.
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     bifs

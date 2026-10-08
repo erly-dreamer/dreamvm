@@ -29,6 +29,8 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
+    // Genuine gen startup invokes the canonical native lists:keyfind provider.
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     // Scheduler assembly links the inet inventory with its per-VM registry.
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
