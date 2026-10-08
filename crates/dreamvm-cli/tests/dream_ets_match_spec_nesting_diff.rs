@@ -3,11 +3,12 @@
 //! OTP protects `dmc_expr` with a remaining-C-stack probe and permits its
 //! excessive-nesting suites to either compile or raise `system_limit`. The OTP
 //! trace suite applies the same rule to `erlang:trace_pattern/3`. DREAM's
-//! recursive Rust compiler uses a lower fixed bound sized for its 16 MiB
-//! scheduler stack. The exact depth is therefore implementation-dependent, but
-//! a refusal must be `system_limit`, must cover heads, guards, bodies, and
-//! trace-pattern publication, and must leave the scheduler able to compile the
-//! next source without replacing the previously installed trace pattern. The
+//! selected compiler walks an explicit work stack and permits the same
+//! moderate nesting as pinned OTP. Its expression resource bound is 4096
+//! descents, independent of literal graphs and sibling expressions. Refusal
+//! beyond that bound must be `system_limit` and must preserve an installed
+//! trace pattern. The real probe exercises both moderate accepted sources and
+//! a 5000-level guard through table and trace compilation. The
 //! same probe pins OTP's distinct Call, Send, and Receive compiler permissions
 //! before publication. Mixed-error rows pin OTP's validation order: table and
 //! chunk arguments precede compilation, select-replace key preservation
@@ -83,6 +84,8 @@ main(_) ->
     Guard = [{{'$1', '_'}, [nested_or(160)], ['$_']}],
     Body = [{{'$1', '_'}, [], [nested_lists(272, true)]}],
     TraceReasonable = [{['$1'], [nested_or(100)], []}],
+    GuardLimit = [{{'$1', '_'}, [nested_or(5000)], ['$_']}],
+    TraceLimit = [{['$1'], [nested_or(5000)], []}],
     TraceExcessive = [{['$1'], [nested_or(160)], []}],
     CallAllowed = [{['$1'], [], [{message, {caller}}]}],
     ProcessDumpAllowed = [{'_', [], [{message, {process_dump}}]}],
@@ -168,6 +171,10 @@ main(_) ->
           outcome(fun() -> erlang:trace_pattern(TraceMFA, TraceExcessive, []) end)),
     TraceAfter = erlang:trace_info(TraceMFA, match_spec),
     print("trace_preserved", TraceBefore =:= TraceAfter),
+    print("guard_limit", outcome(fun() -> ets:match_spec_compile(GuardLimit) end)),
+    print("trace_limit",
+          outcome(fun() -> erlang:trace_pattern(TraceMFA, TraceLimit, []) end)),
+    print("trace_limit_preserved", erlang:trace_info(TraceMFA, match_spec) =:= TraceAfter),
     print("trace_recovery",
           outcome(fun() -> erlang:trace_pattern(TraceMFA, TraceReasonable, []) end)),
     print("call_allowed",
@@ -253,6 +260,9 @@ fn result_lines(output: &str) -> Vec<&str> {
                         | "trace_reasonable"
                         | "trace_excessive"
                         | "trace_preserved"
+                        | "guard_limit"
+                        | "trace_limit"
+                        | "trace_limit_preserved"
                         | "trace_recovery"
                         | "call_allowed"
                         | "call_forbidden"
@@ -324,6 +334,9 @@ fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
             "trace_reasonable|compiled",
             "trace_excessive|compiled",
             "trace_preserved|false",
+            "guard_limit|system_limit",
+            "trace_limit|system_limit",
+            "trace_limit_preserved|true",
             "trace_recovery|compiled",
             "call_allowed|compiled",
             "call_forbidden|badarg",
@@ -346,62 +359,7 @@ fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
     let dream_output = run_dream_escript(installation.root(), &script, &[]);
     let dream = result_lines(&dream_output);
     assert_eq!(
-        dream,
-        vec![
-            "reasonable|compiled",
-            "head|system_limit",
-            "guard|system_limit",
-            "body|system_limit",
-            "select|system_limit",
-            "select_replace|system_limit",
-            "missing_select|badarg",
-            "missing_select3|badarg",
-            "missing_select_reverse|badarg",
-            "missing_select_reverse3|badarg",
-            "missing_select_delete|badarg",
-            "missing_select_count|badarg",
-            "missing_match_delete|badarg",
-            "missing_match|badarg",
-            "missing_match3|badarg",
-            "missing_match_object|badarg",
-            "missing_match_object3|badarg",
-            "bad_limit_select3|badarg",
-            "bad_limit_select_reverse3|badarg",
-            "bad_limit_match3|badarg",
-            "bad_limit_match_object3|badarg",
-            "replace_const_scalar|compiled",
-            "replace_const_atom|compiled",
-            "replace_const_binary|compiled",
-            "replace_const_bitstring|compiled",
-            "replace_const_nil|compiled",
-            "replace_const_list|compiled",
-            "replace_const_improper_list|compiled",
-            "replace_const_tuple|compiled",
-            "replace_const_nested_literal|compiled",
-            "replace_const_map|badarg",
-            "replace_const_nested_reinterpret|badarg",
-            "replace_const_mode_restored|compiled",
-            "replace_key_before_deep|badarg",
-            "recovery|compiled",
-            "trace_reasonable|compiled",
-            "trace_excessive|system_limit",
-            "trace_preserved|true",
-            "trace_recovery|compiled",
-            "call_allowed|compiled",
-            "call_forbidden|badarg",
-            "call_preserved|true",
-            "on_load_allowed|compiled",
-            "event_named_mfa_call|compiled",
-            "event_named_mfa_publish|compiled",
-            "event_named_mfa_preserved|true",
-            "invalid_mfa_deep|system_limit",
-            "send_allowed|compiled",
-            "send_forbidden|badarg",
-            "send_preserved|true",
-            "receive_allowed|compiled",
-            "receive_forbidden|badarg",
-            "receive_preserved|true",
-        ],
-        "DREAM match-spec nesting boundary or error class changed:\n{dream_output}",
+        dream, otp,
+        "DREAM match-spec nesting or validation diverged from pinned OTP:\n{dream_output}",
     );
 }
