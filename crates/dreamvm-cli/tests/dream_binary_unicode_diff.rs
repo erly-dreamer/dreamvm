@@ -528,8 +528,8 @@ fn binary_module_matches_otp() {
     let dream_run = run_dream(&otp_root, &script);
     assert!(
         !dream_run.timed_out,
-        "dreamvm escript timed out; stderr:\n{}",
-        dream_run.stderr
+        "dreamvm escript timed out; stdout:\n{}\nstderr:\n{}",
+        dream_run.stdout, dream_run.stderr
     );
     assert_eq!(
         dream_run.code, 0,
@@ -577,8 +577,8 @@ fn unicode_module_matches_otp() {
     let dream_run = run_dream(&otp_root, &script);
     assert!(
         !dream_run.timed_out,
-        "dreamvm escript timed out; stderr:\n{}",
-        dream_run.stderr
+        "dreamvm escript timed out; stdout:\n{}\nstderr:\n{}",
+        dream_run.stdout, dream_run.stderr
     );
     assert_eq!(
         dream_run.code, 0,
