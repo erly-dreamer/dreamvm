@@ -4243,7 +4243,13 @@ impl DreamNode {
                             .expect("a gathered batch names its unchanged routable peer source");
                     }
                 }
-                Err(DistError::Connection(_) | DistError::Tls(_)) => {
+                Err(error @ (DistError::Connection(_) | DistError::Tls(_))) => {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_spawn_request",
+                        peer = %node,
+                        ?error,
+                        "distribution read failed; retaining original peer teardown",
+                    );
                     self.retain_peer_teardown(&node, DistInboxNodeDownCause::ConnectionClosed)
                 }
                 Err(error) => {

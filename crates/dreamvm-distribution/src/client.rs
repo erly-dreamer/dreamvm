@@ -1077,7 +1077,13 @@ impl PeerConnection {
                         closed: Some(cause),
                     });
                 }
-                DistEvent::BadFrame { .. } => {
+                DistEvent::BadFrame { source } => {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_spawn_request",
+                        peer = %self.conn.peer_name(),
+                        ?source,
+                        "distribution decoded bad frame; retaining original peer teardown",
+                    );
                     return Ok(PollOutcome {
                         routed,
                         closed: Some(NodeDownCause::BadFrame),
@@ -1191,6 +1197,37 @@ impl PeerConnection {
                 }
             })
             .map_err(|_| DistError::InboundStorageCapacity)?;
+        if pushed {
+            match message.as_ref() {
+                DistMessage::SpawnRequest {
+                    request_id, from, ..
+                } => {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_spawn_request",
+                        peer = %self.conn.peer_name(),
+                        ?request_id,
+                        ?from,
+                        "decoded spawn request admitted to original inbox",
+                    );
+                }
+                DistMessage::SpawnReply {
+                    request_id,
+                    to,
+                    flags,
+                    ..
+                } => {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_spawn_request",
+                        peer = %self.conn.peer_name(),
+                        ?request_id,
+                        ?to,
+                        ?flags,
+                        "decoded spawn reply admitted to original inbox",
+                    );
+                }
+                _ => {}
+            }
+        }
         // Retained resources may run destructors. Release the old monitor after
         // the inbox publication lock is gone.
         drop(retired_monitor);
