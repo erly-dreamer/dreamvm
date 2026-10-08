@@ -1,6 +1,10 @@
 -module(time_offset_monitor_oracle).
 -export([run/0]).
 run() ->
+    [{function,MonotonicFunction}|_] = erlang:system_info(os_monotonic_time_source),
+    [{function,SystemFunction}|_] = erlang:system_info(os_system_time_source),
+    true = is_atom(MonotonicFunction),
+    true = is_atom(SystemFunction),
     preliminary = erlang:system_info(time_offset),
     A = erlang:monitor(time_offset, clock_service, [{tag, {alpha,[1,2]}}]),
     B = erlang:monitor(time_offset, clock_service, [{tag, {beta,[3,4]}}]),
