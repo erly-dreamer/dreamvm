@@ -797,12 +797,15 @@ fn mono_epoch() -> std::time::Instant {
     *EPOCH.get_or_init(std::time::Instant::now)
 }
 
-/// Milliseconds elapsed since DREAM's process-wide monotonic epoch, or the
+/// Milliseconds on the installed VM clock (standalone host epoch outside a VM), or the
 /// virtual monotonic time when a [`VirtualClock`] is installed and enabled on
 /// this thread.
 ///
 /// The timer BIFs and scheduler share this clock. The wheel itself remains
 /// clock-independent and accepts explicit timestamps.
+///
+/// # Panics
+/// Panics if an installed VM clock cannot be read after qualification.
 pub fn now_ms() -> u64 {
     if let Some(mono_ns) = virtual_mono_ns() {
         // DREAM's monotonic epoch begins at zero. Virtual-clock controls only
@@ -810,33 +813,53 @@ pub fn now_ms() -> u64 {
         // negative value into `u64::MAX` and expiring every live timer.
         return u64::try_from(mono_ns.max(0) / 1_000_000).unwrap_or(u64::MAX);
     }
-    u64::try_from(mono_epoch().elapsed().as_millis()).unwrap_or(u64::MAX)
+    u64::try_from(real_now_ns().max(0) / 1_000_000).unwrap_or(u64::MAX)
 }
 
-/// Nanoseconds elapsed since the same monotonic epoch as [`now_ms`], or the
+/// Nanoseconds on the same clock as [`now_ms`], or the
 /// virtual monotonic time when a [`VirtualClock`] is installed and enabled on
 /// this thread.
 ///
 /// Values saturate at `i64::MAX` instead of wrapping if the process remains up
 /// longer than the representable range.
+///
+/// # Panics
+/// Panics if an installed VM clock cannot be read after qualification.
 pub fn now_ns() -> i64 {
     if let Some(mono_ns) = virtual_mono_ns() {
         return mono_ns;
     }
-    elapsed_ns_i64(mono_epoch().elapsed())
+    real_now_ns()
 }
 
 fn elapsed_ns_i64(elapsed: std::time::Duration) -> i64 {
     i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// The real monotonic epoch nanoseconds, ignoring any installed virtual clock.
+/// The installed VM monotonic nanoseconds, ignoring the virtual override.
+/// Outside a VM scope, read the standalone host epoch.
 ///
 /// Used to capture a stable `system_time - monotonic` offset that must not shift
 /// when a test VM freezes time: the wall-clock BIFs report `virtual monotonic +
 /// this offset`, so the offset itself is always a real-clock anchor.
+///
+/// # Panics
+/// Panics if an installed VM clock cannot be read after qualification.
 #[must_use]
 pub fn real_now_ns() -> i64 {
+    VM_CLOCK.with(|slot| match slot.borrow().as_ref() {
+        Some(clock) => {
+            clock
+                .observe()
+                .expect("installed VM clock remains readable")
+                .monotonic_ns
+        }
+        None => standalone_host_now_ns(),
+    })
+}
+
+/// Standalone host elapsed time, outside an installed VM clock scope.
+fn standalone_host_now_ns() -> i64 {
     elapsed_ns_i64(mono_epoch().elapsed())
 }
 
@@ -987,12 +1010,66 @@ impl VirtualClock {
 }
 
 thread_local! {
+    static VM_CLOCK: std::cell::RefCell<Option<Arc<VmClock>>> =
+        const { std::cell::RefCell::new(None) };
     /// The virtual clock the scheduler installed for the VM running on this
     /// thread this slot, if that VM is a test-capability VM. `None` on every
     /// production thread, which is why the production time path pays only one
     /// thread-local read.
     static VIRTUAL_CLOCK: std::cell::RefCell<Option<Arc<VirtualClock>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Read the original VM owner installed for this scheduler scope.
+#[doc(hidden)]
+pub fn current_vm_clock() -> Option<Arc<VmClock>> {
+    snapshot_vm_clock()
+}
+
+/// Exchange the exact current VM owner at scheduler entry or restoration.
+#[doc(hidden)]
+pub fn exchange_current_vm_clock(clock: Option<Arc<VmClock>>) -> Option<Arc<VmClock>> {
+    VM_CLOCK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), clock))
+}
+
+/// Observe the installed paired clock with the original virtual override.
+/// Outside a VM scope there is no paired VM observation.
+///
+/// # Errors
+/// Returns the original clock read or representability rejection.
+///
+/// # Panics
+/// Panics if the installed clock's lock is poisoned.
+#[doc(hidden)]
+pub fn current_vm_clock_observation() -> Result<Option<ClockObservation>, ClockError> {
+    let Some(clock) = current_vm_clock() else {
+        return Ok(None);
+    };
+    let mut observation = clock.observe()?;
+    if let Some(monotonic_ns) = virtual_mono_ns() {
+        observation.monotonic_ns = monotonic_ns;
+        observation.system_ns = monotonic_ns
+            .checked_add(observation.offset_ns)
+            .ok_or(ClockError::Range)?;
+    }
+    Ok(Some(observation))
+}
+
+/// Install the original VM clock for this scheduler scope.
+pub fn set_vm_clock(clock: Arc<VmClock>) {
+    VM_CLOCK.with(|slot| *slot.borrow_mut() = Some(clock));
+}
+
+/// Preserve the original clock across nested scheduler entry.
+#[doc(hidden)]
+pub fn snapshot_vm_clock() -> Option<Arc<VmClock>> {
+    VM_CLOCK.with(|slot| slot.borrow().clone())
+}
+
+/// Restore the exact clock installed before this scheduler scope.
+#[doc(hidden)]
+pub fn restore_vm_clock(clock: Option<Arc<VmClock>>) {
+    VM_CLOCK.with(|slot| *slot.borrow_mut() = clock);
 }
 
 /// Install `clock` as this thread's virtual clock. A test VM's scheduler
@@ -1172,6 +1249,6 @@ mod virtual_clock_tests {
 
 mod clock;
 pub use clock::{
-    ClockError, ClockObservation, ClockUpdate, ClockUpdateRejection, OffsetChange, TimeOffsetState,
-    TimeWarpMode, VmClock,
+    ClockCommitGuard, ClockError, ClockObservation, ClockUpdate, ClockUpdateRejection,
+    OffsetChange, TimeOffsetState, TimeWarpMode, VmClock,
 };

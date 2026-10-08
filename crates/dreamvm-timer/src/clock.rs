@@ -253,6 +253,18 @@ impl std::fmt::Display for ClockUpdateRejection {
     }
 }
 impl std::error::Error for ClockUpdateRejection {}
+/// Exact clock admission held while the original return and monitor cohort
+/// finish their own admission. Dropping it leaves the clock unchanged.
+pub struct ClockCommitGuard<'a> {
+    original: std::sync::MutexGuard<'a, State>,
+    next: State,
+}
+impl ClockCommitGuard<'_> {
+    /// Publish the already qualified scalar state without allocation or failure.
+    pub fn commit(mut self) {
+        *self.original = self.next;
+    }
+}
 /// One VM's paired clock and correction anchor. Sibling schedulers share it;
 /// independent VMs construct separate owners.
 #[derive(Debug)]
@@ -348,12 +360,12 @@ impl VmClock {
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn observe(&self) -> Result<ClockObservation, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
-        observation(*state, host_sample()?.monotonic)
+        observation(&state, host_sample()?.monotonic)
     }
     #[cfg(test)]
     fn observe_at(&self, host: i64) -> Result<ClockObservation, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
-        observation(*state, host)
+        observation(&state, host)
     }
     /// Prepare a due correction update; observation remains on the old anchor.
     ///
@@ -364,7 +376,7 @@ impl VmClock {
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn prepare_update(&self) -> Result<Option<ClockUpdate>, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
-        self.prepare_from(*state, host_sample()?, false)
+        self.prepare_from(&state, host_sample()?, false)
     }
     /// Prepare single-mode finalization and its exact prior state.
     ///
@@ -375,7 +387,7 @@ impl VmClock {
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn prepare_finalize(&self) -> Result<ClockUpdate, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
-        self.prepare_from(*state, host_sample()?, true)?
+        self.prepare_from(&state, host_sample()?, true)?
             .ok_or(ClockError::Range)
     }
     #[cfg(test)]
@@ -384,12 +396,12 @@ impl VmClock {
         host: HostSample,
         finalize: bool,
     ) -> Result<Option<ClockUpdate>, ClockError> {
-        let original = *self.state.lock().expect("VM clock lock is not poisoned");
-        self.prepare_from(original, host, finalize)
+        let original = self.state.lock().expect("VM clock lock is not poisoned");
+        self.prepare_from(&original, host, finalize)
     }
     fn prepare_from(
         &self,
-        original: State,
+        original: &State,
         host: HostSample,
         finalize: bool,
     ) -> Result<Option<ClockUpdate>, ClockError> {
@@ -397,7 +409,7 @@ impl VmClock {
             return Ok(None);
         }
         let observed = observation(original, host.monotonic)?;
-        let mut next = original;
+        let mut next = *original;
         next.host_anchor = host.monotonic;
         next.mono_anchor = observed.monotonic_ns;
         let prior = finalize.then_some(match self.mode {
@@ -522,6 +534,34 @@ impl VmClock {
             prior,
         }))
     }
+    /// Admit the exact original proposal before irreversible return publication.
+    /// The clock lock remains held until commit or cancellation.
+    ///
+    /// # Errors
+    /// Returns the unchanged proposal on identity, generation, host or range rejection.
+    ///
+    /// # Panics
+    /// Panics if the original clock lock is poisoned.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the exact original proposal without allocation"
+    )]
+    pub fn admit(&self, update: ClockUpdate) -> Result<ClockCommitGuard<'_>, ClockUpdateRejection> {
+        self.admit_with_host(update, || Ok(host_sample()?.monotonic))
+    }
+    #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the exact original proposal without allocation"
+    )]
+    fn commit_with_host(
+        &self,
+        update: ClockUpdate,
+        host: impl FnOnce() -> Result<i64, ClockError>,
+    ) -> Result<(), ClockUpdateRejection> {
+        self.admit_with_host(update, host)?.commit();
+        Ok(())
+    }
     /// Publish after the original monitor cohort has been admitted. A stale
     /// proposal cannot overwrite another scheduler's committed correction.
     ///
@@ -530,15 +570,24 @@ impl VmClock {
     ///
     /// # Panics
     /// Panics if the original clock lock was poisoned by an invariant failure.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the original scalar proposal without a new allocation"
+    )]
     pub fn commit(&self, update: ClockUpdate) -> Result<(), ClockUpdateRejection> {
-        self.commit_with_host(update, || Ok(host_sample()?.monotonic))
+        self.admit(update)?.commit();
+        Ok(())
     }
-    fn commit_with_host(
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the original scalar proposal without a new allocation"
+    )]
+    fn admit_with_host(
         &self,
         update: ClockUpdate,
         host: impl FnOnce() -> Result<i64, ClockError>,
-    ) -> Result<(), ClockUpdateRejection> {
-        let mut state = self.state.lock().expect("VM clock lock is not poisoned");
+    ) -> Result<ClockCommitGuard<'_>, ClockUpdateRejection> {
+        let state = self.state.lock().expect("VM clock lock is not poisoned");
         if !std::sync::Arc::ptr_eq(&self.identity, &update.clock_identity)
             || state.generation != update.generation
         {
@@ -557,25 +606,28 @@ impl VmClock {
             Ok(host) => host,
             Err(reason) => return Err(ClockUpdateRejection { reason, update }),
         };
-        let observed = match observation(*state, host) {
+        let observed = match observation(&state, host) {
             Ok(observed) => observed,
             Err(reason) => return Err(ClockUpdateRejection { reason, update }),
         };
         // Preparation can span other readers. Start the new correction rate
         // at publication, preserving every already observed monotonic value.
-        *state = State {
+        let next = State {
             generation,
             host_anchor: host,
             mono_anchor: observed.monotonic_ns,
             ..update.state
         };
-        Ok(())
+        Ok(ClockCommitGuard {
+            original: state,
+            next,
+        })
     }
 }
 fn truncate_microseconds(ns: i64) -> i64 {
     ns / 1000 * 1000
 }
-fn observation(state: State, host: i64) -> Result<ClockObservation, ClockError> {
+fn observation(state: &State, host: i64) -> Result<ClockObservation, ClockError> {
     let delta = host
         .checked_sub(state.host_anchor)
         .ok_or(ClockError::Range)?;
@@ -645,6 +697,21 @@ mod tests {
     fn commit(clock: &VmClock, update: ClockUpdate) {
         let host = update.state.host_anchor;
         assert!(clock.commit_with_host(update, || Ok(host)).is_ok());
+    }
+    #[test]
+    fn admitted_update_cancellation_preserves_original_clock() {
+        let clock = clock(TimeWarpMode::Multi);
+        let host = HostSample {
+            monotonic: 2 * SECOND,
+            system: 103 * SECOND,
+        };
+        let before = clock.observe_at(host.monotonic).unwrap();
+        let update = clock.prepare_at(host, false).unwrap().unwrap();
+        let guard = clock
+            .admit_with_host(update, || Ok(host.monotonic))
+            .unwrap();
+        drop(guard);
+        assert_eq!(clock.observe_at(host.monotonic).unwrap(), before);
     }
     #[test]
     fn drift_initialization_qualifies_frequency_and_excludes_wall_steps() {
