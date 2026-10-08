@@ -928,7 +928,16 @@ impl Vm {
             seed.build_persistent_scheduler_with_environment(environment)
         }))
         .map_err(|_| BootError::BootPanicked)?
-        .map_err(|source| BootError::from(BeamBootError::from_runtime_service(Box::new(source))))?;
+        .map_err(|source| {
+            let source: Box<dyn std::error::Error + Send + Sync> = match source {
+                dreamvm::VmError::ClockInitialization(clock) => Box::new(clock),
+                dreamvm::VmError::ModuleActivation(activation) => Box::new(activation),
+                // VmError also names interpreter control states with Rc roots.
+                // Construction cannot publish those states across this boundary.
+                other => Box::new(std::io::Error::other(other.to_string())),
+            };
+            BootError::from(BeamBootError::from_runtime_service(source))
+        })?;
 
         scheduler
             .native_import_state()

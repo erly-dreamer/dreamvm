@@ -1,8 +1,10 @@
 # dreamvm-host-runtime
 
 Embedded scheduler construction preserves a rejected host clock qualification
-as the original typed runtime-service source. It does not reinterpret that
-construction error as a boot panic or publish a partially built scheduler.
+as the original typed runtime-service source. Module activation failures also
+retain their exact typed source; unexpected failures cross as owned error text
+without interpreter control roots. Construction does not publish a partially
+built scheduler.
 
 The VM-local file host reads embedded and archive files through the canonical
 code-path reader at open admission. Its original file device owns the returned

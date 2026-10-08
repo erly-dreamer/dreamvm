@@ -2660,6 +2660,10 @@ fn cmd_run(
             eprintln!("error: IR lowering error: {e}");
             ExitCode::from(EXIT_INTERNAL)
         }
+        Err(dreamvm::VmError::ClockInitialization(error)) => {
+            eprintln!("error: runtime clock initialization failed: {error}");
+            ExitCode::from(EXIT_INTERNAL)
+        }
         Err(dreamvm::VmError::SchedulerError(msg)) => {
             eprintln!("error: scheduler fault: {msg}");
             ExitCode::from(EXIT_INTERNAL)
