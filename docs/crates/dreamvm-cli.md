@@ -434,6 +434,9 @@ quiet-peer read from runnable work, pollable traps, retained outbound heads,
 and the nearest scheduler timer. A retained head also keeps the CLI on its
 bounded busy cadence while its caller is parked, so each encoding or receipt
 phase can reach the next driver turn without an idle delay.
+The CLI rechecks canonical scheduler readiness after that drive too. An empty
+process batch can still retain native callback or terminal work that needs
+another bounded scheduler turn.
 Its seed and dropped-peer sweeps exclude peers held by the VM's
 distributed-spawn cleanup fence, so a new connection incarnation cannot arrive
 before scheduler-owned node-down cleanup finishes.

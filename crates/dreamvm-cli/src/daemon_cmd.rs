@@ -11922,6 +11922,7 @@ async fn run_until_signal(
         // reductions per request, so the timer cap turned every GET into a
         // ~minutes operation that never completed inside the test budget.
         let busy = !drained
+            || scheduler.has_runnable_work()
             || scheduler.has_pollable_traps()
             || distribution.node().selected_dist_outbound_pending();
         if busy {
