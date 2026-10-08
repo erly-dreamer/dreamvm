@@ -1434,13 +1434,26 @@ pub(crate) fn prepare_dist_event_for_recipient(
                                 }));
                             }
                         };
-                        let arguments_are_exact = match arg_list {
-                            erly_etf::Term::Nil => *arity == 0,
-                            erly_etf::Term::List { elements, tail } => {
-                                matches!(tail.as_ref(), erly_etf::Term::Nil)
-                                    && usize::try_from(*arity).ok() == Some(elements.len())
+                        // LIST_EXT tails may themselves be proper lists. The selected
+                        // encoder emits one cons per segment, so count the entire
+                        // spine without changing the original decoded source.
+                        let mut remaining = arg_list;
+                        let mut argument_count = Some(0usize);
+                        let arguments_are_exact = loop {
+                            match remaining {
+                                erly_etf::Term::Nil => {
+                                    break argument_count == usize::try_from(*arity).ok();
+                                }
+                                erly_etf::Term::List { elements, tail } => {
+                                    argument_count = argument_count
+                                        .and_then(|count| count.checked_add(elements.len()));
+                                    if argument_count.is_none() {
+                                        break false;
+                                    }
+                                    remaining = tail.as_ref();
+                                }
+                                _ => break false,
                             }
-                            _ => false,
                         };
                         if !arguments_are_exact {
                             return Err(DistError::UnsupportedTermShape {
@@ -2767,6 +2780,64 @@ mod tests {
     // NO success reply) blocked forever. OTP `handle_dist_spawn_reply`
     // (`erl_proc_sig_queue.c:5694`).
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn collect_spawn_request_counts_segmented_proper_arguments() {
+        use dreamvm_resources::{DistEvent, SelectedInboundDistSpawnRequest};
+
+        let at = atom_table();
+        let (tx, rx) = local_inbox();
+        let arguments = erly_etf::Term::List {
+            elements: vec![erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(1)])],
+            tail: Box::new(erly_etf::Term::List {
+                elements: vec![erly_etf::Term::SmallInteger(2)],
+                tail: Box::new(erly_etf::Term::Nil),
+            }),
+        };
+        let mut message = DistMessage::SpawnRequest {
+            request_id: make_peer_ref("peer@host", 31),
+            from: make_erl_pid("peer@host"),
+            group_leader: make_erl_pid("peer@host"),
+            module: "erlang".parse().unwrap(),
+            function: "display".parse().unwrap(),
+            arity: 2,
+            arg_list: arguments,
+            options: SpawnOptList::proper(Vec::new()),
+            trace_token: None,
+        };
+        assert!(collect_dist_events(&message, &at, &tx).unwrap());
+        assert!(matches!(
+            rx.drain().as_slice(),
+            [DistEvent::SpawnRequest {
+                request: SelectedInboundDistSpawnRequest::Build { arity: 2, .. },
+                ..
+            }]
+        ));
+        let DistMessage::SpawnRequest { arity, .. } = &mut message else {
+            unreachable!()
+        };
+        *arity = 1;
+        assert!(matches!(
+            collect_dist_events(&message, &at, &tx),
+            Err(DistError::UnsupportedTermShape { .. })
+        ));
+        let DistMessage::SpawnRequest {
+            arity, arg_list, ..
+        } = &mut message
+        else {
+            unreachable!()
+        };
+        *arity = 2;
+        let erly_etf::Term::List { tail, .. } = arg_list else {
+            unreachable!()
+        };
+        **tail = erly_etf::Term::SmallInteger(2);
+        assert!(matches!(
+            collect_dist_events(&message, &at, &tx),
+            Err(DistError::UnsupportedTermShape { .. })
+        ));
+        assert!(rx.drain().is_empty(), "rejected arguments never publish");
+    }
 
     #[test]
     fn collect_spawn_reply_preserves_link_and_monitor_flags() {
