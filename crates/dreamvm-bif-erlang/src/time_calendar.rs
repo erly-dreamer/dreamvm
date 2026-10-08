@@ -9,12 +9,10 @@
 //!
 //! ## `erlang:now/0` monotonicity
 //!
-//! OTP's `now/0` guarantees strictly increasing values: if two calls happen
-//! within the same microsecond the result is bumped by one. DREAM keeps a
-//! process-global `AtomicI64` `LAST_NOW_US` tracking the last emitted value
-//! and bumps if needed, the same technique OTP uses. The bump is bounded to a
-//! few microseconds of correction; it does not attempt to guarantee
-//! monotonicity past a wall-clock jump of more than 1 second.
+//! OTP's `now/0` reserves a strictly increasing value from the VM's paired
+//! system clock. The original VM clock owns the last emitted microsecond;
+//! independent VMs do not share that sequence. A repeated or backward sample
+//! advances it once, and exhaustion rejects instead of wrapping.
 //!
 //! ## Timezone for local-time BIFs
 //!
@@ -38,8 +36,6 @@
 //! consults the canonical [`canonical_bifs`][super::canonical_bifs] set, not
 //! its Rust-BIF registry. Used by `erl_eval`, `dialyzer`, `xref`, and OTP's
 //! test framework; not on the hot path.
-
-use std::sync::atomic::{AtomicI64, Ordering};
 
 #[cfg(not(unix))]
 use chrono::TimeZone;
@@ -146,25 +142,27 @@ pub(crate) fn us_to_triple(us: i64) -> (i64, i64, i64) {
 // erlang:now/0
 // ---------------------------------------------------------------------------
 
-/// Last value (in microseconds) emitted by `erlang:now/0`. Used to guarantee
-/// strictly increasing output -- OTP `bif.c` `now_0` does the same.
-static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
+fn erlang_timestamp_us() -> Result<i64, ExceptionSpec> {
+    crate::stdlib::vm_clock_observation().map(|clock| clock.system_ns / 1_000)
+}
 
-fn monotonic_now_us() -> i64 {
-    let mut us = os_system_time_us();
-    loop {
-        let last = LAST_NOW_US.load(Ordering::SeqCst);
-        if us <= last {
-            us = last + 1;
-        }
-        match LAST_NOW_US.compare_exchange(last, us, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return us,
-            Err(new_last) => {
-                if us <= new_last {
-                    us = new_last + 1;
-                }
-            }
-        }
+fn monotonic_now_us() -> Result<i64, ExceptionSpec> {
+    let clock = dreamvm_timer::current_vm_clock().ok_or(ExceptionSpec::RustPanic)?;
+    clock
+        .reserve_legacy_timestamp_us(erlang_timestamp_us()?)
+        .map_err(|_| ExceptionSpec::SystemLimit)
+}
+
+fn selected_vm_timestamp_result<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    sample: Result<i64, ExceptionSpec>,
+) -> NativeOutcome<'call> {
+    match sample {
+        Ok(sample) => selected_timestamp_result(call, args, sample),
+        Err(exception) => call
+            .raise(exception)
+            .expect("a rejected clock sample leaves its exception terminal available"),
     }
 }
 
@@ -176,8 +174,7 @@ fn monotonic_now_us() -> i64 {
 /// microseconds since the Unix epoch.
 ///
 /// Strictly increasing: if two calls land in the same microsecond the second is
-/// bumped forward by 1 us, exactly as OTP does (`bif.c: now_0`). This guarantee
-/// is bounded to a few microseconds of correction.
+/// bumped forward by 1 us, exactly as OTP does (`erl_time_sup.c::get_now`).
 ///
 /// Use `erlang:timestamp/0` for new code.
 ///
@@ -189,29 +186,26 @@ pub fn bif_erlang_now_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    selected_timestamp_result(call, args, monotonic_now_us())
+    selected_vm_timestamp_result(call, args, monotonic_now_us())
 }
 
 // ---------------------------------------------------------------------------
 // erlang:timestamp/0
 // ---------------------------------------------------------------------------
 
-/// `erlang:timestamp/0` -- preferred `{MegaSecs, Secs, MicroSecs}` wall-clock.
+/// `erlang:timestamp/0` returns the paired VM system clock as
+/// `{MegaSecs, Secs, MicroSecs}`, without the unique-value reservation of
+/// `erlang:now/0`.
 ///
-/// Same shape as `os:timestamp/0`. Does NOT guarantee strictly increasing
-/// values (OTP: "is equivalent to `os:timestamp/0`; use `erlang:timestamp/0`
-/// or `erlang:monotonic_time/1` where monotonicity is needed").
-///
-/// OTP source: `erlang:timestamp/0` is defined in `erlang.erl` as
-/// `erlang:now()` conceptually but without the strictly-increasing patch;
-/// the BEAM emulator exposes it via a separate NIF stub.
+/// OTP source: `erl_time_sup.c::timestamp_0` combines the corrected monotonic
+/// observation and the published offset before constructing its tuple.
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
 pub fn bif_erlang_timestamp_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    selected_timestamp_result(call, args, os_system_time_us())
+    selected_vm_timestamp_result(call, args, erlang_timestamp_us())
 }
 
 fn selected_timestamp_result<'call>(

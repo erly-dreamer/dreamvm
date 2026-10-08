@@ -651,41 +651,11 @@ of an owning-term compatibility conversion. The old `date/0`, `time/0`,
 `localtime/0`, and `universaltime/0` callbacks and their direct tests are
 retired; the real BEAM calendar differential checks local and UTC tuple
 shapes and field ranges.
-Selected `erlang:now/0` and `timestamp/0` use a source-free microsecond clock
-and destination-owned triple. `now/0` uses the process-wide monotonic emission
-state; `timestamp/0` returns the unmodified wall-clock sample. Their old
-owning-term callbacks and direct tests are retired. The real BEAM calendar
-differential checks both triples and field ranges, plus strictly increasing
-successive `now/0` results.
-Selected `erlang:universaltime_to_posixtime/1` reads the nested calendar
-tuple through lexical child views, validates its fields, and installs only
-the resulting seconds in the destination region. Its old owning-term callback
-and direct tests are retired. The real BEAM calendar differential covers the
-epoch, a known UTC second, and invalid-month `badarg`.
-Selected `erlang:posixtime_to_universaltime/1` accepts an integer exactly in
-the signed 64-bit range, including bignums that fit, then builds the UTC
-calendar in the destination region. It uses the shared civil-date helper for
-nonnegative seconds and OTP's signed-division calendar arithmetic for
-negative seconds, including its extreme BCE result. Other inputs raise
-`badarg`.
-Selected `erlang:localtime_to_universaltime/1,2` reads the same lexical
-calendar fields and builds the UTC calendar directly in the selected result
-destination. On Unix, the selected conversion uses a
-narrow host `mktime` and `gmtime_r` wrapper, matching OTP's forced DST hint,
-spring-gap normalization, and large-year handling. The wrapper initializes
-every C field, checks both return values, and is the crate's necessary-FFI
-exception for this host calendar contract.
-The raw callbacks and direct tests are retired. The fixed-timezone real BEAM
-differential also covers invalid hints, invalid dates, and the 1902 year floor.
-Selected `erlang:universaltime_to_localtime/1` uses the same lexical calendar
-validation and destination tuple builder. On Unix, a narrow `localtime_r`
-wrapper converts the validated UTC instant using the host timezone, including
-years beyond chrono's range; a failed host conversion raises `badarg` as in
-OTP's `univ_to_local`.
-The selected calendar module keeps only source-free clock and civil-date
-helpers. Its old tuple constructors, owning-term argument parser, and direct
-callback tests belong to the inverse profile; every live calendar BIF has a
-lexical provider and builds its result in the destination region.
+Selected `erlang:now/0` and `timestamp/0` sample the original paired VM system
+clock and build their tuples in the destination. The same clock owns the
+strictly increasing `now/0` sequence, independently for each VM, and rejects
+counter exhaustion rather than wrapping. `os:timestamp/0` remains an OS wall
+observation in production, matching the separate pinned-OTP clock law.
 
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return

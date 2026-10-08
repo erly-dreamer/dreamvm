@@ -269,6 +269,7 @@ impl ClockCommitGuard<'_> {
 /// independent VMs construct separate owners.
 #[derive(Debug)]
 pub struct VmClock {
+    last_legacy_timestamp_us: std::sync::atomic::AtomicI64,
     identity: std::sync::Arc<()>,
     mode: TimeWarpMode,
     small: i64,
@@ -298,6 +299,7 @@ impl VmClock {
             .max(500_000);
         let offset = truncate_microseconds(host.system);
         Ok(Self {
+            last_legacy_timestamp_us: std::sync::atomic::AtomicI64::new(0),
             identity: std::sync::Arc::new(()),
             mode,
             small: large / 10,
@@ -325,6 +327,33 @@ impl VmClock {
     pub fn has_time_correction(&self) -> bool {
         true
     }
+    /// Reserve this VM's strictly increasing legacy timestamp from a paired
+    /// system-time sample in microseconds. Independent VMs have independent
+    /// sequences; exhaustion rejects instead of wrapping.
+    ///
+    /// # Errors
+    /// Returns `ClockError::Range` if the original sequence cannot advance.
+    pub fn reserve_legacy_timestamp_us(&self, sample: i64) -> Result<i64, ClockError> {
+        use std::sync::atomic::Ordering;
+        let mut previous = self.last_legacy_timestamp_us.load(Ordering::SeqCst);
+        loop {
+            let next = if sample <= previous {
+                previous.checked_add(1).ok_or(ClockError::Range)?
+            } else {
+                sample
+            };
+            match self.last_legacy_timestamp_us.compare_exchange(
+                previous,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(next),
+                Err(observed) => previous = observed,
+            }
+        }
+    }
+
     /// The immutable mode of this VM's original clock owner.
     pub fn mode(&self) -> TimeWarpMode {
         self.mode
@@ -706,6 +735,25 @@ fn host_resolution() -> Result<i64, ClockError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_timestamp_sequences_are_vm_owned_and_do_not_wrap() {
+        let host = HostSample {
+            monotonic: 0,
+            system: SECOND,
+        };
+        let first = VmClock::from_sample(TimeWarpMode::Multi, host, 1).expect("first clock");
+        let second = VmClock::from_sample(TimeWarpMode::Multi, host, 1).expect("second clock");
+        assert_eq!(first.reserve_legacy_timestamp_us(100), Ok(100));
+        assert_eq!(first.reserve_legacy_timestamp_us(100), Ok(101));
+        assert_eq!(second.reserve_legacy_timestamp_us(100), Ok(100));
+        assert_eq!(first.reserve_legacy_timestamp_us(50), Ok(102));
+        assert_eq!(first.reserve_legacy_timestamp_us(i64::MAX), Ok(i64::MAX));
+        assert_eq!(
+            first.reserve_legacy_timestamp_us(i64::MAX),
+            Err(ClockError::Range)
+        );
+    }
+
     use super::*;
     fn clock(mode: TimeWarpMode) -> VmClock {
         VmClock::from_sample(
