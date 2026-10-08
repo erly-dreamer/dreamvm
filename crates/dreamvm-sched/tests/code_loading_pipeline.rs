@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -2264,8 +2265,8 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
                 .test_take_mailbox_message(&entry)
                 .expect("take the original started handshake")
         {
-            let Term::Tuple(fields) = owned_to_etf(message).expect("project started handshake")
-            else {
+            let handshake = owned_to_etf(message).expect("project started handshake");
+            let Term::Tuple(fields) = &handshake else {
                 panic!("the original loader publishes its identity tuple");
             };
             assert_eq!(fields.len(), 2);
