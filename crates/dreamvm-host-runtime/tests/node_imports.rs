@@ -203,10 +203,14 @@ fn a_crash_reason_containing_undefined_is_not_misclassified_as_undef() {
     // is the callee's own exception, never a stale-target Undef.
     match probe::boom_blocking(vm.node(), Duration::from_secs(1)) {
         Err(ImportError::Raised(exception)) => {
-            let reason = format!("{:?}", exception.reason);
-            assert!(
-                reason.contains("badmatch"),
-                "the callee's own reason must survive: {reason}"
+            let reason = dreamvm_etf::owned_to_etf(exception.reason)
+                .expect("project the callee's exact exception reason");
+            assert_eq!(
+                reason,
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::from_str("badmatch").unwrap()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::from_str("undefined").unwrap()),
+                ]),
             );
         }
         other => panic!("expected Raised for a callee crash, got {other:?}"),
@@ -224,11 +228,32 @@ fn an_undef_deeper_in_the_callee_is_the_callees_crash_not_a_stale_target() {
     // structural classifier must report the callee's crash.
     match probe::deep_undef_blocking(vm.node(), Duration::from_secs(1)) {
         Err(ImportError::Raised(exception)) => {
-            let stacktrace = format!("{:?}", exception.stacktrace);
-            assert!(
-                stacktrace.contains("no_such_module_anywhere"),
-                "the deep undef's own culprit must survive in its stacktrace: {stacktrace}"
+            let reason =
+                dreamvm_etf::owned_to_etf(exception.reason).expect("project the deep undef reason");
+            assert_eq!(
+                reason,
+                erly_etf::Term::Atom(erly_symbols::Atom::from_str("undef").unwrap()),
             );
+            let stacktrace = dreamvm_etf::owned_to_etf(exception.stacktrace)
+                .expect("project the deep undef stacktrace");
+            let erly_etf::Term::List { elements, .. } = stacktrace else {
+                panic!("the deep undef must retain its stacktrace list");
+            };
+            let Some(erly_etf::Term::Tuple(frame)) = elements.first() else {
+                panic!("the deep undef must retain its original first frame");
+            };
+            assert_eq!(frame.len(), 4);
+            assert_eq!(
+                frame[0],
+                erly_etf::Term::Atom(
+                    erly_symbols::Atom::from_str("no_such_module_anywhere").unwrap(),
+                )
+            );
+            assert_eq!(
+                frame[1],
+                erly_etf::Term::Atom(erly_symbols::Atom::from_str("huge_gaping_hole").unwrap(),)
+            );
+            assert_eq!(frame[2], erly_etf::Term::Nil);
         }
         other => panic!("expected Raised for a deep undef, got {other:?}"),
     }

@@ -234,6 +234,27 @@ impl Scenario {
     }
 }
 
+// A source/build yield is a dispatch of the same original process. It
+// cannot permit another fixture process to cross the asserted order boundary.
+fn ordered_exit(scheduler: &mut Scheduler, expected: &Pid) -> RunResult {
+    for _ in 0..DRIVE_BUDGET {
+        match scheduler.run_one() {
+            RunResult::Yielded(pid) | RunResult::Waiting(pid) if &pid == expected => {}
+            RunResult::Exited(pid, reason, value) if &pid == expected => {
+                return RunResult::Exited(pid, reason, value);
+            }
+            RunResult::Drained
+            | RunResult::ResidentActionWait(_)
+            | RunResult::ProfileDeliveryWait
+            | RunResult::TraceLifecycleWait => {
+                scheduler.park_for_io_public(10);
+            }
+            result => panic!("original dispatch order requires {expected:?}: {result:?}"),
+        }
+    }
+    panic!("original ordered process exceeded its existing drive budget")
+}
+
 fn run_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -293,7 +314,7 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
         "the call instruction and one selected yield callback each charge once before the caller returns to the runnable queue",
     );
 
-    let second = scenario.next_for(&[&yielder, &peer]);
+    let second = ordered_exit(&mut scenario.scheduler, &peer);
     let RunResult::Exited(second_pid, SchedulerExitReason::Normal, second_value) = second else {
         panic!("the same-priority peer must run before the yielder resumes: {second:?}")
     };
@@ -331,7 +352,7 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
         Some((2, ProcessStatus::Runnable)),
         "the tail call instruction and one callback each charge once before the caller returns to the runnable queue",
     );
-    let second = tail_scenario.next_for(&[&tail]);
+    let second = ordered_exit(&mut tail_scenario.scheduler, &tail);
     let RunResult::Exited(exit_pid, SchedulerExitReason::Normal, value) = second else {
         panic!("the deferred tail return must exit directly without replay: {second:?}")
     };
@@ -459,13 +480,13 @@ fn selected_process_flag_priority_controls_the_next_requeue() {
         Some(dreamvm_process::ProcessPriority::High),
         "the real process_flag call commits high priority before requeue",
     );
-    let second = scheduler.run_one();
+    let second = ordered_exit(&mut scheduler, &raise);
     let RunResult::Exited(second_pid, SchedulerExitReason::Normal, second_value) = second else {
         panic!("the high-priority caller must run again before its normal peer: {second:?}")
     };
     assert_eq!(second_pid, raise);
     assert_eq!(decode(second_value), vec![Token::Atom("raised".to_owned())]);
-    let third = scheduler.run_one();
+    let third = ordered_exit(&mut scheduler, &peer);
     let RunResult::Exited(third_pid, SchedulerExitReason::Normal, third_value) = third else {
         panic!("the normal peer must run after the high-priority caller exits: {third:?}")
     };

@@ -230,9 +230,9 @@ impl Scenario {
                 RunResult::Exception(pid, error) if &pid == entry => {
                     panic!("selected observation raised outside its catcher: {error:?}")
                 }
-                RunResult::Yielded(pid) if &pid == entry => {
-                    panic!("a synchronous selected observation yielded")
-                }
+                // Synchronous BEAM behavior can require bounded postlease
+                // source/build turns before the original observation returns.
+                RunResult::Yielded(pid) if &pid == entry => {}
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                     panic!("node terminated while driving selected observation")
                 }

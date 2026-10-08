@@ -17,9 +17,8 @@
 //!   - `native_cb_probe:tag(9)`      == `{ok, 9}`          (compound term)
 //!   - `catch native_cb_probe:boom()` == `{'EXIT', byebye}` (a raise, OTP catch)
 //!
-//! The default runtime also returns the OTP `undef` shape for an unresolved
-//! target. Selected unresolved-target parity remains a later lifecycle cut and
-//! currently closes the result receiver.
+//! Unresolved targets retain the original callback until its caught
+//! `{'EXIT', undef}` result is published by the same selected lifecycle.
 //!
 //! Skips when the pinned `erlc` is absent (the differential fixtures cannot be
 //! generated), matching the repo's other erlc-gated tests.
@@ -214,7 +213,7 @@ fn native_callback_delivers_exit_shape_on_a_raise() {
 
 #[test]
 
-fn selected_unresolvable_target_closes_until_lifecycle_parity_lands() {
+fn selected_unresolvable_target_publishes_the_original_undef_callback() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -230,16 +229,25 @@ fn selected_unresolvable_target_closes_until_lifecycle_parity_lands() {
         match receiver.try_recv() {
             Err(dreamvm_sched::NativeCallbackTryRecvError::Empty) => continue,
             Err(dreamvm_sched::NativeCallbackTryRecvError::Closed) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
+                panic!("the unresolved callback must publish its original result");
             }
             Err(dreamvm_sched::NativeCallbackTryRecvError::Projection(error)) => {
                 panic!("an unresolved target must not project a result: {error}")
             }
-            Ok(result) => panic!("selected unresolved parity is not implemented: {result:?}"),
+            Ok(result) => {
+                assert_eq!(
+                    result,
+                    EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(atom("EXIT")),
+                        EtfTerm::Atom(atom("undef")),
+                    ])
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
         }
     }
-    panic!("selected unresolved target did not close within the slot budget");
+    panic!("selected unresolved target did not publish within the slot budget");
 }
 
 // ---------------------------------------------------------------------------

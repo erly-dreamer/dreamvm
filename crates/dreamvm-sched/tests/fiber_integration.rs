@@ -154,6 +154,39 @@ fn project(value: OwnedTerm) -> EtfTerm {
     dreamvm_etf::owned_to_etf(value).expect("project canonical owned result")
 }
 
+fn install_receive_trace(
+    sched: &mut Scheduler,
+    tracee: &dreamvm_term::Pid,
+    tracer: &dreamvm_term::Pid,
+) {
+    let flags = dreamvm_trace::flags::TRACE_RECEIVE;
+    sched
+        .test_with_resident_mut_preserving_membership(tracee, |process| {
+            process.flags.trace_flags |= flags;
+            process.flags.tracer = Some(tracer.clone());
+        })
+        .expect("receive tracee is resident");
+    let vm = sched.vm_registries();
+    let mut trace = vm.trace.write().expect("canonical trace registry");
+    let reservation = trace
+        .reserve_selected_tracee(0, 1)
+        .expect("admit receive association");
+    drop(
+        trace
+            .publish_selected_tracee(
+                &reservation,
+                tracee.clone(),
+                dreamvm_trace::registry::SelectedTraceePublication::Set {
+                    flags,
+                    association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                        dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
+                    ),
+                },
+            )
+            .expect("publish original receive association"),
+    );
+}
+
 fn take_events(sched: &mut Scheduler, pid: &dreamvm_term::Pid) -> Vec<EtfTerm> {
     let mut events = Vec::new();
     while let Some(event) = sched
@@ -563,12 +596,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
     });
     let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "receiver"));
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
-    sched
-        .test_with_resident_mut_preserving_membership(&fiber_pid, |proc| {
-            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
-            proc.flags.tracer = Some(tracer_pid.clone());
-        })
-        .expect("fiber process exists");
+    install_receive_trace(&mut sched, &fiber_pid, &tracer_pid);
 
     // Drive until parked on recv-any.
     let mut parked = false;
@@ -848,10 +876,9 @@ fn cleared_recv_any_timer_cannot_wake_a_later_park() {
     let _ = sched.run_one();
     assert!(!sched.has_pollable_traps());
 
-    // Force the old deadline to the front without waiting a minute. Its ref
-    // was cleared by the first message, so it must not publish the trap for
-    // this unrelated, later receive.
-    assert_eq!(sched.test_expire_timers(u64::MAX), 1);
+    // Successful selected receive cancels the original timer, so forcing
+    // its old deadline cannot deliver a wake into this later receive.
+    assert_eq!(sched.test_expire_timers(u64::MAX), 0);
     assert!(
         !sched.has_pollable_traps(),
         "an expired stale timer must not wake the fiber's later mailbox park"
@@ -924,12 +951,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
     // tracing when a message becomes visible in the mailbox, even when the
     // current receive expression does not match it.
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
-    sched
-        .test_with_resident_mut_preserving_membership(&fiber_pid, |proc| {
-            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
-            proc.flags.tracer = Some(tracer_pid.clone());
-        })
-        .expect("fiber exists");
+    install_receive_trace(&mut sched, &fiber_pid, &tracer_pid);
     assert!(
         sched.test_deliver_owned_message(&fiber_pid, OwnedTerm::portable_small(99).unwrap()),
         "non-matching message delivery"

@@ -52,13 +52,19 @@ fn trace_enable_failed(error: dreamvm_host_runtime::EvalError) -> ! {
 fn scheduler_with_trace_fixture() -> Scheduler {
     let mut scheduler =
         common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
-        .expect("parse trace_events fixture");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower trace_events fixture");
-    let activated = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate trace fixture through the canonical module owner");
-    scheduler.register_module(activated);
+    // OTP's erlang:trace/3 is a loaded Erlang wrapper around the canonical
+    // erts_internal:trace/3 provider. This minimal fixture scheduler supplies
+    // the same pinned preloaded modules instead of assuming ambient OTP code.
+    for fixture in ["otp/erlang", "otp/erts_internal", "trace_events"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse committed trace wrapper or fixture");
+        let module: DreamModule =
+            lower(&repr, &BifTable::new()).expect("lower committed trace wrapper or fixture");
+        let activated = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate trace wrapper or fixture through the canonical module owner");
+        scheduler.register_module(activated);
+    }
     scheduler
 }
 
