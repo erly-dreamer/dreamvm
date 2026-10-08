@@ -9305,7 +9305,7 @@ fn selected_ioctl_encoded_flag_error(args: BifArgs<'_>) -> Result<bool, Exceptio
         let Some(tag) = value.with_tuple_element(0, |field| field.as_atom())? else {
             return Ok(false);
         };
-        if !tag?.is_some_and(|tag| tag.as_str() == tags[0]) {
+        if tag?.is_none_or(|tag| tag.as_str() != tags[0]) {
             return Ok(false);
         }
         if tags.len() == 1 {

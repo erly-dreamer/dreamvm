@@ -1073,9 +1073,13 @@ pub(crate) fn recvmmsg_ordinal(
         message.count = header.msg_len as usize;
         value.bytes.truncate(message.count.min(data_capacity));
         message.flags = header.msg_hdr.msg_flags;
-        message
-            .control
-            .truncate((header.msg_hdr.msg_controllen as usize).min(control_capacity));
+        // libc uses size_t on Linux/Android and socklen_t on BSD targets.
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "msg_controllen has a platform-specific integer type"
+        )]
+        let control_len = header.msg_hdr.msg_controllen as usize;
+        message.control.truncate(control_len.min(control_capacity));
         let family_offset = std::mem::offset_of!(libc::sockaddr, sa_family);
         // SAFETY: address storage was completely initialized before the call;
         // the bounded sockaddr family field is read without alignment assumptions.
