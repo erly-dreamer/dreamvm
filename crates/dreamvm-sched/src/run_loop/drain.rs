@@ -1122,6 +1122,33 @@ impl Scheduler {
             return true;
         }
 
+        // The accepted hard-load candidate owns publication independently of
+        // its caller. Use its existing reply-fence interrupt path before any
+        // generic parked signal fold can consume the retained fatal signal.
+        let retained_load_binary_barrier = self
+            .kernel
+            .with_resident(pid, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.pending_purge_scan.as_ref())
+                    .is_some_and(|scan| {
+                        scan.is_hard
+                            && scan.purpose
+                                == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary
+                    })
+            })
+            .unwrap_or(false)
+            || self
+                .kernel
+                .with_beam_task(pid, |task| {
+                    task.interp.has_retained_load_binary_signal_barrier()
+                })
+                .unwrap_or(false);
+        if retained_load_binary_barrier {
+            self.interrupt_trap_with_exit_signal(pid);
+            return true;
+        }
+
         if self
             .kernel
             .with_beam_task(pid, |task| task.pending_post_dispatch_gc.is_some())

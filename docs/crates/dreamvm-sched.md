@@ -2656,7 +2656,11 @@ post-load BEAM instruction. A nonfatal exit during an ordinary purge keeps its
 trap and services an accepted process-liveness reply through the FIFO signal
 prefix. Converting the earlier trapped exit does not resume bytecode or cancel
 the scan; folding its following reply releases the existing purge barrier.
-Fatal signals retain the hard-load candidate barrier above without this fold.
+Fatal signals retain the hard-load candidate barrier above without this fold. Ordinary slot-entry
+signal nomination and parked Service wakeup also preserve this exact hard-load
+scan or final-result barrier. They use the original reply-fence interrupt
+consumer rather than the generic signal fold; final publication still precedes
+fatal delivery and no post-call BEAM instruction runs.
 The exact hard-load scan still completes its own admitted liveness reply
 fences. The same guarded arrival owner installs the accepted prefix, then the
 inbox owner selects replies by their existing wait identity. Fatal signals,

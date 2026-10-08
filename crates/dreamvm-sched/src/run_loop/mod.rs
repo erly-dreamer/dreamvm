@@ -5142,6 +5142,16 @@ impl Scheduler {
                     running_slot.drain_high_priority_signals_before_dispatch =
                         terminal_signal_pending;
                     let service_retry_pending = active_kernel.has_pending_resident_service();
+                    let retained_load_binary_barrier =
+                        task.interp.has_retained_load_binary_signal_barrier()
+                            || active_kernel
+                                .process()
+                                .rare_opt()
+                                .and_then(|rare| rare.pending_purge_scan.as_ref())
+                                .is_some_and(|scan| {
+                                    scan.is_hard && scan.purpose
+                                == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary
+                                });
                     // Action intake may already have moved the accepted prefix
                     // into the resident Inbox, or a posted notice may still own it.
                     // General Service folds either FIFO before user execution.
@@ -5149,8 +5159,9 @@ impl Scheduler {
                     // A retained receive coordinate must settle before an
                     // ordinary prefix can mutate its Inbox generation. Terminal
                     // signals still preempt that original task.
-                    if (terminal_signal_pending
-                        || !task.interp.has_active_resident_receive_candidate())
+                    if !retained_load_binary_barrier
+                        && (terminal_signal_pending
+                            || !task.interp.has_active_resident_receive_candidate())
                         && (active_kernel.process().has_pending_signals()
                             || active_kernel.has_current_staged_arrival())
                     {
