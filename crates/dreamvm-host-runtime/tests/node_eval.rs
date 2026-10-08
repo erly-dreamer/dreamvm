@@ -677,7 +677,7 @@ fn accounting_statistics_observe_completed_gc_and_port_work() {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-    for name in ["erlang", "io"] {
+    for name in ["erlang", "erts_internal", "io"] {
         let bytes =
             dreamvm_test_fixtures::otp_fixture_bytes(name).expect("committed OTP wrapper module");
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse OTP wrapper");
