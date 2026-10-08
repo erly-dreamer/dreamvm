@@ -745,12 +745,7 @@ impl FragmentCopyPlan {
                     )
                 })
         });
-        let prequalification_lookup_work = resident
-            .literal_origins
-            .len()
-            .saturating_add(previous_extent)
-            .saturating_add(1)
-            .saturating_mul(128);
+        let prequalification_lookup_work = previous_extent.saturating_add(1).saturating_mul(128);
         let mut all_reused = source.module_literal_source_origin().is_some();
         let mut prequalification_lookups = 0_usize;
         for index in 0..source.root_count() {
@@ -768,18 +763,17 @@ impl FragmentCopyPlan {
                 break;
             }
             prequalification_lookups = prequalification_lookups.saturating_add(1);
-            let coordinate =
-                resident
-                    .lookup_literal_origin(vm, source, root)
-                    .and_then(|coordinate| match coordinate {
-                        Some(coordinate) => Ok(Some(coordinate)),
-                        None => match previous {
-                            Some(previous) => LiveB5Source::lookup_planned_literal_origin(
-                                vm, source, root, previous,
-                            ),
-                            None => Ok(None),
-                        },
-                    });
+            let coordinate = resident
+                .lookup_literal_origin_charging(vm, source, root, &mut *charge)
+                .and_then(|coordinate| match coordinate {
+                    Some(coordinate) => Ok(Some(coordinate)),
+                    None => match previous {
+                        Some(previous) => {
+                            LiveB5Source::lookup_planned_literal_origin(vm, source, root, previous)
+                        }
+                        None => Ok(None),
+                    },
+                });
             let coordinate = match coordinate {
                 Ok(coordinate) => coordinate,
                 Err(failure) => {
@@ -789,34 +783,10 @@ impl FragmentCopyPlan {
             };
             all_reused = coordinate.is_some();
         }
-        if all_reused {
-            // Prequalification and the two ordinary planning lookups may each
-            // scan the complete origin metadata. Account for that extent, not
-            // the immutable backing graph whose objects are never visited.
-            let lookup_extent = resident
-                .literal_origins
-                .len()
-                .saturating_add(previous_extent);
-            let lineage_bytes = source.module_literal_map_lineage().map_or(0, |lineage| {
-                usize::try_from(lineage.retained_requested_bytes()).unwrap_or(usize::MAX)
-            });
-            charge(
-                source.root_count().saturating_mul(
-                    lookup_extent
-                        .saturating_mul(3)
-                        .saturating_add(1)
-                        .saturating_mul(128)
-                        .saturating_add(lineage_bytes),
-                ),
-            );
-        } else {
-            // Root setup and the selected traversal are work. Retaining the
-            // whole immutable module backing does not visit its other roots.
-            charge(source.root_count().saturating_mul(128));
-            // A tuple/cons miss may already have searched the origin ledger
-            // before selecting discovery. Keep that completed attempt's debit.
-            charge(prequalification_lookups.saturating_mul(prequalification_lookup_work));
-        }
+        // Root setup and each attempted lookup remain work even when the
+        // selected roots already have qualified resident origins.
+        charge(source.root_count().saturating_mul(128));
+        charge(prequalification_lookups.saturating_mul(prequalification_lookup_work));
         Self::prepare_with_map_mode(
             source,
             first_direct_index,
@@ -824,7 +794,7 @@ impl FragmentCopyPlan {
             copy_faults,
             FragmentCopyMapMode::DirectOnly,
             Some((resident, vm, previous)),
-            if all_reused { None } else { Some(charge) },
+            Some(charge),
         )
     }
 
@@ -926,6 +896,18 @@ impl FragmentCopyPlan {
         #[cfg(test)]
         let module_literal_hamt_report = ModuleLiteralHamtPlanningReport::default();
 
+        let mut origin_results = HashMap::new();
+        if reuse.is_some()
+            && source.module_literal_source_origin().is_some()
+            && matches!(
+                map_mode,
+                FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly
+            )
+        {
+            origin_results
+                .try_reserve(root_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        }
         let mut states = HashMap::new();
         states
             .try_reserve(root_count)
@@ -1066,16 +1048,22 @@ impl FragmentCopyPlan {
                             })
                     });
                     charge(
-                        resident
-                            .literal_origins
-                            .len()
-                            .saturating_add(previous_extent)
+                        previous_extent
                             .saturating_add(source.detached_module_literal_origins().len())
                             .saturating_add(1)
                             .saturating_mul(128),
                     );
                 }
-                let coordinate = match resident.lookup_literal_origin(vm, source, frame.root)? {
+                let coordinate = match resident.lookup_literal_origin_charging(
+                    vm,
+                    source,
+                    frame.root,
+                    |work| {
+                        if let Some(charge) = charge.as_mut() {
+                            charge(work);
+                        }
+                    },
+                )? {
                     Some(coordinate) => Some(coordinate),
                     None => match previous {
                         Some(previous) => LiveB5Source::lookup_planned_literal_origin(
@@ -1084,6 +1072,10 @@ impl FragmentCopyPlan {
                         None => None,
                     },
                 };
+                origin_results
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                origin_results.insert(locus, coordinate);
                 if coordinate.is_some() {
                     states.insert(locus, VisitState::Complete);
                     continue;
@@ -1311,6 +1303,15 @@ impl FragmentCopyPlan {
         let mut reused_by_locus = HashMap::new();
         if let Some((resident, vm, previous)) = reuse {
             for root in &discovered {
+                if let Some(coordinate) = origin_results.get(&FragmentLocus::from(*root)) {
+                    if let Some(coordinate) = coordinate {
+                        reused_by_locus
+                            .try_reserve(1)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        reused_by_locus.insert(FragmentLocus::from(*root), *coordinate);
+                    }
+                    continue;
+                }
                 if let Some(charge) = charge.as_mut() {
                     let previous_extent = previous.map_or(0, |(sources, plans)| {
                         sources
@@ -1328,24 +1329,26 @@ impl FragmentCopyPlan {
                             })
                     });
                     charge(
-                        resident
-                            .literal_origins
-                            .len()
-                            .saturating_add(previous_extent)
+                        previous_extent
                             .saturating_add(source.detached_module_literal_origins().len())
                             .saturating_add(1)
                             .saturating_mul(128),
                     );
                 }
-                let coordinate = match resident.lookup_literal_origin(vm, source, *root)? {
-                    Some(coordinate) => Some(coordinate),
-                    None => match previous {
-                        Some(previous) => LiveB5Source::lookup_planned_literal_origin(
-                            vm, source, *root, previous,
-                        )?,
-                        None => None,
-                    },
-                };
+                let coordinate =
+                    match resident.lookup_literal_origin_charging(vm, source, *root, |work| {
+                        if let Some(charge) = charge.as_mut() {
+                            charge(work);
+                        }
+                    })? {
+                        Some(coordinate) => Some(coordinate),
+                        None => match previous {
+                            Some(previous) => LiveB5Source::lookup_planned_literal_origin(
+                                vm, source, *root, previous,
+                            )?,
+                            None => None,
+                        },
+                    };
                 if let Some(coordinate) = coordinate {
                     reused_by_locus
                         .try_reserve(1)

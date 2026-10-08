@@ -22309,6 +22309,23 @@ impl<'owner> LiveB5Source<'owner> {
         fragment: &FragmentHeapCopySource,
         root: ResolvedFragmentRoot,
     ) -> Result<Option<LiteralResidentCoordinate>, FragmentHeapCopyRejection> {
+        self.lookup_literal_origin_charging(vm, fragment, root, |_| {})
+    }
+
+    fn lookup_literal_origin_charging(
+        &self,
+        vm: &crate::vm_identity::VmIdentityDomain,
+        fragment: &FragmentHeapCopySource,
+        root: ResolvedFragmentRoot,
+        mut charge: impl FnMut(usize),
+    ) -> Result<Option<LiteralResidentCoordinate>, FragmentHeapCopyRejection> {
+        charge(
+            fragment
+                .detached_module_literal_origins()
+                .len()
+                .saturating_add(1)
+                .saturating_mul(128),
+        );
         let Some((origin, source_root)) = Self::literal_origin_for_fragment(fragment, root) else {
             return Ok(None);
         };
@@ -22318,6 +22335,7 @@ impl<'owner> LiveB5Source<'owner> {
             ));
         }
         let first = self.literal_origins.partition_point(|entry| {
+            charge(128);
             entry
                 .origin
                 .compare_origin(origin)
@@ -22327,6 +22345,7 @@ impl<'owner> LiveB5Source<'owner> {
         let Some(entry) = self.literal_origins[first..]
             .iter()
             .take_while(|entry| {
+                charge(128);
                 entry
                     .origin
                     .compare_origin(origin)
@@ -29557,19 +29576,16 @@ impl RegionSetOwner {
                     ));
                 }
                 for ordinal in 0..fragment.root_count() {
-                    charge(
-                        source
-                            .literal_origins
-                            .len()
-                            .saturating_add(fragment.detached_module_literal_origins().len())
-                            .saturating_add(1)
-                            .saturating_mul(128),
-                    );
                     let root = fragment
                         .resolve_root(ordinal)
                         .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
                     if source
-                        .lookup_literal_origin(&lease.vm_identity_domain(), fragment, root)?
+                        .lookup_literal_origin_charging(
+                            &lease.vm_identity_domain(),
+                            fragment,
+                            root,
+                            &mut charge,
+                        )?
                         .is_none()
                     {
                         all_reused = false;
@@ -29604,19 +29620,16 @@ impl RegionSetOwner {
                         let fragment = sources
                             .get(*source_index)
                             .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                        charge(
-                            source
-                                .literal_origins
-                                .len()
-                                .saturating_add(fragment.detached_module_literal_origins().len())
-                                .saturating_add(1)
-                                .saturating_mul(128),
-                        );
                         let root = fragment
                             .resolve_root(*root)
                             .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
                         let coordinate = source
-                            .lookup_literal_origin(&lease.vm_identity_domain(), fragment, root)?
+                            .lookup_literal_origin_charging(
+                                &lease.vm_identity_domain(),
+                                fragment,
+                                root,
+                                &mut charge,
+                            )?
                             .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
                         *output = match coordinate {
                             LiteralResidentCoordinate::Direct { space, index, kind } => {

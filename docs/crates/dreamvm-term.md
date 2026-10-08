@@ -56,7 +56,13 @@ plan charge their root and origin-metadata work. Other attempts charge only
 selected discovery frames, fields, origin lookups, inline payload copies and
 local planning scratch as that work is attempted. The sealed module backing
 can contain unrelated literals; retaining it does not charge those unvisited
-roots. Refusal preserves completed work charges and the original source.
+roots. The sole resident origin vector is ordered by original Fragment and
+resolved-root identity; lookup still qualifies activation, VM and resident word.
+Selected lookups charge attempted key comparisons and equal-key activation
+checks. One immutable planning invocation reuses its qualified lookup results,
+including misses. Refusal preserves completed work charges and the original
+source. Metadata insertion and relocation require a work charge before
+publication.
 Unsupported families decline before map or descriptor payload preparation.
 
 Call-trace argument publication can normalize a qualified match context's
