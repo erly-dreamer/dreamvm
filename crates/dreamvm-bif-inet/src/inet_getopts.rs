@@ -1232,7 +1232,6 @@ pub(crate) fn classic_control_getopts(
             37 => "low_msgq_watermark",
             38 => "netns",
             39 => "show_econnreset",
-            40 => "line_delimiter",
             41 => "tclass",
             43 => "recvtos",
             44 => "recvtclass",
@@ -1263,11 +1262,9 @@ pub(crate) fn classic_control_getopts(
             return Err(Error::Driver("einval"));
             continue;
         }
-        let outcome = if id == 40 {
-            GetoptOutcome::Value(Value::Integer(i64::from(snapshot.soft.line_delimiter)))
-        } else {
-            getopts_pair(name, &snapshot.state())
-        };
+        // OTP inet_fill_opts omits INET_LOPT_LINE_DELIM from its query switch.
+        // The accepted setter remains independent of GETOPTS support.
+        let outcome = getopts_pair(name, &snapshot.state());
         let value = match outcome {
             GetoptOutcome::Value(value) => value,
             GetoptOutcome::Omit => continue,

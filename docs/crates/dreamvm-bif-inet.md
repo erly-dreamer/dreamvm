@@ -1853,3 +1853,7 @@ independent of active delivery credit. No placeholder linked driver supplies
 classic metadata. This current query covers completed descriptor births;
 transient accepting/connecting and driver busy state remain unrepresented by
 the existing classic backend and require their original operation joins.
+
+Canonical classic GETOPTS rejects `line_delimiter` with `einval`, as pinned
+OTP `inet_fill_opts` does. Its accepted SETOPTS value still controls the
+original line framing source; setter support does not imply query support.
