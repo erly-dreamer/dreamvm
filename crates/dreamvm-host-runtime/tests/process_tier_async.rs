@@ -79,8 +79,7 @@ fn vm_with_process_limit(limit: u32) -> SchedulerRuntime {
         AtomTable::default(),
         ProcessLimit::new(limit).expect("test process limit is nonzero"),
         PendingWorkLimits::new(),
-    )
-    .expect("qualified test VM clock");
+    );
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 

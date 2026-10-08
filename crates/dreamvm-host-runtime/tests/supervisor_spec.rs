@@ -64,7 +64,6 @@ fn scheduler_with_process_capacity(user_slots: u32) -> Scheduler {
             ProcessLimit::new(user_slots).expect("test process capacity is nonzero"),
             PendingWorkLimits::new(),
         )
-        .expect("qualified test VM clock")
     }
 }
 
