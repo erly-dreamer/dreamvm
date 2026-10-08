@@ -5546,3 +5546,12 @@ stays installed through the saved-frame scan; the existing prepared liveness
 reply publishes after resident and task loans end. Public SystemTasks and
 unrelated control requests stay installed, and no target bytecode runs before
 the independently owned code result resolves the fatal-defer barrier.
+
+Direct RustHost mailbox publication advances the original runtime-released
+startup gate before requiring active attachment roots. It reuses the exact
+PID, directory generation, attachment key, resident execution kind and gate
+identity checks of native source-effect admission. A retained off-VM call can
+cut off the queued ReleaseDrive request after replacement readiness becomes
+visible; receiver admission therefore cannot wait for that same suffix. The
+queued release remains idempotent, and an unreleased or foreign gate still
+refuses publication with the original sender, alias and message retained.

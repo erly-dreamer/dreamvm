@@ -63695,6 +63695,19 @@ impl ProcessKernel {
         from: Option<dreamvm_resources::SelectedMessageFrom>,
         monitor_down: Option<DreamRef>,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        // The replacement body may already have acknowledged readiness while
+        // its original ReleaseDrive request remains in the startup FIFO. A
+        // retained off-VM call cuts off that FIFO, so waiting for the request
+        // here would deadlock its own receiver admission. Advance only the
+        // same already-released runtime gate, with the existing exact resident
+        // and attachment qualification. The queued request remains idempotent.
+        if let Some(generation) = self
+            .state
+            .pid_directory_handle()
+            .directory_generation(target)
+        {
+            self.release_runtime_host_gate_for_effect(target, generation);
+        }
         let receive_vm = self.vm_registries.clone();
         let Some((directory, key)) = self.host_attachments.active_identity(target) else {
             return Err(ResidentMailboxPublicationFailure::RustHostOwner);
@@ -73913,8 +73926,7 @@ impl ProcessKernel {
     }
 
     /// Advance only the exact runtime-released attachment before its first effect.
-    #[cfg(not(feature = "beam"))]
-    fn release_native_host_gate_for_effect(
+    fn release_runtime_host_gate_for_effect(
         &mut self,
         pid: &DreamPid,
         generation: DirectoryGeneration,
@@ -78145,7 +78157,7 @@ impl ProcessKernel {
                 generation,
                 op,
             } => {
-                self.release_native_host_gate_for_effect(&subject, generation);
+                self.release_runtime_host_gate_for_effect(&subject, generation);
                 let op = match op {
                     dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted {
                         outcome,

@@ -1177,7 +1177,6 @@ impl HostAttachmentStore {
     }
 
     /// Borrow only an exact activated attachment whose installed runtime released its gate.
-    #[cfg(any(not(feature = "beam"), test))]
     pub(crate) fn released_gated_identity(
         &self,
         pid: &Pid,
