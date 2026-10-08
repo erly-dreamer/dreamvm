@@ -420,8 +420,14 @@ Both the configured-node and on-demand paths call
 `DreamNode::drive_scheduler_once` for ordered scheduler queue drains, peer
 polling, backpressure events, and BEAM-visible node-state updates. Both paths
 hold the node, listener task, and EPMD lease in `DistributionRuntime`, which
-owns the listener-before-drain and peers-before-EPMD shutdown order. The CLI
-still supplies the surrounding scheduler batches, reconnect cadence, and
+owns the listener-before-drain and peers-before-EPMD shutdown order. Graceful
+signal shutdown closes external admission before hooks and resident drain,
+but explicitly seals the term domain only after accepted cleanup and the
+final distribution worker drain. A deadline still bounds application cleanup.
+Selected init-stop and immediate or forced halt retain their existing shared
+halt seals. Their later dynamic-worker quiescence needs a sealed teardown
+consumer; this signal-order correction does not change those halt semantics.
+The CLI still supplies the surrounding scheduler batches, reconnect cadence, and
 process shutdown policy. Immediately before polling, the node step sizes a
 quiet-peer read from runnable work, pollable traps, and the nearest scheduler
 timer, retaining its full idle window only when none of those need the loop.

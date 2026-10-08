@@ -5106,6 +5106,7 @@ async fn run_node(
         ""
     };
     distribution.finish_shutdown().await;
+    scheduler.begin_vm_shutdown();
     let shutdown_msg = if dynamic_remsh {
         "dreamvm daemon: shutdown complete (dynamic peer closed)".to_owned()
     } else if config.dist.erl_dist_port.is_some() {
@@ -10959,6 +10960,7 @@ async fn drive_scheduler_until_signal(
             if let Some(distribution) = on_demand.take() {
                 finish_on_demand_dist(distribution, scheduler, &handle);
             }
+            scheduler.begin_vm_shutdown();
             if let Some(c) = code {
                 halt_code_drive.store(c, Ordering::Relaxed);
             }
@@ -10977,14 +10979,10 @@ async fn drive_scheduler_until_signal(
             // effective deadline is published before the outer async
             // waiter reads it.
             if begin_teardown_drive.load(Ordering::Relaxed) && !teardown_started {
-                // The async owner has accepted a signal for the whole VM.
-                // Seal VM-wide publication before any scheduler-local drain;
-                // sibling wind-down remains local cleanup under this decision.
-                if scheduler.has_pending_init_stop() {
-                    scheduler.begin_cooperative_shutdown();
-                } else {
-                    scheduler.begin_vm_shutdown();
-                }
+                // Stop external admission while accepted hooks and residents
+                // finish. Their original term domain remains open until the
+                // graceful drain completes or its deadline expires.
+                scheduler.begin_cooperative_shutdown();
                 if let Some(distribution) = on_demand.as_mut() {
                     handle.block_on(distribution.begin_shutdown());
                 }
@@ -11479,12 +11477,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 
     // A selected stop announces shutdown before AC callbacks. Keep accepted
     // callback admission open until the retained Heart protocol completes.
-    let pending_stop = scheduler.has_pending_init_stop();
-    if pending_stop {
-        scheduler.begin_cooperative_shutdown();
-    } else {
-        scheduler.begin_vm_shutdown();
-    }
+    scheduler.begin_cooperative_shutdown();
 
     // Apply kernel env hooks: run shutdown_func (if configured) and update the
     // deadline from shutdown_timeout (if set and no CLI value was provided).
