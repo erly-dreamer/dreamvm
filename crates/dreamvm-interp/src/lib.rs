@@ -73475,7 +73475,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let native_boundary_scope =
             enter_interpreter_external_callsite(module, self.process.ip, dest);
         #[cfg(feature = "test-observability")]
-        if native_boundary_scope.is_some() {
+        if native_boundary_scope.is_some()
+            && !self
+                .process
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| {
+                    self.process
+                        .validate_resident_stateless_bif_replay(
+                            holder.target,
+                            ResidentStatelessBifSite::CallExt,
+                            Register::X(0),
+                            Label::NO_FAIL,
+                            false,
+                            &module.shared(),
+                            *arity as usize,
+                        )
+                        .is_ok()
+                })
+        {
             record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
         }
         // The opcode `arity` operand and `dest.arity` are the same value for a
@@ -73822,7 +73840,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let native_boundary_scope =
             enter_interpreter_external_callsite(module, self.process.ip, dest);
         #[cfg(feature = "test-observability")]
-        if native_boundary_scope.is_some() {
+        if native_boundary_scope.is_some()
+            && !self
+                .process
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| {
+                    self.process
+                        .validate_resident_stateless_bif_replay(
+                            holder.target,
+                            ResidentStatelessBifSite::CallExtOnly,
+                            Register::X(0),
+                            Label::NO_FAIL,
+                            true,
+                            &module.shared(),
+                            *arity as usize,
+                        )
+                        .is_ok()
+                })
+        {
             record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
         }
         // Borrow the MFA name views directly from `dest`. `dest` is rooted in

@@ -1941,7 +1941,9 @@ The separate nondefault `test-observability` feature also exposes exact
 interpreter-side native-boundary attribution. `CallExt` and `CallExtOnly`
 derive a definition identity from the loaded module generation and containing
 function entry, then hold an exact BEAM-offset and target-MFA scope through the
-shared dispatch funnel. A selected static BIF records dispatch, argument
+shared dispatch funnel. A qualified same-site resident BIF terminal replay
+keeps that scope for mismatch masking but does not record another callsite hit.
+A selected static BIF records dispatch, argument
 materialization, reduction-cost evaluation and precharge, post-body extra-cost
 drain, and successful X0 result installation. Mismatched nested callsites mask
 an outer scope instead of inheriting its attribution.
