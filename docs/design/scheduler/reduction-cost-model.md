@@ -11,17 +11,21 @@ unfinished accounting work lives in [the project backlog](../../process/backlog.
 ## Compatibility target
 
 OTP uses a budget of 4,000 reductions for an ordinary scheduler turn
-(`CONTEXT_REDS` in `erts/emulator/beam/erl_vm.h`). Most dispatched instructions
-consume one reduction. Guard tests and a few fused instruction shapes consume
-none. BIFs and garbage collection can consume additional reductions for work
-that is not represented by bytecode instructions.
+(`CONTEXT_REDS` in `erts/emulator/beam/erl_vm.h`). Its ordinary baseline
+charges function calls and returns, not each dispatched instruction. In the
+pinned JIT, function ingress pays the call charge and returns pay separately
+(`jit/x86/instr_common.cpp` and `instr_call.cpp`). BIF and NIF calls have their
+own call boundaries in `instr_bif.cpp`. Arithmetic, moves, guards and
+construction instructions do not acquire a charge merely by executing.
+Runtime operations and garbage collection can add explicit work charges.
 
 DREAM follows the same model:
 
 - `LatencyPolicy::SLOT_BUDGET` is 4,000.
-- `StandardCost` assigns the per-instruction baseline. Type tests, comparison
-  guards, receive-loop internals, and the separately lowered `Deallocate`
-  instruction keep their OTP-compatible special costs.
+- `StandardCost` charges one reduction for a call or return and zero for
+  other instructions. DREAM pays at the call site rather than function ingress.
+- Receive scans, sends, BIF bodies and collection charge their observed work
+  separately from that baseline.
 - `ProcessImpl::fcalls` holds the remaining budget for the current turn.
 - A preemptible process yields at a call boundary when the budget is spent.
 - The scheduler adds the work from the completed turn to the process's
@@ -56,10 +60,21 @@ does not invent a proportional charge for them.
 ### Instruction and call baseline
 
 The interpreter subtracts `StandardCost::cost(instruction)` on the executed
-path. Calls, normal instructions, and most BIF opcodes cost one. Guard and
-comparison instructions cost zero where OTP does not dispatch through the
-ordinary reduction path. Tail-call lowering keeps `Deallocate` free so a
-lowered `Deallocate` plus `CallOnly` still has OTP's one-reduction call cost.
+path. Local, external, fun and apply calls, plus returns, cost one. Other
+instructions cost zero in this model. Tail-call lowering keeps `Deallocate`
+free so a lowered `Deallocate` plus `CallOnly` pays one call charge.
+
+Inline arithmetic reached through `Bif` or `GcBif` suppresses its registered
+fixed call baseline. Dynamic descriptor costs and body-reported extra work
+still charge; native and external-call arithmetic retain their registered
+baseline. Fitting canonical Small arithmetic can complete directly without
+constructing a result graph. Unsupported operands and retained operations
+keep their original accounted dispatch path.
+
+This is the default model. A custom scheduling policy can supply a different
+`CostModel`, and BIF costs are scaled by that policy's explicit multiplier.
+The separate instruction-count slot cap bounds call-free execution without
+adding process-visible reductions.
 
 `process_info(self(), reductions)` includes the current turn's in-flight spend
 in addition to the cumulative count from completed turns. This makes a process
@@ -278,6 +293,9 @@ operations that still need that ownership model, including allocator-backed
 
 The main executable contracts are:
 
+- `crates/dreamvm-cli/tests/dream_reduction_model_diff.rs`: pinned-OTP
+  marginal call and return charges across arithmetic, guards and construction,
+  including the explicit external-BIF residual;
 - `crates/dreamvm/tests/bif_reduction_cost.rs`: real-BEAM growth and sibling
   interleaving for proportional BIFs;
 - `crates/dreamvm-gc/tests/gc_reduction_count_oracle.rs`: the GC formula over
