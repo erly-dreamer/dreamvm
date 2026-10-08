@@ -182,6 +182,17 @@ impl crate::classic_port::ClassicPortResource {
         operation: u32,
         data: &[u8],
     ) -> Result<Option<PreparedClassicControlQuery>, ()> {
+        if operation == 0x03f1_a300 + 16 {
+            // inet_drv.c GETSTATUS ignores request data and returns the
+            // original descriptor state as four big-endian bytes.
+            let status = self.control_descriptor_status().ok_or(())?;
+            let mut reply = Vec::new();
+            reply.try_reserve_exact(5).map_err(|_| ())?;
+            reply.push(1);
+            reply.extend_from_slice(&status.to_be_bytes());
+            let activity = self.activity_source().ok_or(())?.reserve()?;
+            return Ok(Some(PreparedClassicControlQuery { reply, activity }));
+        }
         let resource = self.as_resource_ref();
         let reply = match query(
             &resource,

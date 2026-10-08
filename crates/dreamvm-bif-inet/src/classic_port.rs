@@ -583,6 +583,45 @@ impl ClassicPortResource {
     pub(crate) fn control_port(&self) -> &dreamvm_term::Port {
         &self.port
     }
+    // INET_F_ACTIVE denotes an established TCP connection, not active
+    // message delivery. These original allocations exist only after their
+    // bind/listen/connect birth has completed (inet_drv.c INET_STATE_*).
+    pub(crate) fn control_descriptor_status(&self) -> Option<u32> {
+        match &self.resource {
+            ClassicResource::Listener(resource) => resource
+                .with_value(|state| {
+                    if state.clone_inner().kind().is_some() {
+                        1 | 8
+                    } else {
+                        0
+                    }
+                })
+                .ok(),
+            ClassicResource::Connected(resource) => resource
+                .with_value(|state| {
+                    if state
+                        .clone_inner()
+                        .closed
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        0
+                    } else {
+                        1 | 4
+                    }
+                })
+                .ok(),
+            ClassicResource::Datagram(resource) => resource
+                .with_value(|state| {
+                    if state.clone_inner().is_closed() {
+                        0
+                    } else {
+                        1
+                    }
+                })
+                .ok(),
+        }
+    }
+
     pub(crate) fn control_active_mode(
         &self,
     ) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {

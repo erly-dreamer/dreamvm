@@ -1838,3 +1838,12 @@ bytes and the native interface index through the existing raw socket-option
 authority. Codec refusal returns native invalid/value so the shipped wrapper
 retains the original option and value graph in its error. Kernel refusal keeps
 its actual errno. Existing IPv6 option differential evidence covers this path.
+
+Canonical classic GETSTATUS queries borrow the original admitted listener,
+connected TCP or UDP allocation and its durable close state. The raw reply
+uses the pinned four-byte descriptor grammar and existing admitted control
+activity/result carrier. INET_F_ACTIVE denotes connection establishment,
+independent of active delivery credit. No placeholder linked driver supplies
+classic metadata. This current query covers completed descriptor births;
+transient accepting/connecting and driver busy state remain unrepresented by
+the existing classic backend and require their original operation joins.
