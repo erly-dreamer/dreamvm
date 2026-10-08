@@ -2301,6 +2301,13 @@ impl Scheduler {
             kernel.state().process_capacity_epoch(),
         ));
 
+        // A bare scheduler has the same canonical query lane as a wired set.
+        // Set assembly replaces this local topology before any sibling runs.
+        kernel.install_substrate_query_router(
+            0,
+            vec![kernel.substrate_query_sender()],
+            vec![Arc::clone(&io.sched_inbox_notify)],
+        );
         let pending_profile_events = PendingSelectedSystemProfiles::new(&env.vm_registries);
         kernel.activate_embedded_shutdown_authority();
         let mut sched = Self {

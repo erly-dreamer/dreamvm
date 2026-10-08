@@ -450,7 +450,8 @@ fn wire_scheduler_refs(
     scheds[0].install_crashdump_targets(crashdump_targets);
     let cross_sched_activity = Arc::new(dreamvm_resources::CrossSchedulerActivity::new(n));
 
-    for scheduler in scheds.iter_mut() {
+    for (home, scheduler) in scheds.iter_mut().enumerate() {
+        scheduler.install_substrate_query_router(home, query_senders.clone(), notifies.clone());
         scheduler.install_process_capacity_notifies(notifies.clone());
 
         scheduler.install_trace_delivered_routes(Arc::clone(&trace_delivered_routes));
@@ -477,7 +478,6 @@ fn wire_scheduler_refs(
         let dist_routes = Arc::new(dist_routes);
         for (i, sched) in scheds.iter_mut().enumerate() {
             sched.install_dist_inbox_routes(Arc::clone(&dist_routes));
-            sched.install_substrate_query_router(i, query_senders.clone(), notifies.clone());
             let host_resolver = Arc::clone(home_of);
             sched.install_host_op_router(
                 i,

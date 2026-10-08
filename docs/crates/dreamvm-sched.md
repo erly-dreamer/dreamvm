@@ -566,6 +566,12 @@ withdrawn request. The same prepared purpose resumes its original BEAM,
 native-fiber, debugger, or Rust-host completion with a consumed payload;
 no second reply source or queue is installed.
 
+A bare scheduler installs its actual local substrate-query sender and wake
+notification at home zero. Scheduler-set assembly installs the final canonical
+query topology for every home, including a one-scheduler set, before execution.
+Selected system information therefore qualifies the real local query owner
+without a fabricated scheduler-ID fallback.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler
