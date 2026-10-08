@@ -63,6 +63,8 @@ pub enum CodeServiceOperationKind {
     IsLoaded,
     /// `code:which/1`.
     Which,
+    /// `code:get_object_code/1`.
+    GetObjectCode,
     /// `code:where_is_file/1`.
     WhereIsFile,
     /// The off-thread release-install validation query.
@@ -73,7 +75,7 @@ pub enum CodeServiceOperationKind {
 
 impl CodeServiceOperationKind {
     /// Number of closed operation classes.
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 27;
 
     /// Every operation class in stable report order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -100,6 +102,7 @@ impl CodeServiceOperationKind {
         Self::Delete,
         Self::IsLoaded,
         Self::Which,
+        Self::GetObjectCode,
         Self::WhereIsFile,
         Self::ReleaseInstallCheck,
         Self::NativeInfo,
@@ -132,6 +135,7 @@ impl CodeServiceOperationKind {
             Self::Delete => "delete",
             Self::IsLoaded => "is_loaded",
             Self::Which => "which",
+            Self::GetObjectCode => "get_object_code",
             Self::WhereIsFile => "where_is_file",
             Self::ReleaseInstallCheck => "release_install_check",
             Self::NativeInfo => "native_info",
@@ -958,6 +962,7 @@ impl CodeServiceOperation {
             Self::Delete { .. } => CodeServiceOperationKind::Delete,
             Self::IsLoaded(_) => CodeServiceOperationKind::IsLoaded,
             Self::Which(_) => CodeServiceOperationKind::Which,
+            Self::GetObjectCode(_) => CodeServiceOperationKind::GetObjectCode,
             Self::WhereIsFile(_) => CodeServiceOperationKind::WhereIsFile,
             Self::ReleaseInstallCheck { .. } => CodeServiceOperationKind::ReleaseInstallCheck,
         }
@@ -990,6 +995,7 @@ impl CodeServiceOperation {
             | Self::Delete { .. }
             | Self::IsLoaded(_)
             | Self::Which(_)
+            | Self::GetObjectCode(_)
             | Self::WhereIsFile(_)
             | Self::ReleaseInstallCheck { .. } => 0,
         };

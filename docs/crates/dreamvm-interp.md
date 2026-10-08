@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+Selected `code:get_object_code/1` reads the canonical code-path source without
+loading or activating a module. Its retained code-service reply owns the raw
+bytes and absolute filename through complete-root result publication. Missing
+or unreadable sources and non-basename module names return `error`, matching
+OTP's code-server query; virtual sources use the same code-path reader as loads.
+
 Dynamic apply retains the original resident atom registry coordinates while
 projecting its module and function. Loaded error-handler helpers republish
 those exact canonical atoms; name-only lookup wrappers with dummy indices

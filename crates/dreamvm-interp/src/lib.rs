@@ -61511,7 +61511,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let name = owner.atom(function.name).atom().clone();
-        if !matches!(name.as_str(), "which" | "where_is_file" | "priv_dir") {
+        if !matches!(
+            name.as_str(),
+            "which" | "get_object_code" | "where_is_file" | "priv_dir"
+        ) {
             return None;
         }
         self.try_intercept_code(
@@ -62557,6 +62560,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let selected_query_operation = match (module_name, func_name, arity) {
             ("code", "all_available", 0) => Some(CodeServiceOperation::AllAvailable),
+            ("code", "get_object_code", 1) => {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let module = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_atom().map_err(|_| ())?.ok_or(())
+                })
+                .ok()?;
+                Some(CodeServiceOperation::GetObjectCode(module))
+            }
             ("code" | "code_server", "is_loaded", 1) => {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
                 let module = with_selected_resident_term(terms, self.process.x_regs[0], |value| {

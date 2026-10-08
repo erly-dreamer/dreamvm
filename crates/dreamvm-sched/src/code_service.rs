@@ -667,15 +667,29 @@ pub(super) enum CodeServiceValue {
     Owned(OwnedTerm),
     Atom(Atom),
     Charlist(Vec<u32>),
+    ObjectCode {
+        module: Atom,
+        bytes: Vec<u8>,
+        filename: Vec<u32>,
+    },
     IntegerList(Vec<num_bigint::BigInt>),
-    Tuple2Atoms { first: Atom, second: Atom },
+    Tuple2Atoms {
+        first: Atom,
+        second: Atom,
+    },
     AllAvailable(Vec<CodeAvailableEntry>),
     LoadedFile(CodeFilename),
     ModuleStatuses(Vec<(Atom, Atom)>),
     AtomList(Vec<Atom>),
-    ReleaseInstallCheck { decision: Atom, vsn: Vec<u32> },
+    ReleaseInstallCheck {
+        decision: Atom,
+        vsn: Vec<u32>,
+    },
     ErrorList(Vec<(Atom, Atom)>),
-    ModuleException { tag: Atom, modules: Vec<Atom> },
+    ModuleException {
+        tag: Atom,
+        modules: Vec<Atom>,
+    },
     NativeImports(Vec<NativeImportMfa>),
 }
 
@@ -919,6 +933,7 @@ fn is_concurrent_query(operation: &CodeServiceOperation) -> bool {
             | CodeServiceOperation::ModifiedModules
             | CodeServiceOperation::IsLoaded(_)
             | CodeServiceOperation::Which(_)
+            | CodeServiceOperation::GetObjectCode(_)
             | CodeServiceOperation::WhereIsFile(_)
             | CodeServiceOperation::ReleaseInstallCheck { .. }
     )
@@ -1059,6 +1074,16 @@ impl CodeServiceValue {
             Self::Owned(_) => Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm),
             Self::Atom(atom) => builder.atom(atom),
             Self::Charlist(codepoints) => build_code_charlist(builder, codepoints),
+            Self::ObjectCode {
+                module,
+                bytes,
+                filename,
+            } => {
+                let module = builder.atom(module)?;
+                let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                let filename = build_code_charlist(builder, filename)?;
+                builder.tuple(&[module, binary, filename])
+            }
             Self::IntegerList(integers) => build_code_integer_list(builder, integers),
             Self::Tuple2Atoms { first, second } => {
                 let first = builder.atom(first)?;
@@ -1658,6 +1683,32 @@ fn prepare_query(
             };
             Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
         }
+        CodeServiceOperation::GetObjectCode(module) => {
+            // OTP code_server:get_object_code rejects non-basename module
+            // names, then reads the path source without loading or lowering it.
+            let name = module.as_str();
+            let basename = !name.contains('/');
+            #[cfg(windows)]
+            let basename = basename && !name.contains('\\') && name.chars().nth(1) != Some(':');
+            let resolved = basename
+                .then(|| path.resolve_module(&module).ok().flatten())
+                .flatten();
+            let result = resolved
+                .and_then(|resolved| {
+                    let filename = if resolved.filename.is_absolute() {
+                        resolved.filename
+                    } else {
+                        std::env::current_dir().ok()?.join(resolved.filename)
+                    };
+                    Some(CodeServiceValue::ObjectCode {
+                        module,
+                        bytes: resolved.bytes,
+                        filename: filename.to_string_lossy().chars().map(u32::from).collect(),
+                    })
+                })
+                .unwrap_or_else(|| atom("error"));
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
+        }
         CodeServiceOperation::WhereIsFile(filename) => {
             let result = path
                 .where_is_file(&filename)
@@ -1707,6 +1758,7 @@ fn prepare_operation(
                 | CodeServiceOperation::Delete { .. }
                 | CodeServiceOperation::IsLoaded(_)
                 | CodeServiceOperation::Which(_)
+                | CodeServiceOperation::GetObjectCode(_)
                 | CodeServiceOperation::WhereIsFile(_)
                 | CodeServiceOperation::ReleaseInstallCheck { .. }
         )

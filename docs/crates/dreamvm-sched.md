@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Selected `code:get_object_code/1` reads the canonical code-path source without
+loading or activating a module. Its retained code-service reply owns the raw
+bytes and absolute filename through complete-root result publication. Missing
+or unreadable sources and non-basename module names return `error`, matching
+OTP's code-server query; virtual sources use the same code-path reader as loads.
+
 Ordinary Cons fitting settlement borrows the same running heap scope and saved
 dispatch owner. It resolves both original inputs before destination publication
 and uses the existing bounded nonmoving Cons transaction. A miss installs the

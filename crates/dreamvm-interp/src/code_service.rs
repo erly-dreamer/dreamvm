@@ -661,6 +661,8 @@ pub enum CodeServiceOperation {
     IsLoaded(Atom),
     /// `code:which/1`.
     Which(Atom),
+    /// `code:get_object_code/1`, reading bytes without loading the module.
+    GetObjectCode(Atom),
     /// `code:where_is_file/1`.
     WhereIsFile(String),
     /// Off-thread release-registry check behind `release_handler` installs.
