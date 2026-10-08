@@ -213,9 +213,6 @@ fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
     )
     .expect("write throw_reason escript");
 
-    // Plain ~p uses undefined map order (io_lib_format.erl defaults
-    // maps_order to undefined; io_lib_pretty uses maps:iterator/2). Sort only
-    // the nested map projection, preserving its exact keys and values.
     let result_lines = |out: &str| -> Vec<String> {
         out.lines()
             .filter(|l| l.starts_with("RES:"))
@@ -317,6 +314,9 @@ fn dream_emulator_log_event_shape_matches_otp() {
     )
     .expect("write emulator_event escript");
 
+    // Plain ~p uses undefined map order (io_lib_format.erl defaults
+    // maps_order to undefined; io_lib_pretty uses maps:iterator/2). Sort only
+    // the nested map projection, preserving its exact keys and values.
     let result_lines = |out: &str| -> Vec<String> {
         out.lines()
             .filter(|l| l.starts_with("RES:"))
