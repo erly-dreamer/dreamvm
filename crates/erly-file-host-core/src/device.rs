@@ -169,7 +169,54 @@ fn parse_encoding(enc: &Term) -> Option<UnicodeMode> {
 // FileIoDevice
 // ---------------------------------------------------------------------------
 
-/// One open file's device state: the OS handle and the read buffer / mode.
+enum FileBacking {
+    Host(std::fs::File),
+    Immutable(std::io::Cursor<Vec<u8>>),
+}
+
+impl Read for FileBacking {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Host(file) => file.read(bytes),
+            Self::Immutable(bytes_source) => bytes_source.read(bytes),
+        }
+    }
+}
+
+impl Seek for FileBacking {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Host(file) => file.seek(position),
+            Self::Immutable(bytes) => bytes.seek(position),
+        }
+    }
+}
+
+impl Write for FileBacking {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Host(file) => file.write(bytes),
+            Self::Immutable(_) => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Host(file) => file.flush(),
+            Self::Immutable(_) => Ok(()),
+        }
+    }
+}
+
+impl FileBacking {
+    fn sync_all(&self) -> std::io::Result<()> {
+        match self {
+            Self::Host(file) => file.sync_all(),
+            Self::Immutable(_) => Ok(()),
+        }
+    }
+}
+
+/// One open file's device state: its backing and the read buffer / mode.
 ///
 /// Mirrors `file_io_server.erl`'s `#state{handle, owner, mref, buf,
 /// read_mode, unic}` minus `owner` / `mref`: the owner monitor lives in the
@@ -178,8 +225,8 @@ fn parse_encoding(enc: &Term) -> Option<UnicodeMode> {
 /// them. The device is pure-by-construction over the request protocol; it
 /// never reaches back to the substrate.
 pub struct FileIoDevice {
-    /// The open OS file handle.
-    file: std::fs::File,
+    /// The original open handle or immutable virtual bytes and cursor.
+    file: FileBacking,
     /// Bytes read from the file but not yet consumed by a request, in the
     /// file's on-disk encoding (`file_io_server.erl` `#state.buf`).
     buf: Vec<u8>,
@@ -339,7 +386,7 @@ impl FileIoDevice {
         }
         let file = opts.open(abs_path)?;
         Ok(FileIoDevice {
-            file,
+            file: FileBacking::Host(file),
             buf: Vec::new(),
             read_mode,
             unic,
@@ -347,6 +394,19 @@ impl FileIoDevice {
             eof: false,
             get_until: None,
         })
+    }
+
+    /// Use the original immutable bytes with the ordinary device protocol.
+    pub(crate) fn from_immutable(bytes: Vec<u8>, read_mode: ReadMode, unic: UnicodeMode) -> Self {
+        Self {
+            file: FileBacking::Immutable(std::io::Cursor::new(bytes)),
+            buf: Vec::new(),
+            read_mode,
+            unic,
+            write: false,
+            eof: false,
+            get_until: None,
+        }
     }
 
     /// Decode and serve one `{io_request, From, ReplyAs, Request}` /
@@ -1750,6 +1810,47 @@ mod tests {
         ));
         // A {bof, Negative} is rejected (badarg upstream).
         assert!(decode_position(&Term::Tuple(vec![atom_t(b"bof"), Term::Integer(-1)])).is_none());
+    }
+
+    #[test]
+    fn immutable_device_preserves_read_position_and_rejects_writes() {
+        let mut device = FileIoDevice::from_immutable(
+            b"alpha\nbeta\n".to_vec(),
+            ReadMode::Binary,
+            UnicodeMode::Latin1,
+        );
+        let mut first = [0; 6];
+        device
+            .file
+            .read_exact(&mut first)
+            .expect("read original bytes");
+        assert_eq!(&first, b"alpha\n");
+        assert_eq!(device.file.seek(SeekFrom::Start(0)).expect("rewind"), 0);
+        let mut all = Vec::new();
+        device
+            .file
+            .read_to_end(&mut all)
+            .expect("read after rewind");
+        assert_eq!(all, b"alpha\nbeta\n");
+        assert!(!device.write);
+        assert_eq!(
+            device
+                .file
+                .write(b"changed")
+                .expect_err("immutable backing")
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
+        device
+            .file
+            .seek(SeekFrom::Start(0))
+            .expect("rewind unchanged backing");
+        all.clear();
+        device
+            .file
+            .read_to_end(&mut all)
+            .expect("read unchanged bytes");
+        assert_eq!(all, b"alpha\nbeta\n");
     }
 
     #[test]

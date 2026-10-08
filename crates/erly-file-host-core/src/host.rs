@@ -143,6 +143,19 @@ impl PreparedFileEvent {
     /// `tokio::task::spawn_blocking`; blocking and custom runtimes may call it
     /// directly on their designated drive or worker thread.
     pub fn execute(self) -> CompletedFileEvent {
+        self.execute_with_virtual_file_reader(|_| None)
+    }
+
+    /// Execute with an embedding's canonical immutable virtual-file reader.
+    ///
+    /// Only an open request consults the reader. A recognized file becomes the
+    /// same streaming device, owning those original bytes through close or
+    /// owner death. Write and append modes return `eacces` for that backing.
+    /// An unrecognized path retains ordinary rooted filesystem handling.
+    pub fn execute_with_virtual_file_reader(
+        self,
+        read_virtual: impl FnOnce(&std::path::Path) -> Option<Vec<u8>>,
+    ) -> CompletedFileEvent {
         let Self {
             envelope,
             root,
@@ -150,9 +163,14 @@ impl PreparedFileEvent {
             request,
         } = self;
         let outcome = match request {
-            FileRequest::Open { path, modes } => {
-                execute_open(&root, &config, envelope.from_pid.clone(), path, modes)
-            }
+            FileRequest::Open { path, modes } => execute_open(
+                &root,
+                &config,
+                envelope.from_pid.clone(),
+                path,
+                modes,
+                read_virtual,
+            ),
             other => CompletedOutcome::Reply(dispatch(&root, &config, other)),
         };
         CompletedFileEvent { envelope, outcome }
@@ -487,6 +505,7 @@ fn execute_open(
     owner: Pid,
     path: std::path::PathBuf,
     modes: OpenModes,
+    read_virtual: impl FnOnce(&std::path::Path) -> Option<Vec<u8>>,
 ) -> CompletedOutcome {
     let (read_mode, unic, read, write, append) = match modes {
         OpenModes::NotAList => {
@@ -504,6 +523,15 @@ fn execute_open(
         } => (read_mode, unic, read, write, append),
     };
 
+    if let Some(bytes) = read_virtual(&path) {
+        if write || append {
+            return CompletedOutcome::Reply(encode_posix_error(&PosixError::Eacces));
+        }
+        return CompletedOutcome::Opened {
+            owner,
+            device: Box::new(FileIoDevice::from_immutable(bytes, read_mode, unic)),
+        };
+    }
     let abs = match root.resolve(&path) {
         Ok(path) => path,
         Err(error) => return CompletedOutcome::Reply(encode_posix_error(&error)),

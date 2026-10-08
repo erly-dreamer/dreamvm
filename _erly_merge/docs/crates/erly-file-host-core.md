@@ -1,5 +1,12 @@
 # erly-file-host-core
 
+An embedding may supply a canonical immutable virtual-file reader to
+`PreparedFileEvent::execute_with_virtual_file_reader`. Recognized read-only
+files use the original streaming device state machine with owned cursor bytes.
+Owner monitoring, get_until callbacks, position, replies and close remain the
+same device protocol. Write and append opens on that backing return `eacces`;
+unrecognized paths retain rooted filesystem handling.
+
 Status: ready
 Release: v0.1
 Layer: 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
