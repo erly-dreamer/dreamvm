@@ -82,11 +82,19 @@ fn ranch_acceptor_model_echo_round_trip() {
     let script = BootScript {
         name: "ranch_acceptor_model_echo".into(),
         version: "1.0".into(),
-        instructions: vec![BootInstruction::Apply(ApplyEntry {
-            module: atom("ranch_acceptor_model_echo"),
-            function: atom("run"),
-            args: vec![],
-        })],
+        // The public TCP wrapper reads its default module from real inet_db.
+        instructions: vec![
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("inet_db"),
+                function: atom("start"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("ranch_acceptor_model_echo"),
+                function: atom("run"),
+                args: vec![],
+            }),
+        ],
     };
 
     let outcome = BootExecutor::new(&mut sched)

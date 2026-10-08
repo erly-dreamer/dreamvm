@@ -120,6 +120,21 @@ fn tcp_client_active_probe() {
         .expect("tokio runtime");
     let _guard = runtime.handle().enter();
 
+    // Initialize the genuine default-module owner before spawning the socket probe.
+    dreamvm_sched::BootExecutor::new(&mut sched)
+        .run(&dreamvm_code_server::BootScript {
+            name: "inet-db-startup".into(),
+            version: "1.0".into(),
+            instructions: vec![dreamvm_code_server::BootInstruction::Apply(
+                dreamvm_code_server::ApplyEntry {
+                    module: erly_symbols::Atom::from_utf8(b"inet_db").expect("module atom"),
+                    function: erly_symbols::Atom::from_utf8(b"start").expect("function atom"),
+                    args: vec![],
+                },
+            )],
+        })
+        .expect("inet_db initializes the original TCP defaults");
+
     let run_fn = sched.atom_table().intern("run").expect("atom table cap");
     let module_idx = sched
         .atom_table()

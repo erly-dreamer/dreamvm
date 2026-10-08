@@ -8,6 +8,12 @@
 -export([run/0]).
 
 run() ->
+    %% The bare scheduler fixture needs the same real inet defaults that kernel
+    %% startup installs on stock OTP before the child enters gen_tcp:listen.
+    case whereis(inet_db) of
+        undefined -> {ok, _InetDb} = inet_db:start();
+        _ -> ok
+    end,
     %% `supervisor:start_link` LINKS the supervisor to this driver, so the
     %% supervisor's own `shutdown` exit would otherwise propagate back and kill
     %% the driver before it can observe the teardown. Trap exits so that

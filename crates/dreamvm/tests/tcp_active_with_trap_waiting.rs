@@ -55,11 +55,19 @@ fn tcp_active_with_trap_waiting() {
     let script = BootScript {
         name: "tcp_active_with_trap_waiting".into(),
         version: "1.0".into(),
-        instructions: vec![BootInstruction::Apply(ApplyEntry {
-            module: atom("tcp_active_with_trap_waiting"),
-            function: atom("run"),
-            args: vec![],
-        })],
+        // The public TCP wrapper reads its default module from real inet_db.
+        instructions: vec![
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("inet_db"),
+                function: atom("start"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("tcp_active_with_trap_waiting"),
+                function: atom("run"),
+                args: vec![],
+            }),
+        ],
     };
 
     let outcome = BootExecutor::new(&mut sched)
