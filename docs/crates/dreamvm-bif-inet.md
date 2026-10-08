@@ -1721,6 +1721,12 @@ original-caller notice admission, port-data registration, and fatal-close
 settlement join. Its Linux ancillary syscall reuses the current safe host
 control surface; other hosts retain the existing unsupported-control boundary.
 
+The safe IPv4 ancillary adapter checks the original signed TOS value before
+converting it to the host API's byte. Values outside the byte range return
+`einval` rather than wrapping into another successful datagram. Pinned OTP's
+`inet_drv.c::compile_ancillary_data` supplies the full original integer to
+`sendmsg`; the original admitted command accounting and reply remain unchanged.
+
 Output-empty subscriptions are preadmitted associations in the existing
 SocketStats history. The snapshot and duplicate insertion share its scalar
 lock; zero transfers original notices out before queue publication and wake

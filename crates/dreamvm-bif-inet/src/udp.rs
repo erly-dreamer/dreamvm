@@ -5253,10 +5253,16 @@ async fn send_classic_udp_controls(
             ControlMessage, MsgFlags, SockaddrIn, SockaddrIn6, UnixAddr, sendmsg,
         };
         let dummy = 0_i32;
-        let tos = controls.map(|control| match control {
-            Some(ClassicUdpControl::Tos(value)) => value as u8,
-            _ => 0,
-        });
+        // OTP inet_drv.c compile_ancillary_data passes IP_TOS as the original
+        // int. The safe host API takes a byte, so reject rather than truncate
+        // an out-of-range int into a different successful datagram.
+        let mut tos = [0_u8; 2];
+        for (index, control) in controls.iter().enumerate() {
+            if let Some(ClassicUdpControl::Tos(value)) = control {
+                tos[index] = u8::try_from(*value)
+                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            }
+        }
         let mut native = std::array::from_fn::<_, 2, _>(|_| ControlMessage::Ipv4Ttl(&dummy));
         let mut count = 0;
         for (index, control) in controls.iter().enumerate() {
