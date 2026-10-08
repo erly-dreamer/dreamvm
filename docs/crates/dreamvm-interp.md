@@ -2655,13 +2655,15 @@ path. Destination publication remains the canonical prepared-build commit.
 
 Exact equality of qualified Small, Atom and Nil operands bypasses graph
 semantic admission only while the original holder and workspace are clear.
-It charges scalar comparison work and leaves the graph read barrier untouched.
+This bounded scalar guard carries no reduction charge, matching OTP, and
+leaves the graph read barrier untouched.
 Retained graph operations continue through their original rooted protocol.
 
 Arithmetic ordering of two qualified Small operands uses their signed values
 under the same clear-holder, clear-workspace and activated-VM checks. Both
-original lexical owners qualify before the scalar comparison charges its
-existing work unit. Floats, big integers and compound values retain the
+original lexical owners qualify before the bounded scalar comparison. Like
+OTP inline guards it carries no reduction charge. Floats, big integers and
+compound values retain the
 canonical semantic pair, including numeric coercion and retained retries.
 
 The same clear-state exact-equality probe also observes the peer's qualified

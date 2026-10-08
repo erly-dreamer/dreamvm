@@ -57194,7 +57194,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     _ => None,
                 };
                 if let Some(equal) = equal {
-                    charge_lexical_semantic_work(fcalls, 1);
                     return Ok(equal);
                 }
             }
@@ -57252,7 +57251,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .map_err(|_| InterpError::MalformedLexicalOperand),
                     })?;
                 if let Some(right_small) = right_small {
-                    charge_lexical_semantic_work(fcalls, 1);
                     return Ok(left_small.cmp(&right_small));
                 }
             }
