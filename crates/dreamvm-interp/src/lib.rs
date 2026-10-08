@@ -54118,7 +54118,10 @@ fn runtime_dispatch_requires_register_restore(step: &Result<DispatchStep, Interp
 ///
 /// Every listed request either owns its expanded arguments in a process
 /// holder or is source-free. Call-trace evaluation retains its target
-/// identity, routes, and workspace. Trace-pattern compilation retains its
+/// identity, routes, and workspace. A selected map query owns its expanded
+/// operands and result in the original map holder, so outer apply registers
+/// must be restored before its same-IP terminal replay. Trace-pattern
+/// compilation retains its
 /// already detached source or compiled program, and an enable or disable
 /// generation conflict reconstructs its source-free request after replay. A
 /// runtime-debugger send retains its message roots and route in the resident
@@ -54137,6 +54140,7 @@ fn selected_dynamic_mfa_requires_register_restore(
             step,
             Err(InterpError::ModuleActivationPending { .. }
                 | InterpError::StatelessBifDispatchRequested { .. }
+                | InterpError::GetMapElementsSettlementRequested { .. }
                 | InterpError::CallablePurgePending { .. }
                 | InterpError::SelectedCallTraceEmissionRequested { .. }
                 | InterpError::SelectedTraceSemanticService { .. }

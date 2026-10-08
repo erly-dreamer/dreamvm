@@ -2710,3 +2710,8 @@ bank, whose dead caller slots now contain nil. This follows OTP's call ABI:
 `emu/ops.tab` lowers `call_only` to direct callee dispatch, and
 `beam_common.c` saves only the current callee's arity-sized argument prefix on
 context switch. It does not reinstate the discarded advisory GC-live model.
+
+Dynamic `apply/2,3` restores its original invocation registers when a selected
+map query suspends. The original map holder already owns and inventories its
+expanded operands and result; its qualified same-IP replay publishes that
+result once. The key and map cannot become the module and function on replay.
