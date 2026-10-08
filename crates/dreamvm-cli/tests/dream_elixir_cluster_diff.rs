@@ -85,6 +85,9 @@ fn two_dream_elixir_nodes_form_a_cluster() {
     let a_node = format!("{a_short}@127.0.0.1");
     let cookie = "dream_elixir_cluster_cookie";
 
+    // The pinned Elixir Process.sleep/1 infinity clause is an indefinite
+    // receive. Retain this service until its original Reaped owner stops it;
+    // an independent finite sleep must not expire during node A startup.
     // --- Node B: a long-lived distributed dream Elixir node (the cluster peer) ---
     let b = Command::new(dream_bin())
         .arg("elixir")
@@ -94,7 +97,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
             "--cookie",
             cookie,
             "-e",
-            "Process.sleep(60000)",
+            "Process.sleep(:infinity)",
         ])
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
@@ -105,7 +108,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
         eprintln!("skip: could not spawn node B");
         return;
     };
-    let _b = Reaped(b_child);
+    let mut peer = Reaped(b_child);
 
     if !epmd_has(&otp_root, &b_short, Duration::from_secs(25)) {
         eprintln!(
@@ -140,24 +143,27 @@ fn two_dream_elixir_nodes_form_a_cluster() {
         .lines()
         .find(|l| l.starts_with("CLUSTER "))
         .unwrap_or_else(|| {
-            panic!("no CLUSTER line from node A.\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            panic!("no CLUSTER line from node A. Peer exit: {:?}.\nstdout:\n{stdout}\nstderr:\n{stderr}", peer.0.try_wait())
         });
 
     // The epmd gate proved distribution forms here, so any divergence is a real bug.
     assert!(
         line.contains("ping=:pong"),
         "node A's Node.ping(B) must return :pong (two dreamvm elixir nodes cluster); got {line:?}\n\
-         stderr:\n{stderr}"
+         stderr:\n{stderr}\nPeer exit: {:?}",
+        peer.0.try_wait()
     );
     assert!(
         line.contains(&b_node),
         "after the ping, node A's Node.list() must include {b_node}; got {line:?}\n\
-         stderr:\n{stderr}"
+         stderr:\n{stderr}\nPeer exit: {:?}",
+        peer.0.try_wait()
     );
     assert!(
         line.contains(&format!("rpc=:\"{b_node}\"")),
         "cross-node :erpc.call(B, :erlang, :node, []) must return B's node name \
          {b_node:?} (proves cross-node request/response delivery); got {line:?}\n\
-         stderr:\n{stderr}"
+         stderr:\n{stderr}\nPeer exit: {:?}",
+        peer.0.try_wait()
     );
 }
