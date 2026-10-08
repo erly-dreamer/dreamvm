@@ -6003,10 +6003,10 @@ impl<'store> RunLease<'store> {
         Ok(())
     }
 
-    /// Withdraw only the original accepted-start source under this terminal's
-    /// exact closing claim. The interpreter's prepared result remains rooted.
+    /// Withdraw a root-free original birth source under this terminal's exact
+    /// closing claim. Accepted-start result words remain interpreter roots.
     #[cfg(feature = "beam")]
-    pub(crate) fn take_accepted_port_start_retirement(
+    pub(crate) fn take_port_birth_retirement(
         &mut self,
         closing: &PreparedClosingResident,
         owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
@@ -6017,9 +6017,13 @@ impl<'store> RunLease<'store> {
         else {
             return None;
         };
-        let accepted = matches!(task.pending_resident_materialization.as_ref(),
-            Some(crate::task::PendingResidentMaterialization::RootlessTrace(source))
-                if source.has_accepted_port_start_endpoint());
+        let accepted = match task.pending_resident_materialization.as_ref() {
+            Some(crate::task::PendingResidentMaterialization::ClassicBirth(_)) => true,
+            Some(crate::task::PendingResidentMaterialization::RootlessTrace(source)) => {
+                source.has_accepted_port_start_endpoint()
+            }
+            _ => false,
+        };
         accepted.then(|| task.pending_resident_materialization.withdraw())
     }
 

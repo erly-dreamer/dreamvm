@@ -12236,8 +12236,23 @@ impl PreparedSelectedResidentTerminal {
     #[cfg(feature = "beam")]
     pub(crate) fn cancel_classic_birth_before_close(
         &mut self,
+        kernel: &mut ProcessKernel,
         table: &mut dreamvm_port::PortTable,
     ) -> std::thread::Result<()> {
+        if self.prepared.cleanup.trace_callback_retirement.is_none() {
+            // A BEAM terminal can preserve its Task through physical close.
+            // Withdraw the original root-free worker before publishing death;
+            // dropping its plain JoinHandle later would detach infinite accept.
+            let mut lease = kernel
+                .residents
+                .lease_selected_closing(&self.closing, self.prepared.cleanup.owner_exit());
+            let closing = lease
+                .prepare_closing_disposition(&self.closing, self.prepared.cleanup.owner_exit());
+            let original =
+                lease.take_port_birth_retirement(&self.closing, self.prepared.cleanup.owner_exit());
+            lease.finish_parked_closing(closing);
+            self.prepared.cleanup.trace_callback_retirement = original;
+        }
         cancel_classic_birth_retirement(&mut self.prepared.cleanup.trace_callback_retirement, table)
     }
 
@@ -12342,10 +12357,8 @@ impl PreparedSelectedResidentTerminal {
                     .lease_selected_closing(&self.closing, self.prepared.cleanup.owner_exit());
                 let closing = lease
                     .prepare_closing_disposition(&self.closing, self.prepared.cleanup.owner_exit());
-                let original = lease.take_accepted_port_start_retirement(
-                    &self.closing,
-                    self.prepared.cleanup.owner_exit(),
-                );
+                let original = lease
+                    .take_port_birth_retirement(&self.closing, self.prepared.cleanup.owner_exit());
                 lease.finish_parked_closing(closing);
                 self.prepared.cleanup.trace_callback_retirement = original;
             }

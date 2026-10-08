@@ -5486,3 +5486,11 @@ reduction receipt, matching OTP erl_term_hashing.c integer-quantum completion
 and bif.c make_small publication. The same hash session owns the original
 source through qualification and retirement. Compound, legacy, pending and
 refused progress preserve existing work charges.
+
+A prepared BEAM terminal withdraws its original root-free classic birth
+worker through the exact closing resident and owner-exit claim before
+scheduler close cleanup. The same cleanup seat then aborts the worker and
+rolls back its unpublished Port admission offloan. An infinite accept cannot
+remain detached after caller death merely because its Task survives until
+physical close. Accepted-start result words remain in interpreter roots;
+the original Home start and owed Out retain their existing completion law.
