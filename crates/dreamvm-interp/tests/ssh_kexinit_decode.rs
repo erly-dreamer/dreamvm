@@ -43,6 +43,10 @@ fn atom(name: &str) -> Term {
 
 fn harness() -> Harness {
     let mut h = Harness::new();
+    // bin_to_list/1 is OTP's public BEAM wrapper over binary_to_list/1.
+    // The lexical provider supplies the primitive, so load its real wrapper.
+    h.load_fixture("otp/binary")
+        .expect("pinned binary wrapper loads");
     h.load_fixture("ssh_kexinit_decode")
         .expect("ssh_kexinit_decode.beam must load");
     h
