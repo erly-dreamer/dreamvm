@@ -78,7 +78,15 @@ impl ClockMonitorRegistryGuard<'_> {
         {
             return Err(ClockMonitorRegistryRejection::DuplicateReference);
         }
-        self.next_generation()?;
+        // Reserve generation space for insertion and every eventual individual
+        // withdrawal, so terminal cleanup cannot encounter exhaustion.
+        let live = u64::try_from(self.cohort.entries.len())
+            .map_err(|_| ClockMonitorRegistryRejection::GenerationExhausted)?;
+        self.cohort
+            .generation
+            .checked_add(live)
+            .and_then(|n| n.checked_add(2))
+            .ok_or(ClockMonitorRegistryRejection::GenerationExhausted)?;
         self.cohort
             .entries
             .try_reserve(1)

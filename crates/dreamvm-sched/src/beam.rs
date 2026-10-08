@@ -2131,6 +2131,7 @@ impl Scheduler {
                 environment,
                 state.identity_domain().clone(),
                 clock,
+                state.clock_monitor_registry(),
             ),
         );
         let module_registry = crate::module_registry::ModuleRegistry::new(

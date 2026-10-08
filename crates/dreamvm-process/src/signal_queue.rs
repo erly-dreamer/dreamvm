@@ -302,6 +302,15 @@ pub enum Signal {
         tag: Option<ResidentSignalRoot>,
     },
 
+    /// Persistent clock-service notification, retaining its original ingress slot.
+    /// The receiver qualifies the active time-offset origin before conversion;
+    /// conversion never consumes that monitor or its custom tag owner.
+    TimeOffsetChange {
+        ref_id: Ref,
+        offset: ResidentSignalRoot,
+        tag: Option<ResidentSignalRoot>,
+    },
+
     /// An incoming monitor request: another process wants to monitor this one.
     ///
     /// When drained, the receiver records the monitor in `monitors_in`.
@@ -678,6 +687,15 @@ impl Signal {
                 let _: &ResidentSignalRoot = reason;
                 let _: &Option<ResidentSignalRoot> = tag;
             }
+            Self::TimeOffsetChange {
+                ref_id,
+                offset,
+                tag,
+            } => {
+                let _: &Ref = ref_id;
+                let _: &ResidentSignalRoot = offset;
+                let _: &Option<ResidentSignalRoot> = tag;
+            }
             Self::Monitor {
                 ref_id,
                 by,
@@ -822,7 +840,7 @@ impl Signal {
                     count(SignalExecutionRootKind::ExitReason);
                 }
             }
-            Self::Down { tag, .. } => {
+            Self::Down { tag, .. } | Self::TimeOffsetChange { tag, .. } => {
                 if tag.is_some() {
                     count(SignalExecutionRootKind::DownTag);
                 }
@@ -885,7 +903,12 @@ impl Signal {
                     visit(SignalExecutionRootKind::ExitReason, reason.word_mut());
                 }
             }
-            Self::Down { reason, tag, .. } => {
+            Self::Down { reason, tag, .. }
+            | Self::TimeOffsetChange {
+                offset: reason,
+                tag,
+                ..
+            } => {
                 if let Some(tag) = tag {
                     visit(SignalExecutionRootKind::DownTag, tag.word_mut());
                 }

@@ -428,6 +428,8 @@ pub struct CookieStore {
 pub struct VmRegistries {
     /// The sole paired clock shared by this VM and all sibling schedulers.
     pub clock: Arc<dreamvm_timer::VmClock>,
+    /// Exact VM clock-monitor locator cohort shared with the process owner.
+    pub clock_monitors: Arc<dreamvm_process::clock_monitor::ClockMonitorRegistry>,
     /// Per-VM source for `erlang:unique_integer/{0,1}`.
     pub(crate) unique_integer_counter: AtomicU64,
     /// Canonical VM identity domain for references minted by selected BIFs.
@@ -1334,6 +1336,7 @@ impl VmRegistries {
             environment,
             identity_domain,
             clock,
+            Arc::new(dreamvm_process::clock_monitor::ClockMonitorRegistry::default()),
         ))
     }
 
@@ -1344,12 +1347,14 @@ impl VmRegistries {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         identity_domain: dreamvm_term::VmIdentityDomain,
         clock: Arc<dreamvm_timer::VmClock>,
+        clock_monitors: Arc<dreamvm_process::clock_monitor::ClockMonitorRegistry>,
     ) -> Self {
         let atomics_magic_references =
             crate::erts_internal::AtomicsMagicReferenceDomain::new(identity_domain.clone());
         let counters_magic_references =
             crate::counters::CountersMagicReferenceDomain::new(identity_domain.clone());
         Self {
+            clock_monitors,
             unique_integer_counter: AtomicU64::new(1),
             identity_domain: identity_domain.clone(),
             counters_magic_references,

@@ -3669,6 +3669,10 @@ pub enum ResidentSignalFoldSnapshot {
         object: crate::MonitorObject,
         tagged: bool,
     },
+    TimeOffsetChange {
+        ref_id: DreamRef,
+        tagged: bool,
+    },
     AliasMessage {
         alias: DreamRef,
         priority: bool,
@@ -6248,6 +6252,12 @@ impl Process {
                 object: object.clone(),
                 tagged: tag.is_some(),
             },
+            Signal::TimeOffsetChange { ref_id, tag, .. } => {
+                ResidentSignalFoldSnapshot::TimeOffsetChange {
+                    ref_id: ref_id.clone(),
+                    tagged: tag.is_some(),
+                }
+            }
             Signal::AliasMsg {
                 alias, priority, ..
             } => ResidentSignalFoldSnapshot::AliasMessage {
@@ -6302,6 +6312,33 @@ impl Process {
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?;
                     let message = builder.tuple(&[tag, reference, process, object, reason])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            ResidentSignalFoldSnapshot::TimeOffsetChange { ref_id, tagged } => {
+                let root_count = 1 + usize::from(tagged);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = if tagged {
+                        builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
+                    } else {
+                        builder.atom(erly_symbols::Atom::known("CHANGE"))?
+                    };
+                    let reference = builder.reference(ref_id)?;
+                    let kind = builder.atom(erly_symbols::Atom::known("time_offset"))?;
+                    let object = builder.atom(erly_symbols::Atom::known("clock_service"))?;
+                    let offset = builder.existing(
+                        roots
+                            .get(usize::from(tagged))
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let message = builder.tuple(&[tag, reference, kind, object, offset])?;
                     let output = builder.tuple(&[message])?;
                     builder.select_result(output)
                 })
@@ -6447,7 +6484,9 @@ impl Process {
                     | ResidentInboxMsgToken::Nil
                     | ResidentInboxMsgToken::MonitorDown(_) => 1,
                 },
-                Signal::Down { .. } | Signal::PortExit { .. } => 1,
+                Signal::Down { .. } | Signal::TimeOffsetChange { .. } | Signal::PortExit { .. } => {
+                    1
+                }
                 _ => 0,
             })
             .ok_or(())?;
@@ -6500,6 +6539,7 @@ impl Process {
                 rare.selected_monitor_tags.remove(&ref_id);
                 ResidentInboxMsgToken::Undefined
             }
+            Signal::TimeOffsetChange { .. } => ResidentInboxMsgToken::Undefined,
             Signal::AliasMsg { token, .. } => token,
             _ => unreachable!("only a converting signal reserves message publication"),
         };

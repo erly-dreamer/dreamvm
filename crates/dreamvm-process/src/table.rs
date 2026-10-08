@@ -2663,6 +2663,7 @@ pub struct ProcessState {
     /// Entries are removed when the alias is explicitly unaliased
     /// (`erlang:unalias/1`), when the monitor is demonitored with flush, or when
     /// the owner process exits.
+    clock_monitors: Arc<crate::clock_monitor::ClockMonitorRegistry>,
     alias_table: SharedAliasRegistry,
 
     /// Local name registry: atom name -> pid-or-port.
@@ -6770,6 +6771,26 @@ fn cleanup_prepared_selected_owner_exit_metadata(
     }
 
     for (reference, target) in monitors_out {
+        if matches!(target, OutgoingMonitorTarget::TimeOffset) {
+            let registry = owner.state().clock_monitor_registry();
+            let locator = {
+                let mut cohort = registry.lock();
+                if cohort
+                    .prepare_remove(pid, reference)
+                    .expect("insertion reserves every terminal withdrawal generation")
+                {
+                    Some(cohort.remove_prepared(pid, reference))
+                } else {
+                    None
+                }
+            };
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(locator))),
+                &mut incident,
+            );
+            continue;
+        }
+
         if let Some(target_pid) = target.process_pid() {
             owner.with_resident_mut(target_pid, |process| {
                 process.remove_incoming_monitor(reference);
@@ -6785,6 +6806,9 @@ fn cleanup_prepared_selected_owner_exit_metadata(
             continue;
         }
         let server = match target {
+            OutgoingMonitorTarget::TimeOffset => {
+                unreachable!("clock locator cleanup precedes remote mapping")
+            }
             OutgoingMonitorTarget::Pid(target) => FiberCallTarget::Pid(target.clone()),
             OutgoingMonitorTarget::Name { name, node, .. } => FiberCallTarget::RemoteName {
                 name: name.clone(),
@@ -6802,6 +6826,9 @@ fn cleanup_prepared_selected_owner_exit_metadata(
             continue;
         }
         let target = match target {
+            OutgoingMonitorTarget::TimeOffset => {
+                unreachable!("clock locator cleanup precedes remote mapping")
+            }
             OutgoingMonitorTarget::Pid(target) => DistMonitorTarget::Pid(target.clone()),
             OutgoingMonitorTarget::Name { name, node, .. } => DistMonitorTarget::Name {
                 node: node.atom().clone(),
@@ -8685,6 +8712,7 @@ impl ProcessState {
             dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
 
             pending_dist_spawn_req_replies: OwnedBatchQueue::new(),
+            clock_monitors: Arc::new(crate::clock_monitor::ClockMonitorRegistry::default()),
             alias_table: crate::alias_registry::new_shared(identity_domain),
             name_registry: crate::name_registry::new_shared(),
             timers,
@@ -9040,6 +9068,13 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn share_inbound_dist_name_monitors_with(&mut self, other: &Self) {
         self.inbound_dist_name_monitors = Arc::clone(&other.inbound_dist_name_monitors);
+        self.clock_monitors = Arc::clone(&other.clock_monitors);
+    }
+
+    /// Borrow the sole VM clock-monitor locator cohort.
+    #[doc(hidden)]
+    pub fn clock_monitor_registry(&self) -> Arc<crate::clock_monitor::ClockMonitorRegistry> {
+        Arc::clone(&self.clock_monitors)
     }
 
     #[doc(hidden)]

@@ -4192,6 +4192,10 @@ enum ResidentSignalRecipeKind {
         object: MonitorObject,
         tagged: bool,
     },
+    TimeOffsetChange {
+        ref_id: Ref,
+        tagged: bool,
+    },
     SystemTask {
         requester: dreamvm_term::Pid,
         kind: StagedSystemTaskKind,
@@ -4248,6 +4252,9 @@ enum PreparedOneRootSignal {
         ref_id: Ref,
         object: MonitorObject,
     },
+    TimeOffsetChange {
+        ref_id: Ref,
+    },
     SystemTask {
         requester: dreamvm_term::Pid,
         kind: StagedSystemTaskKind,
@@ -4275,6 +4282,9 @@ enum PreparedScalarMessageToken {
 
 #[derive(Debug)]
 enum PreparedTwoRootSignal {
+    TimeOffsetChange {
+        ref_id: Ref,
+    },
     DownTagAndReason {
         ref_id: Ref,
         object: MonitorObject,
@@ -4380,6 +4390,12 @@ impl PreparedSignalTarget {
                 storage: _,
                 purpose,
             } => match purpose {
+                PreparedTwoRootSignal::TimeOffsetChange { ref_id } => {
+                    ResidentSignalRecipeKind::TimeOffsetChange {
+                        ref_id,
+                        tagged: true,
+                    }
+                }
                 PreparedOneRootSignal::ExitReason {
                     from,
                     origin,
@@ -4430,6 +4446,12 @@ impl PreparedSignalTarget {
                     object,
                     tagged: false,
                 },
+                PreparedOneRootSignal::TimeOffsetChange { ref_id } => {
+                    ResidentSignalRecipeKind::TimeOffsetChange {
+                        ref_id,
+                        tagged: false,
+                    }
+                }
                 PreparedOneRootSignal::SystemTask { requester, kind } => {
                     ResidentSignalRecipeKind::SystemTask { requester, kind }
                 }
@@ -4544,6 +4566,11 @@ impl PreparedOneRootSignal {
                 reason: crate::signal_queue::ResidentSignalRoot::unpublished(root),
                 tag: None,
             },
+            Self::TimeOffsetChange { ref_id } => Signal::TimeOffsetChange {
+                ref_id,
+                offset: crate::signal_queue::ResidentSignalRoot::unpublished(root),
+                tag: None,
+            },
             Self::SystemTask { requester, kind } => Signal::SystemTask {
                 request_id: crate::signal_queue::ResidentSignalRoot::unpublished(root),
                 requester,
@@ -4576,6 +4603,11 @@ impl PreparedOneRootSignal {
 impl PreparedTwoRootSignal {
     fn install(self, first: ExecutionWord, second: ExecutionWord) -> Signal {
         match self {
+            Self::TimeOffsetChange { ref_id } => Signal::TimeOffsetChange {
+                ref_id,
+                offset: crate::signal_queue::ResidentSignalRoot::unpublished(second),
+                tag: Some(crate::signal_queue::ResidentSignalRoot::unpublished(first)),
+            },
             Self::DownTagAndReason { ref_id, object } => Signal::Down {
                 ref_id,
                 object,
@@ -4623,12 +4655,25 @@ impl PreparedTwoRootSignal {
 impl ResidentSignalPublicationRecipe {
     /// Observe an untagged DOWN before the destination owner qualifies the
     /// monitor origin's custom tag. The exact reference is identity-only.
+    /// Exact persistent origin qualification before destination installation.
+    #[doc(hidden)]
+    pub fn time_offset_reference(&self) -> Option<&Ref> {
+        match &self.kind {
+            ResidentSignalRecipeKind::TimeOffsetChange { ref_id, .. } => Some(ref_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn untagged_down_ref(&self) -> Option<&Ref> {
         match &self.kind {
             ResidentSignalRecipeKind::Down {
                 ref_id,
                 tagged: false,
                 ..
+            }
+            | ResidentSignalRecipeKind::TimeOffsetChange {
+                ref_id,
+                tagged: false,
             } => Some(ref_id),
             _ => None,
         }
@@ -4653,8 +4698,10 @@ impl ResidentSignalPublicationRecipe {
         roots.extend(reason.into_terms());
         debug_assert_eq!(roots.len(), 2);
         self.roots = Some(ResidentSignalOwnedRoots::Batch(roots));
-        let ResidentSignalRecipeKind::Down { tagged, .. } = &mut self.kind else {
-            unreachable!("one qualified untagged DOWN retains its recipe kind")
+        let tagged = match &mut self.kind {
+            ResidentSignalRecipeKind::Down { tagged, .. }
+            | ResidentSignalRecipeKind::TimeOffsetChange { tagged, .. } => tagged,
+            _ => unreachable!("one qualified untagged notification retains its purpose"),
         };
         *tagged = true;
         Ok(())
@@ -5086,6 +5133,26 @@ impl ResidentSignalPublicationRecipe {
         Self::port_exit(from, Some(roots), ResidentSignalExitKind::Abnormal)
     }
 
+    /// Prepare the canonical offset source for one persistent clock notification.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original offset source"
+    )]
+    pub fn time_offset_change(
+        ref_id: Ref,
+        offset: OwnedTermCohort,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exact_owned_roots(
+            Some(ResidentSignalOwnedRoots::Cohort(offset)),
+            1,
+            ResidentSignalRecipeKind::TimeOffsetChange {
+                ref_id,
+                tagged: false,
+            },
+        )
+    }
+
     /// Prepare one monitor DOWN reason.
     #[doc(hidden)]
     #[allow(
@@ -5297,7 +5364,8 @@ impl ResidentSignalPublicationRecipe {
                         .replace(ResidentSignalOwnedRoots::Cohort(replacement)),
                 );
             }
-            ResidentSignalRecipeKind::PortExit { .. }
+            ResidentSignalRecipeKind::TimeOffsetChange { .. }
+            | ResidentSignalRecipeKind::PortExit { .. }
             | ResidentSignalRecipeKind::SystemTask { .. }
             | ResidentSignalRecipeKind::AliasMessage { .. } => {
                 unreachable!("the owner-exit replacement census excludes this recipe")
@@ -5510,6 +5578,19 @@ impl ResidentSignalPublicationRecipe {
                     }
                 }
             }
+            ResidentSignalRecipeKind::TimeOffsetChange { ref_id, tagged } => {
+                if tagged {
+                    PreparedSignalTarget::Two {
+                        storage,
+                        purpose: PreparedTwoRootSignal::TimeOffsetChange { ref_id },
+                    }
+                } else {
+                    PreparedSignalTarget::One {
+                        storage,
+                        purpose: PreparedOneRootSignal::TimeOffsetChange { ref_id },
+                    }
+                }
+            }
             ResidentSignalRecipeKind::SystemTask { requester, kind } => PreparedSignalTarget::One {
                 storage,
                 purpose: PreparedOneRootSignal::SystemTask { requester, kind },
@@ -5578,6 +5659,10 @@ impl ResidentSignalPublicationRecipe {
             } => {
                 let _: &Ref = ref_id;
                 let _: &MonitorObject = object;
+                let _: &bool = tagged;
+            }
+            ResidentSignalRecipeKind::TimeOffsetChange { ref_id, tagged } => {
+                let _: &Ref = ref_id;
                 let _: &bool = tagged;
             }
             ResidentSignalRecipeKind::SystemTask { requester, kind } => {
@@ -9015,6 +9100,7 @@ impl StagedSignal {
             Signal::Exit { .. }
             | Signal::PortExit { .. }
             | Signal::Down { .. }
+            | Signal::TimeOffsetChange { .. }
             | Signal::SystemTask { .. }
             | Signal::AliasMsg { .. } => {
                 panic!("a term-bearing signal requires typed detached staging")
@@ -10609,6 +10695,18 @@ pub enum ResidentStagedFrontPreparation<'drain> {
 
 impl GuardedResidentStagedFront<'_> {
     /// Reference carried by an untagged resident DOWN at this exact front.
+    /// Exact persistent origin carried by this original ingress front.
+    #[doc(hidden)]
+    pub fn time_offset_reference(&self) -> Option<&Ref> {
+        let StagedEntry::Signal(signal) = self.entry.as_ref()? else {
+            return None;
+        };
+        let StagedSignalKind::Resident(recipe) = &signal.0 else {
+            return None;
+        };
+        recipe.time_offset_reference()
+    }
+
     pub(crate) fn untagged_down_ref(&self) -> Option<&Ref> {
         let StagedEntry::Signal(signal) = self.entry.as_ref()? else {
             return None;
@@ -15087,6 +15185,7 @@ impl Inbox {
                     Signal::Exit { .. }
                         | Signal::PortExit { .. }
                         | Signal::Down { .. }
+                        | Signal::TimeOffsetChange { .. }
                         | Signal::AliasMsg { .. }
                 )),
                 InboxEntry::Message { .. } => None,
@@ -15447,7 +15546,7 @@ impl Inbox {
             matches!(
                 &self.entries[i],
                 InboxEntry::Signal(s)
-                    if matches!(&**s, Signal::Down { ref_id, .. } if ref_id == target_ref)
+                    if matches!(&**s, Signal::Down { ref_id, .. } | Signal::TimeOffsetChange { ref_id, .. } if ref_id == target_ref)
             )
         });
         if let Some(i) = pos {
