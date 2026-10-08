@@ -127,6 +127,7 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
     std::fs::create_dir_all(case).expect("create case directory");
     let marker = case.join("rebooted");
     let pid_file = case.join("ospid");
+    let stderr_file = case.join("stderr.log");
 
     // Report the VM's own OS pid, then either end the node or idle long enough
     // for the harness to end it.
@@ -154,7 +155,9 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
         .current_dir(case)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(&stderr_file).expect("create child stderr file"),
+        ))
         .spawn()
         .unwrap_or_else(|error| panic!("start {} under heart: {error}", erl.display()));
 
@@ -190,6 +193,16 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
     // Whatever is left of the node must be gone before the next case starts.
     signal(os_pid, rustix::process::Signal::KILL);
     drain(&mut node);
+    // A missed beat and an unexpected port close both reboot the node. Retain
+    // the watchdog's own reason so a failed comparison distinguishes them.
+    let stderr = std::fs::read(&stderr_file).expect("read child stderr");
+    if !stderr.is_empty() {
+        eprintln!(
+            "{} {ending:?}:\n{}",
+            erl.display(),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
 
     // Check after cleanup so a failed deliberate stop leaves no child behind.
     // A later watchdog kill does not prove the eval ended the node itself.
