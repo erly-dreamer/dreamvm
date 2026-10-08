@@ -1439,7 +1439,9 @@ mod tests {
         );
         let first = first_seed
             .build_persistent_scheduler_with_environment(std::sync::Arc::new(
-                dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>()),
+                dreamvm_resources::env_store::EnvStore::from_pairs(
+                    std::iter::empty::<(&str, &str)>(),
+                ),
             ))
             .expect("clock source initializes before the exact VM is published");
         let sibling = first.new_sibling(dreamvm_sched::SchedulerId(2));
