@@ -45015,11 +45015,13 @@ impl RegionSetOwner {
     /// Excludes external manifests, borrowed literal owners and unpublished
     /// transaction candidates. This is not allocator usable size.
     ///
-    /// # Errors
-    /// Returns rejection if the original published header cannot be qualified.
+    /// # Panics
+    /// Panics if the original published allocation header cannot be qualified.
     #[doc(hidden)]
-    pub fn published_backing_requested_bytes(&self) -> Result<usize, B5ProjectionRejection> {
+    #[must_use]
+    pub fn published_backing_requested_bytes(&self) -> usize {
         self.requested_bytes()
+            .expect("the published heap retains its qualified physical layout")
     }
 
     fn requested_bytes(&self) -> Result<usize, B5ProjectionRejection> {

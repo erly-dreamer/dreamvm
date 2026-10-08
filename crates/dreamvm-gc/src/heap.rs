@@ -9551,10 +9551,7 @@ impl ProcessHeap {
         let cold_words = self.region_set.occupied_cold_record_words();
         let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
         ProcessHeapObservation {
-            allocated_backing_bytes: self
-                .region_set
-                .published_backing_requested_bytes()
-                .expect("the published heap retains its qualified physical layout"),
+            allocated_backing_bytes: self.region_set.published_backing_requested_bytes(),
             young_limit: self.young_limit(),
             cold_allocation_words,
             cold_allocation_pressure: cold_allocation_words > self.young_limit(),
