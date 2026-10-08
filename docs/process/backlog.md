@@ -541,6 +541,16 @@ first, and then rebuild DREAM against the result.
   monitor registration, cancellation, and ordered change delivery. A constant
   boolean reply or a fixed-offset no-warp substitute does not repair the
   ordinary multi-warp semantics.
+- **Expose truthful selected allocation areas.** Ordinary
+  `system_info(allocated_areas)` has no selected provider. The existing
+  system-information shape test still expects the retired empty-list stub,
+  which is not pinned-OTP evidence. Obtain exact backing extents from the
+  current table owners and carry them through the existing VM query
+  transaction. Atom counts, configured limits, and logical heap words are
+  not allocated bytes; canonical atom storage also spans VMs. Follow pinned
+  OTP `erl_alloc.c` allocation-area tuples while documenting DREAM's actual
+  implementation areas. Do not fabricate ERTS table rows or restore the
+  empty-list fallback to satisfy the stale assertion.
 - **Implement selected `process_flag(scheduler, N)` at scheduler ownership.**
   The selected process-owned BIF row handles the current-process flags whose
   effects live in process and heap state. OTP's `scheduler` flag instead binds
