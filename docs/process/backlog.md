@@ -531,11 +531,16 @@ first, and then rebuild DREAM against the result.
   reads `SystemTime`, and `TimeEpoch` retains only the initial offset. A host
   wall-clock adjustment therefore breaks OTP's coupled clock identity; the
   reported time-warp mode does not implement offset changes or notifications.
+  The ordinary mode is `multi_time_warp`. Its mode, epoch, and initial offset
+  are process-global, so independent VMs also lack isolated clock policy.
   The selected `system_info(time_correction)` producer is also missing and
   raises in the existing system-information oracle. Converge the existing
-  epoch and clock consumers with the correction and warp laws in pinned OTP
-  `erl_time_sup.c` before claiming a correction capability. A constant boolean
-  reply does not repair the clock semantics.
+  epoch and clock consumers under one VM-owned clock with the correction and
+  warp laws in pinned OTP `erl_time_sup.c` before claiming a correction
+  capability. Include single-mode finalization and original time-offset
+  monitor registration, cancellation, and ordered change delivery. A constant
+  boolean reply or a fixed-offset no-warp substitute does not repair the
+  ordinary multi-warp semantics.
 - **Implement selected `process_flag(scheduler, N)` at scheduler ownership.**
   The selected process-owned BIF row handles the current-process flags whose
   effects live in process and heap state. OTP's `scheduler` flag instead binds
