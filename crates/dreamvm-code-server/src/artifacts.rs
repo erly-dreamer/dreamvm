@@ -64,19 +64,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_args_extracts_pa_and_pz_dirs_in_order() {
+    fn vm_args_extracts_startup_path_groups() {
         // A vm.args naming -pa and -pz dirs across multiple flags.
-        let src = b"-pa /app/ebin /dep/ebin\n-name foo@host\n-pz /late/ebin\n";
+        let src = b"-pa /app/ebin /dep/ebin\n-name foo@host\n-pz /late/ebin /last/ebin\n-pa /override/ebin /plugin/ebin\n-pz /tail/ebin\n";
         let parsed = parse_vm_args(src).expect("vm.args must parse");
         let dirs = vm_args_code_dirs(&parsed);
         assert_eq!(
             dirs.pa,
-            vec![PathBuf::from("/app/ebin"), PathBuf::from("/dep/ebin")],
-            "-pa dirs collected in source order"
+            vec![
+                PathBuf::from("/override/ebin"),
+                PathBuf::from("/plugin/ebin"),
+                PathBuf::from("/app/ebin"),
+                PathBuf::from("/dep/ebin"),
+            ],
+            "later -pa groups precede earlier groups without reversing directories"
         );
         assert_eq!(
             dirs.pz,
-            vec![PathBuf::from("/late/ebin")],
+            vec![
+                PathBuf::from("/late/ebin"),
+                PathBuf::from("/last/ebin"),
+                PathBuf::from("/tail/ebin"),
+            ],
             "-pz dirs collected"
         );
     }

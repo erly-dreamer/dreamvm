@@ -170,8 +170,10 @@ fn run(
         )
     });
     let next_timer = scheduler.time_until_next_timer();
+    let yielding_bif = scheduler.test_has_resident_yielding_bif(&entry);
+    let completed_return = scheduler.test_has_completed_return(&entry);
     panic!(
-        "real custom tracer entry did not finish within its slot budget: last={last:?} caller_state={state:?} next_timer={next_timer:?}"
+        "real custom tracer entry did not finish within its slot budget: last={last:?} caller_state={state:?} next_timer={next_timer:?} yielding_bif={yielding_bif} completed_return={completed_return}"
     );
 }
 
