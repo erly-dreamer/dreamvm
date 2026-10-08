@@ -504,7 +504,6 @@ impl SchedulerSeed {
     ///
     /// Returns host clock qualification or portable module activation failure
     /// before publishing the scheduler to its runtime owner.
-    #[must_use]
     pub fn build_persistent_scheduler_with_environment(
         &self,
         environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
