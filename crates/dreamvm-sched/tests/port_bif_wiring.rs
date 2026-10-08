@@ -860,6 +860,22 @@ fn check_classic_port_original_home(parent_home: usize) {
         std::sync::Arc::new(move |_| parent_home),
     );
     let mut schedulers = set.into_schedulers();
+    // Wire the custom Home resolver before creating inet_db's real resident.
+    // Its initialized table supplies the public TCP wrapper's default module.
+    dreamvm_sched::BootExecutor::new(&mut schedulers[parent_home])
+        .run(&dreamvm_code_server::BootScript {
+            name: "inet-db-original-home-startup".into(),
+            version: "1.0".into(),
+            instructions: vec![dreamvm_code_server::BootInstruction::Apply(
+                dreamvm_code_server::ApplyEntry {
+                    module: erly_symbols::Atom::from_utf8(b"inet_db").expect("module atom"),
+                    function: erly_symbols::Atom::from_utf8(b"start").expect("function atom"),
+                    args: vec![],
+                },
+            )],
+        })
+        .expect("inet_db initializes on the original configured Home");
+
     let entry_function = schedulers[parent_home]
         .atom_table()
         .intern("run_home")
