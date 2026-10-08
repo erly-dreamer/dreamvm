@@ -367,6 +367,30 @@ impl VmClock {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
         observation(&state, host)
     }
+    /// Host elapsed duration until the original committed correction check.
+    /// This read does not prepare or publish an offset change. The deadline is
+    /// in the same host coordinate used by correction scheduling, before the
+    /// committed drift and error rate map it into VM monotonic time.
+    ///
+    /// # Errors
+    /// Returns a host or arithmetic rejection without changing the clock.
+    ///
+    /// # Panics
+    /// Panics if the original clock lock is poisoned.
+    pub fn time_until_update(&self) -> Result<std::time::Duration, ClockError> {
+        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        let host = host_sample()?.monotonic;
+        if host < state.host_anchor {
+            return Err(ClockError::MonotonicBackwards);
+        }
+        let remaining = state
+            .next_check
+            .checked_sub(host)
+            .ok_or(ClockError::Range)?
+            .max(0);
+        Ok(std::time::Duration::from_nanos(remaining as u64))
+    }
+
     /// Prepare a due correction update; observation remains on the old anchor.
     ///
     /// # Errors

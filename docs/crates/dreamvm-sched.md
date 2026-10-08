@@ -5585,3 +5585,8 @@ cut off the queued ReleaseDrive request after replacement readiness becomes
 visible; receiver admission therefore cannot wait for that same suffix. The
 queued release remains idempotent, and an unreleased or foreign gate still
 refuses publication with the original sender, alias and message retained.
+
+Idle waits include the original clock correction deadline while BEAM tasks
+or time-offset monitors remain. An empty VM still drains. The existing
+virtual clock suppresses host correction wakes, and timeout compression
+advances only to actual VM timer deadlines.

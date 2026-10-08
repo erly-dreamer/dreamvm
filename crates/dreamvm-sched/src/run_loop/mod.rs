@@ -10349,9 +10349,22 @@ impl Scheduler {
     /// (`time.c` / `erl_time_sup.c`). DREAM uses a bounded sleep or notify-select
     /// on `next_timer_deadline` for each worker.
     pub(crate) fn park_until_next_timer(&mut self) -> bool {
-        let Some(deadline) = self.kernel.next_scheduler_deadline() else {
+        let Some(delay) = self.time_until_next_timer() else {
             return false;
         };
+        let now = if self.env.vm_registries.virtual_clock.is_enabled() {
+            self.env.vm_registries.virtual_clock.mono_ns()
+        } else {
+            self.env
+                .vm_registries
+                .clock
+                .observe()
+                .expect("an established VM retains its qualified clock")
+                .monotonic_ns
+        };
+        let now_ms = u64::try_from(now.max(0) / 1_000_000).unwrap_or(u64::MAX);
+        let delay_ms = u64::try_from(delay.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+        let deadline = now_ms.saturating_add(delay_ms);
         #[cfg(feature = "test-observability")]
         self.work_observation.record_park_attempt();
         let _msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
@@ -10400,7 +10413,7 @@ impl Scheduler {
         // real async I/O is pending, jump virtual now straight to this deadline
         // instead of sleeping toward it, so the timer fires on the next loop
         // trip. Inert on a production VM.
-        if self.compress_idle_virtual_clock() {
+        if self.kernel.next_scheduler_deadline().is_some() && self.compress_idle_virtual_clock() {
             return true;
         }
         let now = dreamvm_timer::now_ms();

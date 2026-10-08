@@ -4508,31 +4508,51 @@ impl Scheduler {
         self.kernel.has_pending_trap_candidates()
     }
 
-    /// How long until this scheduler's nearest live timer is due.
+    /// How long until the nearest VM timer or original clock correction check.
     ///
-    /// `None` means no timer is armed. `Some(Duration::ZERO)` means a timer is
-    /// already due. Runtime owners use this to bound an external wait, such as
-    /// a distribution socket read, by the same deadline the scheduler's own
-    /// idle park observes.
+    /// `Some(Duration::ZERO)` prevents an external wait when work is due.
+    /// With an enabled virtual clock, only explicit VM timers contribute:
+    /// real host correction checks cannot advance or repeatedly wake frozen
+    /// test time. `None` then means no VM timer is armed.
     ///
-    /// The calculation reads this scheduler's original VM clock, including its
-    /// enabled virtual test clock. It remains correct between scheduler slots,
-    /// when another VM or no VM is installed in the thread-local context.
+    /// This reads the scheduler's original owners between slots, independently
+    /// of the clock installed for another VM on the calling thread.
+    ///
+    /// # Panics
+    /// Panics if an established VM's qualified clock cannot be observed.
     pub fn time_until_next_timer(&mut self) -> Option<Duration> {
-        let deadline = self.kernel.next_scheduler_deadline()?;
         let virtual_clock = &self.env.vm_registries.virtual_clock;
-        let now = if virtual_clock.is_enabled() {
-            u64::try_from(virtual_clock.mono_ns().max(0) / 1_000_000).unwrap_or(u64::MAX)
-        } else {
-            let observation = self
+        let clock = &self.env.vm_registries.clock;
+        let timer = self.kernel.next_scheduler_deadline().map(|deadline| {
+            let monotonic_ns = if virtual_clock.is_enabled() {
+                virtual_clock.mono_ns()
+            } else {
+                clock
+                    .observe()
+                    .expect("an established VM retains its qualified clock")
+                    .monotonic_ns
+            };
+            let now = u64::try_from(monotonic_ns.max(0) / 1_000_000).unwrap_or(u64::MAX);
+            Duration::from_millis(deadline.saturating_sub(now))
+        });
+        let clock_work = self.kernel.beam_task_count() != 0
+            || !self
                 .env
                 .vm_registries
-                .clock
-                .observe()
-                .expect("an established VM retains its qualified clock");
-            u64::try_from(observation.monotonic_ns.max(0) / 1_000_000).unwrap_or(u64::MAX)
-        };
-        Some(Duration::from_millis(deadline.saturating_sub(now)))
+                .clock_monitors
+                .lock()
+                .entries()
+                .is_empty();
+        let correction = (!virtual_clock.is_enabled() && clock_work).then(|| {
+            clock
+                .time_until_update()
+                .expect("an established VM retains its correction deadline")
+        });
+        match (timer, correction) {
+            (Some(timer), Some(correction)) => Some(timer.min(correction)),
+            (timer, None) => timer,
+            (None, correction) => correction,
+        }
     }
 
     /// Borrow this scheduler's per-type timing and reduction ledger for native
@@ -10786,6 +10806,7 @@ mod tests {
 
         let clock = sched.enable_virtual_clock();
         clock.freeze();
+        assert_eq!(sched.time_until_next_timer(), None);
         let now = u64::try_from(sched.env.vm_registries.virtual_clock.mono_ns().max(0) / 1_000_000)
             .unwrap();
         let pid = sched.test_admit_resident(SpawnOpts::default());
