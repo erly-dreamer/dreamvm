@@ -118,3 +118,9 @@ resolution follows that source's 100 Hz qualification, independently of
 FILETIME representation. Windows remains an uncorrected host and uses the
 same VM-owned drift estimator. Native Windows compilation and replay are
 required to qualify that platform; Linux-only checks cannot establish them.
+
+Native source-info queries use the same host sampler as the paired clock,
+without VM correction or virtual overrides. Per-source resolution reports
+ticks per second from that source, not the combined correction error bound.
+Windows reports QPC frequency and its discarded-bit effective frequency,
+and GetSystemTime at its native 100 Hz qualification.

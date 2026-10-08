@@ -81,6 +81,26 @@ pub(super) fn sample() -> Result<HostSample, ClockError> {
     Ok(HostSample { monotonic, system })
 }
 
+pub(super) fn source_info(monotonic: bool) -> Result<super::HostTimeSource, ClockError> {
+    let sample = sample()?;
+    let frequency = u64::try_from(frequency()?).map_err(|_| ClockError::Range)?;
+    Ok(super::HostTimeSource {
+        function: if monotonic {
+            "QueryPerformanceCounter"
+        } else {
+            "GetSystemTime"
+        },
+        clock_id: None,
+        resolution: if monotonic { frequency } else { 100 },
+        used_resolution: monotonic.then_some(frequency >> 10),
+        time_ns: if monotonic {
+            sample.monotonic
+        } else {
+            sample.system
+        },
+    })
+}
+
 pub(super) fn resolution() -> Result<i64, ClockError> {
     let frequency = frequency()?;
     let counter_quantum =

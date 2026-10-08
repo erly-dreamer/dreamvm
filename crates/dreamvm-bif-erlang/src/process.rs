@@ -229,6 +229,8 @@ fn bif_system_info_selected<'call>(
             "creation" => Query::Vm(Vm::Creation),
             "time_warp_mode" => Query::Vm(Vm::TimeWarpMode),
             "time_correction" => Query::Vm(Vm::TimeCorrection),
+            "os_monotonic_time_source" => Query::Vm(Vm::OsMonotonicTimeSource),
+            "os_system_time_source" => Query::Vm(Vm::OsSystemTimeSource),
             "time_offset" => Query::Vm(Vm::TimeOffsetState),
             "info" => Query::Vm(Vm::DiagnosticInfo),
             "otp_release" => Query::Identity(Identity::OtpRelease),

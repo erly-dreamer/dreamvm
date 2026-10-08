@@ -1250,5 +1250,5 @@ mod virtual_clock_tests {
 mod clock;
 pub use clock::{
     ClockCommitGuard, ClockError, ClockObservation, ClockUpdate, ClockUpdateRejection,
-    OffsetChange, TimeOffsetState, TimeWarpMode, VmClock,
+    HostTimeSource, OffsetChange, TimeOffsetState, TimeWarpMode, VmClock,
 };

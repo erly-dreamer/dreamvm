@@ -41451,8 +41451,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ),
             ]
         });
+        let host_source = match query {
+            Query::OsMonotonicTimeSource | Query::OsSystemTimeSource => Some(
+                vm.clock
+                    .host_time_source(matches!(query, Query::OsMonotonicTimeSource))
+                    .map_err(|_| Failure::TerminalInstall)?,
+            ),
+            _ => None,
+        };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                Query::OsMonotonicTimeSource | Query::OsSystemTimeSource => {
+                    let source = host_source.expect("source metadata was qualified before building");
+                    let mut pairs = Vec::new();
+                    pairs.try_reserve_exact(7)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    let key = builder.atom(erly_symbols::Atom::known("function"))?;
+                    let value = builder.atom(erly_symbols::Atom::known(source.function))?;
+                    pairs.push(builder.tuple(&[key, value])?);
+                    if let Some(id) = source.clock_id {
+                        let key = builder.atom(erly_symbols::Atom::known("clock_id"))?;
+                        let value = builder.atom(erly_symbols::Atom::known(id))?;
+                        pairs.push(builder.tuple(&[key, value])?);
+                    }
+                    let key = builder.atom(erly_symbols::Atom::known("resolution"))?;
+                    let value = builder.unsigned_integer(source.resolution)?;
+                    pairs.push(builder.tuple(&[key, value])?);
+                    if let Some(resolution) = source.used_resolution {
+                        let key = builder.atom(erly_symbols::Atom::known("used_resolution"))?;
+                        let value = builder.unsigned_integer(resolution)?;
+                        pairs.push(builder.tuple(&[key, value])?);
+                        let key = builder.atom(erly_symbols::Atom::known("extended"))?;
+                        let value = builder.atom(erly_symbols::Atom::known("no"))?;
+                        pairs.push(builder.tuple(&[key, value])?);
+                    }
+                    let key = builder.atom(erly_symbols::Atom::known("parallel"))?;
+                    let value = builder.atom(erly_symbols::Atom::known("yes"))?;
+                    pairs.push(builder.tuple(&[key, value])?);
+                    let key = builder.atom(erly_symbols::Atom::known("time"))?;
+                    let value = builder.signed_integer(source.time_ns)?;
+                    pairs.push(builder.tuple(&[key, value])?);
+                    selected_introspect_list(builder, &pairs)?
+                }
                 Query::TimeWarpMode => builder.atom(erly_symbols::Atom::known(
                     match vm.clock.mode() {
                         dreamvm_timer::TimeWarpMode::No => "no_time_warp",
@@ -50849,11 +50889,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             rare.alias_monitors_out.insert(reference.clone(), mode);
                         }
                     }
-                    self.commit_running_selected_process_monitor(
-                        reference,
-                        setup,
-                        clock_cohort,
-                    )?;
+                    self.commit_running_selected_process_monitor(reference, setup, clock_cohort)?;
                 }
                 PreparedSelectedProcessBifRelationship::Demonitor {
                     reference,

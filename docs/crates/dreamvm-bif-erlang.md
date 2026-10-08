@@ -2925,3 +2925,7 @@ warp atom selection.
 The selected `system_info(info)` request uses the existing VM query transaction.
 Its text diagnostic exposes the Rust global allocator capability and omits
 unavailable memory totals rather than inventing ERTS carrier accounting.
+
+The selected OS clock-source queries expose the original timer provider
+metadata and raw host samples through the existing selected result builder.
+They do not report corrected VM time or virtual test time.

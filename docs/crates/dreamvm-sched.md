@@ -5590,3 +5590,7 @@ Idle waits include the original clock correction deadline while BEAM tasks
 or time-offset monitors remain. An empty VM still drains. The existing
 virtual clock suppresses host correction wakes, and timeout compression
 advances only to actual VM timer deadlines.
+
+OS clock-source queries qualify native metadata before selected result
+admission. Their original plan builds the pinned OTP source-info proplist;
+refusal leaves the existing call and result ownership protocol unchanged.

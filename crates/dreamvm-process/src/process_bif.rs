@@ -424,6 +424,10 @@ pub enum SelectedSystemInfoVmQuery {
     TimeWarpMode,
     /// Whether this VM corrects its monotonic clock against host observations.
     TimeCorrection,
+    /// Actual native monotonic clock provider and raw observation.
+    OsMonotonicTimeSource,
+    /// Actual native system clock provider and raw observation.
+    OsSystemTimeSource,
     /// Actual preliminary, final or volatile offset state of the VM clock.
     TimeOffsetState,
     /// Current node creation from the calling VM's distribution identity.

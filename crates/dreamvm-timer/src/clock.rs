@@ -279,7 +279,29 @@ pub struct VmClock {
     large: i64,
     state: Mutex<State>,
 }
+/// Metadata and raw nanosecond observation from the clock's native provider.
+#[derive(Clone, Copy, Debug)]
+pub struct HostTimeSource {
+    /// Native sampling function name.
+    pub function: &'static str,
+    /// Native clock identifier, when the provider has one.
+    pub clock_id: Option<&'static str>,
+    /// Provider ticks per second, as in OTP's source-info proplist.
+    pub resolution: u64,
+    /// Effective sampling ticks per second for monotonic observations.
+    pub used_resolution: Option<u64>,
+    /// Raw provider time converted to nanoseconds.
+    pub time_ns: i64,
+}
 impl VmClock {
+    /// Observe the actual native source, without correction or virtual time.
+    ///
+    /// # Errors
+    /// Returns native sampling or resolution qualification failure.
+    pub fn host_time_source(&self, monotonic: bool) -> Result<HostTimeSource, ClockError> {
+        host_time_source(monotonic)
+    }
+
     /// Qualify Unix CLOCK_MONOTONIC and CLOCK_REALTIME and their resolution.
     /// Linux uses its adjusted host clock; other Unix hosts also estimate drift.
     ///
@@ -718,6 +740,47 @@ fn host_sample() -> Result<HostSample, ClockError> {
         system: ns(sys)?,
     })
 }
+#[cfg(unix)]
+fn host_time_source(monotonic: bool) -> Result<HostTimeSource, ClockError> {
+    use rustix::time::{ClockId, clock_getres};
+    let id = if monotonic {
+        ClockId::Monotonic
+    } else {
+        ClockId::Realtime
+    };
+    let resolution = clock_getres(id);
+    let ns = i128::from(resolution.tv_sec) * i128::from(SECOND) + i128::from(resolution.tv_nsec);
+    if ns <= 0 {
+        return Err(ClockError::InvalidResolution);
+    }
+    let frequency =
+        u64::try_from((i128::from(SECOND) / ns).max(1)).map_err(|_| ClockError::Range)?;
+    let sample = host_sample()?;
+    Ok(HostTimeSource {
+        function: "clock_gettime",
+        clock_id: Some(if monotonic {
+            "CLOCK_MONOTONIC"
+        } else {
+            "CLOCK_REALTIME"
+        }),
+        resolution: frequency,
+        used_resolution: monotonic.then_some(frequency),
+        time_ns: if monotonic {
+            sample.monotonic
+        } else {
+            sample.system
+        },
+    })
+}
+#[cfg(windows)]
+fn host_time_source(monotonic: bool) -> Result<HostTimeSource, ClockError> {
+    windows_host::source_info(monotonic)
+}
+#[cfg(not(any(unix, windows)))]
+fn host_time_source(_monotonic: bool) -> Result<HostTimeSource, ClockError> {
+    Err(ClockError::UnsupportedPlatform)
+}
+
 #[cfg(unix)]
 fn host_resolution() -> Result<i64, ClockError> {
     use rustix::time::{ClockId, clock_getres};
