@@ -147,17 +147,23 @@ demonitor_info_active() ->
         Other -> error({demonitor_info_active, Other})
     end.
 
-%% demonitor(Ref, [info]) on a monitor that already fired (DOWN delivered)
-%% returns false, and [flush] scrubs the stale DOWN. A blocking receive for an
-%% unrelated tag forces the DOWN to be delivered into the mailbox first (and
-%% deactivates the monitor), exactly the proc_lib sync_start shape.
+%% demonitor(Ref, [info]) on a monitor that already fired returns false,
+%% and [flush] scrubs its stale DOWN. Observe the original DOWN before
+%% testing retirement; receiving the preceding ack alone does not establish
+%% that the child has finished its terminal progression.
 demonitor_info_fired() ->
     Self = self(),
     P = spawn(fun() -> Self ! child_ack, ok end),
     R = monitor(process, P),
-    %% Drain the ack -- by the time it arrives the child has exited and its
-    %% DOWN is buffered behind the ack (single-scheduler ordering).
-    receive child_ack -> ok end,
+    Down = receive
+        OriginalDown = {'DOWN', R, process, P, _Reason} -> OriginalDown
+    after 1000 -> error({demonitor_info_fired, timeout})
+    end,
+    %% The child's ack precedes its DOWN in the same sender's signal order.
+    receive child_ack -> ok
+    after 0 -> error({demonitor_info_fired, missing_ack})
+    end,
+    Self ! Down,
     case demonitor(R, [flush, info]) of
         false ->
             receive
