@@ -82,9 +82,11 @@ main() ->
     io:format("reds_put2     -> ~p~n", [reds(fun() -> <<0:8,TwoMeg/binary,TwoMeg/binary>> end) >= 4000]),
     io:format("reds_sized    -> ~p~n", [reds(fun() -> <<0:8,TwoMeg:(1000*1024)/binary>> end) >= 1000]),
     io:format("reds_append   -> ~p~n", [reds(fun() -> <<TwoMeg/binary,TwoMeg:(2000*1024)/binary>> end) >= 2500]),
-    %% A small construction must stay cheap: charging the accumulator on every
-    %% private_append would make a linear build look quadratic.
-    io:format("reds_small    -> ~p~n", [reds(fun() -> B = id(<<"abc">>), <<B/binary,1,2>> end) < 100]),
+    %% Prepare the source before measuring append, as for the large copies.
+    %% id/1 prevents constant folding; literal materialization has separate
+    %% work and must not be included in this small append charge.
+    SmallPrefix = id(<<"abc">>),
+    io:format("reds_small    -> ~p~n", [reds(fun() -> <<SmallPrefix/binary,1,2>> end) < 100]),
 
     io:format("sl_unit       -> ~p~n", [ei(fun() -> <<42:(1 bsl 58)/unit:255>> end)]),
     io:format("sl_shift      -> ~p~n", [ei(fun() -> <<42:(1 bsl 60)/unit:8>> end)]),
