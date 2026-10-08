@@ -83700,6 +83700,104 @@ mod tests {
     }
 
     #[test]
+    fn socket_message_iov_prefix_counts_empty_cells_and_checks_only_immediate_tail() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let nil = builder.nil()?;
+            let empty = builder.binary(OwnedBinaryBytes::from_vec(Vec::new()))?;
+            let byte = builder.binary(OwnedBinaryBytes::from_vec(vec![b'x']))?;
+            let bad = builder.atom(Atom::known("bad"))?;
+            let partial =
+                builder.bitstring(OwnedBitstringBytes::try_from_vec(vec![0x80], 1).unwrap())?;
+
+            let proper_tail = builder.cons(byte, nil)?;
+            let proper = builder.cons(empty, proper_tail)?;
+            let proper_map = builder.ordered_atom_map(&[(Atom::known("iov"), proper)])?;
+
+            let unread_bad_tail = builder.cons(bad, nil)?;
+            let capped_tail = builder.cons(empty, unread_bad_tail)?;
+            let capped = builder.cons(byte, capped_tail)?;
+            let capped_map = builder.ordered_atom_map(&[(Atom::known("iov"), capped)])?;
+
+            let improper_tail = builder.cons(empty, bad)?;
+            let improper = builder.cons(byte, improper_tail)?;
+            let improper_map = builder.ordered_atom_map(&[(Atom::known("iov"), improper)])?;
+
+            let nonbinary = builder.cons(bad, nil)?;
+            let nonbinary_map = builder.ordered_atom_map(&[(Atom::known("iov"), nonbinary)])?;
+
+            let nonwhole = builder.cons(partial, nil)?;
+            let nonwhole_map = builder.ordered_atom_map(&[(Atom::known("iov"), nonwhole)])?;
+
+            let cases = builder.tuple(&[
+                proper_map,
+                capped_map,
+                improper_map,
+                nonbinary_map,
+                nonwhole_map,
+            ])?;
+            builder.select_result(cases)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let inspect = |index, max_cells| {
+            owner
+                .with_owner_term_ref(commit.exported_root, |cases| {
+                    cases.with_tuple_element(index, |message| {
+                        message.socket_message_iov_prefix(max_cells)
+                    })
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        };
+
+        assert_eq!(
+            inspect(0, 1),
+            LexicalSocketField::Value(LexicalSocketIovPrefix {
+                chunks: Vec::new(),
+                byte_len: 0,
+                has_tail: true,
+            })
+        );
+        assert_eq!(
+            inspect(0, 2),
+            LexicalSocketField::Value(LexicalSocketIovPrefix {
+                chunks: vec![vec![b'x']],
+                byte_len: 1,
+                has_tail: false,
+            })
+        );
+        assert_eq!(
+            inspect(1, 2),
+            LexicalSocketField::Value(LexicalSocketIovPrefix {
+                chunks: vec![vec![b'x']],
+                byte_len: 1,
+                has_tail: true,
+            })
+        );
+        for (index, max_cells) in [(1, 3), (2, 2), (3, 1), (4, 1)] {
+            assert_eq!(inspect(index, max_cells), LexicalSocketField::Invalid);
+        }
+        owner.close();
+    }
+
+    #[test]
     fn direct_ordered_atom_map_links_rewritten_aliases_and_rejects_faults_atomically() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
