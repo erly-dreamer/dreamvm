@@ -42,17 +42,33 @@ fn scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     activate_otp_wrappers(&mut scheduler);
     // Public gen_tcp defaults belong to the real inet_db process, normally
     // initialized by kernel boot before any socket request.
+    // inet_config reads application environment through the real AC owner.
+    let atoms = scheduler.arc_atom_table();
+    let kernel_keys = dreamvm_sched::kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms)
+        .expect("kernel.app on the genuine OTP code path");
+    let packed_kernel = dreamvm_sched::pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the original kernel application descriptor");
     dreamvm_sched::BootExecutor::new(&mut scheduler)
         .run(&dreamvm_code_server::BootScript {
             name: "inet-db-passive-trap-startup".into(),
             version: "1.0".into(),
-            instructions: vec![dreamvm_code_server::BootInstruction::Apply(
-                dreamvm_code_server::ApplyEntry {
+            instructions: vec![
+                dreamvm_code_server::BootInstruction::KernelProcess(
+                    dreamvm_code_server::KernelProcessEntry {
+                        name: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        module: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        function: erly_symbols::Atom::from_utf8(b"start").expect("start atom"),
+                        args: vec![packed_kernel],
+                    },
+                ),
+                dreamvm_code_server::BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
                     module: Atom::from_utf8(b"inet_db").expect("module atom"),
                     function: Atom::from_utf8(b"start").expect("function atom"),
                     args: vec![],
-                },
-            )],
+                }),
+            ],
         })
         .unwrap_or_else(|error| match error {
             dreamvm_sched::BootExecError::ApplyFailed {

@@ -864,17 +864,34 @@ fn check_classic_port_original_home(parent_home: usize) {
     let mut schedulers = set.into_schedulers();
     // Wire the custom Home resolver before creating inet_db's real resident.
     // Its initialized table supplies the public TCP wrapper's default module.
+    // inet_config reads application environment through the real AC owner.
+    let atoms = schedulers[parent_home].arc_atom_table();
+    let kernel_keys =
+        dreamvm_sched::kernel_app_keys_from_code_path(&schedulers[parent_home].code_path(), &atoms)
+            .expect("kernel.app on the genuine OTP code path");
+    let packed_kernel = dreamvm_sched::pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the original kernel application descriptor");
     dreamvm_sched::BootExecutor::new(&mut schedulers[parent_home])
         .run(&dreamvm_code_server::BootScript {
             name: "inet-db-original-home-startup".into(),
             version: "1.0".into(),
-            instructions: vec![dreamvm_code_server::BootInstruction::Apply(
-                dreamvm_code_server::ApplyEntry {
+            instructions: vec![
+                dreamvm_code_server::BootInstruction::KernelProcess(
+                    dreamvm_code_server::KernelProcessEntry {
+                        name: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        module: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        function: erly_symbols::Atom::from_utf8(b"start").expect("start atom"),
+                        args: vec![packed_kernel],
+                    },
+                ),
+                dreamvm_code_server::BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
                     module: erly_symbols::Atom::from_utf8(b"inet_db").expect("module atom"),
                     function: erly_symbols::Atom::from_utf8(b"start").expect("function atom"),
                     args: vec![],
-                },
-            )],
+                }),
+            ],
         })
         .unwrap_or_else(|error| match error {
             dreamvm_sched::BootExecError::ApplyFailed {
