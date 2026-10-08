@@ -34267,6 +34267,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             request,
             heap,
             self.context.state.term_domain_lease(),
+            self.context.state.identity_domain(),
             |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
         )
     }

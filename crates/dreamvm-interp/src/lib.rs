@@ -30917,6 +30917,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentPutListRequest,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
         mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
     ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
@@ -30948,12 +30949,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let cost = P::CostModel::cost(instruction);
         let mut pins = Vec::new();
         let mut roles = [None; 2];
-        let fitting = !request.operands.iter().any(|operand| {
-            matches!(
-                operand,
-                ResidentPutListOperand::Literal(ModuleValue::Image(_))
-            )
-        });
+        let fitting = owner.activated_module().belongs_to_vm(identity_domain)
+            && !request.operands.iter().any(|operand| {
+                matches!(
+                    operand,
+                    ResidentPutListOperand::Literal(ModuleValue::Image(_))
+                )
+            });
         for (ordinal, operand) in request.operands.iter().enumerate().filter(|_| fitting) {
             match operand {
                 ResidentPutListOperand::Register(register) => {
@@ -30971,6 +30973,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         }
         if fitting {
+            // Match canonical register-source validation, destination admission,
+            // then literal preparation. Inputs precede aliased destination writes.
+            let destination = self
+                .reserve_operand_destination(request.destination)
+                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
             let owner = self
                 .dispatch_module
                 .as_ref()
@@ -31006,7 +31013,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 builder.select_result(value)
             })
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-            let destination = self.reserve_operand_destination(request.destination)?;
             match heap
                 .try_bounded_cons_build(lease, plan, pins, |atom| resolve_atom.resolve(atom))
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
