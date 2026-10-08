@@ -1,5 +1,9 @@
 # dreamvm-sched
 
+Selected message trace admission checks the original resident sensitive flag
+before snapshotting registry routes. Already admitted trace sources retain
+their original replay and retirement protocol.
+
 A cross-scheduler monitor of a missing local target publishes remote-watcher
 `noproc` through the original prepared distribution relationship outbox. Local
 watchers retain the canonical monitor-DOWN arrival path. Refusal occurs before

@@ -7447,6 +7447,14 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Read the canonical suppression flag without copying diagnostic state.
+    #[must_use]
+    pub fn process_is_sensitive(&self, pid: &Pid) -> Option<bool> {
+        self.read_process(pid, |process| {
+            process.map(|process| process.flags.sensitive)
+        })
+    }
+
     /// Read one process's raw trace flag word.
     #[must_use]
     pub fn process_trace_flags(&self, pid: &Pid) -> Option<u32> {

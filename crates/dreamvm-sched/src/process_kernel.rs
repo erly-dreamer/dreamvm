@@ -8403,6 +8403,9 @@ fn prepare_selected_receive_trace_routes(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     process: &mut dreamvm_process::Process,
 ) -> Result<Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>, ()> {
+    if process.flags.sensitive {
+        return Ok(Vec::new());
+    }
     let routes = match vm {
         Some(vm) => dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
             vm,
@@ -22239,11 +22242,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
             }
-            let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
-                vm,
-                &sender,
-                dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-            ) {
+            let routes = match if self.process().flags.sensitive {
+                Ok(Vec::new())
+            } else {
+                dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                    vm,
+                    &sender,
+                    dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+                )
+            } {
                 Ok(routes) => routes,
                 Err(_) => {
                     return Err(RunningResidentSendSettlement::Retry(
@@ -22304,11 +22311,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let prepared = {
             let sender = self.process().pid.clone();
-            let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
-                vm,
-                &sender,
-                dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-            ) {
+            let routes = match if self.process().flags.sensitive {
+                Ok(Vec::new())
+            } else {
+                dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                    vm,
+                    &sender,
+                    dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+                )
+            } {
                 Ok(routes) => routes,
                 Err(_) => {
                     return Err(RunningResidentSendSettlement::Retry(
@@ -53025,7 +53036,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 self.task
                     .interp
                     .finish_resident_yielding_trace_change(changed);
-                let flags = self.resident.process().flags.trace_flags;
+                let flags = self.resident.process().flags.effective_trace_flags();
                 self.task.interp.refresh_selected_current_trace_flags(flags);
                 Ok(YieldingTrace4Settlement::Returned)
             }

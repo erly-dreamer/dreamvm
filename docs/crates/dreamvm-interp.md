@@ -1,5 +1,9 @@
 # dreamvm-interp
 
+Selected call and send trace admission reads the canonical resident sensitive
+flag before snapshotting session routes. The registry retains associations so
+clearing sensitivity restores tracing; no second suppression flag is stored.
+
 The loaded `erlang:open_port/2` wrapper owns raw start-error translation.
 Selected admission intercepts `erts_internal:open_port/2`; its retained Home
 completion returns the original error atom only to that primitive caller.

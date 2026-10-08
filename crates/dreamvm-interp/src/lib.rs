@@ -60621,6 +60621,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let Some(vm) = ctx.vm_registries else {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             };
+            if ctx.resident_ops.process_is_sensitive(&self.process.pid) == Some(true) {
+                return Ok(None);
+            }
             let routes: Vec<_> = dreamvm_bif_erlang::trace::snapshot_selected_call_routes(
                 vm,
                 &self.process.pid,
@@ -75980,14 +75983,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let target = target.ok_or(SelectedSendFailure::StaleRequest)?;
         let policy = policy.ok_or(SelectedSendFailure::StaleRequest)?;
-        let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
-            vm,
-            &self.process.pid,
-            dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-        )
-        .map_err(|_| InterpError::Yielded {
-            resume_ip: self.process.ip,
-        })?;
+        let routes = if ctx.resident_ops.process_is_sensitive(&self.process.pid) == Some(true) {
+            Vec::new()
+        } else {
+            dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                vm,
+                &self.process.pid,
+                dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+            )
+            .map_err(|_| InterpError::Yielded {
+                resume_ip: self.process.ip,
+            })?
+        };
         if routes.iter().any(|route| route.program.is_some()) {
             return Err(SelectedSendFailure::UnsupportedPattern.into());
         }
