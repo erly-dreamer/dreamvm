@@ -109,27 +109,40 @@ tail(P) -> erlang:send(P, {self(), {command, <<"d">>}}).
 /// also reads the child's stdout, the spawned shell's pipe reaches EOF part-way
 /// through the flood, and the port exits `normal` -- and sends to a dead port
 /// are silently dropped AND untraced (`do_send`'s `if (pt)` guard covers the
-/// `trace_send` call). And the child sleeps before it starts reading, so the
-/// pipe fills and the driver queue clears its high watermark on both engines;
-/// a child draining from the first byte suspends the writer only under load,
-/// which is not a property to hang a test on.
+/// `trace_send` call). The child waits for the parent to observe an actual
+/// busy-port notification before reading. This fills the pipe independently
+/// of how long VM boot or the writer takes, without extending the flood's
+/// original deadline.
 const BUSY_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     Parent = self(),
+    Gate = escript:script_name() ++ ".release",
+    _ = file:delete(Gate),
+    Deadline = erlang:monotonic_time(millisecond) + 60000,
     erlang:system_monitor(Parent, [busy_port]),
     T = spawn(fun() -> collect(0) end),
-    W = spawn(fun() -> receive go -> ok end, writer(Parent) end),
+    W = spawn(fun() -> receive go -> ok end, writer(Parent, Gate) end),
     erlang:trace(W, true, [send, {tracer, T}]),
     W ! go,
-    {Commands, Alive} = receive {done, N, A} -> {N, A} after 60000 -> {timeout, timeout} end,
+    {Commands, Alive, Busy} = receive
+        {monitor, _, busy_port, _} ->
+            ok = file:write_file(Gate, <<>>),
+            receive {done, N, A} -> {N, A, 1}
+            after remaining(Deadline) -> {timeout, timeout, 1} end;
+        {done, N, A} -> {N, A, 0}
+    after remaining(Deadline) ->
+        ok = file:write_file(Gate, <<>>),
+        {timeout, timeout, 0}
+    end,
+    case Commands of timeout -> ok; _ -> file:delete(Gate) end,
     Ref = erlang:trace_delivered(W),
     receive {trace_delivered, W, Ref} -> ok after 10000 -> ok end,
     T ! {count, self()},
     Events = receive {count, C} -> C after 10000 -> timeout end,
     io:format("port_alive -> ~p~n", [Alive =/= undefined]),
     io:format("commands -> ~p~n", [Commands]),
-    io:format("suspended_at_least_once -> ~p~n", [drain_busy(0) > 0]),
+    io:format("suspended_at_least_once -> ~p~n", [Busy + drain_busy(0) > 0]),
     io:format("events_minus_commands -> ~p~n", [Events - Commands]),
     io:format("done -> ok~n"),
     halt(0).
@@ -145,8 +158,15 @@ collect(N) ->
         _ -> collect(N)
     end.
 
-writer(Parent) ->
-    P = open_port({spawn, "sh -c 'sleep 2; exec cat > /dev/null'"},
+remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+shell_quote(Text) ->
+    "'" ++ lists:flatmap(fun(39) -> "'\\''"; (C) -> [C] end, Text) ++ "'".
+
+writer(Parent, Gate) ->
+    Command = "sh -c 'while [ ! -f \"$1\" ]; do sleep 0.01; done; "
+              "exec cat > /dev/null' sh " ++ shell_quote(Gate),
+    P = open_port({spawn, Command},
                   [use_stdio, binary, out, {busy_limits_port, {1024, 4096}}]),
     N = flood(P, 64, 0),
     Parent ! {done, N, erlang:port_info(P, connected)}.

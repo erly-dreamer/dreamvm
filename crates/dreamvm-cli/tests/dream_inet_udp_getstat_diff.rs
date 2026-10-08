@@ -73,7 +73,8 @@ fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
         .expect("run UDP getstat probe");
     assert!(
         output.status.success(),
-        "UDP getstat probe failed: status={:?}\nstdout={}\nstderr={}",
+        "UDP getstat probe failed: command={} args={args:?} status={:?}\nstdout={}\nstderr={}",
+        command.display(),
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
