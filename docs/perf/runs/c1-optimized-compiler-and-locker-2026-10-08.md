@@ -69,3 +69,16 @@ owner and parent role. The next cut shares the existing qualified lexical
 loan within that invocation, preserving root, publication, provenance, and
 identity checks. It carries no claim to close the full compiler performance
 gap. The earlier per-row ETS evaluator hypothesis remains unattributed.
+
+## Invariant-bearing test profile qualification
+
+After sharing the immutable map-pair source loan, the workspace test profile
+uses optimization level one with debug assertions and overflow checks enabled.
+The original nextest checks pass without changed inputs, comparisons, or
+deadlines: Unicode completes in 18.769 seconds and contended Mnesia completes
+in 23.586 seconds overall, including both oracle and DREAM legs. Mnesia's
+workers and counter reach 40 within the original DREAM completion window.
+
+These results qualify the build-class choice for those checks. Workspace
+nextest, gate, and final preflight remain outstanding. The source-loan change
+has no isolated performance claim.
