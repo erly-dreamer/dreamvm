@@ -8,6 +8,18 @@
 -export([run/0]).
 
 run() ->
+    %% The bare scheduler has no application controller. Start the genuine
+    %% owner of ac_tab before inet_config asks for application environment.
+    %% Read through the loader because the file server is not booted here.
+    case whereis(application_controller) of
+        undefined ->
+            KernelPath = code:where_is_file("kernel.app"),
+            {ok, KernelBytes} = erl_prim_loader:read_file(KernelPath),
+            {ok, KernelTokens, _} = erl_scan:string(binary_to_list(KernelBytes)),
+            {ok, KernelApp} = erl_parse:parse_term(KernelTokens),
+            {ok, _Controller} = application_controller:start(KernelApp);
+        _ -> ok
+    end,
     %% The bare scheduler fixture needs the same real inet defaults that kernel
     %% startup installs on stock OTP before the child enters gen_tcp:listen.
     case whereis(inet_db) of
