@@ -1003,7 +1003,13 @@ impl FragmentCopyPlan {
                                         )
                                     },
                                 );
-                                charge(work.saturating_mul(128));
+                                charge(
+                                    work.saturating_add(
+                                        source.detached_module_literal_origins().len(),
+                                    )
+                                    .saturating_add(1)
+                                    .saturating_mul(128),
+                                );
                             }
                             LiveB5Source::lookup_planned_literal_origin(
                                 vm, source, frame.root, previous,
@@ -1274,7 +1280,13 @@ impl FragmentCopyPlan {
                                             )
                                         },
                                     );
-                                    charge(work.saturating_mul(128));
+                                    charge(
+                                        work.saturating_add(
+                                            source.detached_module_literal_origins().len(),
+                                        )
+                                        .saturating_add(1)
+                                        .saturating_mul(128),
+                                    );
                                 }
                                 LiveB5Source::lookup_planned_literal_origin(
                                     vm, source, *root, previous,
