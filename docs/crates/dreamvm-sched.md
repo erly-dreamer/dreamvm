@@ -6,8 +6,8 @@ is revalidated under its original guard before clock admission. Notification
 enqueue remains serialized through that guard; deferred wake and source
 retirement happen after both clock and cohort guards are released. Periodic
 correction uses the same prepared source and publication protocol. Idle timer
-integration must include the original clock correction deadline before this
-producer is accepted as complete.
+queries include the original correction deadline for live BEAM work or clock
+monitors. Empty VMs still drain, and frozen virtual time excludes host correction.
 
 Scheduler construction qualifies one paired VM clock before publishing its
 runtime state and returns the original clock error on failure. Siblings share

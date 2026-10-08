@@ -526,21 +526,17 @@ first, and then rebuild DREAM against the result.
   alone does not accept file 02. Do not turn proven selected verticals into
   separate migration arcs or reopen later process-home and generated execution
   work.
-- **Converge runtime clock correction and observations.** The canonical
-  monotonic timer clock uses `Instant`, production system time independently
-  reads `SystemTime`, and `TimeEpoch` retains only the initial offset. A host
-  wall-clock adjustment therefore breaks OTP's coupled clock identity; the
-  reported time-warp mode does not implement offset changes or notifications.
-  The ordinary mode is `multi_time_warp`. Its mode, epoch, and initial offset
-  are process-global, so independent VMs also lack isolated clock policy.
-  The selected `system_info(time_correction)` producer is also missing and
-  raises in the existing system-information oracle. Converge the existing
-  epoch and clock consumers under one VM-owned clock with the correction and
-  warp laws in pinned OTP `erl_time_sup.c` before claiming a correction
-  capability. Include single-mode finalization and original time-offset
-  monitor registration, cancellation, and ordered change delivery. A constant
-  boolean reply or a fixed-offset no-warp substitute does not repair the
-  ordinary multi-warp semantics.
+- **Validate the joined runtime clock boundary.** One VM-owned `VmClock`
+  supplies paired monotonic time, system time and offset observations,
+  immutable startup policy, periodic correction and single-mode finalization.
+  Scheduler siblings share that owner; the process-global mode cell and fixed
+  `TimeEpoch` are deleted. Persistent time-offset monitors use original
+  references, option roots, cohort admission and ordered CHANGE arrivals.
+  Complete affected real-BEAM replay, including multiple monitors on the same
+  observer, tagged notifications and demonitor flush, before accepting this
+  boundary. Windows clock code compiles for its target; native Windows replay
+  still needs that platform. Preserve pinned `erl_time_sup.c` correction laws
+  and the existing virtual-clock controls through final integrated validation.
 - **Expose truthful selected allocation areas.** Ordinary
   `system_info(allocated_areas)` has no selected provider. The existing
   system-information shape test still expects the retired empty-list stub,
