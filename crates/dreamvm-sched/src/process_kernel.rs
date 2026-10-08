@@ -937,6 +937,7 @@ pub(crate) enum RustHostSendSourceSettlement {
 
     Ready(crate::task::PendingResidentSend),
     Retry(crate::host_attachment::PendingSelectedRustHostSend),
+    PhaseAdvanced(crate::host_attachment::PendingSelectedRustHostSend),
     Fatal {
         failure: dreamvm_interp::SelectedSendFailure,
         retirement_incident: bool,
@@ -57936,6 +57937,7 @@ impl ProcessKernel {
         };
         drop(admitted);
         let term_lease = state_owner.term_domain_lease();
+        let mut detach_started = false;
         let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
             let start = match source_state {
                 EitherRustHostSource::Build {
@@ -58108,6 +58110,7 @@ impl ProcessKernel {
                 ordinary_trace_count,
             ) {
                 Ok(request) => {
+                    detach_started = true;
                     RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::Detaching {
                         preflight,
                         request,
@@ -58137,9 +58140,14 @@ impl ProcessKernel {
             Ok(RustHostSourceBuildPass::Ready(pending)) => {
                 RustHostSendSourceSettlement::Ready(pending)
             }
-            Ok(RustHostSourceBuildPass::Retry(state)) => RustHostSendSourceSettlement::Retry(
-                PendingSelectedRustHostSend::from_state_for(purpose, state),
-            ),
+            Ok(RustHostSourceBuildPass::Retry(state)) => {
+                let pending = PendingSelectedRustHostSend::from_state_for(purpose, state);
+                if detach_started {
+                    RustHostSendSourceSettlement::PhaseAdvanced(pending)
+                } else {
+                    RustHostSendSourceSettlement::Retry(pending)
+                }
+            }
             Ok(RustHostSourceBuildPass::Fatal {
                 failure,
                 retirement_incident,
@@ -77341,6 +77349,18 @@ impl ProcessKernel {
                     RustHostSendSourceSettlement::Ready(pending) => {
                         phase_advanced = true;
                         PendingSelectedRustHostSendState::Prepared(pending)
+                    }
+                    RustHostSendSourceSettlement::PhaseAdvanced(pending) => {
+                        // Installation owns the exact detach request before another
+                        // bounded slice; publication and pending slices still wait.
+                        return match self
+                            .restore_rust_host_selected_send(pid, directory, key, pending)
+                        {
+                            RustHostSelectedSendDrive::Retry => {
+                                RustHostSelectedSendDrive::PhaseAdvanced
+                            }
+                            outcome => outcome,
+                        };
                     }
                     RustHostSendSourceSettlement::Retry(pending) => {
                         return self.restore_rust_host_selected_send(pid, directory, key, pending);
@@ -96937,7 +96957,8 @@ mod tests {
             let charged = kernel.with_resident(&pid, |p| p.reductions).unwrap() - before;
             assert_eq!(vm.runtime_metrics.reductions_total() - vm_before, charged);
             match outcome {
-                RustHostSendSourceSettlement::Retry(restored) => {
+                RustHostSendSourceSettlement::Retry(restored)
+                | RustHostSendSourceSettlement::PhaseAdvanced(restored) => {
                     charged_retry |= charged > 0;
                     pending = restored;
                 }
