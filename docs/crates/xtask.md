@@ -721,3 +721,6 @@ The existing stock Rustler oracle also runs the committed custom-tracer fixture
 against the same built native library. It checks process-free callback delivery,
 exact state and event options, status-discard normalization, rejection of an
 active association replacement and builtin replacement after flags are disabled.
+Stock logger diagnostics go to stderr and remain visible, while stdout retains
+the exact fixture result protocol. The rejected active association emits an
+OTP diagnostic before raising the expected `badarg`.

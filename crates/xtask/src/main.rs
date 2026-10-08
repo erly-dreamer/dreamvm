@@ -2404,9 +2404,11 @@ fn cmd_check_rustler_oracle() -> Result<(), String> {
 
     // Reuse the same stock library with the committed callback fixture. This
     // isolates callback delivery and association replacement from codec output.
+    // OTP erl_bif_trace.c logs the deliberately rejected tracer replacement.
+    // Keep diagnostics on stderr so stdout remains the exact result protocol.
     let fixture_directory = root.join("crates/dreamvm-test-fixtures/fixtures");
     let tracer_expression = format!(
-        "Application.ensure_all_started(:ported_nif); {{:module, PortedNif.Native}} = :code.ensure_loaded(PortedNif.Native); true = :code.add_patha(String.to_charlist({:?})); IO.puts(\"PORTED_NIF_CUSTOM_TRACER=#{{:selected_custom_tracer.run()}}\")",
+        "Application.ensure_all_started(:ported_nif); {{:ok, %{{module: module, config: config}} = handler}} = :logger.get_handler_config(:default); :ok = :logger.remove_handler(:default); :ok = :logger.add_handler(:default, module, Map.put(Map.drop(handler, [:id, :module]), :config, Map.put(config, :type, :standard_error))); {{:module, PortedNif.Native}} = :code.ensure_loaded(PortedNif.Native); true = :code.add_patha(String.to_charlist({:?})); IO.puts(\"PORTED_NIF_CUSTOM_TRACER=#{{:selected_custom_tracer.run()}}\")",
         fixture_directory.to_string_lossy(),
     );
     let tracer_oracle = Command::new("mise")
@@ -2423,6 +2425,9 @@ fn cmd_check_rustler_oracle() -> Result<(), String> {
         ])
         .output()
         .map_err(|error| format!("failed to run the Rustler custom tracer oracle: {error}"))?;
+    if !tracer_oracle.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&tracer_oracle.stderr));
+    }
     if !tracer_oracle.status.success()
         || tracer_oracle.stdout != b"PORTED_NIF_CUSTOM_TRACER=custom_tracer_ok\n"
     {
