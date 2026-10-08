@@ -1325,6 +1325,12 @@ impl SelectedDistSpawnHead {
                 });
                 match commit {
                     Ok(()) => {
+                        tracing::trace!(
+                            target: "dreamvm_distribution::dist_spawn_request",
+                            %peer,
+                            request_ref = ?self.request_ref,
+                            "selected distribution spawn frame admitted",
+                        );
                         retained.retire();
                         SelectedDistSpawnStage::Installed { peer }
                     }
@@ -1413,6 +1419,12 @@ impl SelectedDistSpawnHead {
     }
 
     fn fail_noconnection(self, scheduler: &mut Scheduler) -> SelectedDistSpawnDrive {
+        tracing::trace!(
+            target: "dreamvm_distribution::dist_spawn_request",
+            requester = ?self.requester,
+            request_ref = ?self.request_ref,
+            "selected distribution spawn synthesizes noconnection",
+        );
         // Pids and references are canonical scalar identities. Clone them out
         // because this durable head implements Drop to retire an unfinished
         // owned payload, even though this terminal has already consumed it.
