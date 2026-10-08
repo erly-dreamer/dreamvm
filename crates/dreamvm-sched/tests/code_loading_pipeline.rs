@@ -2195,7 +2195,7 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
                      Result = code:load_abs(\"{}\"),\n\
                      Parent ! {{unexpected_result, Result}}\n\
                  end),\n\
-                 receive started -> exit(Loader, kill) end,\n\
+                 receive load_admitted -> exit(Loader, kill) end,\n\
                  receive {{unexpected_result, Result}} -> {{unexpected, Result}}\n\
                  after 250 ->\n\
                      {{code:is_loaded(cancel_load_target),\n\
@@ -2208,14 +2208,23 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
 
     let replacement_path = target_path.clone();
     let replacement_bytes = target_bytes.clone();
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
         {
             use std::io::Write;
             let mut fifo = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&replacement_path)
                 .expect("open target fifo");
+            // Opening this exact FIFO requires the original load reader.
+            // Hold its bytes until the actual loader terminal is observed.
+            admitted_tx
+                .send(())
+                .expect("report the admitted FIFO reader");
+            release_rx
+                .recv()
+                .expect("the original loader cancellation releases the writer");
             fifo.write_all(&replacement_bytes)
                 .expect("write target beam");
         }
@@ -2223,7 +2232,74 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
         std::fs::write(&replacement_path, replacement_bytes).expect("restore target beam");
     });
 
-    let value = drive_caller(&dir, "cancel_load_caller");
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    activate_code_wrappers(&mut sched);
+    sched.code_path_mut().add_pathz(dir.clone());
+    let bytes = std::fs::read(dir.join("cancel_load_caller.beam")).expect("read caller");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
+    let module =
+        lower(&repr, sched.arc_environment().bifs.bif_table.as_ref()).expect("lower caller");
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate caller");
+    let run = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function: run,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let mut admitted = false;
+    let mut release = Some(release_tx);
+    let mut value = None;
+    for _ in 0..4_000 {
+        if !admitted && admitted_rx.try_recv().is_ok() {
+            admitted = true;
+            assert!(
+                sched.test_deliver_owned_message(
+                    &entry,
+                    dreamvm_term::OwnedTerm::portable_atom(
+                        erly_symbols::Atom::from_str("load_admitted").unwrap(),
+                    )
+                ),
+                "the original supervisor receives the load-admission handshake"
+            );
+        }
+        match sched.run_one() {
+            RunResult::Exited(pid, _, result) if pid == entry => {
+                value = Some(owned_to_etf(result).expect("decode original caller result"));
+                break;
+            }
+            RunResult::Exited(_, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
+                if admitted =>
+            {
+                assert_eq!(
+                    owned_to_etf(reason).expect("project original loader exit"),
+                    Term::Atom(erly_symbols::Atom::from_str("killed").unwrap())
+                );
+                if let Some(release) = release.take() {
+                    release
+                        .send(())
+                        .expect("release original reader after loader death");
+                }
+            }
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("cancellation supervisor raised: {error:?}");
+            }
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+    assert!(admitted, "the original FIFO load must be admitted");
+    assert!(
+        release.is_none(),
+        "the original loader terminal must precede byte release"
+    );
+    let value = value.expect("the original cancellation observation returns within 4000 slots");
     writer.join().expect("writer thread");
     let Term::Tuple(result) = &value else {
         panic!("expected cancellation observation and later load, got {value:?}");
