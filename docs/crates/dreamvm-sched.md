@@ -1,5 +1,10 @@
 # dreamvm-sched
 
+A committed system collection retains its original reply cohort until delivery
+preparation succeeds. General service completes those replies under the parked
+task's same resident lease and complete root inventory when no collection
+request remains; refusal retains the service and does not repeat collection.
+
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
 bytes and absolute filename through complete-root result publication. Missing

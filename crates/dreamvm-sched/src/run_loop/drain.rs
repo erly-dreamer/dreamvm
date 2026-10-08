@@ -1753,6 +1753,21 @@ impl Scheduler {
                     );
                     return true;
                 }
+            } else {
+                match self.kernel.complete_parked_selected_system_gc(pid) {
+                    Ok(crate::process_kernel::SelectedSystemTaskService::Completed) => {}
+                    Ok(crate::process_kernel::SelectedSystemTaskService::Contained(incident)) => {
+                        self.terminate_process_immediately_with_incident(
+                            pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        return true;
+                    }
+                    Ok(crate::process_kernel::SelectedSystemTaskService::Retry) | Err(_) => {
+                        return false;
+                    }
+                }
             }
         }
 

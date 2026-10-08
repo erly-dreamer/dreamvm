@@ -251,6 +251,14 @@ fn await_messages(scheduler: &mut Scheduler, receiver: &Pid, count: usize) -> Ve
 }
 
 fn await_return(scheduler: &mut Scheduler, caller: &Pid) -> erly_etf::Term {
+    await_return_with_target(scheduler, caller, None)
+}
+
+fn await_return_with_target(
+    scheduler: &mut Scheduler,
+    caller: &Pid,
+    target: Option<&Pid>,
+) -> erly_etf::Term {
     let mut last = None;
     for step in 0..200 {
         let outcome = scheduler.run_one();
@@ -279,9 +287,25 @@ fn await_return(scheduler: &mut Scheduler, caller: &Pid) -> erly_etf::Term {
             process.pending_trap.is_some(),
         )
     });
+    let target_state = target.map(|target| {
+        (
+            scheduler.test_with_resident(target, |process| {
+                (
+                    process.status.clone(),
+                    process.pending_signal_len(),
+                    process.has_pending_system_gc(),
+                    process.flags.gc_request,
+                    process.has_pending_owner_exit_reason(),
+                    process.pending_trap.is_some(),
+                )
+            }),
+            scheduler.test_has_resident_yielding_bif(target),
+            scheduler.test_has_completed_return(target),
+        )
+    });
     let next_timer = scheduler.time_until_next_timer();
     panic!(
-        "real caller did not return within the existing producer bound: last={last:?} caller_state={state:?} next_timer={next_timer:?}"
+        "real caller did not return within the existing producer bound: last={last:?} caller_state={state:?} target_state={target_state:?} next_timer={next_timer:?}"
     );
 }
 
@@ -970,7 +994,7 @@ fn slot_local_signal_wake_keeps_pending_spawn_work_parked() {
         "PendingSpawn must not answer through the taskless fallback"
     );
 
-    let reply = await_return(&mut sched, &requester);
+    let reply = await_return_with_target(&mut sched, &requester, Some(&child));
     assert_system_task_reply(&reply, "garbage_collect", 203, "true");
 }
 

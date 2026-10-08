@@ -17025,30 +17025,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration);
             }
         };
-        #[cfg(feature = "test-observability")]
-        if std::env::var_os("DREAM_CUSTOM_TRACER_PHASES").is_some() {
-            let phase = match &pending.custom {
-                None => "none",
-                Some(crate::task::PendingResidentCustomCallTrace::Recipe { .. }) => "recipe",
-                Some(crate::task::PendingResidentCustomCallTrace::Event(_)) => "event",
-                Some(crate::task::PendingResidentCustomCallTrace::MetaEmission(_)) => {
-                    "meta_emission"
-                }
-                Some(crate::task::PendingResidentCustomCallTrace::CallbackInFlight) => {
-                    "callback_in_flight"
-                }
-                Some(crate::task::PendingResidentCustomCallTrace::Completed) => "completed",
-            };
-            eprintln!(
-                "CUSTOM_TRACER_PHASE boundary=publish pid={:?} ip={} meta={} custom={} saved_provider={:?} current_provider={}",
-                task.pid,
-                task.interp.ip,
-                pending.request.is_meta_probe(),
-                phase,
-                pending.provider_generation,
-                current_provider_generation
-            );
-        }
         if pending.request.is_meta_probe() && pending.custom.is_none() {
             let destination = match task
                 .interp
@@ -67653,22 +67629,6 @@ impl ProcessKernel {
             ) {
                 return;
             }
-            #[cfg(feature = "test-observability")]
-            if std::env::var_os("DREAM_CUSTOM_TRACER_PHASES").is_some() {
-                let (meta, phase, provider) = match task.pending_resident_materialization.as_ref() {
-                    Some(crate::task::PendingResidentMaterialization::CallTrace(pending)) => {
-                        (pending.request.is_meta_probe(), "call_trace", pending.provider_generation)
-                    }
-                    Some(crate::task::PendingResidentMaterialization::ExceptionFrom(_)) => {
-                        (false, "exception_from", None)
-                    }
-                    _ => unreachable!("the original callback holder is qualified above"),
-                };
-                eprintln!(
-                    "CUSTOM_TRACER_PHASE boundary=restore pid={:?} ip={} meta={} holder={} saved_provider={:?} complete={} work={}",
-                    task.pid, task.interp.ip, meta, phase, provider, complete, work
-                );
-            }
             // Slot accounting has already closed before this callback loan.
             // Account physical callback work independently of the saturated
             // slot counter, which the next slot resets.
@@ -86103,6 +86063,119 @@ impl ProcessKernel {
             (Ok(()), Ok(Some(()))) => Ok(true),
             (Ok(()), Ok(None)) => Ok(false),
         }
+    }
+
+    /// Publish retained replies for a collection already committed by the
+    /// running task. Refusal retains the original cohort without recollecting.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_parked_selected_system_gc(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<SelectedSystemTaskService, TasklessGcBlock> {
+        let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("parked BEAM GC observes coherent resident authority")
+        else {
+            return Ok(SelectedSystemTaskService::Retry);
+        };
+        lease
+            .prevalidate_gc_root_scope()
+            .map_err(|_| TasklessGcBlock::NotBeam)?;
+        let term_lease = state.term_domain_lease();
+        let native_owner = TaskNativeOwnerAuthority { absence };
+        let prepared_replies = lease
+            .with_active_beam(|scope| {
+                let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                if resident.process().flags.gc_request.is_some() {
+                    return None;
+                }
+                let pending = resident
+                    .process()
+                    .prepare_selected_pending_system_gc()
+                    .ok()?;
+                if pending.is_empty() {
+                    return Some(Vec::new());
+                }
+                let mut routes = Vec::new();
+                routes.try_reserve_exact(pending.len()).ok()?;
+                for request in &pending {
+                    routes.push(
+                        state
+                            .prepare_resident_delivery_route(&request.requester)
+                            .ok()?,
+                    );
+                }
+                let mut roots = Vec::new();
+                roots.try_reserve_exact(pending.len()).ok()?;
+                roots.extend(pending.iter().map(|request| request.request_id));
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
+                let root_authorities = BeamResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store,
+                };
+                let mut task_roots = task.split_gc_roots();
+                let scope = RootScope::split_running(
+                    resident.process_mut(),
+                    &mut task_roots,
+                    TaskNativeOwnerAuthority { absence: native_owner.absence.reborrow() },
+                    x_extent,
+                    y_extent,
+                    root_authorities,
+                );
+                let inventory = RunningRootInventory::new(scope, root_plan);
+                let ids = heap_scope
+                    .detach_owned_term_cohort(term_lease, &roots)
+                    .ok()?;
+                #[allow(
+                    clippy::drop_non_drop,
+                    reason = "the complete lexical root proof ends before its resident owners resume access"
+                )]
+                drop(inventory);
+                let mut ids = ids.into_terms();
+                let mut deliveries = Vec::new();
+                deliveries.try_reserve_exact(pending.len()).ok()?;
+                for (request, route) in pending.iter().zip(routes) {
+                    let id = ids.next()?;
+                    if let Some(route) = route {
+                        deliveries.push(
+                            route
+                                .prepare_system_task_reply(id, &request.kind, true)
+                                .ok()?,
+                        );
+                    }
+                }
+                if ids.next().is_some() {
+                    return None;
+                }
+                resident.process_mut().commit_selected_pending_system_gc(&pending);
+                Some(deliveries)
+            })
+            .map_err(|_| TasklessGcBlock::NotBeam)?;
+        lease
+            .restore_origin()
+            .expect("parked completed GC restores exact resident membership");
+        let Some(deliveries) = prepared_replies else {
+            return Ok(SelectedSystemTaskService::Retry);
+        };
+        let mut context = ResidentCallbackContext {
+            state,
+            residents: ResidentAccess::Unleased(residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let mut first = None;
+        for delivery in deliveries {
+            let result =
+                dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+                    .map(|_| ());
+            retain_first_panic(result, &mut first);
+        }
+        Ok(match first {
+            Some(incident) => SelectedSystemTaskService::Contained(incident),
+            None => SelectedSystemTaskService::Completed,
+        })
     }
 
     /// Collect one parked selected BEAM process under its exact resident and
