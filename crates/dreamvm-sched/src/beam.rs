@@ -8428,6 +8428,22 @@ mod tests {
             }
             // The start proof already activates the same sticky erlang wrapper.
 
+            // Public gen_tcp defaults belong to the real inet_db process, normally
+            // initialized by kernel boot before any socket request.
+            crate::BootExecutor::new(&mut sched)
+                .run(&dreamvm_code_server::BootScript {
+                    name: "inet-db-private-trace-startup".into(),
+                    version: "1.0".into(),
+                    instructions: vec![dreamvm_code_server::BootInstruction::Apply(
+                        dreamvm_code_server::ApplyEntry {
+                            module: Atom::from_utf8(b"inet_db").expect("module atom"),
+                            function: Atom::from_utf8(b"start").expect("function atom"),
+                            args: vec![],
+                        },
+                    )],
+                })
+                .expect("initialize genuine inet defaults before original traced TCP admission");
+
             let fixture = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
                 "dream_inet_socket_opts_probe",
             ))

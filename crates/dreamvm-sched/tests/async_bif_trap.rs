@@ -38,6 +38,21 @@ fn scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let mut scheduler =
         Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     activate_otp_wrappers(&mut scheduler);
+    // Public gen_tcp defaults belong to the real inet_db process, normally
+    // initialized by kernel boot before any socket request.
+    dreamvm_sched::BootExecutor::new(&mut scheduler)
+        .run(&dreamvm_code_server::BootScript {
+            name: "inet-db-passive-trap-startup".into(),
+            version: "1.0".into(),
+            instructions: vec![dreamvm_code_server::BootInstruction::Apply(
+                dreamvm_code_server::ApplyEntry {
+                    module: Atom::from_utf8(b"inet_db").expect("module atom"),
+                    function: Atom::from_utf8(b"start").expect("function atom"),
+                    args: vec![],
+                },
+            )],
+        })
+        .expect("initialize genuine inet defaults before passive TCP admission");
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact TCP fixture");
