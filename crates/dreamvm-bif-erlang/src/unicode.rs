@@ -961,7 +961,10 @@ impl SelectedUnicodeContinuation {
                     self.phase = SelectedUnicodePhase::WrapResult;
                     return Ok(());
                 }
-                let from = self.build_index.saturating_sub(128);
+                // The selected destination admits bounded cons plans up to
+                // 64 cells. Keep each publication within that existing bound.
+                let from = self.build_index.saturating_sub(64);
+                let chunk_len = self.build_index - from;
                 let chunk = self.codepoints[from..self.build_index].to_vec();
                 context.replace_root(self.output, &[self.output], move |builder, roots| {
                     let mut tail =
@@ -975,7 +978,7 @@ impl SelectedUnicodeContinuation {
                     builder.select_result(tail)
                 })?;
                 self.build_index = from;
-                *work += 128;
+                *work += chunk_len;
                 if self.build_index == 0 {
                     self.phase = SelectedUnicodePhase::WrapResult;
                 }
