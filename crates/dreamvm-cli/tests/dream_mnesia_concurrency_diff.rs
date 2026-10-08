@@ -177,9 +177,9 @@ retries_arg() ->
 /// Self-bounding so it can never hang the test: the coordinator gives the
 /// workers a fixed budget, then counts the commits with a non-blocking drain and
 /// reads the final value with a LOCK-FREE `dirty_read` (so the coordinator cannot
-/// itself wedge on the contended lock). On DREAM under >=2 schedulers some
-/// workers wedge in the locker's lock-grant `receive` and never reply, so
-/// `workers_done < N` -- the divergence this `#[ignore]`d test pins.
+/// itself wedge on the contended lock). A partial result detects insufficient
+/// progress within that budget; it does not distinguish slow execution from
+/// a locker protocol failure. The process stops with any unfinished workers.
 const CONTENDED_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
