@@ -2158,7 +2158,7 @@ fn cold_load_abs_does_not_block_other_beam_processes() {
 
 /// Killing a caller while its cold load is in flight cancels publication,
 /// releases the serialized lane, and leaves a later load able to succeed.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-observability"))]
 #[test]
 fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
     let Some(erlc) = erlc_path() else {
