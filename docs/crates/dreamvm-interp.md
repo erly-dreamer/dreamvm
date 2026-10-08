@@ -2739,3 +2739,7 @@ through the same-VM lexical loan before discharging a fitting Small result.
 The opcode destination and GC-live declaration remain original. Overflow,
 non-Small operands and retained operations use the original staged provider.
 No graph holder or result-build owner is opened for that scalar terminal.
+
+Local public-provider resolution preserves the canonical Port UDP send wrapper
+exclusion used for external calls. The entered loaded function retains its
+original frame and IP; Resource arguments still resolve the native provider.

@@ -61329,6 +61329,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if function.entry != label || function.arity != arity {
             return None;
         }
+        // Canonical UDP sends use the loaded wrapper for tuple destinations,
+        // ancillary qualification and the original caller-tagged Home command.
+        // A local send/3 -> send/4 call must preserve the same exclusion as an
+        // external call. Resource operands still use their native provider.
+        if module.module().module_name().as_str() == "gen_udp"
+            && module.atom(function.name).atom().as_str() == "send"
+            && matches!(arity, 2..=5)
+            && self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.term_context)
+                .is_some_and(|terms| {
+                    with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                        value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                    })
+                    .unwrap_or(false)
+                })
+        {
+            return None;
+        }
         // A loaded native entry issues its retained call at the actual NIF
         // instruction. Issuing at the preceding entry label would let replay
         // advance to that instruction with a different retained request IP.

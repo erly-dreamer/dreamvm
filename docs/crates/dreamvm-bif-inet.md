@@ -416,7 +416,8 @@ the active-mode message is `{udp, Socket, {local, PeerPath}, 0, Data}`, with the
 port always `0`. A sender that never bound a path is reported as
 `{unspec, <<>>}`, matching the zero-length address the kernel hands back for it.
 `gen_udp:send/3` takes the `{local, Path}` destination directly,
-`gen_udp:send/4` takes it with the redundant zero port, and `gen_udp:connect/3`
+`gen_udp:send/4` takes it with the redundant zero port or an ancillary list,
+and `gen_udp:connect/3`
 fixes it as the default peer for `send/2` and as `inet:peername/1`'s answer.
 Binding a path that already exists fails with `{error, eaddrinuse}`; DREAM does
 not unlink it first.
