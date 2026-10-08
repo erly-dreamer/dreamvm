@@ -5480,3 +5480,9 @@ reserved Port default together. Direct Port SEND requests use the serialized
 Home probe, callback and final publication already owned by the original
 request. RECEIVE, running_ports, future SEND defaults and all-domain new
 remain refused pending their complete producer joins.
+
+Completed Hash2 of one qualified retained Small root adds no proportional
+reduction receipt, matching OTP erl_term_hashing.c integer-quantum completion
+and bif.c make_small publication. The same hash session owns the original
+source through qualification and retirement. Compound, legacy, pending and
+refused progress preserve existing work charges.

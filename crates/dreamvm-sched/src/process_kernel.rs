@@ -53385,10 +53385,44 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 pending(work_charged)
             }
             Advance::Progress(Progress::Ready { work_charged, hash }) => {
+                // OTP erl_term_hashing.c completes one Small hash below its
+                // 64-iteration reduction quantum; bif.c publishes make_small
+                // directly. Qualify only this constant completed Hash2 case.
+                // Pending, refused and compound work keep their original receipt.
+                let mut completed_small = false;
+                if work_charged == 1
+                    && matches!(
+                        algorithm,
+                        dreamvm_error::YieldingPortableHashAlgorithm::Hash2
+                    )
+                {
+                    self.task
+                        .interp
+                        .with_resident_yielding_portable_hash_session(
+                            source,
+                            algorithm,
+                            |session| {
+                                if session.root_count() == 1 {
+                                    session.visit_roots_mut(|word| {
+                                        completed_small = self
+                                            .heap_scope
+                                            .with_term_ref(*word, |term| term.as_small())
+                                            .is_ok_and(|value| value.is_some());
+                                    });
+                                }
+                                Ok::<(), core::convert::Infallible>(())
+                            },
+                        )?
+                        .unwrap_or_else(|never| match never {});
+                }
                 self.task.interp.finish_resident_yielding_portable_hash()?;
                 Ok(dreamvm_error::YieldingPortableHashStep::Ready {
                     hash,
-                    reductions: reductions(work_charged),
+                    reductions: if completed_small {
+                        0
+                    } else {
+                        reductions(work_charged)
+                    },
                 })
             }
         }

@@ -27923,9 +27923,10 @@ impl RegionSetOwner {
         self.root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
         // The existing rootless scalar writer creates no placement, root,
-        // vacant-start or destination scratch. Retain a bounded word
-        // qualification and publication receipt, preserving the atom path's
-        // resolution charge. The sealed plan remains the sole result source.
+        // vacant-start or destination scratch. Its fixed qualification and
+        // publication are bounded dispatch, like OTP make_small, rather than
+        // proportional graph work. Preserve the atom path's resolution charge.
+        // The sealed plan remains the sole result source.
         if pin_count == 0
             && plan.has_rootless_scalar_shape()
             && matches!(
@@ -27933,7 +27934,6 @@ impl RegionSetOwner {
                 TermBuildValue::Small(_) | TermBuildValue::Nil
             )
         {
-            charge(size_of::<ExecutionWord>().saturating_mul(2));
             return Ok(true);
         }
         // A single sealed FlatMap only resolves its ordered local children.
@@ -81552,9 +81552,9 @@ mod tests {
                 })
                 .unwrap()
         );
-        assert!(
-            scalar_charge > 0,
-            "scalar publication retains a work receipt"
+        assert_eq!(
+            scalar_charge, 0,
+            "fixed scalar publication is not graph work"
         );
         assert_eq!(
             scalar
