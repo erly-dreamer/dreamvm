@@ -1784,19 +1784,28 @@ fn fiber_remote_send_uses_the_distribution_queue() {
         .expect("stack alloc"),
     );
 
-    let pending = loop {
-        let _ = sched.run_one();
-        let pending = sched.dist_outbox().take_sends();
-        if !pending.is_empty() {
-            break pending;
-        }
-    };
+    let pending = (0..20_000)
+        .find_map(|_| {
+            match sched.run_one() {
+                RunResult::Exited(pid, reason, _) if pid == fiber_pid => {
+                    panic!("remote sender exits before queue publication: {reason:?}");
+                }
+                RunResult::Exception(pid, error) if pid == fiber_pid => {
+                    panic!("remote sender fails before queue publication: {error:?}");
+                }
+                _ => {}
+            }
+            let pending = sched.dist_outbox().take_sends();
+            (!pending.is_empty()).then_some(pending)
+        })
+        .expect("the remote send publishes within the existing queue drive bound");
     assert_eq!(pending.len(), 1, "one remote send must be queued");
-    let (target, from, payload) = pending
-        .into_iter()
-        .next()
-        .expect("the exact send")
-        .into_parts();
+    let send = pending.into_iter().next().expect("the exact send");
+    let (receipt, generation) = send
+        .native_fiber_send_receipt()
+        .map(|(receipt, generation)| (receipt.clone(), generation))
+        .expect("the original fiber send retains its completion receipt");
+    let (target, from, payload) = send.into_parts();
     assert_eq!(from, local_pid(&sched, &fiber_pid));
     assert!(
         matches!(&target,
@@ -1812,6 +1821,19 @@ fn fiber_remote_send_uses_the_distribution_queue() {
         dreamvm_etf::owned_to_etf(message).unwrap(),
         erly_etf::Term::SmallInteger(42)
     );
+
+    // This fixture consumes the original distribution queue instead of a
+    // Node driver. Complete its admitted frame using the same qualified
+    // receipt that the real driver preserves before consuming wire sources.
+    assert!(sched.selected_dist_fiber_receipt_matches(&from, generation, &receipt));
+    sched
+        .dist_inbox_sender()
+        .try_push_one(dreamvm_resources::DistEvent::NativeFiberSendComplete {
+            sender: from,
+            receipt,
+            admitted: true,
+        })
+        .expect("the original frame completion fits the empty distribution inbox");
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the send");
@@ -1868,11 +1890,12 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
         1,
         "one registered remote send must be queued"
     );
-    let (target, from, payload) = pending
-        .into_iter()
-        .next()
-        .expect("the exact send")
-        .into_parts();
+    let send = pending.into_iter().next().expect("the exact send");
+    let (receipt, generation) = send
+        .native_fiber_send_receipt()
+        .map(|(receipt, generation)| (receipt.clone(), generation))
+        .expect("the original fiber send retains its completion receipt");
+    let (target, from, payload) = send.into_parts();
     assert_eq!(from, local_pid(&sched, &fiber_pid));
     assert!(
         matches!(&target,
@@ -1889,6 +1912,19 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
         dreamvm_etf::owned_to_etf(message).unwrap(),
         erly_etf::Term::SmallInteger(42)
     );
+
+    // This fixture consumes the original distribution queue instead of a
+    // Node driver. Complete its admitted frame using the same qualified
+    // receipt that the real driver preserves before consuming wire sources.
+    assert!(sched.selected_dist_fiber_receipt_matches(&from, generation, &receipt));
+    sched
+        .dist_inbox_sender()
+        .try_push_one(dreamvm_resources::DistEvent::NativeFiberSendComplete {
+            sender: from,
+            receipt,
+            admitted: true,
+        })
+        .expect("the original frame completion fits the empty distribution inbox");
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the registered send");
