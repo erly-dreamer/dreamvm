@@ -2003,6 +2003,10 @@ same FIFO cutoff. A local destination prepares its resident signal before the
 monitored reply alias is installed; publication then consumes both admissions.
 Retry keeps the built owner, cancellation drops it, and an absent process
 completes the caller with `noproc`.
+Successful semantic sealing and owned building
+continue the same original cutoff immediately through their finite preparation
+phases. Unchanged allocation or publication refusals retain their source and
+still return to the existing bounded retry wait; no later HostOp overtakes it.
 An exact resident native exit source uses the same owner-exit FIFO transaction
 as a startup close; normal async and thread completion must publish that
 source before the resident can disappear. A callback-requested hosted exit

@@ -3276,8 +3276,10 @@ impl Scheduler {
                 if self.kernel.drive_selected_off_vm_send() {
                     progressed = true;
                 }
-                if self.kernel.drive_selected_off_vm_call() {
-                    progressed = true;
+                match self.kernel.drive_selected_off_vm_call() {
+                    crate::process_kernel::SelectedOffVmCallDrive::PhaseAdvanced => continue,
+                    crate::process_kernel::SelectedOffVmCallDrive::Attempted => progressed = true,
+                    crate::process_kernel::SelectedOffVmCallDrive::Idle => {}
                 }
                 if self.kernel.selected_host_op_cutoff_active() {
                     break;
@@ -15947,14 +15949,19 @@ impl Scheduler {
                     _ => {}
                 }
                 if let Some(completion) = self.kernel.complete_retained_load_code_check(
-                    pid, &module, &coordinator, &self.env.code_server,
+                    pid,
+                    &module,
+                    &coordinator,
+                    &self.env.code_server,
                 ) {
                     self.charge_parked_system_reductions(pid, completion.reductions);
                     if let Some(incident) = completion.publication_incident {
                         // The existing exit selector preserves the independent
                         // code-load barrier while retaining terminal effects.
                         self.terminate_process_immediately_with_incident(
-                            pid, ExitReason::SystemLimit, incident,
+                            pid,
+                            ExitReason::SystemLimit,
+                            incident,
                         );
                         return;
                     }

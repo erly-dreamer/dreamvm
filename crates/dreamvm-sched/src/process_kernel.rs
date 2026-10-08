@@ -258,6 +258,14 @@ enum PendingSelectedOffVmCallDestination {
     Materialize,
 }
 
+/// Immediate continuation applies only to the finite successful preparation phases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectedOffVmCallDrive {
+    Idle,
+    Attempted,
+    PhaseAdvanced,
+}
+
 enum PendingSelectedOffVmCallState {
     Semantic(OffVmCallSource),
     Build {
@@ -43195,7 +43203,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // their scalar disposition until the synchronous return terminal has
         // committed below.
         #[cfg(feature = "test-observability")]
-        let explicit_yield = matches!(&effect, Some(dreamvm_process::SelectedProcessBifEffect::Yield));
+        let explicit_yield = matches!(
+            &effect,
+            Some(dreamvm_process::SelectedProcessBifEffect::Yield)
+        );
         let (effect, force_yield, self_gc) = match effect {
             Some(dreamvm_process::SelectedProcessBifEffect::Yield) => (None, true, None),
             Some(dreamvm_process::SelectedProcessBifEffect::SelfGc { mode }) => {
@@ -73030,26 +73041,30 @@ impl ProcessKernel {
     }
 
     /// Advance one bounded selected off-VM call preparation or publication.
-    pub(crate) fn drive_selected_off_vm_call(&mut self) -> bool {
+    pub(crate) fn drive_selected_off_vm_call(&mut self) -> SelectedOffVmCallDrive {
         let Some(mut pending) = self.pending_selected_off_vm_call.take() else {
-            return false;
+            return SelectedOffVmCallDrive::Idle;
         };
         if !self.has_pending_eval(&pending.alias) {
             if let Some(incident) = retire_selected_send_values(pending) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            return true;
+            return SelectedOffVmCallDrive::Attempted;
         }
+        let mut phase_advanced = false;
         pending.state = match pending.state {
             PendingSelectedOffVmCallState::Semantic(source) => {
                 match source.try_seal(self.state().identity_domain()) {
-                    Ok((owned, plan)) => PendingSelectedOffVmCallState::Build { owned, plan },
+                    Ok((owned, plan)) => {
+                        phase_advanced = true;
+                        PendingSelectedOffVmCallState::Build { owned, plan }
+                    }
                     Err(SelectedOffVmCallSealFailure::Retry(source)) => {
                         PendingSelectedOffVmCallState::Semantic(source)
                     }
                     Err(SelectedOffVmCallSealFailure::Fatal) => {
                         self.fail_selected_off_vm_call(&pending.alias, "system_limit");
-                        return true;
+                        return SelectedOffVmCallDrive::Attempted;
                     }
                 }
             }
@@ -73085,7 +73100,7 @@ impl ProcessKernel {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                             self.fail_selected_off_vm_call(&pending.alias, "system_limit");
-                            return true;
+                            return SelectedOffVmCallDrive::Attempted;
                         } else {
                             Err(failure.outcome)
                         }
@@ -73099,6 +73114,7 @@ impl ProcessKernel {
                                 "selected call source retirement contained a panic"
                             );
                         }
+                        phase_advanced = true;
                         PendingSelectedOffVmCallState::Owned(message)
                     }
                     Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
@@ -73115,12 +73131,12 @@ impl ProcessKernel {
                             );
                         }
                         self.fail_selected_off_vm_call(&pending.alias, "system_limit");
-                        return true;
+                        return SelectedOffVmCallDrive::Attempted;
                     }
                 }
             }
             PendingSelectedOffVmCallState::Owned(message) => {
-                return match pending.dest {
+                let progressed = match pending.dest {
                     PendingSelectedOffVmCallDestination::Call(dest) => {
                         self.settle_selected_off_vm_call(pending.alias, pending.from, dest, message)
                     }
@@ -73140,10 +73156,19 @@ impl ProcessKernel {
                         true
                     }
                 };
+                return if progressed {
+                    SelectedOffVmCallDrive::Attempted
+                } else {
+                    SelectedOffVmCallDrive::Idle
+                };
             }
         };
         self.pending_selected_off_vm_call = Some(pending);
-        true
+        if phase_advanced {
+            SelectedOffVmCallDrive::PhaseAdvanced
+        } else {
+            SelectedOffVmCallDrive::Attempted
+        }
     }
 
     #[cfg(feature = "beam")]
@@ -77905,9 +77930,16 @@ impl ProcessKernel {
                     progressed = true;
                     round_progressed = true;
                 }
-                if self.drive_selected_off_vm_call() {
-                    progressed = true;
-                    round_progressed = true;
+                match self.drive_selected_off_vm_call() {
+                    SelectedOffVmCallDrive::PhaseAdvanced => {
+                        progressed = true;
+                        continue;
+                    }
+                    SelectedOffVmCallDrive::Attempted => {
+                        progressed = true;
+                        round_progressed = true;
+                    }
+                    SelectedOffVmCallDrive::Idle => {}
                 }
                 if self.selected_host_op_cutoff_active() {
                     break;
