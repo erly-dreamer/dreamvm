@@ -24,8 +24,15 @@ fn probe_bundle() -> ApplicationBundle {
     let app =
         b"{application, queue_limit_probe, [{vsn, \"1.0.0\"}, {modules, [mailbox_cap_overflow]}]}.";
     let beam = dreamvm_test_fixtures::fixture_bytes("mailbox_cap_overflow");
+    // The actual linked-spawn and flood producers execute OTP wrappers.
+    let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("committed pinned erlang wrapper");
+    let lists =
+        dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("committed pinned lists wrapper");
     let files = [
         ("ebin/mailbox_cap_overflow.beam", beam),
+        ("ebin/erlang.beam", erlang),
+        ("ebin/lists.beam", lists),
         ("ebin/queue_limit_probe.app", app.as_slice()),
     ];
     let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=queue_limit_probe\nversion=1.0.0\n");

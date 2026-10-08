@@ -107,10 +107,14 @@ fn registered_sum() -> ServiceSpec {
 fn probe_runtime_bundle() -> RuntimeBundle {
     let app = b"{application, node_eval_probe, [{vsn, \"1.0.0\"}, {modules, [node_eval_probe]}]}.";
     let beam = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
+    // spawn/1 and apply/2 are ordinary pinned OTP wrappers.
+    let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("committed pinned erlang wrapper");
     let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=node_eval_probe\nversion=1.0.0\n");
     for (path, bytes) in [
         ("ebin/node_eval_probe.app", app.as_slice()),
         ("ebin/node_eval_probe.beam", beam),
+        ("ebin/erlang.beam", erlang),
     ] {
         let digest: String = Sha256::digest(bytes)
             .iter()
@@ -134,6 +138,7 @@ fn probe_runtime_bundle() -> RuntimeBundle {
             (".dreamvm/index", index.as_bytes()),
             ("ebin/node_eval_probe.app", app.as_slice()),
             ("ebin/node_eval_probe.beam", beam),
+            ("ebin/erlang.beam", erlang),
         ] {
             zip.start_file(path, options).unwrap();
             zip.write_all(bytes).unwrap();
