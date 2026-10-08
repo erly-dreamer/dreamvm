@@ -15500,7 +15500,8 @@ mod tests {
             dreamvm_sched::Scheduler::new(
                 AtomTable::default(),
                 dreamvm_bif_erlang::BifTable::new(),
-            ),
+            )
+            .expect("qualified test VM clock"),
             2,
         );
         let handle = set.primary().crashdump_handle();
@@ -15987,7 +15988,8 @@ mod tests {
         };
         config.dist.epmd = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
         config.dist.epmd_mode = EpmdMode::Embedded;
-        let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table());
+        let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table())
+            .expect("qualified test VM clock");
         let before_activation = scheduler.eval_handle();
 
         assert_eq!(
@@ -16056,7 +16058,8 @@ mod tests {
             ..VmConfig::default()
         };
         config.dist.erl_dist_port = Some(occupied_port);
-        let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table());
+        let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table())
+            .expect("qualified test VM clock");
         let before_activation = scheduler.eval_handle().vm_identity_domain().wire_identity();
 
         let error =
