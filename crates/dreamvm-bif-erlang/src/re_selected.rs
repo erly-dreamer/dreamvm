@@ -152,7 +152,6 @@ pub(super) fn start<'call>(
         argument_count: args.len(),
         vm,
         pattern,
-        runtime: tokio::runtime::Handle::try_current().ok(),
     }))
 }
 
@@ -161,7 +160,6 @@ struct RegexSeed {
     argument_count: usize,
     vm: Arc<crate::VmRegistries>,
     pattern: PatternInput,
-    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl YieldingBifSeed for RegexSeed {
@@ -195,7 +193,6 @@ impl YieldingBifSeed for RegexSeed {
             arguments,
             vm: self.vm,
             pattern: self.pattern,
-            runtime: self.runtime,
             options: Options::default(),
             parser: None,
             input: None,
@@ -645,7 +642,6 @@ pub(super) enum WorkerFailure {
     Badarg,
     Badopt,
     SystemLimit,
-    NoRuntime,
     WorkerUnavailable,
 }
 
@@ -657,15 +653,10 @@ fn install_failure(
         WorkerFailure::Badarg => context.raise_badarg(),
         WorkerFailure::Badopt => context.raise_badopt(),
         WorkerFailure::SystemLimit => context.raise_system_limit(),
-        WorkerFailure::NoRuntime | WorkerFailure::WorkerUnavailable => {
-            context.raise_error(&[], |builder, _| {
-                let reason = builder.atom(erly_symbols::Atom::known(match failure {
-                    WorkerFailure::NoRuntime => "no_runtime",
-                    _ => "rust_panic",
-                }))?;
-                builder.select_result(reason)
-            })
-        }
+        WorkerFailure::WorkerUnavailable => context.raise_error(&[], |builder, _| {
+            let reason = builder.atom(erly_symbols::Atom::known("rust_panic"))?;
+            builder.select_result(reason)
+        }),
     }
 }
 
@@ -674,7 +665,6 @@ struct InputContinuation {
     arguments: Vec<YieldingRootId>,
     vm: Arc<crate::VmRegistries>,
     pattern: PatternInput,
-    runtime: Option<tokio::runtime::Handle>,
     options: Options,
     parser: Option<OptionParser>,
     input: Option<ByteInput>,
@@ -884,13 +874,6 @@ impl InputContinuation {
                 reductions: work.div_ceil(8).max(1),
             });
         }
-        let Some(runtime) = self.runtime.as_ref().cloned() else {
-            self.failure = Some(WorkerFailure::NoRuntime);
-            install_failure(context, WorkerFailure::NoRuntime)?;
-            return Ok(YieldingBifStep::Complete {
-                reductions: work.div_ceil(8).max(1),
-            });
-        };
         let job = RegexJob {
             operation: self.operation,
             vm: self.vm.clone(),
@@ -904,23 +887,45 @@ impl InputContinuation {
         let vm = self.vm.clone();
         let options_root = self.options_root;
         let result_roots = self.result_roots;
-        let future = Box::pin(async move {
-            // A refused park drops this unpolled future. A running worker is
-            // submitted once and its completed DTO is never recomputed.
-            let result = match runtime.spawn_blocking(move || job.run()).await {
-                Ok(result) => result,
-                Err(_) => Err(WorkerFailure::WorkerUnavailable),
-            };
-            dreamvm_error::TrapCompletion::Resume(Box::new(RegexResumeRecipe {
-                continuation: Box::new(ResultContinuation::new(
-                    operation,
-                    vm,
-                    result,
-                    options_root,
-                    result_roots,
-                )),
-            }))
-        });
+        let future = match dreamvm_resources::native_trap::trap_blocking_resume_future_with_source(
+            std::sync::Mutex::new(Some(job)),
+            |source, _cancel| {
+                let job = {
+                    source
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .expect("one admitted regex worker consumes its original job")
+                };
+                job.run()
+            },
+            move |result, _source| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+                Box::new(RegexResumeRecipe {
+                    continuation: Box::new(ResultContinuation::new(
+                        operation,
+                        vm,
+                        result.unwrap_or(Err(WorkerFailure::WorkerUnavailable)),
+                        options_root,
+                        result_roots,
+                    )),
+                })
+            },
+        ) {
+            Ok(future) => future,
+            Err((_error, source)) => {
+                let job = source
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expect("refused admission retains the original regex job");
+                self.pattern = job.pattern;
+                self.options = job.options;
+                self.subject = Some(job.subject);
+                self.source = Some(job.source);
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: work.div_ceil(8).max(1),
+                });
+            }
+        };
         Ok(YieldingBifStep::RegexTrap {
             future,
             reductions: work.div_ceil(8).max(1),

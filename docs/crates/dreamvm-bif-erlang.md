@@ -2115,6 +2115,12 @@ destroying the program outside the registry lock. Selected `compile`, `import`, 
 apply resolution; there are no native replacement wrappers or reference-word
 lookup tables.
 
+Regex worker admission uses the VM-accounted native trap blocking authority,
+including its bounded worker fallback on plain scheduler threads. Saturation
+returns the exact prepared job to the original yielding continuation before
+any engine execution. Accepted jobs execute once and retain the original
+resume result and cancellation protocol; no entered Tokio runtime is required.
+
 Input projections advance bounded retained cursors in the existing yielding
 holder. Nested iodata grows the holder's root slab fallibly rather than imposing
 a depth cap. Byte mode maps each original byte to a Latin-1 scalar even when
