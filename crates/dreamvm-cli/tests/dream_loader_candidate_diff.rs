@@ -11,7 +11,12 @@ use std::time::{Duration, Instant};
 use dreamvm_test_toolchain::OtpInstallation;
 
 const FIXTURE: &str = "loader_candidate_oracle";
-const EVAL: &str = "R=loader_candidate_oracle:run(),\
+// OTP's internal flatmap atom-key order uses node-local atom indices
+// (erts_cmp_flatmap_keys in erl_utils.h). Compare every logger metadata entry
+// in name order, as the map-semantics differential does, while retaining the
+// exact candidate, report, identity checks, error, and terminal results.
+const EVAL: &str = "{File,{Error,{Label,Report,Pid,GL,Time,Meta}},Absent}=loader_candidate_oracle:run(),\
+                   R={File,{Error,{Label,Report,Pid,GL,Time,lists:sort(maps:to_list(Meta))}},Absent},\
                    io:format(\"RESULT|~s~n\",[binary:encode_hex(term_to_binary(R))]),\
                    P=loader_candidate_oracle:port_logger(),\
                    io:format(\"PORT|~s~n\",[binary:encode_hex(term_to_binary(P))]),\
