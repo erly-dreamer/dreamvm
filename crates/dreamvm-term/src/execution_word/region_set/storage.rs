@@ -44424,17 +44424,31 @@ impl RegionSetOwner {
                 }
             }
         }
+        // Selected source roots can reuse destination coordinates, including
+        // an old binary lease promoted by an earlier collection. Trace their
+        // entire graph, but charge only the new descriptor suffix, as the
+        // enclosing-result scan above does. The retained prefix is already
+        // included in binary_vheap_base and must not be charged or rejected
+        // again as a newly imported old-generation lease.
         let imported_binary_vheap = match imported_snapshot_roots {
             Some((roots, len)) => {
-                trace_b5_reachability(&candidate_source, &roots[..len])
-                    .map_err(map_fragment_import_scan_rejection)?
-                    .binary_vheap
+                trace_b5_reachability_charging_descriptor_suffix(
+                    &candidate_source,
+                    &roots[..len],
+                    first_charged_descriptor,
+                )
+                .map_err(map_fragment_import_scan_rejection)?
+                .binary_vheap
             }
             None => match imported_source_roots.as_deref() {
                 Some(roots) if !roots.is_empty() => {
-                    trace_b5_reachability(&candidate_source, roots)
-                        .map_err(map_fragment_import_scan_rejection)?
-                        .binary_vheap
+                    trace_b5_reachability_charging_descriptor_suffix(
+                        &candidate_source,
+                        roots,
+                        first_charged_descriptor,
+                    )
+                    .map_err(map_fragment_import_scan_rejection)?
+                    .binary_vheap
                 }
                 Some(_) => B5BinaryVHeapScan::default(),
                 None => reachability.binary_vheap,

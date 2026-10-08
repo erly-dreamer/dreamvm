@@ -926,3 +926,11 @@ backing is shared, including tails that fit its current capacity. A fitting
 copy preserves that capacity and the original snapshot; allocation refusal
 leaves the source and tail unpublished. The existing unique-or-prepared
 publication invariant remains mandatory.
+
+Fused owned-term imports trace the complete selected source graph while
+charging only the newly admitted descriptor suffix. Exact reused destination
+coordinates retain their previously settled binary heap charge, including
+old-generation leases promoted by collection. Source and enclosing-result
+scans use the same suffix boundary; newly imported old-generation leases
+remain an invariant rejection. Complete reachability and owner qualification
+are unchanged, and replacement accounting retains both original base totals.
