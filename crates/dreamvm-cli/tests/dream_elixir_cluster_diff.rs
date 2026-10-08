@@ -89,6 +89,10 @@ fn two_dream_elixir_nodes_form_a_cluster() {
     // receive. Retain this service until its original Reaped owner stops it;
     // an independent finite sleep must not expire during node A startup.
     // --- Node B: a long-lived distributed dream Elixir node (the cluster peer) ---
+    // Declare the capture before Reaped so the peer is stopped before cleanup.
+    // Reopen instead of cloning: the child writer has its own file offset.
+    let peer_stderr = tempfile::NamedTempFile::new().expect("create peer stderr capture");
+    let peer_stderr_writer = peer_stderr.reopen().expect("open peer stderr writer");
     let b = Command::new(dream_bin())
         .arg("elixir")
         .args([
@@ -102,7 +106,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(peer_stderr_writer))
         .spawn();
     let Ok(b_child) = b else {
         eprintln!("skip: could not spawn node B");
@@ -138,32 +142,34 @@ fn two_dream_elixir_nodes_form_a_cluster() {
         .expect("run node A");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let peer_stderr_text = std::fs::read_to_string(peer_stderr.path())
+        .unwrap_or_else(|error| format!("could not read peer stderr: {error}"));
 
     let line = stdout
         .lines()
         .find(|l| l.starts_with("CLUSTER "))
         .unwrap_or_else(|| {
-            panic!("no CLUSTER line from node A. Peer exit: {:?}.\nstdout:\n{stdout}\nstderr:\n{stderr}", peer.0.try_wait())
+            panic!("no CLUSTER line from node A. Peer exit: {:?}.\nstdout:\n{stdout}\nstderr:\n{stderr}\nPeer stderr:\n{peer_stderr_text}", peer.0.try_wait())
         });
 
     // The epmd gate proved distribution forms here, so any divergence is a real bug.
     assert!(
         line.contains("ping=:pong"),
         "node A's Node.ping(B) must return :pong (two dreamvm elixir nodes cluster); got {line:?}\n\
-         stderr:\n{stderr}\nPeer exit: {:?}",
+         stderr:\n{stderr}\nPeer stderr:\n{peer_stderr_text}\nPeer exit: {:?}",
         peer.0.try_wait()
     );
     assert!(
         line.contains(&b_node),
         "after the ping, node A's Node.list() must include {b_node}; got {line:?}\n\
-         stderr:\n{stderr}\nPeer exit: {:?}",
+         stderr:\n{stderr}\nPeer stderr:\n{peer_stderr_text}\nPeer exit: {:?}",
         peer.0.try_wait()
     );
     assert!(
         line.contains(&format!("rpc=:\"{b_node}\"")),
         "cross-node :erpc.call(B, :erlang, :node, []) must return B's node name \
          {b_node:?} (proves cross-node request/response delivery); got {line:?}\n\
-         stderr:\n{stderr}\nPeer exit: {:?}",
+         stderr:\n{stderr}\nPeer stderr:\n{peer_stderr_text}\nPeer exit: {:?}",
         peer.0.try_wait()
     );
 }
