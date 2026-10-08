@@ -821,14 +821,21 @@ async fn probe_status(args: ProbeArgs) -> u8 {
 /// OTP returns `[{Application :: atom(), Description :: string(), Vsn ::
 /// string()}]`; we only inspect the first element (the app atom).
 fn app_in_list(term: &Term, app_name: &str) -> bool {
-    let elements = match term {
-        Term::List { elements, .. } => elements,
-        _ => return false,
-    };
-    elements.iter().any(|entry| {
-        matches!(entry, Term::Tuple(t)
-            if matches!(t.first(), Some(Term::Atom(a)) if a.as_str() == app_name))
-    })
+    let mut remaining = term;
+    let mut found = false;
+    loop {
+        match remaining {
+            Term::Nil => return found,
+            Term::List { elements, tail } => {
+                found |= elements.iter().any(|entry| {
+                    matches!(entry, Term::Tuple(t)
+                        if matches!(t.first(), Some(Term::Atom(a)) if a.as_str() == app_name))
+                });
+                remaining = tail;
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// `cluster app-status <app> <peer>`: report whether `<app>` is `running` vs
@@ -1244,6 +1251,33 @@ async fn global_names_diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_in_list_follows_segments_and_requires_a_proper_tail() {
+        let application = |name: &[u8]| {
+            Term::Tuple(vec![
+                Term::Atom(Atom::from_utf8(name).unwrap()),
+                Term::Nil,
+                Term::Nil,
+            ])
+        };
+        let segmented = Term::List {
+            elements: vec![application(b"kernel")],
+            tail: Box::new(Term::List {
+                elements: vec![application(b"placement_app")],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        assert!(app_in_list(&segmented, "placement_app"));
+        assert!(app_in_list(&segmented, "kernel"));
+        assert!(!app_in_list(&segmented, "absent_app"));
+
+        let improper = Term::List {
+            elements: vec![application(b"placement_app")],
+            tail: Box::new(Term::SmallInteger(1)),
+        };
+        assert!(!app_in_list(&improper, "placement_app"));
+    }
 
     #[test]
     fn parse_simple_term_atom() {
