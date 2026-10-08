@@ -30,9 +30,9 @@ fn probe_bundle() -> ApplicationBundle {
     let lists =
         dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("committed pinned lists wrapper");
     let files = [
-        ("ebin/mailbox_cap_overflow.beam", beam),
         ("ebin/erlang.beam", erlang),
         ("ebin/lists.beam", lists),
+        ("ebin/mailbox_cap_overflow.beam", beam),
         ("ebin/queue_limit_probe.app", app.as_slice()),
     ];
     let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=queue_limit_probe\nversion=1.0.0\n");

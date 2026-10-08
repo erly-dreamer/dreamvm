@@ -112,9 +112,9 @@ fn probe_runtime_bundle() -> RuntimeBundle {
         .expect("committed pinned erlang wrapper");
     let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=node_eval_probe\nversion=1.0.0\n");
     for (path, bytes) in [
+        ("ebin/erlang.beam", erlang),
         ("ebin/node_eval_probe.app", app.as_slice()),
         ("ebin/node_eval_probe.beam", beam),
-        ("ebin/erlang.beam", erlang),
     ] {
         let digest: String = Sha256::digest(bytes)
             .iter()
@@ -136,9 +136,9 @@ fn probe_runtime_bundle() -> RuntimeBundle {
             .unix_permissions(APPLICATION_FILE_MODE);
         for (path, bytes) in [
             (".dreamvm/index", index.as_bytes()),
+            ("ebin/erlang.beam", erlang),
             ("ebin/node_eval_probe.app", app.as_slice()),
             ("ebin/node_eval_probe.beam", beam),
-            ("ebin/erlang.beam", erlang),
         ] {
             zip.start_file(path, options).unwrap();
             zip.write_all(bytes).unwrap();
