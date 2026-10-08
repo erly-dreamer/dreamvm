@@ -1080,7 +1080,7 @@ impl PreparedPortConnect {
         })
     }
 
-    /// Commit a classic bang on the original port home without a target link.
+    /// Commit the original bang on its port home without a target link.
     /// The original token and acknowledgement credit remain retained until
     /// publication and postlease retirement.
     ///
@@ -1122,14 +1122,36 @@ impl PreparedPortConnect {
             Arc::ptr_eq(&credit.reserved, &table.pending_port_delivery_credits),
             "original bang executes on its exact table queue",
         );
-        let Some(ClassicPortSeat::Live { resource, .. }) = table.classic_ports.get(&self.port_id)
-        else {
-            return None;
-        };
         let link = self.link.as_mut().expect("original bang graph credit");
-        if !resource.connect_bang_with_graph(&self.new_owner, &self.old_owner, |update| {
-            link.commit_target_owner(false, &mut false, update)
-        }) {
+        let accepted = if let Some(ClassicPortSeat::Live { resource, .. }) =
+            table.classic_ports.get(&self.port_id)
+        {
+            resource.connect_bang_with_graph(&self.new_owner, &self.old_owner, |update| {
+                link.commit_target_owner(false, &mut false, update)
+            })
+        } else {
+            // Non-classic drivers retain their connected PID in this exact
+            // Home table. Bang connect changes that owner without adding a link.
+            link.commit_target_owner(false, &mut false, &mut || {
+                if table.owner_snapshot(&self.port).ok().flatten().as_ref() != Some(&self.old_owner)
+                {
+                    return false;
+                }
+                if let Some(port) = table.ports.get_mut(&self.port_id) {
+                    port.connect(self.new_owner.clone());
+                } else if let Some((_, _, owner)) = table.ram_files.get_mut(&self.port_id) {
+                    *owner = self.new_owner.clone();
+                } else if let Some((_, _, owner)) = table.inet_drivers.get_mut(&self.port_id) {
+                    *owner = self.new_owner.clone();
+                } else if let Some((_, _, owner, _)) = table.ip_tracers.get_mut(&self.port_id) {
+                    *owner = self.new_owner.clone();
+                } else {
+                    return false;
+                }
+                true
+            })
+        };
+        if !accepted {
             return None;
         }
         Some(SelectedPortConnectCommit {
