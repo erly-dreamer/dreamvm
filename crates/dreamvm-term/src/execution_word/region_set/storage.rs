@@ -45010,6 +45010,18 @@ impl RegionSetOwner {
         );
     }
 
+    /// Exact requested extent of this owner's published coallocated backing.
+    ///
+    /// Excludes external manifests, borrowed literal owners and unpublished
+    /// transaction candidates. This is not allocator usable size.
+    ///
+    /// # Errors
+    /// Returns rejection if the original published header cannot be qualified.
+    #[doc(hidden)]
+    pub fn published_backing_requested_bytes(&self) -> Result<usize, B5ProjectionRejection> {
+        self.requested_bytes()
+    }
+
     fn requested_bytes(&self) -> Result<usize, B5ProjectionRejection> {
         let (_, layout) = self.live_base_and_layout()?;
         Ok(layout.size())

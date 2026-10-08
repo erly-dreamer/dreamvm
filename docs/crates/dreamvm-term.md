@@ -961,3 +961,10 @@ publication are bounded dispatch, not proportional graph work. No placement,
 root or vacant-start scratch is constructed. Atom resolution and compound
 charges retain their existing paths; the semantic plan remains the sole source
 through refusal and retry.
+
+Process heap observation carries the exact requested layout extent of the
+sole published B5 allocation. It includes the coallocated header and reserved
+spaces once, and excludes borrowed literal owners, external manifest backing
+and unpublished transaction candidates. It is neither allocator usable size
+nor a VM-wide memory total. The scalar follows the existing owner-qualified
+observation boundary without adding an allocation owner.

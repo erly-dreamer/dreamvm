@@ -2399,3 +2399,10 @@ without wrapping, and returns withdrawn locators for retirement after the
 guard. Clock publication must acquire this cohort guard before the clock
 commit guard. This metadata prerequisite does not activate time-offset
 monitor delivery or clock finalization by itself.
+
+Process heap observation carries the exact requested layout extent of the
+sole published B5 allocation. It includes the coallocated header and reserved
+spaces once, and excludes borrowed literal owners, external manifest backing
+and unpublished transaction candidates. It is neither allocator usable size
+nor a VM-wide memory total. The scalar follows the existing owner-qualified
+observation boundary without adding an allocation owner.

@@ -1351,6 +1351,9 @@ impl GcInfoSnapshot {
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct ProcessHeapObservation {
+    /// Exact requested extent of the sole published B5 backing allocation.
+    /// Excludes external manifests and unpublished transaction candidates.
+    pub allocated_backing_bytes: usize,
     pub heap_size: usize,
     pub total_heap_size: usize,
     pub live_words: usize,
@@ -1476,6 +1479,7 @@ impl ProcessHeapObservation {
         let heap_size = heap.young_limit;
         let total_heap_size = heap_size + heap.old_limit;
         Self {
+            allocated_backing_bytes: heap.allocated_backing_bytes,
             heap_size,
             total_heap_size,
             live_words: heap.young_len + heap.old_len,

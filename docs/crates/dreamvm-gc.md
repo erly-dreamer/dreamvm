@@ -751,3 +751,10 @@ headroom or add a second mailbox-root surcharge. Off-heap exclusion remains
 unchanged. Full geometry still differs for F_HEAP_GROW and unused block space.
 Minor collection retains its current policy; exact unused-space
 and potential old-block geometry remains a separate compatibility question.
+
+Process heap observation carries the exact requested layout extent of the
+sole published B5 allocation. It includes the coallocated header and reserved
+spaces once, and excludes borrowed literal owners, external manifest backing
+and unpublished transaction candidates. It is neither allocator usable size
+nor a VM-wide memory total. The scalar follows the existing owner-qualified
+observation boundary without adding an allocation owner.

@@ -391,6 +391,10 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
     let peak_heap = scheduler
         .test_selected_process_heap_observation(&receiver)
         .unwrap();
+    assert_eq!(
+        peak_heap.allocated_backing_bytes, peak[4].0.candidate_bytes,
+        "the published heap extent excludes the retired source and candidate overlap"
+    );
     let peak_usable = AllocatorObservation::capture();
     let gross_upper = peak_usable
         .allocated_since(entry_alloc)
@@ -406,6 +410,10 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
     let shrunk_heap = scheduler
         .test_selected_process_heap_observation(&receiver)
         .unwrap();
+    assert_eq!(
+        shrunk_heap.allocated_backing_bytes, shrunk[4].0.candidate_bytes,
+        "the surviving original heap reports only its published backing"
+    );
     eprintln!(
         "alive Full observations: peak={peak_heap:?}; retained={shrunk_heap:?}; requested={} -> {}",
         peak[4].0.candidate_bytes, shrunk[4].0.candidate_bytes

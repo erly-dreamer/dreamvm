@@ -1176,6 +1176,9 @@ pub struct RegionSetGcCommit {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessHeapObservation {
+    /// Exact requested extent of the sole published B5 backing allocation.
+    /// Excludes external manifests and unpublished transaction candidates.
+    pub allocated_backing_bytes: usize,
     pub young_limit: usize,
     /// Cold record words committed since the last successful collection.
     pub cold_allocation_words: usize,
@@ -3616,6 +3619,9 @@ impl ProcessTermScope<'_> {
     }
 
     /// Snapshot heap-only scalar state without exposing its owner.
+    ///
+    /// # Panics
+    /// Panics if the published B5 allocation header cannot be qualified.
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
         self.heap.observation()
@@ -9531,6 +9537,9 @@ impl ProcessHeap {
     }
 
     /// Snapshot heap-only scalar state without exposing its owner.
+    ///
+    /// # Panics
+    /// Panics if the published B5 allocation header cannot be qualified.
     #[doc(hidden)]
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
@@ -9542,6 +9551,10 @@ impl ProcessHeap {
         let cold_words = self.region_set.occupied_cold_record_words();
         let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
         ProcessHeapObservation {
+            allocated_backing_bytes: self
+                .region_set
+                .published_backing_requested_bytes()
+                .expect("the published heap retains its qualified physical layout"),
             young_limit: self.young_limit(),
             cold_allocation_words,
             cold_allocation_pressure: cold_allocation_words > self.young_limit(),
