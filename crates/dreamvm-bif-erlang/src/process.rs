@@ -228,6 +228,7 @@ fn bif_system_info_selected<'call>(
         Ok(Ok(Some(key))) => match key.as_str() {
             "creation" => Query::Vm(Vm::Creation),
             "time_warp_mode" => Query::Vm(Vm::TimeWarpMode),
+            "info" => Query::Vm(Vm::DiagnosticInfo),
             "otp_release" => Query::Identity(Identity::OtpRelease),
             "system_version" => Query::Identity(Identity::SystemVersion),
             "version" => Query::Identity(Identity::ErtsVersion),
@@ -317,7 +318,6 @@ fn bif_system_info_selected<'call>(
             | "compat_rel"
             | "dist"
             | "heap_sizes"
-            | "info"
             | "instruction_counts"
             | "loaded"
             | "message_queue_data"

@@ -588,6 +588,41 @@ pub fn crashdump_to_text(dump: &CrashDump) -> String {
     render_otp_text(dump)
 }
 
+/// Render the memory and allocator portion of a runtime diagnostic.
+///
+/// Unknown memory values are omitted, as in the crashdump schema. DREAM uses
+/// the Rust global allocator and does not expose ERTS allocated-area counters;
+/// their numeric fields remain absent instead of reporting zero bytes.
+#[doc(hidden)]
+pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u64)]) -> String {
+    use std::fmt::Write;
+    let mut output = String::from("=memory\n");
+    for (name, value) in [
+        ("total", memory.total),
+        ("processes", memory.processes),
+        ("processes_used", memory.processes_used),
+        ("system", memory.system),
+        ("atom", memory.atom),
+        ("atom_used", memory.atom_used),
+        ("binary", memory.binary),
+        ("code", memory.code),
+        ("ets", memory.ets),
+    ] {
+        if let Some(value) = value {
+            let _ = writeln!(output, "{name}: {value}");
+        }
+    }
+    output.push_str(
+        "=allocated_areas\n\
+         =allocator:sys_alloc\noption e: true\noption m: rust_global\n",
+    );
+    output.push_str("=dream_runtime\n");
+    for (name, value) in runtime_counts {
+        let _ = writeln!(output, "{name}: {value}");
+    }
+    output
+}
+
 /// Map DREAM's owned [`CrashDump`] into the erly producer builder and encode
 /// it to the OTP text format.
 ///

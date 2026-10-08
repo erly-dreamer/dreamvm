@@ -2376,3 +2376,7 @@ callbacks; a Port subject never becomes a synthetic process identity.
 The system-information query carries a time-warp-mode key without
 another configuration value or owner. Its consumer reads the existing
 canonical launcher clock mode.
+
+The typed system-information VM query includes a diagnostic-text request.
+Its result is built through the original resident return transaction; no
+new memory-accounting owner is introduced.

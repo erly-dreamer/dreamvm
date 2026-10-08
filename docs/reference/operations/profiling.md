@@ -181,6 +181,12 @@ per-allocator instance carries only carrier totals: there is no per-block-type
 `undefined` rather than a byte count, which is how OTP reports a build with no
 allocator instrumentation.
 
+`erlang:system_info(info)` returns a binary runtime diagnostic. Unknown
+memory and allocated-area totals are omitted. Its `dream_runtime` section
+reports current process, atom, port, and scheduler counts, sampled individually;
+these are not byte totals. The allocator section describes the static Rust
+global allocator capability.
+
 ## Choosing a profiler
 
 - Start with `tprof` when you want counts, time, or allocation data from one

@@ -2912,3 +2912,7 @@ The selected system_info(time_warp_mode) producer forwards the typed key
 to the existing VM reply transaction. It reads the same canonical clock-
 mode configuration seeded by the launcher, matching erl_bif_info.c time-
 warp atom selection.
+
+The selected `system_info(info)` request uses the existing VM query transaction.
+Its text diagnostic exposes the Rust global allocator capability and omits
+unavailable memory totals rather than inventing ERTS carrier accounting.

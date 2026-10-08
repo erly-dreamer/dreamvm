@@ -199,3 +199,15 @@ need `just gate`.
 The Rust backend's compatibility-only handler-config storage has no production
 consumer. Remove it when the scheduler isolation test no longer needs the
 duplicate state; do not grow it into a parallel OTP configuration model.
+
+The runtime system-information memory formatter shares the crashdump
+`MemoryStats` optional-value contract. It omits unknown byte totals and
+omits unavailable allocated-area rows. Its allocator
+section reports the existing Rust global allocator capability, not ERTS
+carrier measurements.
+
+The diagnostic also reports current canonical process, atom, port, and
+scheduler counts in a distinct runtime section. Each count is sampled once
+per construction attempt; these observations are not an atomic all-home
+byte-accounting snapshot. The allocator options describe the existing
+static Rust global allocator capability, not measured carrier counters.

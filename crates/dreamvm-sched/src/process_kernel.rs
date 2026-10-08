@@ -41209,10 +41209,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedSystemInfoVmQuery as Query;
         use std::sync::atomic::Ordering;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
-        if matches!(query, Query::PortCount | Query::PortLimit)
-            && !port_table
-                .identity_domain()
-                .same_vm(self.context.state.identity_domain())
+        if matches!(
+            query,
+            Query::PortCount | Query::PortLimit | Query::DiagnosticInfo
+        ) && !port_table
+            .identity_domain()
+            .same_vm(self.context.state.identity_domain())
         {
             return Err(Failure::Dispatch);
         }
@@ -41234,11 +41236,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        // These are canonical VM counters, not byte-accounting estimates.
+        // Capture each once for this diagnostic construction attempt.
+        let diagnostic_counts = matches!(query, Query::DiagnosticInfo).then(|| {
+            [
+                (
+                    "process_count",
+                    self.context.state.live_set_handle().len() as u64,
+                ),
+                ("atom_count", self.context.state.atom_table().len() as u64),
+                ("port_count", port_table.vm_port_count() as u64),
+                (
+                    "schedulers",
+                    vm.total_schedulers.load(Ordering::Relaxed) as u64,
+                ),
+                (
+                    "schedulers_online",
+                    vm.online_schedulers.load(Ordering::Relaxed) as u64,
+                ),
+            ]
+        });
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
                 Query::TimeWarpMode => builder.atom(erly_symbols::Atom::known(
                     dreamvm_process::time_warp_mode_atom_name(),
                 ))?,
+                Query::DiagnosticInfo => {
+                    // OTP break.c::info prints memory and allocator sections;
+                    // erl_bif_info.c returns that text as a binary. This scoped
+                    // query has no coherent all-home memory snapshot. Preserve
+                    // unknown fields instead of labeling a local sum as a VM
+                    // total, and use the canonical Rust allocator capability.
+                    let text = dreamvm_logging::crashdump::system_info_memory_text(
+                        &dreamvm_logging::crashdump::MemoryStats::default(),
+                        diagnostic_counts.as_ref().expect("the diagnostic captured its canonical counters"),
+                    );
+                    builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(text.into_bytes()))?
+                }
                 // OTP erl_bif_info.c builds erts_this_node->creation as unsigned.
                 Query::DistBufBusyLimit => builder.unsigned_integer(
                     dist_buf_busy_limit.expect("the query borrowed its canonical environment owner"),

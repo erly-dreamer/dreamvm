@@ -5506,3 +5506,15 @@ Selected time-warp-mode observation reads the canonical launcher clock
 setting and builds its atom through the original system-information
 result transaction, including complete-root admission and source-
 preserving refusal.
+
+The selected system-information diagnostic uses the original rooted result
+builder. A running local lease cannot produce a coherent all-home memory
+snapshot, so unknown byte totals stay absent. Allocated-area accounting is
+left absent, while the Rust global allocator capability matches
+the existing canonical allocator query.
+
+The diagnostic also reports current canonical process, atom, port, and
+scheduler counts in a distinct runtime section. Each count is sampled once
+per construction attempt; these observations are not an atomic all-home
+byte-accounting snapshot. The allocator options describe the existing
+static Rust global allocator capability, not measured carrier counters.
