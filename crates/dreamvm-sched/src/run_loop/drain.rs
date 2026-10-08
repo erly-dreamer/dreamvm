@@ -5868,17 +5868,16 @@ impl Scheduler {
                 } else {
                     None
                 };
-                if exclusive {
-                    if let Some(event) =
+                if exclusive
+                    && let Some(event) =
                         dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
                             &self.env.vm_registries,
                             caller.clone(),
                             false,
                             profile_mfa.clone(),
                         )
-                    {
-                        self.pending_profile_events.push(event);
-                    }
+                {
+                    self.pending_profile_events.push(event);
                 }
                 crate::process_kernel::retain_first_panic(
                     prepared.activate().map(|_| ()),
@@ -5888,17 +5887,16 @@ impl Scheduler {
                 // Dropping the original activity offloan emits the Port inactive
                 // edge before the original immediate caller becomes active.
                 crate::process_kernel::retain_first_panic(committed.retire(), &mut incident);
-                if exclusive {
-                    if let Some(event) =
+                if exclusive
+                    && let Some(event) =
                         dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
                             &self.env.vm_registries,
                             caller.clone(),
                             true,
                             profile_mfa,
                         )
-                    {
-                        self.pending_profile_events.push(event);
-                    }
+                {
+                    self.pending_profile_events.push(event);
                 }
                 Ok(Plan::Bool(true))
             }
