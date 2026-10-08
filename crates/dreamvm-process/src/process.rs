@@ -9284,7 +9284,7 @@ impl Process {
     /// Whether a direct kill must preempt selected parked owner service.
     #[doc(hidden)]
     pub fn has_high_priority_signal(&self) -> bool {
-        self.inbox.has_high_priority_signal()
+        self.inbox.has_pending_direct_kill()
     }
 
     /// Returns `true` if a queued exit signal would be observed by this process
@@ -9731,22 +9731,41 @@ mod migration_tests {
         });
         assert_eq!(
             process.admit_next_resident_signal_fold(),
-            ResidentSignalFoldAdmission::Retry,
-            "direct kill preempts without withdrawing the ordinary marker"
+            ResidentSignalFoldAdmission::Accepted(request),
+            "earlier original marker remains the admitted fold before kill"
         );
+        assert!(
+            process.has_pending_fatal_exit(),
+            "pending kill vetoes execution"
+        );
+        assert!(process.pop_high_prio_signal().is_none());
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::ResidentSignalFold),
+            1,
+            "the earlier exact reason remains inventoried while kill waits"
+        );
+        assert!(process.cancel_resident_signal_fold(request));
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::ResidentSignalFold),
+            0,
+            "cancellation restores the reason to its original arrival slot"
+        );
+        assert!(matches!(
+            process.next_signal(),
+            Some(Signal::Exit {
+                reason: ExitReason::Abnormal(_),
+                ..
+            })
+        ));
         assert!(matches!(
             process.pop_high_prio_signal(),
             Some(Signal::Exit {
                 reason: ExitReason::Kill,
                 link_exit: false,
-                ..
-            })
-        ));
-        assert!(process.cancel_resident_signal_fold(request));
-        assert!(matches!(
-            process.next_signal(),
-            Some(Signal::Exit {
-                reason: ExitReason::Abnormal(_),
                 ..
             })
         ));

@@ -80848,8 +80848,8 @@ impl ProcessKernel {
         pid: &DreamPid,
         resident_pid: &DreamPid,
     ) -> SelectedSignalFoldService {
-        // Direct kill is the only out-of-band signal. It must preempt an
-        // already-installed ordinary marker without disturbing that marker.
+        // A front direct kill needs no term fold. Earlier installed markers
+        // remain ahead of it in the original arrival queue.
         if self
             .with_resident(pid, |process| process.inbox.has_high_priority_signal())
             .unwrap_or(false)
@@ -80858,7 +80858,7 @@ impl ProcessKernel {
         }
         // Ordinary folds remove physical Inbox seats. Preserve the exact
         // selected receive coordinate until its original task commits removal.
-        // Direct kill keeps the preceding out-of-band path.
+        // Front direct kill keeps the preceding scalar path.
         #[cfg(feature = "beam")]
         if self
             .with_beam_task(pid, |task| {
@@ -82671,12 +82671,6 @@ impl ProcessKernel {
         pid: &DreamPid,
         port_table: Option<&mut dreamvm_port::PortTable>,
     ) -> Option<std::thread::Result<bool>> {
-        if self
-            .with_resident(pid, |process| process.inbox.has_high_priority_signal())
-            .unwrap_or(false)
-        {
-            return None;
-        }
         let mut source = match self.residents.take_pending_relationship_trace(pid) {
             Ok(Some(source)) => Some(source),
             Ok(None) => return None,
@@ -82769,6 +82763,18 @@ impl ProcessKernel {
         };
         let pid = &pid_key;
         let mut progressed = false;
+        #[cfg(feature = "beam")]
+        if self
+            .with_resident(pid, |process| process.inbox.has_pending_direct_kill())
+            .unwrap_or(false)
+        {
+            // The original rootless receive coordinate cannot execute after
+            // kill. Withdraw only that barrier so earlier ordered relationship
+            // effects can settle before the fatal signal is consumed.
+            self.with_beam_task_mut(pid, |task| {
+                task.interp.abort_resident_receive_candidate();
+            });
+        }
         #[cfg(feature = "beam")]
         match self.advance_target_relationship_trace(&resident_pid, port_table.as_deref_mut()) {
             None => {}

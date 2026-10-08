@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Selected direct kill retains original signal arrival order. Earlier link,
+monitor and retained callback effects settle before fatal selection, while any
+pending direct kill prevents bytecode or trap resumption. The scheduler may
+withdraw the original rootless receive barrier under that veto; it does not
+consume a later kill ahead of an earlier signal source.
+
 Actual immediate Home RAM commands bracket the accepted callback with the
 original caller exclusive inactive and active profile events. Existing fixed
 profile FIFO capacity is checked before admission; RAM preparation refusal

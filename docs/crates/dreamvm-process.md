@@ -808,9 +808,11 @@ Selected builders expose their actual resident execution-word fields through
 the process's typed root census. Exit drops the builder with the process, and
 migration is refused while one is live.
 
-Direct untrappable `kill` uses a small high-priority lane because it may preempt
-the ordinary arrival stream. Other signals do not bypass older messages simply
-because they are control operations.
+Direct untrappable `kill` occupies the original arrival queue. It prevents
+bytecode and trap resumption while pending, but earlier relationship effects
+and retained signal-fold sources settle before it. A front kill needs no
+term-building fold. EEP-76 priority message delivery keeps its separate
+existing receive lane; fatal execution eligibility does not reorder signals.
 
 Selected owner exit keeps direct `kill` and linked `kill` distinct. A direct
 `kill` terminates its target with `killed`, which is the scalar reason sent to
@@ -1572,8 +1574,9 @@ Selected arrival ownership records an exact count of staged public system-task
 requests beside the ordinary message and signal counts. This is a FIFO-drain
 readiness observation, not a priority queue and not a second copy of the
 request. It lets the owning scheduler fold an older request before resuming a
-same-IP semantic service while direct kill remains the only high-priority
-signal. OTP applies the same ordering law in
+same-IP semantic service. A pending direct kill vetoes user execution while
+its preceding signal effects retain their original FIFO order. OTP applies
+the same ordering law in
 `erts/emulator/beam/erl_process.c`: `request_system_task()` sends an RPC signal
 when earlier signals are queued, and `schedule()` handles incoming signals and
 executes system tasks before returning to Erlang work.

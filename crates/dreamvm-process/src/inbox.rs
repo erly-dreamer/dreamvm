@@ -5758,8 +5758,6 @@ struct InboxPublicationSnapshot {
     entries_capacity: usize,
     priority_messages_len: usize,
     priority_messages_capacity: usize,
-    high_prio_len: usize,
-    high_prio_capacity: usize,
     save_ptr: usize,
     priority_save_ptr: usize,
     message_counts: u64,
@@ -5774,8 +5772,6 @@ struct InboxPublicationFinalState {
     entries_capacity: usize,
     priority_messages_len: usize,
     priority_messages_capacity: usize,
-    high_prio_len: usize,
-    high_prio_capacity: usize,
     save_ptr: usize,
     priority_save_ptr: usize,
     message_counts: u64,
@@ -5803,8 +5799,6 @@ impl InboxPublicationSnapshot {
                 self.priority_messages_len
             },
             priority_messages_capacity: self.priority_messages_capacity,
-            high_prio_len: self.high_prio_len,
-            high_prio_capacity: self.high_prio_capacity,
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
             message_counts,
@@ -5814,24 +5808,12 @@ impl InboxPublicationSnapshot {
         })
     }
 
-    fn after_signal(
-        self,
-        lane: ResidentSignalPublicationLane,
-        signal_count: usize,
-    ) -> Option<InboxPublicationFinalState> {
+    fn after_signal(self, signal_count: usize) -> Option<InboxPublicationFinalState> {
         Some(InboxPublicationFinalState {
-            entries_len: match lane {
-                ResidentSignalPublicationLane::Normal => self.entries_len.checked_add(1)?,
-                ResidentSignalPublicationLane::HighPriority => self.entries_len,
-            },
+            entries_len: self.entries_len.checked_add(1)?,
             entries_capacity: self.entries_capacity,
             priority_messages_len: self.priority_messages_len,
             priority_messages_capacity: self.priority_messages_capacity,
-            high_prio_len: match lane {
-                ResidentSignalPublicationLane::Normal => self.high_prio_len,
-                ResidentSignalPublicationLane::HighPriority => self.high_prio_len.checked_add(1)?,
-            },
-            high_prio_capacity: self.high_prio_capacity,
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
             message_counts: self.message_counts,
@@ -6095,15 +6077,8 @@ impl std::fmt::Debug for PrevalidatedResidentSystemTaskReplyPublication {
 #[derive(Debug)]
 struct ResidentSignalPublicationCredit {
     reservation: InboxPublicationReservation,
-    lane: ResidentSignalPublicationLane,
     after_signal_count: usize,
     final_state: InboxPublicationFinalState,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ResidentSignalPublicationLane {
-    Normal,
-    HighPriority,
 }
 
 /// Failure before one signal owns destination capacity or resident slots.
@@ -11737,15 +11712,12 @@ pub struct Inbox {
     seq_trace_generation: Option<crate::SeqTraceResetGeneration>,
     /// Safe owner identity and exclusive nonwrapping publication epoch.
     publication_identity: InboxPublicationIdentity,
-    /// Messages and non-high-priority signals in true arrival order.
+    /// Messages and signals in true arrival order.
     entries: VecDeque<InboxEntry>,
     /// Selected EEP-76 priority-message lane. It is scanned before `entries`
     /// and preserves FIFO within the priority class without positional deque
     /// insertion after the heap commit.
     priority_messages: VecDeque<InboxEntry>,
-    /// High-priority signals (direct kill). Drained before `entries`; NOT part
-    /// of the arrival-ordered deque (kill legitimately preempts).
-    high_prio: VecDeque<Signal>,
     /// Selective-receive save pointer: a physical index into `entries` at which
     /// the next message scan begins.
     ///
@@ -11857,7 +11829,7 @@ impl Inbox {
     /// Read the next deferred-message placeholder without removing it.
     #[doc(hidden)]
     pub fn next_deferred_message_signal(&self) -> Option<(usize, u64)> {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return None;
         }
         self.debug_assert_signal_floor();
@@ -11912,8 +11884,6 @@ impl Inbox {
             entries_capacity: snapshot.entries_capacity,
             priority_messages_len: snapshot.priority_messages_len,
             priority_messages_capacity: snapshot.priority_messages_capacity,
-            high_prio_len: snapshot.high_prio_len,
-            high_prio_capacity: snapshot.high_prio_capacity,
             save_ptr: if index < snapshot.save_ptr {
                 index
             } else {
@@ -12058,8 +12028,6 @@ impl Inbox {
                 snapshot.priority_messages_len
             },
             priority_messages_capacity: snapshot.priority_messages_capacity,
-            high_prio_len: snapshot.high_prio_len,
-            high_prio_capacity: snapshot.high_prio_capacity,
             save_ptr: if priority && index < snapshot.save_ptr {
                 snapshot.save_ptr.checked_sub(1).ok_or(())?
             } else if !priority && index < snapshot.save_ptr {
@@ -12226,7 +12194,6 @@ impl Inbox {
             entries: VecDeque::new(),
 
             priority_messages: VecDeque::new(),
-            high_prio: VecDeque::new(),
             save_ptr: 0,
 
             priority_save_ptr: 0,
@@ -12255,8 +12222,6 @@ impl Inbox {
             entries_capacity: self.entries.capacity(),
             priority_messages_len: self.priority_messages.len(),
             priority_messages_capacity: self.priority_messages.capacity(),
-            high_prio_len: self.high_prio.len(),
-            high_prio_capacity: self.high_prio.capacity(),
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
             message_counts: self.message_counts.0,
@@ -12938,25 +12903,11 @@ impl Inbox {
                 });
             }
         };
-        let lane = if recipe.is_high_priority() {
-            if let Err(error) = self.high_prio.try_reserve(1) {
-                return Err(ResidentSignalPublicationPreparationError::Allocation {
-                    error,
-                    recipe,
-                });
-            }
-            ResidentSignalPublicationLane::HighPriority
-        } else {
-            if let Err(error) = self.entries.try_reserve(1) {
-                return Err(ResidentSignalPublicationPreparationError::Allocation {
-                    error,
-                    recipe,
-                });
-            }
-            ResidentSignalPublicationLane::Normal
-        };
+        if let Err(error) = self.entries.try_reserve(1) {
+            return Err(ResidentSignalPublicationPreparationError::Allocation { error, recipe });
+        }
         let snapshot = self.publication_snapshot();
-        let Some(final_state) = snapshot.after_signal(lane, after_signal_count) else {
+        let Some(final_state) = snapshot.after_signal(after_signal_count) else {
             return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
         };
         let reservation = reservation.seal(snapshot);
@@ -12965,7 +12916,6 @@ impl Inbox {
         Ok(PreparedResidentSignalPublication {
             credit: ResidentSignalPublicationCredit {
                 reservation,
-                lane,
                 after_signal_count,
                 final_state,
             },
@@ -13000,23 +12950,11 @@ impl Inbox {
                 );
             }
         };
-        let lane = if is_high_priority(&signal) {
-            if self.high_prio.try_reserve(1).is_err() {
-                return Err(
-                    ResidentIdentitySignalPublicationPreparationError::Allocation { signal },
-                );
-            }
-            ResidentSignalPublicationLane::HighPriority
-        } else {
-            if self.entries.try_reserve(1).is_err() {
-                return Err(
-                    ResidentIdentitySignalPublicationPreparationError::Allocation { signal },
-                );
-            }
-            ResidentSignalPublicationLane::Normal
-        };
+        if self.entries.try_reserve(1).is_err() {
+            return Err(ResidentIdentitySignalPublicationPreparationError::Allocation { signal });
+        }
         let snapshot = self.publication_snapshot();
-        let Some(final_state) = snapshot.after_signal(lane, after_signal_count) else {
+        let Some(final_state) = snapshot.after_signal(after_signal_count) else {
             return Err(
                 ResidentIdentitySignalPublicationPreparationError::CounterOverflow { signal },
             );
@@ -13024,7 +12962,6 @@ impl Inbox {
         Ok(PreparedResidentSignalPublication {
             credit: ResidentSignalPublicationCredit {
                 reservation: reservation.seal(snapshot),
-                lane,
                 after_signal_count,
                 final_state,
             },
@@ -13318,11 +13255,10 @@ impl Inbox {
         credit.reservation.validate(
             self,
             credit.final_state,
-            credit.reservation.rollback.and_then(|rollback| {
-                rollback
-                    .snapshot
-                    .after_signal(credit.lane, credit.after_signal_count)
-            }),
+            credit
+                .reservation
+                .rollback
+                .and_then(|rollback| rollback.snapshot.after_signal(credit.after_signal_count)),
         )
     }
 
@@ -13423,14 +13359,7 @@ impl Inbox {
                         _ => {}
                     }
                 }
-                match credit.lane {
-                    ResidentSignalPublicationLane::Normal => {
-                        self.entries.push_back(InboxEntry::Signal(signal));
-                    }
-                    ResidentSignalPublicationLane::HighPriority => {
-                        self.high_prio.push_back(*signal);
-                    }
-                }
+                self.entries.push_back(InboxEntry::Signal(signal));
                 let final_state = credit.final_state;
                 credit.reservation.finish();
                 final_state
@@ -13864,11 +13793,6 @@ impl Inbox {
                 },
             }
         }
-        for signal in &mut self.high_prio {
-            if let Signal::Exit { trace_token, .. } = signal {
-                *trace_token = None;
-            }
-        }
         self.remove_message_counts(0, removed_roots);
     }
 
@@ -13884,9 +13808,6 @@ impl Inbox {
                 InboxEntry::Message { token, .. } => removed_roots += token.reset_stale_seq_trace(),
                 InboxEntry::Signal(signal) => Self::clear_stale_signal_token(signal),
             }
-        }
-        for signal in &mut self.high_prio {
-            Self::clear_stale_signal_token(signal);
         }
         self.remove_message_counts(0, removed_roots);
     }
@@ -14460,7 +14381,6 @@ impl Inbox {
             publication_identity,
             entries,
             priority_messages,
-            high_prio,
             save_ptr,
             priority_save_ptr,
             message_counts,
@@ -14472,7 +14392,6 @@ impl Inbox {
         let _: &mut InboxPublicationIdentity = publication_identity;
         let _: &mut VecDeque<InboxEntry> = entries;
         let _: &mut VecDeque<InboxEntry> = priority_messages;
-        let _: &mut VecDeque<Signal> = high_prio;
         let _: &mut usize = save_ptr;
         let _: &mut usize = priority_save_ptr;
         let _: &mut InboxMessageCounts = message_counts;
@@ -14498,12 +14417,6 @@ impl Inbox {
                     });
                 }
             }
-        }
-        for signal in high_prio {
-            signal.visit_execution_roots_mut(|kind, slot| {
-                visit(inbox_signal_root_kind(kind), slot);
-                visited_roots += 1;
-            });
         }
         assert_eq!(
             message_counts
@@ -14710,17 +14623,13 @@ impl Inbox {
 
     // -- signal side --------------------------------------------------------
 
-    /// Enqueue a signal, routing a direct kill to the high-priority queue and
-    /// every other signal to the arrival-ordered deque (after any messages
-    /// already queued). Does NOT detach the signal's terms -- detach is the
+    /// Enqueue every signal in original arrival order, including direct kill.
+    /// A kill prevents execution but cannot overtake earlier relationship
+    /// effects from its sender. Does NOT detach the signal's terms; detach is the
     /// caller's responsibility (`Process::push_signal`), matching the prior
     /// `SignalQueue::push`.
     pub fn push_signal(&mut self, signal: Signal) {
-        if is_high_priority(&signal) {
-            self.high_prio.push_back(signal);
-        } else {
-            self.entries.push_back(InboxEntry::Signal(Box::new(signal)));
-        }
+        self.entries.push_back(InboxEntry::Signal(Box::new(signal)));
         self.signal_count += 1;
     }
 
@@ -14787,10 +14696,6 @@ impl Inbox {
     /// Removing the signal from its arrival slot preserves the relative order
     /// of the surrounding messages and remaining signals.
     pub fn next_signal(&mut self) -> Option<Signal> {
-        if let Some(sig) = self.high_prio.pop_front() {
-            self.signal_count -= 1;
-            return Some(sig);
-        }
         if self.signal_count == 0 {
             return None;
         }
@@ -14812,22 +14717,29 @@ impl Inbox {
 
     /// Pop the next high-priority signal (a direct kill), if any.
     ///
-    /// High-priority signals live OUTSIDE the arrival-ordered deque -- a direct
-    /// kill legitimately preempts queued messages and signals -- so draining one
-    /// never touches the deque or the save pointer. A kill is untrappable, so it
-    /// never converts to a message; the caller terminates the owner and is done.
+    /// Consume kill only when it is the next signal. Earlier relationship
+    /// effects retain their arrival order. The ordinary removal adjusts the
+    /// receive position; kill never converts to a mailbox message.
     pub fn pop_high_prio_signal(&mut self) -> Option<Signal> {
-        let sig = self.high_prio.pop_front();
-        if sig.is_some() {
-            self.signal_count -= 1;
+        if self.has_high_priority_signal() {
+            self.next_signal()
+        } else {
+            None
         }
-        sig
     }
 
-    /// Whether a direct-kill lane entry must preempt ordinary owner service.
+    /// Whether the next queued signal is a direct kill.
     #[doc(hidden)]
     pub fn has_high_priority_signal(&self) -> bool {
-        !self.high_prio.is_empty()
+        self.signal_iter().next().is_some_and(is_high_priority)
+    }
+
+    /// Whether a direct kill is queued anywhere in the original signal order.
+    /// This vetoes bytecode and trap resumption, without granting permission to
+    /// consume kill before earlier signal effects.
+    #[doc(hidden)]
+    pub fn has_pending_direct_kill(&self) -> bool {
+        self.signal_iter().any(is_high_priority)
     }
 
     /// Whether the arrival-ordered signal lane retains selected system work.
@@ -14855,10 +14767,8 @@ impl Inbox {
     /// `Signal` entry immediately above, so the `remove` at `i` is always
     /// in-bounds and always yields `InboxEntry::Signal`.
     pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
-        if self.signal_count == self.high_prio.len() {
-            // Every pending signal (if any) is high-priority; the deque scan
-            // below could only miss. O(1) early-out for the common
-            // nothing-queued slot.
+        if self.signal_count == 0 {
+            // No signal can be found in the arrival queue.
             return None;
         }
         self.debug_assert_signal_floor();
@@ -14880,7 +14790,7 @@ impl Inbox {
 
     /// Whether the next drainable ordinary signal is an introspection request.
     ///
-    /// A pending direct kill remains ahead of every ordinary signal and makes
+    /// A direct kill at the signal front makes
     /// this return false. The selected owner uses this immutable probe while
     /// the boxed request still occupies its exact arrival slot, then reserves
     /// every pending-holder destination before calling
@@ -14888,7 +14798,7 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_introspect_request(&self) -> bool {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return false;
         }
         self.entries
@@ -14907,7 +14817,7 @@ impl Inbox {
     /// The request and its immutable source remain at the original arrival seat.
     #[doc(hidden)]
     pub fn next_signal_is_selected_trace_change(&self) -> bool {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return false;
         }
         self.entries
@@ -14923,7 +14833,7 @@ impl Inbox {
     }
 
     fn next_selected_trace_change_mut(&mut self) -> Option<&mut crate::SelectedTraceChangeRequest> {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return None;
         }
         match self
@@ -15061,7 +14971,7 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return false;
         }
         self.entries
@@ -15079,12 +14989,12 @@ impl Inbox {
     /// Describe the next selected incoming-monitor storage requirement.
     ///
     /// The signal remains in its exact arrival slot while the process reserves
-    /// cold target-side monitor state. A direct kill keeps precedence and
+    /// cold target-side monitor state. A direct kill at the front keeps precedence and
     /// therefore makes this probe return `None`.
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return None;
         }
         self.entries
@@ -15113,7 +15023,7 @@ impl Inbox {
         )>,
         dreamvm_trace::registry::SelectedTraceePublicationRejection,
     > {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return Ok(None);
         }
         let signal = self
@@ -15143,7 +15053,7 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_unlink_source(&self) -> Option<(dreamvm_term::Pid, u64)> {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return None;
         }
         self.entries
@@ -15165,7 +15075,7 @@ impl Inbox {
     /// therefore prevents admission until the owner has applied it.
     #[must_use]
     pub(crate) fn next_signal_is_resident_fold_candidate(&self) -> bool {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return false;
         }
         self.entries
@@ -15186,7 +15096,7 @@ impl Inbox {
 
     /// Return the generation of the next ordinary signal-fold placeholder.
     pub(crate) fn next_resident_signal_fold_placeholder(&self) -> Option<core::num::NonZeroU64> {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return None;
         }
         self.entries
@@ -15296,7 +15206,7 @@ impl Inbox {
     /// before anything else can mutate the deque, so both the read and the
     /// `remove` always see `InboxEntry::Signal`.
     pub fn take_next_deferred_message_signal(&mut self) -> Option<(usize, u64)> {
-        if !self.high_prio.is_empty() || self.signal_count == 0 {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
             return None;
         }
         self.debug_assert_signal_floor();
@@ -15363,28 +15273,23 @@ impl Inbox {
         self.signal_count
     }
 
-    /// O(n) ground-truth signal count over both queues -- the definition
+    /// O(n) ground-truth signal count over the arrival queue, the definition
     /// `signal_count` mirrors. Retained as the debug-build reconciliation oracle
     /// (a missed counter update trips the `debug_assert_eq!` above) and as the
     /// backing for the dedicated drift test.
     fn scan_signal_len(&self) -> usize {
-        self.high_prio.len()
-            + self
-                .entries
-                .iter()
-                .filter(|e| matches!(e, InboxEntry::Signal(_)))
-                .count()
+        self.entries
+            .iter()
+            .filter(|e| matches!(e, InboxEntry::Signal(_)))
+            .count()
     }
 
-    /// Iterate queued signals in drain order (high-priority first, then the
-    /// arrival-ordered deque signals). Read-only; does not consume.
+    /// Iterate signals in original arrival order. Read-only; does not consume.
     pub fn signal_iter(&self) -> impl Iterator<Item = &Signal> {
-        self.high_prio
-            .iter()
-            .chain(self.entries.iter().filter_map(|e| match e {
-                InboxEntry::Signal(s) => Some(&**s),
-                InboxEntry::Message { .. } => None,
-            }))
+        self.entries.iter().filter_map(|e| match e {
+            InboxEntry::Signal(s) => Some(&**s),
+            InboxEntry::Message { .. } => None,
+        })
     }
 
     // These three exit predicates run on the receive/await readiness hot path
@@ -15583,14 +15488,12 @@ impl Inbox {
             return ResidentRootlessStagedFrontPreparation::Fatal(front);
         }
         let storage = PreparedSignalTarget::storage();
-        let lane = ResidentSignalPublicationLane::Normal;
         let snapshot = self.publication_snapshot();
-        let Some(final_state) = snapshot.after_signal(lane, after_signal_count) else {
+        let Some(final_state) = snapshot.after_signal(after_signal_count) else {
             return ResidentRootlessStagedFrontPreparation::Fatal(front);
         };
         let credit = ResidentSignalPublicationCredit {
             reservation: reservation.seal(snapshot),
-            lane,
             after_signal_count,
             final_state,
         };
@@ -15598,11 +15501,10 @@ impl Inbox {
         let credit_valid = credit.reservation.validate(
             self,
             credit.final_state,
-            credit.reservation.rollback.and_then(|rollback| {
-                rollback
-                    .snapshot
-                    .after_signal(credit.lane, credit.after_signal_count)
-            }),
+            credit
+                .reservation
+                .rollback
+                .and_then(|rollback| rollback.snapshot.after_signal(credit.after_signal_count)),
         );
         if credit_valid.is_err() {
             return ResidentRootlessStagedFrontPreparation::Fatal(front);
@@ -17171,11 +17073,9 @@ mod migration_tests {
         inbox.save_ptr = inbox.entries.len();
         let before_save = inbox.save_ptr;
         let before_signals = inbox.signal_count;
-        let before_high = inbox.high_prio.len();
         let selected = inbox.take_hard_load_liveness_reply(&wait).unwrap();
         assert_eq!(inbox.save_ptr, before_save - 1);
         assert_eq!(inbox.signal_count, before_signals - 1);
-        assert_eq!(inbox.high_prio.len(), before_high);
         assert!(poll_liveness(&mut wait).is_pending());
         selected.complete();
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
@@ -17315,7 +17215,6 @@ mod migration_tests {
             0
         );
         assert!(inbox.entries.is_empty());
-        assert!(inbox.high_prio.is_empty());
         assert_eq!(inbox.message_counts.0, 0);
         assert_eq!(inbox.signal_count, 0);
         assert_eq!(
