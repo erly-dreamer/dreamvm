@@ -161,6 +161,7 @@ fn probe_expr(master: &str, start_call: &str) -> String {
              end, \
          Id = fun(Text) -> case string:lexemes(Text, \" \") of [T|_] -> T; [] -> \"none\" end end, \
          Same = Id(V) =:= Id(lists:flatten(erlang:system_info(system_version))), \
+         io:format(\"SLAVE_START_RESULT=~0p~n\", [S]), \
          io:format(\"LONGNAMES=~p SLAVE_OK=~p SAMEVM=~p EXECRESOLVES=~p RPC=~p~n\", \
                    [L, element(1, S) =:= ok, Same, X, R]), \
          case S of {{ok,N2}} -> catch slave:stop(N2); _ -> ok end, \
@@ -319,6 +320,14 @@ fn run_slave_differential(context: &str, tag: &str, start_call: fn(&str, &str) -
         "`os:find_executable(init:get_argument(progname))` must resolve on the \
          origin, or `slave` cannot re-exec this emulator at all.\n  \
          OTP:   {oracle_marker}\n  DREAM: {dream_marker}"
+    );
+
+    // Child identity is meaningful only after the original startup succeeds.
+    assert_eq!(
+        field(dream_marker, "SLAVE_OK"),
+        "true",
+        "slave:start must return an original successful child result.\n  \
+         OTP: {oracle_marker}\n  DREAM output:\n{dream_out}"
     );
 
     // The child must be the same emulator as the origin, not OTP's.
