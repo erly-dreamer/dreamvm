@@ -213,6 +213,9 @@ fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
     )
     .expect("write throw_reason escript");
 
+    // Plain ~p uses undefined map order (io_lib_format.erl defaults
+    // maps_order to undefined; io_lib_pretty uses maps:iterator/2). Sort only
+    // the nested map projection, preserving its exact keys and values.
     let result_lines = |out: &str| -> Vec<String> {
         out.lines()
             .filter(|l| l.starts_with("RES:"))
@@ -301,7 +304,7 @@ fn dream_emulator_log_event_shape_matches_otp() {
          \x20           io:format(\"RES:gl_is_group_leader=~p~n\",\n\
          \x20                     [maps:get(gl, Meta, missing) =:= group_leader()]),\n\
          \x20           io:format(\"RES:error_logger=~p~n\",\n\
-         \x20                     [maps:get(error_logger, Meta, missing)]),\n\
+         \x20                     [lists:sort(maps:to_list(maps:get(error_logger, Meta, missing)))]),\n\
          \x20           io:format(\"RES:time_is_integer=~p~n\",\n\
          \x20                     [is_integer(maps:get(time, Meta, missing))]),\n\
          \x20           io:format(\"RES:meta_keys=~p~n\", [lists:sort(maps:keys(Meta))]),\n\
@@ -336,7 +339,7 @@ fn dream_emulator_log_event_shape_matches_otp() {
             "RES:level=error".to_string(),
             "RES:pid_is_dead_proc=true".to_string(),
             "RES:gl_is_group_leader=true".to_string(),
-            "RES:error_logger=#{emulator => true,tag => error}".to_string(),
+            "RES:error_logger=[{emulator,true},{tag,error}]".to_string(),
             "RES:time_is_integer=true".to_string(),
             "RES:meta_keys=[error_logger,gl,pid,time]".to_string(),
             "RES:format_is_list=true".to_string(),
