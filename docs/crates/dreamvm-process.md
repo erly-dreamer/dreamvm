@@ -2390,3 +2390,12 @@ or internal pending holder until the scheduler completes the saved-frame
 scan. Public SystemTasks and fatal or relationship signals keep their owners
 and relative arrival order; the existing prebuilt liveness reply is the sole
 publication source.
+
+The time-offset monitor target prerequisite owns a VM cohort of observer PID
+and reference locators only. Outgoing monitor tags, priorities, aliases and
+heap roots remain process-owned. A borrowed cohort guard preadmits insertion
+or withdrawal before the paired origin changes, increments its revision
+without wrapping, and returns withdrawn locators for retirement after the
+guard. Clock publication must acquire this cohort guard before the clock
+commit guard. This metadata prerequisite does not activate time-offset
+monitor delivery or clock finalization by itself.

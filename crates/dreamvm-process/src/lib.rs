@@ -99,6 +99,8 @@
 pub mod alias_registry;
 #[cfg(feature = "test-observability")]
 pub mod authority_observation;
+#[doc(hidden)]
+pub mod clock_monitor;
 mod dist_spawn_cleanup_limit;
 pub mod inbox;
 pub mod inbox_directory;
