@@ -86,7 +86,7 @@ monitor cohort before committing it. Exact clock identity and a nonwrapping
 generation reject stale proposals while returning the original proposal.
 No observation discards an offset-change notification.
 
-The current safe host adapter qualifies Linux `CLOCK_MONOTONIC` and
+The safe Unix host adapter qualifies `CLOCK_MONOTONIC` and
 `CLOCK_REALTIME` through rustix, including their reported resolutions. Linux
 MONOTONIC is nondecreasing and subject to NTP frequency adjustments, unlike
 MONOTONIC_RAW ([Linux clock_gettime manual](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)). The corrected-OS-clock branch uses
@@ -102,6 +102,13 @@ the original override and test capability retain their existing identity.
 This is an inactive prerequisite. Existing production clock readers remain
 unchanged until the VM registry,
 scheduler scope, BIF readers, mode configuration and time-offset monitor
-producer/terminal consumers switch together. Non-Linux host qualification is
-explicitly unfinished and returns `UnsupportedPlatform`; it must be completed
-before that platform's ordinary VM construction switches to this owner.
+producer/terminal consumers switch together. Other Unix hosts retain OTP's bounded drift measurement window in the same
+clock owner and generation-qualified update. The window uses reported host
+resolution, excludes wall-clock steps, and limits frequency corrections using
+pinned `erl_time_sup.c` rules. Its publication remains part of the original
+prepared update, so rejected proposals cannot advance drift history.
+Windows host qualification remains unfinished and returns
+`UnsupportedPlatform`; its safe sampler must qualify the counter resolution
+before ordinary VM construction switches to this owner. Unix drift and
+platform sampling are prerequisites until the complete reader and monitor
+cutover, rather than a selectable second production clock.

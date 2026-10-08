@@ -1,4 +1,4 @@
-//! VM-owned Linux corrected clock prerequisite. Observation never publishes
+//! VM-owned paired clock correction prerequisite. Observation never publishes
 //! an offset change; its original prepared update must first be admitted by
 //! the scheduler's time-offset monitor owner.
 use std::sync::Mutex;
@@ -79,6 +79,132 @@ struct HostSample {
     monotonic: i64,
     system: i64,
 }
+// OTP erl_time_sup.c keeps one bounded window in the correction owner.
+#[derive(Clone, Copy, Debug, Default)]
+struct DriftInterval {
+    mono: i64,
+    system: i64,
+    mono_diff: i64,
+    system_diff: i64,
+}
+#[derive(Clone, Copy, Debug)]
+struct DriftWindow {
+    intervals: [DriftInterval; 50],
+    count: usize,
+    index: usize,
+    dirty: i32,
+    mono_acc: i128,
+    system_acc: i128,
+    error: i64,
+    use_average: bool,
+    initialized: bool,
+}
+impl DriftWindow {
+    fn new(host: HostSample, resolution: i64) -> Self {
+        let length = 32_i128 * i128::from(resolution) / 1000;
+        let count = usize::try_from((length / 15).clamp(5, 50)).unwrap_or(50);
+        let mut intervals = [DriftInterval::default(); 50];
+        intervals[0].mono = host.monotonic;
+        intervals[0].system = host.system;
+        Self {
+            intervals,
+            count,
+            index: 0,
+            dirty: count as i32,
+            mono_acc: 0,
+            system_acc: 0,
+            error: resolution.saturating_mul(32) / 15,
+            use_average: length > 15,
+            initialized: false,
+        }
+    }
+    fn update(&mut self, host: HostSample, drift: i64) -> Result<(i64, bool), ClockError> {
+        let old = self.intervals[self.index];
+        let mono = host
+            .monotonic
+            .checked_sub(old.mono)
+            .ok_or(ClockError::Range)?;
+        if mono <= 0 {
+            return Err(ClockError::MonotonicBackwards);
+        }
+        let mut system = host
+            .system
+            .checked_sub(old.system)
+            .ok_or(ClockError::Range)?;
+        let limit = i128::from(self.error) + i128::from(mono / SECOND) * 1_000_000;
+        let mut difference = i128::from(system) - i128::from(mono);
+        let initializing = !self.initialized;
+        if initializing {
+            if difference.abs() > limit {
+                system = mono;
+                difference = 0;
+            }
+            for entry in &mut self.intervals[..self.count] {
+                *entry = DriftInterval {
+                    mono: old.mono,
+                    system: old.system,
+                    mono_diff: mono,
+                    system_diff: system,
+                };
+            }
+            self.mono_acc = i128::from(mono) * self.count as i128;
+            self.system_acc = i128::from(system) * self.count as i128;
+            self.initialized = true;
+        } else if mono < SHORT - 2_000_000 {
+            return Ok((drift, false));
+        }
+        let average = (self.system_acc - self.mono_acc) * i128::from(SECOND) / self.mono_acc;
+        self.index = (self.index + 1) % self.count;
+        let replaced = self.intervals[self.index];
+        self.mono_acc += i128::from(mono) - i128::from(replaced.mono_diff);
+        self.system_acc += i128::from(system) - i128::from(replaced.system_diff);
+        self.intervals[self.index] = DriftInterval {
+            mono: host.monotonic,
+            system: host.system,
+            mono_diff: mono,
+            system_diff: system,
+        };
+        if difference.abs() > limit {
+            self.dirty = self.count as i32;
+            return Ok((drift, true));
+        }
+        if self.dirty > 0 {
+            self.dirty -= 1;
+            return if initializing {
+                Ok((
+                    i64::try_from(difference * i128::from(SECOND) / i128::from(mono))
+                        .map_err(|_| ClockError::Range)?,
+                    true,
+                ))
+            } else {
+                Ok((drift, false))
+            };
+        }
+        let forced = self.dirty == 0;
+        if forced {
+            self.dirty = -1;
+        }
+        let estimate = if self.use_average {
+            (self.system_acc - self.mono_acc) * i128::from(SECOND) / self.mono_acc
+        } else {
+            difference * i128::from(SECOND) / i128::from(mono)
+        };
+        if (average - estimate).abs() > 50_000 {
+            self.dirty = self.count as i32;
+            return Ok((drift, true));
+        }
+        let adjustment = (estimate - i128::from(drift)).clamp(-50_000, 50_000);
+        let changed = forced || adjustment.abs() > 5000;
+        Ok((
+            if changed {
+                i64::try_from(i128::from(drift) + adjustment).map_err(|_| ClockError::Range)?
+            } else {
+                drift
+            },
+            changed,
+        ))
+    }
+}
 #[derive(Clone, Copy, Debug)]
 struct State {
     generation: u64,
@@ -87,6 +213,8 @@ struct State {
     offset: i64,
     shadow: i64,
     error: i64,
+    drift: i64,
+    drift_window: Option<DriftWindow>,
     next_check: i64,
     short_checks: u8,
     preliminary: bool,
@@ -136,8 +264,8 @@ pub struct VmClock {
     state: Mutex<State>,
 }
 impl VmClock {
-    /// Qualify Linux's frequency-adjusted CLOCK_MONOTONIC and CLOCK_REALTIME.
-    /// Other platforms require their own corrected-host-clock qualification.
+    /// Qualify Unix CLOCK_MONOTONIC and CLOCK_REALTIME and their resolution.
+    /// Linux uses its adjusted host clock; other Unix hosts also estimate drift.
     ///
     /// # Errors
     /// Returns a typed host, range, or qualification rejection without publication.
@@ -169,6 +297,9 @@ impl VmClock {
                 offset,
                 shadow: 0,
                 error: 0,
+                drift: 0,
+                drift_window: (!cfg!(target_os = "linux"))
+                    .then(|| DriftWindow::new(host, resolution)),
                 next_check: host
                     .monotonic
                     .checked_add(SHORT / 10)
@@ -347,7 +478,18 @@ impl VmClock {
             } else {
                 0
             };
-            if change.is_some() || next.shadow != original.shadow || next.error != original.error {
+            let drift_changed = if let Some(window) = &mut next.drift_window {
+                let (drift, changed) = window.update(host, original.drift)?;
+                next.drift = drift;
+                changed
+            } else {
+                false
+            };
+            if drift_changed
+                || change.is_some()
+                || next.shadow != original.shadow
+                || next.error != original.error
+            {
                 next.short_checks = 10;
             } else if host.monotonic - original.host_anchor >= SHORT - SECOND {
                 next.short_checks = next.short_checks.saturating_sub(1);
@@ -364,7 +506,7 @@ impl VmClock {
             };
             // OTP schedules correction checks at integral milliseconds.
             interval = interval / 1_000_000 * 1_000_000;
-            if next.short_checks != 0 {
+            if next.short_checks != 0 || next.drift_window.is_some_and(|window| window.dirty >= 0) {
                 interval = interval.min(SHORT);
             }
             next.next_check = host
@@ -442,6 +584,7 @@ fn observation(state: State, host: i64) -> Result<ClockObservation, ClockError> 
     }
     let mono = i128::from(state.mono_anchor)
         + i128::from(delta)
+        + i128::from(state.drift) * i128::from(delta) / i128::from(SECOND)
         + i128::from(state.error) * i128::from(delta) / 2048;
     let monotonic_ns = i64::try_from(mono).map_err(|_| ClockError::Range)?;
     let system_ns = monotonic_ns
@@ -453,7 +596,7 @@ fn observation(state: State, host: i64) -> Result<ClockObservation, ClockError> 
         offset_ns: state.offset,
     })
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn host_sample() -> Result<HostSample, ClockError> {
     use rustix::time::{ClockId, clock_gettime};
     let mono = clock_gettime(ClockId::Monotonic);
@@ -467,7 +610,7 @@ fn host_sample() -> Result<HostSample, ClockError> {
         system: ns(sys)?,
     })
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn host_resolution() -> Result<i64, ClockError> {
     use rustix::time::{ClockId, clock_getres};
     let ns = |value: rustix::time::Timespec| {
@@ -476,11 +619,11 @@ fn host_resolution() -> Result<i64, ClockError> {
     };
     Ok(ns(clock_getres(ClockId::Monotonic))?.max(ns(clock_getres(ClockId::Realtime))?))
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn host_sample() -> Result<HostSample, ClockError> {
     Err(ClockError::UnsupportedPlatform)
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn host_resolution() -> Result<i64, ClockError> {
     Err(ClockError::UnsupportedPlatform)
 }
@@ -502,6 +645,39 @@ mod tests {
     fn commit(clock: &VmClock, update: ClockUpdate) {
         let host = update.state.host_anchor;
         assert!(clock.commit_with_host(update, || Ok(host)).is_ok());
+    }
+    #[test]
+    fn drift_initialization_qualifies_frequency_and_excludes_wall_steps() {
+        let mut window = DriftWindow::new(
+            HostSample {
+                monotonic: 0,
+                system: 100 * SECOND,
+            },
+            1,
+        );
+        let (drift, changed) = window
+            .update(
+                HostSample {
+                    monotonic: 2 * SECOND,
+                    system: 102 * SECOND + 200_000,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(drift, 100_000);
+        assert!(changed);
+        let (after_step, changed) = window
+            .update(
+                HostSample {
+                    monotonic: 17 * SECOND,
+                    system: 118 * SECOND,
+                },
+                drift,
+            )
+            .unwrap();
+        assert_eq!(after_step, drift);
+        assert!(changed);
+        assert_eq!(window.dirty, window.count as i32);
     }
     #[test]
     fn multi_change_is_unpublished_until_original_candidate_commits() {
