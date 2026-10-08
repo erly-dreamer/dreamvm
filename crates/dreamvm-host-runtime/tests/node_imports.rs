@@ -237,7 +237,7 @@ fn an_undef_deeper_in_the_callee_is_the_callees_crash_not_a_stale_target() {
             );
             let stacktrace = dreamvm_etf::owned_to_etf(exception.stacktrace)
                 .expect("project the deep undef stacktrace");
-            let erly_etf::Term::List { elements, .. } = stacktrace else {
+            let erly_etf::Term::List { elements, .. } = &stacktrace else {
                 panic!("the deep undef must retain its stacktrace list");
             };
             let Some(erly_etf::Term::Tuple(frame)) = elements.first() else {
