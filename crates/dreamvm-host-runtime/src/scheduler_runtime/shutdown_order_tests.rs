@@ -84,7 +84,7 @@ fn shutdown_settles_runnable_work_before_beginning_service_teardown() {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
     let (module, function) = pending_work_module(&atoms, &bifs);
-    let scheduler = Scheduler::new(atoms, bifs);
+    let scheduler = Scheduler::new(atoms, bifs).expect("qualified test VM clock");
     let (spawned_tx, spawned_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let mut runtime = SchedulerRuntime::spawn_with_service(scheduler, move |scheduler, _| {

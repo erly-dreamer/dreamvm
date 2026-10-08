@@ -92,7 +92,7 @@ fn admit_ready_fiber(
 
 #[test]
 fn successive_native_fiber_children_activate_and_close_with_exact_generations() {
-    let mut scheduler = Scheduler::new().expect("qualified test VM clock");
+    let mut scheduler = Scheduler::new();
 
     let root_pid =
         dreamvm_sched::fiber::spawn_fiber(&mut scheduler, sleeping_fiber("root-native-fiber"));

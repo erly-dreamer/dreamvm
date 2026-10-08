@@ -59,7 +59,7 @@ fn vm_with_ceiling(ceiling: usize) -> SchedulerRuntime {
     #[cfg(feature = "beam")]
     let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
-    let sched = Scheduler::new().expect("qualified test VM clock");
+    let sched = Scheduler::new();
     SchedulerRuntime::spawn_with_thread_ceiling(sched, ceiling).expect("scheduler runtime starts")
 }
 

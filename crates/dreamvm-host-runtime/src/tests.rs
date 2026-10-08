@@ -231,7 +231,8 @@ impl Drop for PgTestVm {
 }
 
 fn run_pg_test_vm(ready: mpsc::SyncSender<PgTestReady>, commands: mpsc::Receiver<PgTestCommand>) {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let identity_domain = scheduler.vm_identity_domain().clone();
     let token = identity_domain
         .begin_distribution_incarnation()
@@ -1468,7 +1469,8 @@ fn retired_supervised_watcher_route_is_inert() {
     use dreamvm_sched::RootRustHostConfig;
 
     let runtime = Runtime::new().expect("multi-thread runtime");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let (host, _inbound) = crate::file_host::SupervisedFileHost::new();
     let host_pid = scheduler
         .admit_root_rust_host(

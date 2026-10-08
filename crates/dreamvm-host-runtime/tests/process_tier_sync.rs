@@ -70,7 +70,7 @@ fn booted_vm() -> SchedulerRuntime {
     #[cfg(feature = "beam")]
     let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
-    let sched = Scheduler::new().expect("qualified test VM clock");
+    let sched = Scheduler::new();
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
@@ -78,7 +78,7 @@ fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
     #[cfg(feature = "beam")]
     let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
-    let sched = Scheduler::new().expect("qualified test VM clock");
+    let sched = Scheduler::new();
     sched.set_max_message_queue_len(cap).unwrap();
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }

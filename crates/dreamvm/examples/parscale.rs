@@ -114,7 +114,8 @@ fn countdown_module(
 /// Build `n` schedulers, clump `m` countdown workers (K iterations each) on
 /// scheduler 0, drive to completion on `n` OS threads, return wall-clock ms.
 fn run_scaling(n: usize, m: usize, k: i64) -> u128 {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new())
+        .expect("initialize benchmark VM clock");
     let set = SchedulerSet::build(primary, n);
     let mut schedulers = set.into_schedulers();
 

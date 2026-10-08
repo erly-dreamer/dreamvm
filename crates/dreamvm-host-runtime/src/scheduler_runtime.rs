@@ -1537,7 +1537,7 @@ fn scheduler_on_node(
 ) -> Scheduler {
     static NEXT_TEST_NODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let scheduler = Scheduler::new(atom_table, bif_table);
+    let scheduler = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let Some(prefix) = node_prefix else {
         return scheduler;
     };

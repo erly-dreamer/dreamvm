@@ -11186,7 +11186,8 @@ mod terminal_preadmission_tests {
             .spawn(|| {
                 let mut bifs = dreamvm_bif_erlang::BifTable::new();
                 bifs.extend_process_bif_resolver();
-                let mut scheduler = Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs);
+                let mut scheduler = Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs)
+                    .expect("qualified test VM clock");
                 let beam =
                     dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
                         .expect("parse committed arithmetic fixture");

@@ -696,7 +696,8 @@ mod root_host_start_tests {
 
     #[test]
     fn start_unwind_drops_unstarted_host_without_exit_callback() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let baseline = scheduler.test_resident_count();
         scheduler.set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
         let exits = Arc::new(AtomicUsize::new(0));
@@ -740,7 +741,8 @@ mod root_host_start_tests {
 
     #[test]
     fn start_unwind_cleans_authority_before_panicking_drop() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let baseline = scheduler.test_resident_count();
         scheduler.set_max_processes(u32::try_from(baseline + 1).expect("small test process count"));
         let exits = Arc::new(AtomicUsize::new(0));

@@ -1428,7 +1428,8 @@ mod selected_port_owner_close_retry_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn refusal_keeps_process_and_port_live_until_exact_retry_commits() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let owner = scheduler.test_admit_resident(SpawnOpts::default());
         let port = scheduler
             .io
@@ -1473,7 +1474,8 @@ mod selected_port_owner_close_retry_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn scheduler_drop_contains_a_parked_prepared_port_close_retry() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let owner = scheduler.test_admit_resident(SpawnOpts::default());
         let marker = std::env::temp_dir().join(format!(
             "dreamvm-scheduler-drop-port-close-{}",

@@ -31,7 +31,8 @@ fn atom(name: &str) -> Atom {
 
 #[cfg(feature = "beam")]
 fn scheduler_with_eval_probe() -> Scheduler {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse probe beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower probe beam");

@@ -17058,7 +17058,6 @@ mod tests {
         // `next_timer_deadline()` returns Some and `park_until_next_timer` sleeps
         // toward that deadline rather than returning immediately.
         let pid = sched.test_admit_resident(SpawnOpts::default());
-        let deadline = dreamvm_timer::now_ms() + 5000;
         // Arm a socket registration so `park_until_next_timer` takes the async
         // notify-select path (its gate requires an armed registration for a
         // pure-socket client with an empty port table).
@@ -17074,6 +17073,8 @@ mod tests {
         let waker = registry.waker();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
+            let mut sched = sched.drive_context();
+            let deadline = dreamvm_timer::now_ms() + 5000;
             start_selected_test_timer(
                 &mut sched,
                 pid,
@@ -17136,7 +17137,6 @@ mod tests {
         // `next_timer_deadline()` returns Some and `park_until_next_timer` sleeps
         // toward that deadline rather than returning immediately.
         let pid = sched.test_admit_resident(SpawnOpts::default());
-        let deadline = dreamvm_timer::now_ms() + 5000;
         // Install a minimal cross-scheduler outbox (home 0, a single self-sender,
         // trivial resolver) so `has_cross_sched_outbox()` is true -- the N>1 marker
         // that makes the park take the async notify-select path and listen on the
@@ -17147,6 +17147,8 @@ mod tests {
         let inbox_notify = sched.scheduler_inbox_notify();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
+            let mut sched = sched.drive_context();
+            let deadline = dreamvm_timer::now_ms() + 5000;
             start_selected_test_timer(
                 &mut sched,
                 pid,
@@ -17186,7 +17188,6 @@ mod tests {
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = sched.test_admit_resident(SpawnOpts::default());
-        let deadline = dreamvm_timer::now_ms() + 5000;
         let domain = sched.native_resource_domain();
         let mut transaction =
             dreamvm_resources::NativeResourceTransaction::new("finalizer_module", "park-test");
@@ -17223,6 +17224,8 @@ mod tests {
         let parked_domain = Arc::clone(&domain);
         let parked_callbacks = Arc::clone(&callbacks);
         let park = tokio::task::spawn_blocking(move || {
+            let mut sched = sched.drive_context();
+            let deadline = dreamvm_timer::now_ms() + 5000;
             start_selected_test_timer(
                 &mut sched,
                 pid,

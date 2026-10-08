@@ -49,7 +49,7 @@ fn booted_scheduler() -> Scheduler {
         Some("resource-owners@127.0.0.1"),
     );
     #[cfg(not(feature = "beam"))]
-    let scheduler = Scheduler::new().expect("qualified test VM clock");
+    let scheduler = Scheduler::new();
     scheduler
 }
 

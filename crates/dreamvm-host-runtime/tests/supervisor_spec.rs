@@ -44,7 +44,7 @@ fn scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
     let scheduler = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
-    let scheduler = Scheduler::new().expect("qualified test VM clock");
+    let scheduler = Scheduler::new();
     scheduler
 }
 

@@ -221,7 +221,8 @@ fn application_deterministic_subset_matches_oracle() {
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     // Step 1: boot a scheduler with the real OTP AC (creates ac_tab).
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
