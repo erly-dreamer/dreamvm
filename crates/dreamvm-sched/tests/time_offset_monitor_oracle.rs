@@ -36,7 +36,7 @@ fn single_finalization_preserves_two_tagged_clock_monitors() {
     let oracle = Command::new("timeout")
         .arg("10s")
         .arg(otp.executable("erl").expect("pinned erl"))
-        .args(["+C", "single", "-noshell", "-pa"])
+        .args(["+C", "single_time_warp", "-noshell", "-pa"])
         .arg(&scratch)
         .args([
             "-eval",
@@ -84,7 +84,7 @@ fn single_finalization_preserves_two_tagged_clock_monitors() {
         match scheduler.run_one() {
             RunResult::Exited(owner, _, value) if owner == pid => {
                 let result = dreamvm_etf::owned_to_etf(value).expect("export original result");
-                assert!(matches!(result, Term::Atom(atom) if atom.as_str() == "ok"));
+                assert!(matches!(&result, Term::Atom(atom) if atom.as_str() == "ok"));
                 std::fs::remove_dir_all(&scratch).expect("remove scratch");
                 return;
             }
