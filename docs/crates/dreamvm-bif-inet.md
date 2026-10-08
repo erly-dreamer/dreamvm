@@ -1120,6 +1120,11 @@ duplicate. Closed metadata retains the adoption origin.
 complete the metadata triple alongside `{socket, type}` and
 `{socket, protocol}`; both are read-only, and a write to `acceptconn` reaches
 `setsockopt(2)` and reports its `enoprotoopt` exactly as OTP does.
+On a local-domain descriptor, `{socket, protocol}` returns `{ok, default}`
+when the host reports `SO_PROTOCOL` as zero. Pinned OTP
+`prim_socket_nif.c::esock_getopt_sock_protocol` makes this distinction before
+the Erlang protocol-name lookup; `socket:info/1` retains the descriptor's
+numeric protocol field.
 
 The IPv4 receive-ancillary controls (`recvtos`, `recvttl`, `pktinfo`,
 `recvorigdstaddr`, `recvopts`, `retopts`) are enabled on the live descriptor,

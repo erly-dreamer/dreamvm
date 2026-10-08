@@ -5500,6 +5500,12 @@ fn selected_structured_get<'call>(
                     libc::SOCK_SEQPACKET => Some("seqpacket"),
                     _ => None,
                 },
+                // prim_socket_nif.c::esock_getopt_sock_protocol preserves the
+                // AF_LOCAL meaning of SO_PROTOCOL=0 before the BEAM wrapper
+                // can interpret zero through its IP protocol name table.
+                ("socket", "protocol") if value == 0 && slot.domain == SockDomain::Local => {
+                    Some("default")
+                }
                 ("ip", "mtu_discover") => ip_tos_name(IP_MTU_DISCOVER_MODES, value),
                 ("ipv6", "mtu_discover") => ip_tos_name(IPV6_MTU_DISCOVER_MODES, value),
                 _ => None,
