@@ -65,7 +65,7 @@ fn dream_bin() -> PathBuf {
 /// printable `{Class, Reason}` tuple rather than aborting the run. No pids or
 /// other non-reproducible terms are printed.
 const PROBE_BODY: &str = r#"
-    Pr = fun(K, V) -> io:format("~s=~p~n", [K, V]) end,
+    Pr = fun(K, V) -> io:format("~s=~0p~n", [K, V]) end,
     S = fun(F) -> try F() catch C:E -> {C, E} end end,
     SF = fun(F) -> try F() catch C:E:Stack -> {C, E, hd(Stack)} end end,
     Pr("node", node()),
