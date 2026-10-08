@@ -60,6 +60,16 @@ fn drive_until(
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while {purpose}")
             }
+            RunResult::Drained => {
+                // Retained owner-exit and Service retries share the canonical
+                // scheduler deadline. Wait for it before polling the empty queue.
+                if let Some(until_timer) = scheduler.time_until_next_timer() {
+                    let wait_ms = until_timer.as_millis().min(10) as u64;
+                    if wait_ms != 0 {
+                        scheduler.park_for_io_public(wait_ms);
+                    }
+                }
+            }
             _ => {}
         }
     }
