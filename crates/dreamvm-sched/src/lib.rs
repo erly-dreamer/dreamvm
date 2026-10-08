@@ -146,6 +146,7 @@ mod spawn_child;
 #[doc(hidden)]
 pub use dreamvm_timer::{ClockError, TimeWarpMode, VmClock};
 
+#[cfg(feature = "beam")]
 pub use compiled_native_child::{
     SelectedNativeChildFactories, SelectedNativeChildFactoryRefusal,
     SelectedNativeChildFactoryRefusalKind, SelectedNativeChildFailure,
