@@ -58,21 +58,36 @@ fn runtime_archive_with(path: &str, contents: &[u8]) -> Vec<u8> {
 
 #[test]
 fn application_boot_preserves_the_executor_and_beam_failure_reason() {
-    let runtime = RuntimeBundle::otp(
-        runtime_archive_with(
-            "lib/kernel-1/ebin/kernel.app",
-            br#"{application,kernel,
+    // The ordinary kernel I/O preamble uses lists:keystore/4 and the
+    // erlang spawn wrappers before it reaches application_controller:start/1.
+    // Include those genuine wrappers while deliberately omitting the controller.
+    let kernel_app = br#"{application,kernel,
                  [{description,"test kernel"},
                   {vsn,"1"},
                   {modules,[]},
                   {registered,[]},
                   {applications,[]},
                   {env,[]}]}.
-"#,
-        ),
-        ApplicationBundle::empty(),
-    )
-    .unwrap();
+"#;
+    let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("committed pinned erlang wrapper");
+    let lists = dreamvm_test_fixtures::otp_fixture_bytes("lists")
+        .expect("committed pinned lists wrapper");
+    let mut archive = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut archive));
+        for (path, bytes) in [
+            ("lib/erts-1/ebin/erlang.beam", erlang),
+            ("lib/kernel-1/ebin/kernel.app", kernel_app.as_slice()),
+            ("lib/stdlib-1/ebin/lists.beam", lists),
+        ] {
+            zip.start_file(path, zip::write::FileOptions::default())
+                .expect("minimal OTP entry starts");
+            zip.write_all(bytes).expect("minimal OTP entry is written");
+        }
+        zip.finish().expect("minimal OTP archive is finished");
+    }
+    let runtime = RuntimeBundle::otp(archive, ApplicationBundle::empty()).unwrap();
 
     let error = match Vm::start_blocking(VmConfig::new().runtime_bundle(runtime)) {
         Ok(vm) => {
