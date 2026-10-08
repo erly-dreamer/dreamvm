@@ -72173,6 +72173,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | "gen_tcp"
                 | "gen_udp"
                 | "inet_tcp"
+                | "inet6_tcp"
                 | "inet_udp"
                 | "gen_sctp"
                 // remaining single-module arms.
