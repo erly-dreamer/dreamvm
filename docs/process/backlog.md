@@ -526,6 +526,16 @@ first, and then rebuild DREAM against the result.
   alone does not accept file 02. Do not turn proven selected verticals into
   separate migration arcs or reopen later process-home and generated execution
   work.
+- **Converge runtime clock correction and observations.** The canonical
+  monotonic timer clock uses `Instant`, production system time independently
+  reads `SystemTime`, and `TimeEpoch` retains only the initial offset. A host
+  wall-clock adjustment therefore breaks OTP's coupled clock identity; the
+  reported time-warp mode does not implement offset changes or notifications.
+  The selected `system_info(time_correction)` producer is also missing and
+  raises in the existing system-information oracle. Converge the existing
+  epoch and clock consumers with the correction and warp laws in pinned OTP
+  `erl_time_sup.c` before claiming a correction capability. A constant boolean
+  reply does not repair the clock semantics.
 - **Implement selected `process_flag(scheduler, N)` at scheduler ownership.**
   The selected process-owned BIF row handles the current-process flags whose
   effects live in process and heap state. OTP's `scheduler` flag instead binds

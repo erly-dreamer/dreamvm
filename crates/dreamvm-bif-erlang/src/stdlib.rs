@@ -3221,27 +3221,14 @@ fn selected_fun_latin1_upper(ch: char) -> bool {
 /// VM time epoch: the reference point that anchors monotonic time and the
 /// monotonic-to-system time offset, captured once on first use (VM start).
 ///
-/// OTP's monotonic clock starts at an arbitrary epoch (`ERTS_MONOTONIC_BEGIN`)
-/// and the time offset is fixed at boot as `offset = system_time - monotonic`
-/// (`erl_time_sup.c` `init_time_sup`: `offset = stime - ERTS_MONOTONIC_BEGIN`),
-/// so the invariant `system_time == monotonic_time + time_offset` holds for the
-/// life of a no-time-warp node. DREAM mirrors that single-offset model.
-///
-/// The monotonic anchor lives in `dreamvm-timer` ([`dreamvm_timer::now_ns`]),
-/// backed by a [`std::time::Instant`] -- truly monotonic, never moving backward
-/// across an NTP step or wall-clock adjustment (POSIX `CLOCK_MONOTONIC`). It is
-/// the *same* epoch the timer wheel's `now_ms` reads, so `erlang:monotonic_time`
-/// and an `{abs, true}` timer deadline share one clock (OTP's single
-/// `erts_get_monotonic_time` source). The pre-share implementation derived
-/// monotonic time from `SystemTime::now()`, which an NTP step can move backward,
-/// making elapsed-time math (LiveView intervals, `gen_server` timeouts,
-/// `proc_lib:stop/3`) compute negative durations; anchoring on `Instant` removes
-/// that hazard.
-///
-/// `offset_ns` is `system_time - monotonic_time` captured at first read. Since
-/// the shared monotonic clock reads ~0 at its epoch, `offset_ns` is the fixed
-/// boot offset, so `monotonic_time_ns() + offset_ns ~= os_system_time_ns()`
-/// thereafter.
+/// The monotonic anchor is shared with the timer wheel through
+/// [`dreamvm_timer::now_ns`] and is backed by [`std::time::Instant`].
+/// `offset_ns` captures the difference between the real wall and monotonic
+/// clocks on first use. It remains fixed, while production system-time
+/// getters independently read the OS wall clock. The production implementation
+/// therefore does not preserve OTP's coupled-clock identity after a wall-clock
+/// adjustment and does not implement its time-correction protocol.
+/// Test virtual clocks use the shared monotonic value plus this fixed offset.
 struct TimeEpoch {
     offset_ns: i64,
 }
@@ -3974,19 +3961,15 @@ pub fn bif_os_perf_counter_0_selected<'call>(
 
 /// `erlang:time_offset/0` -- offset between monotonic and system time, native units.
 ///
-/// Returns the fixed offset captured at the VM time epoch, in native units
-/// (nanoseconds). DREAM runs as a no-time-warp node: the offset is constant
-/// for the life of the VM and satisfies `system_time == monotonic_time +
-/// time_offset` (OTP `erl_time_sup.c`: `erl_stime = erl_mtime + time_offset`).
-/// Because DREAM's monotonic clock starts near 0 at the epoch, this offset is
-/// the wall-clock time at that epoch -- a large positive value (POSIX
-/// nanoseconds), matching OTP's contract rather than the prior placeholder 0.
+/// Returns the fixed offset captured on first use, in native units
+/// (nanoseconds). Production system-time getters independently read the OS
+/// wall clock, so this value does not maintain OTP's identity
+/// `system_time == monotonic_time + time_offset` after a wall-clock adjustment.
+/// Virtual test clocks do maintain that identity using this fixed offset.
 ///
-/// DREAM only implements no-time-warp mode: the offset is fixed for the life
-/// of the VM. OTP's `multi_time_warp` mode (where the offset changes and
-/// `erlang:monitor(time_offset, clock_service)` delivers a `CHANGE` message)
-/// is not wired -- a `monitor(time_offset, ...)` would never fire a change
-/// notification here. No real consumer needs it at v0.5.
+/// Offset adjustment and clock-service change notifications are not
+/// implemented. The reported time-warp configuration does not establish
+/// that those behaviors are available.
 ///
 /// OTP source: `erl_time_sup.c` `time_offset_0` / `get_time_offset`.
 
