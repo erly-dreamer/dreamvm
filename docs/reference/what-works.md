@@ -102,3 +102,24 @@ flags and tracer. An exact Port accepts `send` tracing, including the raw binary
 control reply in `{trace, Port, send, {Port, {control, Binary}}, Receiver}`.
 Future SEND defaults, Port RECEIVE and `running_ports` are not yet supported.
 The combined `new` target does not accept Port event masks.
+
+## Classic socket metadata
+
+Read a completed classic socket's lifecycle state and counters with
+`inet:info/1`:
+
+```erlang
+{ok, Listener} = gen_tcp:listen(0, [{active, false}]),
+#{states := States} = inet:info(Listener),
+[listen, open] = lists:sort(States),
+ok = gen_tcp:close(Listener).
+```
+
+Connected TCP sockets report `connected` and `open`; UDP sockets report
+`open`. The current backend does not report transient accepting, connecting,
+or driver busy states.
+
+Setting `line_delimiter` changes line framing, while querying it with
+`inet:getopts(Socket, [line_delimiter])` returns `{error, einval}`, as in OTP.
+An IPv4 UDP ancillary TOS value must fit in a byte; an out-of-range value
+returns `{error, einval}`.
