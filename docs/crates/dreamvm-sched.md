@@ -1,5 +1,9 @@
 # dreamvm-sched
 
+Completing a parked system task retains the original General service through
+its remaining ordered signal suffix and wake selection. A successful CPC
+reply cannot retire that service while a later accepted kill remains queued.
+
 Running process-info reductions include the current open scheduler slice in
 the snapshot, matching OTP's stored tally plus current reductions. Closed
 service accounting contributes zero; observation does not fold or reset the

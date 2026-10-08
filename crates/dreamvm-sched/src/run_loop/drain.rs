@@ -1287,8 +1287,9 @@ impl Scheduler {
                     dreamvm_process::Process::has_pending_selected_system_tasks,
                 )
                 .unwrap_or(false)
+                && !self.service_selected_parked_system_tasks(pid)
             {
-                return self.service_selected_parked_system_tasks(pid);
+                return false;
             }
         }
 
@@ -1300,8 +1301,9 @@ impl Scheduler {
                     dreamvm_process::Process::has_pending_selected_system_tasks,
                 )
                 .unwrap_or(false)
+            && !self.service_selected_parked_system_tasks(pid)
         {
-            return self.service_selected_parked_system_tasks(pid);
+            return false;
         }
 
         if service_authority
