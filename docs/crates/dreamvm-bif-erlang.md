@@ -1304,8 +1304,10 @@ OTP's file layout exactly:
   gaps.
   Pinned `erts_internal.beam` owns `breakpoint/4`; the selected
   `notify_breakpoint_hit/3` intercept serves enabled debugger calls. With
-  debugger support disabled, OTP's private NIF stub raises `undef` from that
-  BEAM body. There is no native `ok` fallback.
+  debugger support disabled, the same selected consumer raises `undef` at the
+  original notify call before argument validation, matching `erl_debugger.c`.
+  The private BEAM NIF stub is not a runtime provider; there is no native `ok`
+  fallback.
   The scheduler wall-time counters and enable state remain source-free in the
   selected build. Their former owning-Term statistics renderer is inverse-only;
   selected statistics publication must build the BEAM result at its destination.

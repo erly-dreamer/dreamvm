@@ -1409,8 +1409,9 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 // closure, invokes the private notify_breakpoint_hit/3 NIF, and waits for the
 // resume message only when notify returns ok. The selected interpreter owns
 // that private NIF while debugger support is enabled. With debugger support
-// disabled, the BEAM NIF stub raises undef, matching a direct OTP 29.0.5
-// probe. A native ok fallback would suppress both outcomes.
+// disabled, the same selected consumer raises undef before argument validation,
+// matching OTP erl_debugger.c. The BEAM NIF stub is not a runtime provider.
+// A native ok fallback would suppress both outcomes.
 
 // Pinned erts_internal.beam owns mc_iterator/1 and mc_refill/1, the
 // compiler-generated map-comprehension wrappers. Their Erlang bodies validate

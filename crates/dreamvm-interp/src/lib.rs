@@ -65579,7 +65579,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         if module_name == "erts_internal" && func_name == "notify_breakpoint_hit" && arity == 3 {
             if !self.proc_ctx.as_deref()?.vm_registries?.debugger_enabled() {
-                return None;
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                // OTP rejects debugger-disabled calls before inspecting arguments.
+                return Some(Err(self
+                    .process
+                    .request_synthetic_undef_materialization(
+                        erly_symbols::Atom::known("erts_internal"),
+                        erly_symbols::Atom::known("notify_breakpoint_hit"),
+                        arity as usize,
+                        is_tail,
+                    )
+                    .unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
             }
             let resident_site = if is_tail {
                 ResidentStatelessBifSite::CallExtOnly
