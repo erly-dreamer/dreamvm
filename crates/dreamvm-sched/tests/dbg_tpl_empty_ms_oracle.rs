@@ -105,7 +105,9 @@ fn run_smoke() -> Vec<Term> {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("dbg_tpl_empty_ms:run/0 raised: {err:?}");
             }
-            RunResult::Drained => break,
+            // An empty runnable queue can precede selected service completion.
+            // Keep the original slot bound until the entry reaches its terminal.
+            RunResult::Drained => {}
             _ => {}
         }
     }
