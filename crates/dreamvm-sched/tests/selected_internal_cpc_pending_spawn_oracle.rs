@@ -50,6 +50,7 @@ fn drive_until(
     scheduler: &mut Scheduler,
     mut done: impl FnMut(&mut Scheduler) -> bool,
     purpose: &str,
+    failure_context: impl FnOnce(&Scheduler) -> String,
 ) {
     for _ in 0..DRIVE_BUDGET {
         if done(scheduler) {
@@ -62,7 +63,10 @@ fn drive_until(
             _ => {}
         }
     }
-    panic!("scheduler did not converge while {purpose}");
+    panic!(
+        "scheduler did not converge while {purpose}: {}",
+        failure_context(scheduler)
+    );
 }
 
 #[test]
@@ -128,6 +132,22 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_st
         &mut scheduler,
         |scheduler| wait.is_ready() && scheduler.test_contains_resident(&target),
         "activating and serving PendingSpawn internal CPC",
+        |scheduler| {
+            let state = scheduler.test_with_resident(&target, |process| {
+                (
+                    process.status.clone(),
+                    process.pending_signal_len(),
+                    process.has_pending_internal_system_code_checks(),
+                    process.has_pending_system_code_checks(),
+                    process.has_pending_owner_exit_reason(),
+                )
+            });
+            let route = scheduler.test_resolve_resident_route(&target);
+            format!(
+                "wait_ready={} target_state={state:?} route={route:?}",
+                wait.is_ready()
+            )
+        },
     );
     assert_eq!(wait.result(), Some(false));
     assert!(matches!(
@@ -235,6 +255,22 @@ fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
         &mut scheduler,
         |scheduler| wait.is_ready() && !scheduler.test_contains_resident(&target),
         "closing an exit-before-activation target",
+        |scheduler| {
+            let state = scheduler.test_with_resident(&target, |process| {
+                (
+                    process.status.clone(),
+                    process.pending_signal_len(),
+                    process.has_pending_internal_system_code_checks(),
+                    process.has_pending_system_code_checks(),
+                    process.has_pending_owner_exit_reason(),
+                )
+            });
+            let route = scheduler.test_resolve_resident_route(&target);
+            format!(
+                "wait_ready={} target_state={state:?} route={route:?}",
+                wait.is_ready()
+            )
+        },
     );
     assert_eq!(
         wait.result(),
