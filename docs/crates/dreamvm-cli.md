@@ -288,6 +288,11 @@ for the supported manifest and deployment workflow.
 
 ### Daemon and node lifecycle
 
+Synthetic start-apps instructions call the existing boot support checked
+application helper. Requested application startup must succeed before daemon
+readiness; an OTP normal error return becomes a typed boot failure carrying
+the original reason. Generic release boot Apply semantics remain unchanged.
+
 Daemon I/O startup with a selected OTP source admits its stdlib path after
 configured paths, including headless launches. An intentional minimal bundle
 without an OTP source retains its configured-only path. The shipped I/O

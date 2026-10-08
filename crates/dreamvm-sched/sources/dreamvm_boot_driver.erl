@@ -56,7 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1]).
+-export([run/1, eval/1, ensure_application_started/1]).
 
 run(Script) ->
     process_flag(trap_exit, true),
@@ -261,4 +261,12 @@ handle_apply(Mod, Fun, Args) ->
         Class:Reason:Stack ->
             exit({boot_failed,
                   {apply, Mod, Fun, Arity, {Class, Reason, Stack}}})
+    end.
+
+%% CLI-requested application startup is an explicit success contract. Ordinary
+%% boot-script apply directives retain OTP's return-discarding semantics.
+ensure_application_started(Application) ->
+    case application:ensure_all_started(Application) of
+        {ok, _Started} = Result -> Result;
+        {error, Reason} -> erlang:error(Reason)
     end.

@@ -2317,6 +2317,12 @@ no-error tail publish joined liveness and the owner-only run-queue token.
 this setup, and ordinary direct spawn carries no
 boot selector.
 
+CLI-requested application starts use the boot driver
+`ensure_application_started/1` helper. It calls the original OTP application
+provider and raises its unchanged normal error reason into the existing boot
+exception transaction. Generic script Apply directives continue discarding
+normal return values exactly as OTP init does.
+
 Ordinary arrival wakeups must use `Process::wake_eligible()`. It returns true
 only for:
 

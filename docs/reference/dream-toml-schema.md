@@ -301,8 +301,9 @@ is dialed.
 OTP application names the daemon boots via
 `application:ensure_all_started/1` after the `.boot` script (if
 any) completes. Executed in order; each call blocks until the
-application tree is fully started. An empty list is a no-op (apps
-must be started by the `.boot` script itself or over the wire).
+application tree is fully started. A returned startup error stops daemon boot
+with its original reason instead of reporting readiness. An empty list is a
+no-op (apps must be started by the `.boot` script itself or over the wire).
 
 ## `[health]` table
 

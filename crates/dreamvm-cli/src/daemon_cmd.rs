@@ -9425,8 +9425,8 @@ fn run_start_apps(
             ))
         })?;
         instructions.push(BootInstruction::Apply(ApplyEntry {
-            module: Atom::from_utf8(b"application").expect("static atom"),
-            function: Atom::from_utf8(b"ensure_all_started").expect("static atom"),
+            module: Atom::from_utf8(b"dreamvm_boot_driver").expect("static atom"),
+            function: Atom::from_utf8(b"ensure_application_started").expect("static atom"),
             args: vec![EtfTerm::Atom(app_atom)],
         }));
     }
@@ -9530,8 +9530,8 @@ fn run_deferred_distributed_apps(
             ))
         })?;
         instructions.push(BootInstruction::Apply(ApplyEntry {
-            module: Atom::from_utf8(b"application").expect("static atom"),
-            function: Atom::from_utf8(b"ensure_all_started").expect("static atom"),
+            module: Atom::from_utf8(b"dreamvm_boot_driver").expect("static atom"),
+            function: Atom::from_utf8(b"ensure_application_started").expect("static atom"),
             args: vec![EtfTerm::Atom(app_atom)],
         }));
     }
