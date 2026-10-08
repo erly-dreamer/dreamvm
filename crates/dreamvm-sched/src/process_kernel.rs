@@ -34802,7 +34802,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut once_terminal_retry = false;
         let mut map_size_badmap_once_terminal = false;
         let transaction = (|| {
-            let target = task.interp.prepare_resident_stateless_bif(&request)?;
+            let target = task
+                .interp
+                .prepare_resident_stateless_bif(&request)
+                .map_err(|failure| {
+                    if once_only_map_size_badmap {
+                        tracing::error!(
+                            target: "dreamvm_sched::selected_bif",
+                            ?failure,
+                            guard = request.has_failure_branch(),
+                            stage = "prepare",
+                            "selected map_size terminal failed",
+                        );
+                    }
+                    failure
+                })?;
             if !task
                 .interp
                 .prepare_resident_init_notification_answer(&request)?
@@ -35173,12 +35187,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 None => {
-                    let invocation = task.interp.invoke_resident_stateless_bif(
-                        target,
-                        heap_scope,
-                        table,
-                        prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
-                    )?;
+                    let invocation = task
+                        .interp
+                        .invoke_resident_stateless_bif(
+                            target,
+                            heap_scope,
+                            table,
+                            prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                        )
+                        .map_err(|failure| {
+                            if once_only_map_size_badmap {
+                                tracing::error!(
+                                    target: "dreamvm_sched::selected_bif",
+                                    ?failure,
+                                    guard = request.has_failure_branch(),
+                                    stage = "invoke",
+                                    "selected map_size terminal failed",
+                                );
+                            }
+                            failure
+                        })?;
                     if once_only_map_size_badmap
                         && let ResidentStatelessBifInvocation::Synchronous {
                             terminal:
@@ -35322,9 +35350,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .interp
                         .finish_resident_stateless_bif_return_argument(target, index),
                     ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
-                        let word = heap_scope
-                            .small(value)
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let word = heap_scope.small(value).map_err(|failure| {
+                            if once_only_map_size_badmap {
+                                tracing::error!(
+                                    target: "dreamvm_sched::selected_bif",
+                                    ?failure,
+                                    guard = request.has_failure_branch(),
+                                    stage = "small-word",
+                                    "selected map_size terminal failed",
+                                );
+                            }
+                            ResidentStatelessBifFailure::TerminalInstall
+                        })?;
                         task.interp
                             .finish_resident_stateless_bif_return_immediate(target, word)
                     }
@@ -35918,10 +35955,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             {
                 RunningResidentMaterialization::Retry(request)
             }
-            Err(failure) => match task.interp.abort_resident_stateless_bif(request) {
-                Ok(()) => RunningResidentMaterialization::Fatal(failure),
-                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
-            },
+            Err(failure) => {
+                if once_only_map_size_badmap {
+                    tracing::error!(
+                        target: "dreamvm_sched::selected_bif",
+                        ?failure,
+                        guard = request.has_failure_branch(),
+                        stage = "transaction-before-abort",
+                        "selected map_size terminal failed",
+                    );
+                }
+                match task.interp.abort_resident_stateless_bif(request) {
+                    Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                    Err(abort_failure) => {
+                        if once_only_map_size_badmap {
+                            tracing::error!(
+                                target: "dreamvm_sched::selected_bif",
+                                ?abort_failure,
+                                stage = "abort",
+                                "selected map_size terminal cleanup failed",
+                            );
+                        }
+                        RunningResidentMaterialization::Fatal(abort_failure)
+                    }
+                }
+            }
         }
     }
 
