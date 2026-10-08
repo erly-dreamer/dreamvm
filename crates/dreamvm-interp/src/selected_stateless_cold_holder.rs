@@ -47,7 +47,7 @@ impl ResidentStatelessBifOwner {
             init_notification,
             runtime_debugger_notify,
             make_fun3,
-            data_construction,
+            data_construction: _,
             binary_match,
             erl_debugger_breakpoint,
             result: _,
@@ -71,7 +71,6 @@ impl ResidentStatelessBifOwner {
             || init_notification.is_some()
             || runtime_debugger_notify.is_some()
             || make_fun3.is_some()
-            || data_construction.is_some()
             || binary_match.is_some()
             || erl_debugger_breakpoint.is_some()
             || exception.is_some()
@@ -82,7 +81,8 @@ impl ResidentStatelessBifOwner {
         }
         // The immutable lender reference spans this complete drop. Its exact
         // Arc record remains strong, so no module/code finalizer can run here.
-        // Empty cleanup backing and scalar/word arrays have no owned sources.
+        // Empty cleanup backing, scalar construction metadata (Cons, Tuple
+        // arity or Float value), and word arrays have no owned sources.
         drop(self);
         Ok(())
     }
