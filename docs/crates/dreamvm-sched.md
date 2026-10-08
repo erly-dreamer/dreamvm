@@ -4147,7 +4147,9 @@ already exists but the protocols table is absent, the driver invokes
 
 Boot integrations may install a progress hook for out-of-band work that must
 advance while the run queue remains busy. It is opt-in and runs exactly once
-before each bounded scheduler slot; ordinary boots install no hook. The CLI's
+before each scheduler invocation, including retained owner-action, profile,
+and trace-lifecycle wait retries. These retries preserve the original slot
+budget and wait outcomes; ordinary boots install no hook. The CLI's
 static `erl -master` path uses it for one nonblocking distribution drive cycle.
 
 Internal ownership failures are different. Missing task records, duplicate run

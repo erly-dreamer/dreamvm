@@ -971,11 +971,10 @@ fn drive_until_exit(
             move || driver.unpark()
         }));
     for _ in 0..budget {
-        if let Some(hook) = progress_hook.as_deref_mut() {
-            hook(scheduler.scheduler_mut());
-        }
-
         let result = loop {
+            if let Some(hook) = progress_hook.as_deref_mut() {
+                hook(scheduler.scheduler_mut());
+            }
             let result = scheduler.run_one();
             if matches!(
                 result,
@@ -2083,8 +2082,8 @@ mod tests {
     }
 
     /// The optional progress hook is absent from ordinary boot execution and,
-    /// when installed, runs once per bounded scheduler slot rather than from
-    /// an unbounded inner service loop.
+    /// when installed, runs once before each scheduler invocation. This busy
+    /// fixture has no retained service waits, so invocations equal its slot budget.
     #[test]
     fn progress_hook_is_opt_in_and_bounded_by_scheduler_slots() {
         let Some(erlc) = erlc_path() else {
