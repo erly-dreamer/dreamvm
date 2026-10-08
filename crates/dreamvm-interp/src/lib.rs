@@ -30731,15 +30731,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: ExecutionModuleDispatchBorrow,
         operands: &[Operand],
+        immediate: Option<&LiteralImmediateResolver<'_>>,
     ) -> Result<(), InterpError> {
-        self.prepare_resident_stateless_operands(
+        self.prepare_resident_stateless_operand_iter(
             ResidentBifTarget::Stateless(bif),
             site,
             destination,
             fail,
             tail,
             owner,
-            operands,
+            operands.iter(),
+            immediate,
         )
     }
 
@@ -43440,8 +43442,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && entry.cost_model.constant().is_some()
                 && matches!(
                     (entry.function, entry.arity),
-                    ("+" | "-", 1)
-                        | ("+" | "-" | "*" | "/" | "div" | "rem", 2)
+                    ("+" | "-" | "bnot", 1)
+                        | (
+                            "+" | "-"
+                                | "*"
+                                | "/"
+                                | "div"
+                                | "rem"
+                                | "band"
+                                | "bor"
+                                | "bxor"
+                                | "bsl"
+                                | "bsr",
+                            2
+                        )
                         | ("abs" | "ceil" | "floor" | "float" | "trunc" | "round", 1)
                 )
         });
@@ -74407,6 +74421,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Ok(step);
         }
+        let terms = self.proc_ctx.as_deref().and_then(|context| {
+            self.cur_module
+                .activated_module()
+                .belongs_to_vm(context.services.identity_domain())
+                .then_some(context.term_context)
+                .flatten()
+        });
+        let module = self.cur_module.activated_module();
+        let nil = self.process.nil_word;
+        let immediate = |value: &ModuleValue| match value {
+            ModuleValue::Small(value) => terms.and_then(|terms| terms.small_word(*value).ok()),
+            ModuleValue::Atom(locus) => terms.and_then(|terms| {
+                module
+                    .atom(*locus)
+                    .and_then(|atom| terms.atom_word(atom).ok())
+            }),
+            ModuleValue::Nil => terms.map(|_| nil),
+            ModuleValue::Image(_) => None,
+        };
         self.process.prepare_resident_stateless_bif_operands(
             bif,
             site,
@@ -74415,6 +74448,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             false,
             self.cur_module.owner().dispatch_borrow(),
             operands,
+            Some(&immediate),
         )?;
         self.finish_resident_stateless_bif_replay()
     }

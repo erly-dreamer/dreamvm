@@ -1144,7 +1144,11 @@ boundary once the budget is exhausted. BIFs add their declared cost to the
 instruction cost; scans and other proportional operations must charge for the
 work they perform. Arithmetic reached through `Bif` or `GcBif` suppresses its
 registered fixed function-call baseline, matching OTP's inline arithmetic
-instructions. Dynamic registered models and the original body's extra-work
+and integer bitwise instructions. The original stateless operand admission
+resolves qualified Small, atom and nil literals directly in its existing
+argument holder, avoiding graph-import qualification for immediate values.
+Image literals retain their original import, work accounting and retry path.
+Dynamic registered models and the original body's extra-work
 receipt still charge, and native or external-call arithmetic retains its
 registered baseline. Normal registry BIFs enter through one process-owned
 accounted dispatch operation, including external funs, opcode-specific paths,
