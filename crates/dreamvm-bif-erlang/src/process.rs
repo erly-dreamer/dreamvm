@@ -302,6 +302,7 @@ fn bif_system_info_selected<'call>(
             "emu_flavor" => Query::EmulatorFlavor,
             "debug_compiled" => Query::DebugCompiled,
             "lock_checking" => Query::LockChecking,
+            "lock_counting" => Query::LockCounting,
             "cpu_topology" => Query::CpuTopology(Cpu::Used),
             "defined_cpu_topology"
             | "cpu_topology_used"
@@ -345,7 +346,6 @@ fn bif_system_info_selected<'call>(
             | "hipe_architecture"
             | "io_thread"
             | "literal_test"
-            | "lock_counting"
             | "max_integer"
             | "modified_timing_level"
             | "multi_scheduling_blockers"

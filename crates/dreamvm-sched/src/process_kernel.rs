@@ -41174,7 +41174,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     "false"
                 }
             }
-            Query::LockChecking => "false",
+            Query::LockChecking | Query::LockCounting => "false",
             Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
             Query::Identity(_) => {
                 unreachable!("version metadata settles through its prepared plan")

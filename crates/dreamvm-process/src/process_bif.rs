@@ -542,6 +542,8 @@ pub enum SelectedSystemInfoQuery {
     DebugCompiled,
     /// Whether an ERTS-compatible lock-order checker is compiled in.
     LockChecking,
+    /// Whether lock-acquisition counting instrumentation is compiled in.
+    LockCounting,
     /// Read the selected CPU topology from its canonical owner.
     CpuTopology(SelectedCpuTopologyQuery),
     /// Read the interpreter's supported versions and term word ABI.

@@ -15,8 +15,9 @@ Unrecognised `+`-prefixed flags are accepted-and-warned in normal mode and
 rejected in strict mode (`DREAM_STRICT_VM_FLAGS=1`).
 
 Build capability queries are compile-time facts, not tuning flags.
-`erlang:system_info(lock_checking)` returns `false` because DREAM has no
-lock-order-checking build. `erlang:system_info(debug_compiled)` follows Rust's
+`erlang:system_info(lock_checking)` and `erlang:system_info(lock_counting)`
+return `false` because DREAM has neither lock-order checking nor lock-acquisition
+counting instrumentation. `erlang:system_info(debug_compiled)` follows Rust's
 `debug_assertions` setting, and `build_type` plus `emu_type` report `debug` when
 that instrumentation is compiled in or `opt` otherwise. Custom Cargo profiles
 may configure assertions independently of optimization.
