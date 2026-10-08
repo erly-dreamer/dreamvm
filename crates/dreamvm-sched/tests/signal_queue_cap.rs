@@ -128,11 +128,22 @@ fn signal_queue_cap_breach_kills_with_typed_reason() {
     sched.set_max_signal_queue_len(10).unwrap();
     assert_eq!(sched.max_signal_queue_len(), 10, "cap wired through");
 
+    let peer = spawn_parked(&mut sched);
+    sched
+        .test_with_resident_mut_preserving_membership(&peer, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("the real link observer remains resident");
     let pid = spawn_parked(&mut sched);
 
     // Flood 40 signals into a 10-armed queue and wake the target so it gets a
     // slot. The slot-entry M5 check sees the 40-deep backlog and kills.
-    flood_link_signals(&mut sched, &pid, 40);
+    flood_link_signals(&mut sched, &pid, 39);
+    sched
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::link(peer.clone()));
+        })
+        .expect("the final Link source is a real parked receiver");
     assert_eq!(
         sched
             .test_with_resident(&pid, |process| process.inbox.signal_len())
@@ -142,24 +153,51 @@ fn signal_queue_cap_breach_kills_with_typed_reason() {
     );
     sched.wake_for_signal(pid.clone());
 
-    let slot = sched.run_one();
+    let first = sched.run_one();
+    let mut remaining = 64;
+    let slot = match first {
+        RunResult::Exited(ref p, _, _) if p == &pid => first,
+        RunResult::Waiting(ref p) if p == &pid => {
+            assert_eq!(
+                sched.test_with_resident(&pid, |process| {
+                    process.rare_opt().map_or(0, |rare| rare.links.len())
+                }),
+                Some(0),
+                "overflow terminal nomination must not apply queued Link signals"
+            );
+            (0..64)
+                .find_map(|_| {
+                    remaining -= 1;
+                    let result = sched.run_one();
+                    matches!(&result, RunResult::Exited(p, _, _) if p == &pid).then_some(result)
+                })
+                .expect("the original overflow terminal must finish its bounded cleanup")
+        }
+        other => panic!("overflow must select or finish its original terminal: {other:?}"),
+    };
+    // Settle any original owner fanout or arrival work within the same
+    // cleanup budget before observing the real source. An unpublished EXIT
+    // cannot hide behind a still-retained terminal or ingress operation.
+    let mut drained = false;
+    while remaining > 0 {
+        remaining -= 1;
+        if matches!(sched.run_one(), RunResult::Drained) {
+            drained = true;
+            break;
+        }
+    }
     assert!(
-        matches!(slot, RunResult::Waiting(ref p) if p == &pid),
-        "overflow selects its original terminal before queued signals can fold: {slot:?}"
+        drained,
+        "the original overflow cleanup must settle within its bound"
     );
+    // Folding the real source's Link would publish EXIT during that cleanup.
     assert_eq!(
-        sched.test_with_resident(&pid, |process| {
-            process.rare_opt().map_or(0, |rare| rare.links.len())
+        sched.test_with_resident(&peer, |process| {
+            (process.inbox.signal_len(), process.inbox.message_len())
         }),
-        Some(0),
-        "overflow terminal nomination must not apply queued Link signals"
+        Some((0, 0)),
+        "overflow must not fold the real source's Link before close"
     );
-    let slot = (0..64)
-        .find_map(|_| {
-            let result = sched.run_one();
-            matches!(&result, RunResult::Exited(p, _, _) if p == &pid).then_some(result)
-        })
-        .expect("the original overflow terminal must finish its bounded cleanup");
     match slot {
         RunResult::Exited(ref p, SchedulerExitReason::Abnormal(reason), _) if p == &pid => {
             let (tag, n) = expect_tagged_int(reason);
@@ -278,28 +316,66 @@ fn signal_queue_cap_fires_exactly_at_boundary() {
     let mut sched = make_scheduler();
     sched.set_max_signal_queue_len(16).unwrap();
 
+    let peer = spawn_parked(&mut sched);
+    sched
+        .test_with_resident_mut_preserving_membership(&peer, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("the real link observer remains resident");
     let pid = spawn_parked(&mut sched);
-    flood_link_signals(&mut sched, &pid, 16);
+    flood_link_signals(&mut sched, &pid, 15);
+    sched
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::link(peer.clone()));
+        })
+        .expect("the final Link source is a real parked receiver");
     sched.wake_for_signal(pid.clone());
 
-    let slot = sched.run_one();
+    let first = sched.run_one();
+    let mut remaining = 64;
+    let slot = match first {
+        RunResult::Exited(ref p, _, _) if p == &pid => first,
+        RunResult::Waiting(ref p) if p == &pid => {
+            assert_eq!(
+                sched.test_with_resident(&pid, |process| {
+                    process.rare_opt().map_or(0, |rare| rare.links.len())
+                }),
+                Some(0),
+                "overflow terminal nomination must not apply queued Link signals"
+            );
+            (0..64)
+                .find_map(|_| {
+                    remaining -= 1;
+                    let result = sched.run_one();
+                    matches!(&result, RunResult::Exited(p, _, _) if p == &pid).then_some(result)
+                })
+                .expect("the original overflow terminal must finish its bounded cleanup")
+        }
+        other => panic!("overflow must select or finish its original terminal: {other:?}"),
+    };
+    // Settle any original owner fanout or arrival work within the same
+    // cleanup budget before observing the real source. An unpublished EXIT
+    // cannot hide behind a still-retained terminal or ingress operation.
+    let mut drained = false;
+    while remaining > 0 {
+        remaining -= 1;
+        if matches!(sched.run_one(), RunResult::Drained) {
+            drained = true;
+            break;
+        }
+    }
     assert!(
-        matches!(slot, RunResult::Waiting(ref p) if p == &pid),
-        "overflow selects its original terminal before queued signals can fold: {slot:?}"
+        drained,
+        "the original overflow cleanup must settle within its bound"
     );
+    // Folding the real source's Link would publish EXIT during that cleanup.
     assert_eq!(
-        sched.test_with_resident(&pid, |process| {
-            process.rare_opt().map_or(0, |rare| rare.links.len())
+        sched.test_with_resident(&peer, |process| {
+            (process.inbox.signal_len(), process.inbox.message_len())
         }),
-        Some(0),
-        "overflow terminal nomination must not apply queued Link signals"
+        Some((0, 0)),
+        "overflow must not fold the real source's Link before close"
     );
-    let slot = (0..64)
-        .find_map(|_| {
-            let result = sched.run_one();
-            matches!(&result, RunResult::Exited(p, _, _) if p == &pid).then_some(result)
-        })
-        .expect("the original overflow terminal must finish its bounded cleanup");
     match slot {
         RunResult::Exited(ref p, SchedulerExitReason::Abnormal(reason), _) if p == &pid => {
             let (tag, n) = expect_tagged_int(reason);
@@ -308,6 +384,10 @@ fn signal_queue_cap_fires_exactly_at_boundary() {
         }
         other => panic!("a queue length == cap must trip the bound; got {other:?}"),
     }
+    assert!(
+        !sched.test_contains_resident(&pid),
+        "the overflowed process must be removed from resident storage"
+    );
 }
 
 // ---------------------------------------------------------------------------
