@@ -29,11 +29,11 @@ pub use erly_config::{
 ///
 /// Feeds [`CodePathSources`](crate::CodePathSources) (`-pa` to `pa`, `-pz` to
 /// `pz`) so a release's `vm.args` contributes to the runtime code path with
-/// the same precedence OTP applies. Source order within each flag is
-/// preserved.
+/// the same precedence OTP applies. Later `-pa` groups precede earlier ones;
+/// directory order within each group and `-pz` source order are preserved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmArgsCodeDirs {
-    /// Directories from `-pa` flags, in source order.
+    /// Directories from `-pa` flags, with later groups first.
     pub pa: Vec<PathBuf>,
     /// Directories from `-pz` flags, in source order.
     pub pz: Vec<PathBuf>,
@@ -44,16 +44,17 @@ pub struct VmArgsCodeDirs {
 /// Each `-pa` / `-pz` flag may name several directories (whitespace
 /// separated); all are collected. Other flags are ignored.
 ///
-/// OTP's `erl(1)` documents `-pa Dir1 Dir2 ...` (prepend) and `-pz Dir1 ...`
-/// (append); `init` calls `code:add_patha/1` / `code:add_pathz/1` for each.
+/// Pinned OTP `init.erl::path_flags` reverses the `-pa` groups before
+/// flattening them, while `-pz` groups remain in source order.
 pub fn vm_args_code_dirs(args: &VmArgs) -> VmArgsCodeDirs {
     let mut dirs = VmArgsCodeDirs::default();
     for flag in &args.flags {
-        match flag.name.as_str() {
-            "-pa" => dirs.pa.extend(flag.args.iter().map(PathBuf::from)),
-            "-pz" => dirs.pz.extend(flag.args.iter().map(PathBuf::from)),
-            _ => {}
+        if flag.name == "-pz" {
+            dirs.pz.extend(flag.args.iter().map(PathBuf::from));
         }
+    }
+    for flag in args.flags.iter().rev().filter(|flag| flag.name == "-pa") {
+        dirs.pa.extend(flag.args.iter().map(PathBuf::from));
     }
     dirs
 }

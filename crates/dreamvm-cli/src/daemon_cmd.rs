@@ -5724,7 +5724,7 @@ fn configure_code_path(
     use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
 
     // -pa / -pz from a --vm-args file and/or inline forward-compat flags
-    // (inline appended after the file, preserving each flag's source order).
+    // Later inline -pa groups precede file groups; -pz stays in source order.
     // `effective_vm_args` is `args.vm_args` (CLI) or the release-discovered
     // vm.args (fallback), computed in `run_node`.
     let mut pa: Vec<PathBuf> = Vec::new();
@@ -5740,8 +5740,9 @@ fn configure_code_path(
     }
     if !args.erl_flags.is_empty() {
         let parsed = erl_flags_to_vm_args(&args.erl_flags);
-        let dirs = vm_args_code_dirs(&parsed);
-        pa.extend(dirs.pa);
+        let mut dirs = vm_args_code_dirs(&parsed);
+        dirs.pa.append(&mut pa);
+        pa = dirs.pa;
         pz.extend(dirs.pz);
     }
 

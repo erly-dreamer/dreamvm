@@ -561,8 +561,9 @@ The `artifacts` module similarly consumes and re-exports erly's typed parsers:
 
 - `.app` and `.app.src` use `erly-app-resource`;
 - `sys.config` and `vm.args` use `erly-config`;
-- `vm_args_code_dirs` is the DREAM-specific projection that preserves `-pa`
-  and `-pz` source order for `CodePathSources`.
+- `vm_args_code_dirs` projects startup paths for `CodePathSources`. Later
+  `-pa` groups precede earlier groups, preserving each group's directory
+  order; `-pz` groups retain source order, as in OTP `init.erl::path_flags`.
 
 ## Native interception metadata
 
