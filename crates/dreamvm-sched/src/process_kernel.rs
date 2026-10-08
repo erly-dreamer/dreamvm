@@ -42318,7 +42318,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 clock.commit();
                 let mut remaining = prepared.deliveries.into_iter();
                 let mut first_incident = None;
-                while let Some(delivery) = remaining.next() {
+                for delivery in remaining.by_ref() {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         dreamvm_process::enqueue_prepared_time_offset_delivery(
                             &mut self.context,
@@ -88918,7 +88918,7 @@ impl ProcessKernel {
             clock.commit();
             let mut remaining = prepared.deliveries.into_iter();
             let mut first_incident = None;
-            while let Some(delivery) = remaining.next() {
+            for delivery in remaining.by_ref() {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     dreamvm_process::enqueue_prepared_time_offset_delivery(owner, delivery)
                 })) {

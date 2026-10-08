@@ -7471,6 +7471,10 @@ impl DeferredTimeOffsetDelivery {
     }
 
     /// Complete the original wake and independently retire unused sources offlocks.
+    ///
+    /// # Errors
+    /// Returns the first captured wake or retirement panic after attempting
+    /// every independent cleanup owned by this delivery.
     pub fn finish(mut self, owner: &mut impl ResidentOwner) -> std::thread::Result<bool> {
         let mut first = self.incident.take();
         if let Some((route, action, storage, claim)) = self.local.take() {
@@ -7497,10 +7501,10 @@ impl DeferredTimeOffsetDelivery {
                 Ok(None) => {}
             }
         }
-        if let Some(signal) = self.signal.take() {
-            if let Some(entry) = signal.into_uncommitted_entry() {
-                retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-            }
+        if let Some(signal) = self.signal.take()
+            && let Some(entry) = signal.into_uncommitted_entry()
+        {
+            retire_unpublished_selected_signal_entry(owner, entry, &mut first);
         }
         if let Some(batch) = self.rejected_local.take() {
             for entry in batch.into_entries() {
