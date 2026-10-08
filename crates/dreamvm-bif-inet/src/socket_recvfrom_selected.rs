@@ -104,9 +104,14 @@ enum ReceiveKind {
     From,
     Binary,
     Message,
+    Batch,
 }
 
 enum ResultFacts {
+    Batch {
+        messages: Vec<crate::raw_sockopt::ReceivedBatchMessage>,
+        select_read: bool,
+    },
     Data {
         bytes: Vec<u8>,
         address: crate::raw_sockopt::ReceivedAddress,
@@ -256,6 +261,34 @@ fn address<'build>(
     ])
 }
 
+fn message_term<'build>(
+    builder: &mut TermBuilder<'build>,
+    bytes: &[u8],
+    source: &crate::raw_sockopt::ReceivedAddress,
+    message: &crate::raw_sockopt::ReceivedMessage,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let bytes = binary(builder, bytes)?;
+    let nil = builder.nil()?;
+    let iov = builder.cons(bytes, nil)?;
+    let control = controls(builder, &message.control)?;
+    let flags = message_flags(builder, message.flags)?;
+    if source.reported_len != 0 {
+        let source = address(builder, source)?;
+        builder.ordered_atom_map(&[
+            (Atom::known("addr"), source),
+            (Atom::known("ctrl"), control),
+            (Atom::known("flags"), flags),
+            (Atom::known("iov"), iov),
+        ])
+    } else {
+        builder.ordered_atom_map(&[
+            (Atom::known("ctrl"), control),
+            (Atom::known("flags"), flags),
+            (Atom::known("iov"), iov),
+        ])
+    }
+}
+
 impl YieldingBifContinuation for ResultSeed {
     fn resume(
         &mut self,
@@ -263,6 +296,27 @@ impl YieldingBifContinuation for ResultSeed {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         context.return_term(&[], |builder, _| {
             let result = match &self.result {
+                ResultFacts::Batch {
+                    messages,
+                    select_read,
+                } => {
+                    let mut list = builder.nil()?;
+                    for value in messages.iter().rev() {
+                        let value = message_term(
+                            builder,
+                            &value.bytes,
+                            &value.message.address,
+                            &value.message,
+                        )?;
+                        list = builder.cons(value, list)?;
+                    }
+                    let tag = builder.atom(Atom::known(if *select_read {
+                        "select_read"
+                    } else {
+                        "ok"
+                    }))?;
+                    builder.tuple(&[tag, list])?
+                }
                 ResultFacts::Data {
                     bytes,
                     address: source,
@@ -277,6 +331,9 @@ impl YieldingBifContinuation for ResultSeed {
                             builder.tuple(&[source, bytes])?
                         }
                         ReceiveKind::Binary => bytes,
+                        ReceiveKind::Batch => {
+                            unreachable!("batch owns its original message vector")
+                        }
                         ReceiveKind::Message => {
                             let message = message.as_ref().expect("message receive facts");
                             let nil = builder.nil()?;
@@ -327,8 +384,19 @@ impl YieldingBifContinuation for ResultSeed {
                 let _ = owner.into_raw_fd();
             }
         }
+        if let ResultFacts::Batch { messages, .. } = &mut self.result {
+            use std::os::fd::IntoRawFd;
+            for value in messages {
+                for owner in value.message.rights.drain(..) {
+                    let _ = owner.into_raw_fd();
+                }
+            }
+        }
         match self.result {
             ResultFacts::Select
+            | ResultFacts::Batch {
+                select_read: true, ..
+            }
             | ResultFacts::Data {
                 select_read: true, ..
             } => {
@@ -385,6 +453,21 @@ pub fn receive_message<'call>(
     receive_kind(call, args, ReceiveKind::Message)
 }
 
+/// Receive one kernel message vector through the original selected read FIFO.
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_recvmmsg",
+    arity = 6,
+    cost = 20,
+    visibility = "private_nif"
+)]
+pub fn receive_messages<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    receive_kind(call, args, ReceiveKind::Batch)
+}
+
 fn receive_kind<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -404,7 +487,9 @@ fn receive_kind<'call>(
     let handle = match selected_recv_handle_arg_at(
         args,
         &registry,
-        if matches!(kind, ReceiveKind::Message) {
+        if matches!(kind, ReceiveKind::Batch) {
+            5
+        } else if matches!(kind, ReceiveKind::Message) {
             4
         } else {
             3
@@ -413,23 +498,55 @@ fn receive_kind<'call>(
         Ok(handle) => handle,
         Err(error) => return selected_socket_raise(call, error),
     };
-    let (length, control_size, flags) = if !matches!(kind, ReceiveKind::From) {
-        let length = match receive_size(args, 1) {
-            Ok(value) => value,
-            Err(SizeFailure::Range) => return selected_socket_integer_range(call, args, 1),
+    let batch_count = if matches!(kind, ReceiveKind::Batch) {
+        // OTP checks every scalar's integer class before selecting a range error.
+        for ordinal in 1..=4 {
+            match args.with_term_ref(ordinal, |term| term.integer_sign_magnitude()) {
+                Ok(Ok(
+                    TermIntegerSignMagnitude::Nonnegative(_)
+                    | TermIntegerSignMagnitude::Negative(_)
+                    | TermIntegerSignMagnitude::PositiveOverflow
+                    | TermIntegerSignMagnitude::NegativeOverflow,
+                )) => {}
+                Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+                Ok(Err(RegionSetTermProjectionRejection::Allocation))
+                | Err(BifArgAccessRejection::Projection(
+                    RegionSetTermProjectionRejection::Allocation,
+                )) => return selected_socket_raise(call, ExceptionSpec::SystemLimit),
+                _ => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+            }
+        }
+        let count = match receive_size(args, 1) {
+            Ok(value) if value != 0 && u32::try_from(value).is_ok() => value.min(1024),
+            Ok(_) | Err(SizeFailure::Range) => return selected_socket_integer_range(call, args, 1),
             Err(SizeFailure::Exception(error)) => return selected_socket_raise(call, error),
         };
-        let control = if matches!(kind, ReceiveKind::Message) {
-            match receive_size(args, 2) {
+        Some(count)
+    } else {
+        None
+    };
+    let offset = usize::from(batch_count.is_some());
+    let (length, control_size, flags) = if !matches!(kind, ReceiveKind::From) {
+        let length = match receive_size(args, 1 + offset) {
+            Ok(value) => value,
+            Err(SizeFailure::Range) => {
+                return selected_socket_integer_range(call, args, 1 + offset);
+            }
+            Err(SizeFailure::Exception(error)) => return selected_socket_raise(call, error),
+        };
+        let control = if matches!(kind, ReceiveKind::Message | ReceiveKind::Batch) {
+            match receive_size(args, 2 + offset) {
                 Ok(value) => value,
-                Err(SizeFailure::Range) => return selected_socket_integer_range(call, args, 2),
+                Err(SizeFailure::Range) => {
+                    return selected_socket_integer_range(call, args, 2 + offset);
+                }
                 Err(SizeFailure::Exception(error)) => return selected_socket_raise(call, error),
             }
         } else {
             0
         };
-        let flags_ordinal = if matches!(kind, ReceiveKind::Message) {
-            3
+        let flags_ordinal = if matches!(kind, ReceiveKind::Message | ReceiveKind::Batch) {
+            3 + offset
         } else {
             2
         };
@@ -580,21 +697,26 @@ fn receive_kind<'call>(
         )
     };
     let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(size).is_err() {
-        return selected_open_result(call, args, "error", "system_limit");
+    if batch_count.is_none() {
+        if bytes.try_reserve_exact(size).is_err() {
+            return selected_open_result(call, args, "error", "system_limit");
+        }
+        bytes.resize(size, 0);
     }
-    bytes.resize(size, 0);
     slot.counters
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
     let mut read_once = |fd| {
-        if matches!(kind, ReceiveKind::Message) {
+        if let Some(count) = batch_count {
+            crate::raw_sockopt::recvmmsg_ordinal(fd, count, size, control_size, flags)
+                .map(|messages| (0, None, None, Some(messages)))
+        } else if matches!(kind, ReceiveKind::Message) {
             crate::raw_sockopt::recvmsg_ordinal(fd, &mut bytes, control_size, flags)
-                .map(|message| (message.count, None, Some(message)))
+                .map(|message| (message.count, None, Some(message), None))
         } else {
             crate::raw_sockopt::recvfrom_ordinal(fd, &mut bytes, flags)
-                .map(|(count, address)| (count, Some(address), None))
+                .map(|(count, address)| (count, Some(address), None, None))
         }
     };
     let received = match &*state {
@@ -608,14 +730,25 @@ fn receive_kind<'call>(
         _ => read_once(slot.primary_fd),
     };
     let result = match received {
-        Ok((0, _, _)) if matches!(slot.typ, SockType::Stream) => {
+        Ok((_, _, _, Some(messages))) => {
+            let mut counters = slot.counters.lock().expect("socket counters poisoned");
+            for value in &messages {
+                counters.read_success(value.message.count);
+            }
+            let select_read = select_read && !messages.is_empty();
+            ResultFacts::Batch {
+                messages,
+                select_read,
+            }
+        }
+        Ok((0, _, _, None)) if matches!(slot.typ, SockType::Stream) => {
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
                 .read_fails += 1;
             ResultFacts::Error("closed")
         }
-        Ok((count, address, mut message)) => {
+        Ok((count, address, mut message, None)) => {
             let address = match address {
                 Some(address) => address,
                 None => {

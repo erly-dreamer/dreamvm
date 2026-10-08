@@ -124,3 +124,11 @@ Setting `line_delimiter` changes line framing, while querying it with
 `inet:getopts(Socket, [line_delimiter])` returns `{error, einval}`, as in OTP.
 An IPv4 UDP ancillary TOS value must fit in a byte; an out-of-range value
 returns `{error, einval}`.
+
+## Batched socket receive
+
+`socket:recvmmsg/6` receives up to the requested number of available messages
+with each message's payload, source address, controls, and truncation flags.
+Its `nowait` handle uses the same socket selection and cancellation protocol
+as `socket:recvmsg/5`. The original received batch remains retained until its
+result is installed, so a result allocation retry does not receive again.

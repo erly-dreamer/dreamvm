@@ -963,3 +963,228 @@ pub(crate) fn raw_getsockopt_buffer(
         Err(io::Error::last_os_error())
     }
 }
+
+/// One original message in a consumed kernel batch.
+pub(crate) struct ReceivedBatchMessage {
+    pub bytes: Vec<u8>,
+    pub message: ReceivedMessage,
+}
+
+/// Preserve original opaque addresses, controls and received rights across one
+/// actual recvmmsg. nix MultiHeaders hides those raw buffers and uses infallible
+/// preallocation, so it cannot supply this existing recvmsg result contract.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd"
+))]
+pub(crate) fn recvmmsg_ordinal(
+    fd: i32,
+    count: usize,
+    data_capacity: usize,
+    control_capacity: usize,
+    flags: i32,
+) -> io::Result<Vec<ReceivedBatchMessage>> {
+    use std::os::fd::FromRawFd;
+    let allocation = || io::Error::from(io::ErrorKind::OutOfMemory);
+    let mut values = Vec::new();
+    let mut vectors = Vec::new();
+    let mut headers = Vec::new();
+    values.try_reserve_exact(count).map_err(|_| allocation())?;
+    vectors.try_reserve_exact(count).map_err(|_| allocation())?;
+    headers.try_reserve_exact(count).map_err(|_| allocation())?;
+    let address_capacity = std::mem::size_of::<libc::sockaddr_storage>();
+    for _ in 0..count {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(data_capacity)
+            .map_err(|_| allocation())?;
+        bytes.resize(data_capacity, 0);
+        let mut address = Vec::new();
+        address
+            .try_reserve_exact(address_capacity)
+            .map_err(|_| allocation())?;
+        address.resize(address_capacity, 0);
+        let mut control = Vec::new();
+        control
+            .try_reserve_exact(control_capacity)
+            .map_err(|_| allocation())?;
+        control.resize(control_capacity, 0);
+        let mut rights = Vec::new();
+        rights
+            .try_reserve_exact(control_capacity / std::mem::size_of::<i32>())
+            .map_err(|_| allocation())?;
+        values.push(ReceivedBatchMessage {
+            bytes,
+            message: ReceivedMessage {
+                count: 0,
+                address: ReceivedAddress {
+                    family: 0,
+                    reported_len: 0,
+                    bytes: address,
+                },
+                control,
+                flags: 0,
+                rights,
+            },
+        });
+    }
+    for value in &mut values {
+        vectors.push(libc::iovec {
+            iov_base: value.bytes.as_mut_ptr().cast(),
+            iov_len: value.bytes.len(),
+        });
+    }
+    for (value, vector) in values.iter_mut().zip(&mut vectors) {
+        // SAFETY: zero initializes every msghdr field and platform padding.
+        let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        header.msg_hdr.msg_name = value.message.address.bytes.as_mut_ptr().cast();
+        header.msg_hdr.msg_namelen = address_capacity as libc::socklen_t;
+        header.msg_hdr.msg_iov = vector;
+        header.msg_hdr.msg_iovlen = 1;
+        header.msg_hdr.msg_control = value.message.control.as_mut_ptr().cast();
+        #[allow(clippy::useless_conversion)]
+        let length = control_capacity
+            .try_into()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        header.msg_hdr.msg_controllen = length;
+        headers.push(header);
+    }
+    // SAFETY: count is bounded by the original validated VLen (at most 1024).
+    // Headers, vectors and all exclusive initialized output allocations are
+    // preadmitted and remain stable until this synchronous syscall returns.
+    // The nonblocking socket retains no userspace pointers; no timeout is lent.
+    let received = unsafe {
+        libc::recvmmsg(
+            fd,
+            headers.as_mut_ptr(),
+            count as _,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    values.truncate(received as usize);
+    for (value, header) in values.iter_mut().zip(headers) {
+        let message = &mut value.message;
+        message.count = header.msg_len as usize;
+        value.bytes.truncate(message.count.min(data_capacity));
+        message.flags = header.msg_hdr.msg_flags;
+        message
+            .control
+            .truncate((header.msg_hdr.msg_controllen as usize).min(control_capacity));
+        let family_offset = std::mem::offset_of!(libc::sockaddr, sa_family);
+        // SAFETY: address storage was completely initialized before the call;
+        // the bounded sockaddr family field is read without alignment assumptions.
+        message.address.family = i32::from(unsafe {
+            std::ptr::read_unaligned(
+                message
+                    .address
+                    .bytes
+                    .as_ptr()
+                    .add(family_offset)
+                    .cast::<libc::sa_family_t>(),
+            )
+        });
+        message.address.reported_len = header.msg_hdr.msg_namelen as usize;
+        message
+            .address
+            .bytes
+            .truncate(message.address.reported_len.min(address_capacity));
+        let mut offset = 0;
+        while let Some(Ok(control)) = received_control_header(&message.control, offset) {
+            if control.level == libc::SOL_SOCKET && control.kind == libc::SCM_RIGHTS {
+                for bytes in message.control[control.data].chunks_exact(std::mem::size_of::<i32>())
+                {
+                    let ordinal = i32::from_ne_bytes(bytes.try_into().expect("descriptor width"));
+                    if ordinal >= 0 {
+                        // SAFETY: each SCM_RIGHTS ordinal is a newly installed
+                        // descriptor from this message, adopted exactly once.
+                        message
+                            .rights
+                            .push(unsafe { std::os::fd::OwnedFd::from_raw_fd(ordinal) });
+                    }
+                }
+            }
+            offset = control.next;
+        }
+    }
+    Ok(values)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd"
+)))]
+pub(crate) fn recvmmsg_ordinal(
+    _fd: i32,
+    _count: usize,
+    _data_capacity: usize,
+    _control_capacity: usize,
+    _flags: i32,
+) -> io::Result<Vec<ReceivedBatchMessage>> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod recvmmsg_tests {
+    use super::*;
+    use std::io::{IoSlice, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    #[test]
+    fn batch_admission_preserves_input_and_unpublished_rights_close() {
+        let (sender, receiver) = UnixDatagram::pair().expect("datagram pair");
+        receiver
+            .set_nonblocking(true)
+            .expect("nonblocking receiver");
+        let (mut first_peer, first_right) = UnixStream::pair().expect("first right");
+        let (mut second_peer, second_right) = UnixStream::pair().expect("second right");
+        for (bytes, right) in [
+            (b"ab".as_slice(), &first_right),
+            (b"xyz".as_slice(), &second_right),
+        ] {
+            nix::sys::socket::sendmsg::<()>(
+                sender.as_raw_fd(),
+                &[IoSlice::new(bytes)],
+                &[nix::sys::socket::ControlMessage::ScmRights(&[
+                    right.as_raw_fd()
+                ])],
+                nix::sys::socket::MsgFlags::empty(),
+                None,
+            )
+            .expect("send original right");
+        }
+        drop(first_right);
+        drop(second_right);
+        let control = nix::cmsg_space!([i32; 1]).capacity();
+        let refusal = recvmmsg_ordinal(receiver.as_raw_fd(), 3, usize::MAX, control, 0);
+        assert!(matches!(refusal, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        let batch = recvmmsg_ordinal(receiver.as_raw_fd(), 3, 2, control, 0)
+            .expect("receive original batch");
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].bytes, b"ab");
+        assert_eq!(batch[1].bytes, b"xy");
+        assert_eq!(batch[0].message.rights.len(), 1);
+        assert_eq!(batch[1].message.rights.len(), 1);
+        assert_eq!(batch[0].message.flags & libc::MSG_TRUNC, 0);
+        assert_ne!(batch[1].message.flags & libc::MSG_TRUNC, 0);
+        first_peer
+            .write_all(b"a")
+            .expect("first right remains owned");
+        second_peer
+            .write_all(b"b")
+            .expect("second right remains owned");
+        // No destination accepted this original batch, so both exact received
+        // descriptor owners close when its source retires.
+        drop(batch);
+        assert!(first_peer.write_all(b"a").is_err());
+        assert!(second_peer.write_all(b"b").is_err());
+    }
+}

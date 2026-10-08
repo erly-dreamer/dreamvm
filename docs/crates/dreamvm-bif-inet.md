@@ -1483,10 +1483,10 @@ claims that the behavior is permanently out of scope.
   ctrl, addr, flags}` message map, and the same select-handle protocol as
   `recvfrom` / `sendto`. `recvmmsg/6` collects up to `VLen` ready datagrams in
   one call and returns OTP's list of per-message maps, each carrying its own
-  decoded ancillary and truncation flags; it drains the nonblocking socket (the
-  scheduler thread owns the BIF body, so no other reader interleaves), which
-  reproduces the kernel `recvmmsg(2)` snapshot, and shares `recvmsg`'s
-  readability registration. `sendmsg` encodes the IPv6 `ctrl` subset (traffic
+  decoded ancillary and truncation flags. One actual nonblocking kernel
+  `recvmmsg(2)` vector preserves flag semantics such as `peek`; the same
+  selected read FIFO and `recvmsg` readability registration retain the batch
+  through result admission. `sendmsg` encodes the IPv6 `ctrl` subset (traffic
   class, hop limit, packet info); IP-level send ancillary is a separate lane, so
   a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
   error rather than reaching the wire. A control buffer too small for the
@@ -1868,3 +1868,13 @@ ACCEPT and tcp_inet_input paths do. Completion, timeout and cancellation
 withdraw that same membership. Close still empties the original descriptor
 and wakes its waiters; closed status takes precedence over retained accepts.
 Driver BUSY remains outside this join.
+
+Selected recvmmsg owns one kernel vector in the original socket read FIFO and
+yielding result source. Buffer, header and received-rights capacity precedes
+the syscall; terminal build refusal retains those exact consumed messages.
+The existing select handle, cancellation and select_read continuation own the
+whole batch. VLen follows pinned prim_socket range checks and the 1024 cap.
+The raw_sockopt necessary-FFI seam preserves opaque address and ancillary
+bytes: nix MultiHeaders exposes decoded controls and hides the raw ABI buffers,
+while its infallible preallocation cannot express original admission refusal.
+Unsupported host platforms retain a typed unsupported syscall result.

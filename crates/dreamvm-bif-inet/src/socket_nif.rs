@@ -8843,7 +8843,7 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
             owner.as_ref(),
         ),
         "connect" => take_owned_select(&slot.pending_connect, &handle_key, owner.as_ref()),
-        "recv" | "recvfrom" | "recvmsg" => take_owned_queued_select(
+        "recv" | "recvfrom" | "recvmsg" | "recvmmsg" => take_owned_queued_select(
             &slot.read_queue,
             &slot.pending_recv,
             &handle_key,
