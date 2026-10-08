@@ -72980,7 +72980,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .lookup("erl_prim_loader", function, 1)
                     .and_then(|index| table.selected_index(index))
                     == Some(call.bif())
-            }) {
+            }) || table
+                .lookup("prim_file", "open", 2)
+                .and_then(|index| table.selected_index(index))
+                == Some(call.bif())
+            {
                 let source = ctx.code_path.as_ref().map(|handle| {
                     handle
                         .read()

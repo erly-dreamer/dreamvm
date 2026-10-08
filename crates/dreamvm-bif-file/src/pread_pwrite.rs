@@ -86,7 +86,7 @@ fn selected_position(value: SelectedPosition) -> Result<u64, Atom> {
 }
 
 fn selected_pread_once(
-    file: &File,
+    file: &crate::handles::PrimFileBacking,
     offset: SelectedPosition,
     size: SelectedPosition,
     token: &dreamvm_resources::CancelToken,
@@ -94,17 +94,48 @@ fn selected_pread_once(
     let offset = selected_position(offset)?;
     let size = selected_position(size)?;
     let size = usize::try_from(size).map_err(|_| Atom::known("einval"))?;
-    blocking_pread_once_cancellable(file, offset, size, token)
+    match file {
+        crate::handles::PrimFileBacking::Host(file) => {
+            blocking_pread_once_cancellable(file, offset, size, token)
+        }
+        crate::handles::PrimFileBacking::Immutable(_) => {
+            if token.is_cancelled() {
+                return Err(Atom::known("closed"));
+            }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| Atom::known("enomem"))?;
+            bytes.resize(size, 0);
+            let count = file.read_at(&mut bytes, offset).map_err(|error| {
+                crate::errno::errno_to_atom(
+                    rustix::io::Errno::from_io_error(&error).unwrap_or(rustix::io::Errno::IO),
+                )
+            })?;
+            bytes.truncate(count);
+            if count == 0 {
+                Ok(PreadItem::Eof)
+            } else {
+                Ok(PreadItem::Bin(bytes))
+            }
+        }
+    }
 }
 
 fn selected_pwrite_once(
-    file: &File,
+    file: &crate::handles::PrimFileBacking,
     offset: SelectedPosition,
     data: &[u8],
     token: &dreamvm_resources::CancelToken,
 ) -> Result<(), Atom> {
     let offset = selected_position(offset)?;
-    blocking_pwrite_loop_cancellable(file, offset, data, token)
+    match file {
+        crate::handles::PrimFileBacking::Host(file) => {
+            blocking_pwrite_loop_cancellable(file, offset, data, token)
+        }
+        crate::handles::PrimFileBacking::Immutable(_) if data.is_empty() => Ok(()),
+        crate::handles::PrimFileBacking::Immutable(_) => Err(Atom::known("ebadf")),
+    }
 }
 
 /// Run one selected positioned-I/O plan after bounded lexical projection.

@@ -1,5 +1,9 @@
 # dreamvm-interp
 
+Selected `prim_file:open/2` receives the same original code-path virtual-reader
+projection as selected loader reads. Its file continuation owns that snapshot;
+no new registry or file-server dispatch is introduced.
+
 Selected call and send trace admission reads the canonical resident sensitive
 flag before snapshotting session routes. The registry retains associations so
 clearing sensitivity restores tracing; no second suppression flag is stored.

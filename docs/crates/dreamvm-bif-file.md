@@ -1,9 +1,22 @@
 # dreamvm-bif-file
 
-Non-raw read-only opens of embedded or archive filenames use the same
-canonical virtual reader and ordinary file-device protocol as host files.
+Read-only opens of embedded or archive filenames use the canonical virtual
+reader through the original raw descriptor as well as native file devices.
+The booted OTP file server therefore reaches the same byte authority when its
+file_io_server opens a raw descriptor.
 `file:consult/1` therefore streams the original archive bytes through its
-loaded parser. Immutable file writes and append opens return `eacces`.
+loaded parser. Immutable write and append opens return `eacces`; descriptor
+writes and truncation return `ebadf`. Sequential and positioned reads and seeks use the
+original immutable bytes and shared descriptor close/owner-down protocol.
+Operations requiring a host FD, including sendfile duplication, native-handle
+extraction and handle metadata, return a typed unsupported result for this
+backing rather than fabricating a host descriptor or metadata.
+
+The selected open continuation retains the executing VM's loader source at
+original call admission. Path and mode validation precede virtual lookup on
+the existing dirty-I/O worker. OTP `file.erl` consult/open and
+`file_io_server.erl` raw opening retain their existing parser and device
+process; no separate consult implementation or server replacement is used.
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 

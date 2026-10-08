@@ -50,11 +50,99 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwner};
 use dreamvm_term::{ErasedResource, Pid, RegionSetNumber, ResourceRef};
 
+/// The original descriptor owns either a host file or immutable loader bytes.
+pub(crate) enum PrimFileBacking {
+    Host(File),
+    Immutable(std::io::Cursor<Vec<u8>>),
+}
+
+impl PrimFileBacking {
+    pub(crate) fn host(&self) -> std::io::Result<&File> {
+        match self {
+            Self::Host(file) => Ok(file),
+            Self::Immutable(_) => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        }
+    }
+
+    fn set_len(&self, length: u64) -> std::io::Result<()> {
+        match self {
+            Self::Host(file) => file.set_len(length),
+            Self::Immutable(_) => Err(std::io::Error::from(rustix::io::Errno::BADF)),
+        }
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        match self {
+            Self::Host(file) => file.sync_all(),
+            Self::Immutable(_) => Ok(()),
+        }
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        match self {
+            Self::Host(file) => file.sync_data(),
+            Self::Immutable(_) => Ok(()),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        match self {
+            Self::Host(file) => std::os::unix::fs::FileExt::read_at(file, buffer, offset),
+            Self::Immutable(bytes) => {
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                let source = bytes.get_ref().get(start..).unwrap_or(&[]);
+                let count = source.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&source[..count]);
+                Ok(count)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.host()?.metadata()
+    }
+}
+
+impl std::io::Read for PrimFileBacking {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Host(file) => std::io::Read::read(file, bytes),
+            Self::Immutable(file) => std::io::Read::read(file, bytes),
+        }
+    }
+}
+
+impl std::io::Seek for PrimFileBacking {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Host(file) => std::io::Seek::seek(file, position),
+            Self::Immutable(file) => std::io::Seek::seek(file, position),
+        }
+    }
+}
+
+impl std::io::Write for PrimFileBacking {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Host(file) => std::io::Write::write(file, bytes),
+            Self::Immutable(_) => Err(std::io::Error::from(rustix::io::Errno::BADF)),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Host(file) => std::io::Write::flush(file),
+            Self::Immutable(_) => Ok(()),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PrimFileHandle
 // ---------------------------------------------------------------------------
 
-/// A DREAM-native file handle wrapping a `std::fs::File`.
+/// A DREAM-native descriptor owning its host file or immutable loader bytes.
 ///
 /// Stored in the `handle` entry of the descriptor Data map of a DREAM
 /// `#file_descriptor{module=prim_file}` tuple.
@@ -66,7 +154,12 @@ pub(crate) struct PrimFileHandle {
 
 impl PrimFileHandle {
     /// Create a handle and bind it to the opening BEAM process, when present.
+    #[cfg(test)]
     fn new(file: File, owner: Option<ResourceOwner>) -> Option<Arc<Self>> {
+        Self::new_backing(PrimFileBacking::Host(file), owner)
+    }
+
+    fn new_backing(file: PrimFileBacking, owner: Option<ResourceOwner>) -> Option<Arc<Self>> {
         let state = Arc::new(PrimFileState::new(file));
         let owner_hook = if let Some(owner) = owner {
             let hook = Resource::new_unregistered(PrimFileOwnerHook {
@@ -89,10 +182,9 @@ impl PrimFileHandle {
         ResourceRef::from_erased(erased, std::any::type_name::<PrimFileHandle>())
     }
 
-    /// Borrow the inner `Mutex<Option<File>>`.
+    /// Borrow the inner `Mutex<Option<PrimFileBacking>>`.
     ///
-    /// Used by `sendfile.rs` to `try_clone()` the `File` for the async
-    /// sendfile task without duplicating the extraction/downcast logic.
+    /// Host-FD consumers qualify the backing before borrowing or duplicating it.
     pub(crate) fn file_ref(&self) -> &PendingCloseMutex {
         &self.state.file
     }
@@ -108,7 +200,7 @@ impl ErasedResource for PrimFileHandle {
     }
 
     fn force_close(&self) {
-        // Drop the File, which flushes any OS-level buffer and closes the fd.
+        // Retire the original backing; host files close their OS descriptor.
         self.state.force_close();
     }
 
@@ -123,7 +215,7 @@ struct PrimFileState {
 }
 
 impl PrimFileState {
-    fn new(file: File) -> Self {
+    fn new(file: PrimFileBacking) -> Self {
         Self {
             file: PendingCloseMutex::new(file),
         }
@@ -148,12 +240,12 @@ impl PrimFileState {
 
 /// Mutex whose guard completes a pending owner-down close after dirty work.
 pub(crate) struct PendingCloseMutex {
-    inner: Mutex<Option<File>>,
+    inner: Mutex<Option<PrimFileBacking>>,
     close_pending: AtomicBool,
 }
 
 impl PendingCloseMutex {
-    fn new(file: File) -> Self {
+    fn new(file: PrimFileBacking) -> Self {
         Self {
             inner: Mutex::new(Some(file)),
             close_pending: AtomicBool::new(false),
@@ -176,11 +268,11 @@ impl PendingCloseMutex {
 
 pub(crate) struct PendingCloseGuard<'a> {
     owner: &'a PendingCloseMutex,
-    guard: Option<MutexGuard<'a, Option<File>>>,
+    guard: Option<MutexGuard<'a, Option<PrimFileBacking>>>,
 }
 
 impl Deref for PendingCloseGuard<'_> {
-    type Target = Option<File>;
+    type Target = Option<PrimFileBacking>;
 
     fn deref(&self) -> &Self::Target {
         self.guard.as_deref().expect("file guard remains live")
@@ -274,7 +366,8 @@ pub fn duplicate_selected_sendfile_resource(
             rustix::io::Errno::INVAL,
         )));
     };
-    file.try_clone()
+    file.host()
+        .and_then(File::try_clone)
         .map(std::os::fd::OwnedFd::from)
         .map_err(SelectedSendfileSourceFailure::Host)
 }
@@ -418,6 +511,7 @@ pub(crate) fn selected_open(
     proper_modes: bool,
     owner: ResourceOwner,
     cancel: &dreamvm_resources::CancelToken,
+    virtual_files: &dreamvm_process::SelectedLoaderFileSource,
 ) -> crate::trap::FileTrapTerminal {
     use crate::trap::{FileReply, FileTrapTerminal};
     let caller = owner.pid();
@@ -453,13 +547,24 @@ pub(crate) fn selected_open(
     if cancel.is_cancelled() {
         return closed();
     }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            return FileTrapTerminal::Return(crate::reply::selected_error_posix(
-                io_error_to_posix(&error),
-            ));
+    let virtual_bytes = virtual_files.read_virtual_file(path);
+    if virtual_bytes.is_some() && write {
+        return FileTrapTerminal::Return(FileReply::error_named("eacces"));
+    }
+    let file = match virtual_bytes {
+        Some(bytes) if modes.directory => {
+            let _ = bytes;
+            return FileTrapTerminal::Return(FileReply::error_named("enotdir"));
         }
+        Some(bytes) => PrimFileBacking::Immutable(std::io::Cursor::new(bytes)),
+        None => match options.open(path) {
+            Ok(file) => PrimFileBacking::Host(file),
+            Err(error) => {
+                return FileTrapTerminal::Return(crate::reply::selected_error_posix(
+                    io_error_to_posix(&error),
+                ));
+            }
+        },
     };
     if cancel.is_cancelled() {
         return closed();
@@ -467,7 +572,10 @@ pub(crate) fn selected_open(
     if !modes.skip_type_check
         && !modes.directory
         && !write
-        && file.metadata().is_ok_and(|metadata| metadata.is_dir())
+        && file
+            .host()
+            .and_then(File::metadata)
+            .is_ok_and(|metadata| metadata.is_dir())
     {
         return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Eisdir));
     }
@@ -475,7 +583,7 @@ pub(crate) fn selected_open(
     if !proper_modes {
         return FileTrapTerminal::RaiseBuildFdDataFunctionClause;
     }
-    let Some(handle) = PrimFileHandle::new(file, Some(owner)) else {
+    let Some(handle) = PrimFileHandle::new_backing(file, Some(owner)) else {
         return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Einval));
     };
     if cancel.is_cancelled() {
@@ -550,6 +658,10 @@ pub(crate) fn selected_handle_io(
             }
             let Some(file) = guard.as_ref() else {
                 return FileTrapTerminal::Return(FileReply::error_named("einval"));
+            };
+            let file = match file.host() {
+                Ok(file) => file,
+                Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enotsup")),
             };
             #[cfg(unix)]
             {
@@ -724,7 +836,7 @@ fn selected_read(
             RegionSetNumber::Float(_) => None,
         }
     };
-    let read_block = |file: &mut File, size: i64| -> Result<Vec<u8>, PosixError> {
+    let read_block = |file: &mut PrimFileBacking, size: i64| -> Result<Vec<u8>, PosixError> {
         use std::io::{ErrorKind, Read};
         let size = usize::try_from(size).map_err(|_| PosixError::Einval)?;
         let mut bytes = Vec::new();
@@ -947,6 +1059,10 @@ fn selected_range_io(
         ) {
             return reply(FileReply::error_named("einval"));
         }
+        let file = match file.host() {
+            Ok(file) => file,
+            Err(_) => return reply(FileReply::error_named("enotsup")),
+        };
         #[cfg(all(
             unix,
             not(any(
@@ -984,6 +1100,10 @@ fn selected_range_io(
         }
         return reply(FileReply::ok());
     }
+    let file = match file.host() {
+        Ok(file) => file,
+        Err(_) => return reply(FileReply::error_named("ebadf")),
+    };
     #[cfg(target_vendor = "apple")]
     {
         return reply(selected_apple_allocate(file, offset, length, cancel));
@@ -1201,5 +1321,46 @@ mod selected_worker_tests {
                 .as_slice(),
             b"cd"
         );
+    }
+}
+
+#[cfg(test)]
+mod immutable_backing_tests {
+    use super::{PrimFileBacking, PrimFileHandle};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    #[test]
+    fn immutable_descriptor_keeps_position_and_closes_original_source() {
+        let handle = PrimFileHandle::new_backing(
+            PrimFileBacking::Immutable(std::io::Cursor::new(b"abcdef".to_vec())),
+            None,
+        )
+        .expect("original descriptor");
+        {
+            let mut guard = handle.file_ref().lock().expect("original source loan");
+            let backing = guard.as_mut().expect("live source");
+            let mut first = [0; 2];
+            backing.read_exact(&mut first).expect("sequential bytes");
+            assert_eq!(&first, b"ab");
+            #[cfg(unix)]
+            {
+                let mut at = [0; 3];
+                assert_eq!(backing.read_at(&mut at, 3).unwrap(), 3);
+                assert_eq!(&at, b"def");
+                assert_eq!(backing.stream_position().unwrap(), 2);
+            }
+            assert_eq!(
+                backing.write(b"x").unwrap_err().raw_os_error(),
+                Some(rustix::io::Errno::BADF.raw_os_error())
+            );
+            assert!(backing.host().is_err());
+            backing.seek(SeekFrom::Start(0)).unwrap();
+            let mut original = Vec::new();
+            backing.read_to_end(&mut original).unwrap();
+            assert_eq!(original, b"abcdef");
+        }
+        assert!(handle.state.force_close());
+        assert!(!handle.state.force_close());
+        assert!(handle.file_ref().lock().unwrap().is_none());
     }
 }

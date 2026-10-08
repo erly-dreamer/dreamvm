@@ -2954,6 +2954,7 @@ pub fn pwrite2_selected<'call>(
 }
 
 struct OpenSeed {
+    source: dreamvm_process::SelectedLoaderFileSource,
     owner: dreamvm_resources::ResourceOwner,
     encoding: crate::NativeNameEncoding,
 }
@@ -2977,6 +2978,7 @@ impl YieldingBifSeed for OpenSeed {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
         Ok(Box::new(OpenContinuation {
+            source: Some(self.source),
             owner: Some(self.owner),
             path: {
                 let mut collector = PathCollector::for_mutation(*path, self.encoding);
@@ -2993,6 +2995,7 @@ impl YieldingBifSeed for OpenSeed {
 }
 
 struct OpenContinuation {
+    source: Option<dreamvm_process::SelectedLoaderFileSource>,
     owner: Option<dreamvm_resources::ResourceOwner>,
     path: PathCollector,
     collected_path: Option<PathBuf>,
@@ -3122,8 +3125,14 @@ impl YieldingBifContinuation for OpenContinuation {
             .take()
             .ok_or(YieldingResumeFailure::InvalidRoot)?;
         let flags = std::mem::take(&mut self.flags);
+        let source = self
+            .source
+            .take()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
         match trap_blocking_resume_future_with(
-            move |token| crate::handles::selected_open(&path, flags, proper, owner, &token),
+            move |token| {
+                crate::handles::selected_open(&path, flags, proper, owner, &token, &source)
+            },
             file_resume_recipe,
             || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
         ) {
@@ -3172,7 +3181,13 @@ pub fn prim_file_open_selected<'call>(
                 .expect("open owner terminal");
         }
     };
+    let Some(source) = process.take_loader_file_source() else {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("open loader source terminal");
+    };
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(OpenSeed {
+        source,
         owner,
         encoding: crate::encoding::resolve_native_name_encoding(),
     }))

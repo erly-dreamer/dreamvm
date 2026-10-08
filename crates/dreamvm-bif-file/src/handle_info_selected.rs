@@ -72,6 +72,10 @@ impl YieldingBifContinuation for Continuation {
                 let Some(file) = guard.as_ref() else {
                     return FileTrapTerminal::Return(FileReply::error_named("einval"));
                 };
+                let file = match file.host() {
+                    Ok(file) => file,
+                    Err(_) => return FileTrapTerminal::Return(FileReply::error_named("enotsup")),
+                };
                 let reply = match erly_file_host_core::fs_ops::read_handle_info(
                     file,
                     erly_file::FileTimeFormat::Posix,

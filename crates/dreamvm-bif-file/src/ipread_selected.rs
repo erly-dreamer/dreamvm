@@ -123,7 +123,6 @@ fn indirect_read(
     maximum: Option<RegionSetNumber>,
     token: dreamvm_resources::CancelToken,
 ) -> FileTrapTerminal {
-    use std::os::fd::AsFd as _;
     let reply = |value| FileTrapTerminal::Return(value);
     let guard = handle
         .file_ref()
@@ -151,9 +150,13 @@ fn indirect_read(
             if token.is_cancelled() {
                 return Err(erly_symbols::Atom::known("closed"));
             }
-            match rustix::io::pread(file.as_fd(), &mut buffer[read..], offset) {
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(error) => return Err(crate::errno::errno_to_atom(error)),
+            match file.read_at(&mut buffer[read..], offset) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(crate::errno::errno_to_atom(
+                        rustix::io::Errno::from_io_error(&error).unwrap_or(rustix::io::Errno::IO),
+                    ));
+                }
                 Ok(0) => break,
                 Ok(count) => {
                     read += count;
