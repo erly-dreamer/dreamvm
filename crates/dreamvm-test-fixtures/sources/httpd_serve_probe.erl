@@ -116,6 +116,9 @@ scenario(Name, Port, Req) ->
 recv_all(Sock, Acc) ->
     case gen_tcp:recv(Sock, 0, 5000) of
         {ok, Data} -> recv_all(Sock, <<Acc/binary, Data/binary>>);
+        {error, Reason} when Acc =:= <<>> ->
+            io:format(standard_error, "HTTPD_EMPTY_RECV ~p ~p~n", [?MODULE, Reason]),
+            Acc;
         {error, closed} -> Acc;
         {error, _} -> Acc
     end.
