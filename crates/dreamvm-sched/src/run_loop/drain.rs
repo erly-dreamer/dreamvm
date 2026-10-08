@@ -14554,6 +14554,15 @@ impl Scheduler {
     /// dependency is ready (`erts_resume` / the I/O readiness path), placing the
     /// result in the process's argument registers before it runs again.
     pub(super) fn resume_completed_traps(&mut self, retry_exclusions: &mut Vec<DreamPid>) {
+        // Final halt keeps the original notifications for terminal retirement.
+        // Paused init-stop has not published Immediate and may still resume.
+        if matches!(
+            self.env.halt_cell.get(),
+            Some((_, crate::environment::HaltKind::Immediate))
+        ) {
+            return;
+        }
+
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
@@ -14692,6 +14701,19 @@ impl Scheduler {
     /// (`Pending`) or resolve the completed body through the shared trap tail
     /// (`Ready`), exactly as an I/O trap would.
     fn poll_fiber_trap(&mut self, pid: &DreamPid) {
+        // Direct mailbox wakes also reach this consumer before slot dispatch.
+        // Preserve their original readiness without entering the user future.
+        if matches!(
+            self.env.halt_cell.get(),
+            Some((_, crate::environment::HaltKind::Immediate))
+        ) {
+            assert!(
+                self.kernel.publish_pending_trap(pid),
+                "a halted fiber preserves its original trap notification"
+            );
+            return;
+        }
+
         // Admission precedes receive/wake consumption and arbitrary future code.
         if self.kernel.with_beam_task_mut(pid, |task| {
             task.pending_resident_materialization.try_admit().is_ok()
@@ -16106,6 +16128,19 @@ impl Scheduler {
             // Unreachable in practice (`has_pending_fatal_exit` just said one is
             // queued), but if the queue changed under us, fall through to the
             // ordinary resume path rather than stranding the process.
+        }
+
+        // Signal control may settle during final halt, but an interruption
+        // must not poll or complete the original ordinary continuation.
+        if matches!(
+            self.env.halt_cell.get(),
+            Some((_, crate::environment::HaltKind::Immediate))
+        ) {
+            assert!(
+                self.kernel.publish_pending_trap(pid),
+                "a halted interrupted trap preserves its original notification"
+            );
+            return;
         }
 
         // An activation reservation is an internal replay barrier, not an I/O

@@ -245,6 +245,14 @@ Both paths withdraw cancellation receipts into lexical cleanup and retire them
 after physical resident close, including active-scope unwind. The first incident
 remains retained until every independent cleanup completes.
 
+Final immediate halt also vetoes completed-trap, interrupted ordinary-trap
+and direct native-fiber polling before wake consumption or user future
+execution. Original trap notifications and receipt payloads remain
+resident-owned until terminal
+retirement; scalar receipt, control and quiescence-fence drains still settle.
+A paused init-stop has not published immediate halt and retains its ordinary
+continuation authority.
+
 Retained relationship traces keep their cursor, prepared event sources, port
 batch, and charged work in one cold header. Preparation admits that header
 before building any event or reserving port delivery seats; spawn sequence
