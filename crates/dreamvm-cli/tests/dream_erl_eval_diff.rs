@@ -478,10 +478,7 @@ fn dream_erts_internal_spawn_init_beam_body_matches_otp() {
          \x20   halt(0).\n",
         "spawn-init-beam",
     );
-    let expected = vec![
-        "0|7".to_owned(),
-        "1|{error,function_clause}".to_owned(),
-    ];
+    let expected = vec!["0|7".to_owned(), "1|{error,function_clause}".to_owned()];
     let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert_eq!(otp_lines, expected, "pinned OTP 29.0.5 spawn_init drifted");
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);

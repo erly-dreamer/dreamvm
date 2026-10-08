@@ -1437,9 +1437,11 @@ mod tests {
             native_text_plan_input(&[]),
             dreamvm_jit_cranelift::native_code_service_factory(),
         );
-        let first = first_seed.build_persistent_scheduler_with_environment(std::sync::Arc::new(
-            dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>()),
-        ));
+        let first = first_seed
+            .build_persistent_scheduler_with_environment(std::sync::Arc::new(
+                dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>()),
+            ))
+            .expect("clock source initializes before the exact VM is published");
         let sibling = first.new_sibling(dreamvm_sched::SchedulerId(2));
         let first_plan = first
             .arc_environment()
