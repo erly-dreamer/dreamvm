@@ -59,6 +59,10 @@ fn two_schedulers() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let resolver_placement = Arc::clone(&placement);
     let primary =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    // This contract observes arming-wheel placement and explicit expiry. Freeze
+    // the existing VM test clock so unrelated host correction deadlines cannot
+    // be mistaken for a timer installed on the destination's wheel.
+    primary.enable_virtual_clock().freeze();
     let set = SchedulerSet::build_with_home_of(
         primary,
         2,
