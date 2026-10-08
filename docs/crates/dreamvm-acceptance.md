@@ -69,6 +69,14 @@ sockets. These tests cover membership changes, partitions, remote monitors,
 and distribution protocol behavior without paying the release-build cost on
 every edit.
 
+The `ClusterLab` process harness launches every configured node before waiting
+for daemon boot completion. A bound distribution port permits peers to join,
+but does not mean OTP kernel's registered `rex` process can answer RPC. Each
+DREAM daemon sends its existing `READY=1` notification after application boot;
+the harness requires that notification before returning the cluster to a test.
+A launched daemon that exits or misses the shared boot deadline fails the test.
+Real C BEAM peers keep their own startup path.
+
 The main groups are:
 
 - `cluster.rs`, `channels.rs`, and the Phoenix tests: spawned applications and

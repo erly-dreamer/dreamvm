@@ -25,6 +25,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write as _;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -164,6 +165,8 @@ struct DaemonGuard {
     /// Extra environment variables to re-apply on a `restart` so the relaunched
     /// node sees the same scratch-dir pointers as the original spawn.
     env: Vec<(String, String)>,
+    /// The daemon's one-shot boot notification remains bound across restarts.
+    ready_socket: UnixDatagram,
 }
 
 impl DaemonGuard {
@@ -194,7 +197,8 @@ impl DaemonGuard {
     }
 
     /// Re-spawn the daemon from its original configuration and fixed
-    /// distribution port. A no-op if already running.
+    /// distribution port. A no-op if already running. This starts the child;
+    /// callers that need post-boot readiness must observe it separately.
     fn restart(&mut self) -> std::io::Result<()> {
         if self.child.is_some() {
             return Ok(());
@@ -205,6 +209,7 @@ impl DaemonGuard {
             &self.toml,
             self.sys_config.as_deref(),
             &self.env,
+            self.ready_socket.try_clone()?,
         )?;
         // Move the freshly spawned child out of the temporary guard (which then
         // drops without a process to tear down) and adopt it.
@@ -456,8 +461,8 @@ pub struct ClusterLab {
 impl ClusterLab {
     /// Boot the cluster from `specs`. Returns `None` (the caller self-skips
     /// green) during an ordinary workspace run when OTP or the `dreamvm`
-    /// binary is absent, or a node could not be spawned. Missing OTP follows
-    /// the acceptance prerequisite policy.
+    /// binary is absent. A launched node's startup failure is a test failure.
+    /// Missing OTP follows the acceptance prerequisite policy.
     ///
     /// All nodes share ONE embedded EPMD on a fixed ephemeral port: the first
     /// DREAM daemon to boot binds it (`epmd_mode = "auto"`), the rest -- DREAM
@@ -531,6 +536,9 @@ impl ClusterLab {
             .map(|s| s.name.clone())
             .collect();
 
+        // Use the existing 60-second TCP startup bound as one cluster boot
+        // deadline, also covering the final READY=1 notifications.
+        let boot_deadline = Instant::now() + Duration::from_secs(60);
         let mut daemons = Vec::new();
         let mut cbeam_nodes = Vec::new();
         for spec in specs {
@@ -594,6 +602,33 @@ impl ClusterLab {
                         daemon_env.push(("ERL_EPMD_PORT".to_owned(), epmd_port.to_string()));
                     }
 
+                    // The distribution listener comes up before OTP kernel's
+                    // `rex` child. Give this daemon its own systemd-compatible
+                    // READY socket so the lab admits RPC only after boot's
+                    // existing final readiness publication. Keep it bound in
+                    // the guard so a later daemon restart can still notify.
+                    assert!(
+                        !daemon_env.iter().any(|(key, _)| key == "NOTIFY_SOCKET"),
+                        "ClusterLab owns each DREAM daemon's NOTIFY_SOCKET"
+                    );
+                    let ready_path = dir.path().join(format!("ready-{}.sock", daemons.len()));
+                    let ready_socket = UnixDatagram::bind(&ready_path).unwrap_or_else(|error| {
+                        panic!(
+                            "ClusterLab::boot: cannot bind readiness socket for {}: {error}",
+                            spec.name
+                        )
+                    });
+                    ready_socket.set_nonblocking(true).unwrap_or_else(|error| {
+                        panic!(
+                            "ClusterLab::boot: cannot poll readiness socket for {}: {error}",
+                            spec.name
+                        )
+                    });
+                    daemon_env.push((
+                        "NOTIFY_SOCKET".to_owned(),
+                        ready_path.to_string_lossy().into_owned(),
+                    ));
+
                     // `spawn_daemon` records the name / bin / toml / sys.config /
                     // env in the guard so `restart` can re-launch this exact node.
                     // Release only this daemon's port (and, for the owner, the
@@ -606,8 +641,14 @@ impl ClusterLab {
                             .release();
                     }
                     dist_reservation.release();
-                    match spawn_daemon(&spec.name, &bin, &toml, sys_config.as_deref(), &daemon_env)
-                    {
+                    match spawn_daemon(
+                        &spec.name,
+                        &bin,
+                        &toml,
+                        sys_config.as_deref(),
+                        &daemon_env,
+                        ready_socket,
+                    ) {
                         Ok(guard) => {
                             // The FIRST DREAM daemon owns the embedded EPMD
                             // (every later Dream or CBeam node registers against
@@ -620,32 +661,34 @@ impl ClusterLab {
                             // nondeterministically. This is the readiness poll
                             // the `start_delay` field approximates with a fixed
                             // sleep; doing it once on the EPMD owner is enough.
-                            if daemons.is_empty() && !wait_tcp(epmd_port, Duration::from_secs(60)) {
-                                eprintln!(
-                                    "SKIP ClusterLab::boot: the first DREAM daemon ({}) \
-                                    never brought up the shared embedded EPMD on \
-                                    {epmd_addr} (cluster cannot form).",
+                            if daemons.is_empty()
+                                && !wait_tcp(
+                                    epmd_port,
+                                    boot_deadline.saturating_duration_since(Instant::now()),
+                                )
+                            {
+                                panic!(
+                                    "ClusterLab::boot: the first DREAM daemon ({}) never bound \
+                                     shared EPMD at {epmd_addr} before the boot deadline",
                                     spec.name
                                 );
-                                return None;
                             }
-                            if !wait_tcp(dist_port, Duration::from_secs(60)) {
-                                eprintln!(
-                                    "SKIP ClusterLab::boot: DREAM daemon {} never bound its \
-                                     reserved distribution port {dist_port} (cluster cannot form).",
+                            if !wait_tcp(
+                                dist_port,
+                                boot_deadline.saturating_duration_since(Instant::now()),
+                            ) {
+                                panic!(
+                                    "ClusterLab::boot: DREAM daemon {} never bound distribution \
+                                     port {dist_port} before the boot deadline",
                                     spec.name
                                 );
-                                return None;
                             }
                             daemons.push(guard);
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "SKIP ClusterLab::boot: could not spawn daemon {}: {e}",
-                                spec.name
-                            );
-                            return None;
-                        }
+                        Err(error) => panic!(
+                            "ClusterLab::boot: could not spawn daemon {}: {error}",
+                            spec.name
+                        ),
                     }
                 }
                 NodeKind::CBeam => {
@@ -655,13 +698,15 @@ impl ClusterLab {
                     // absorbs the daemon's boot latency; if it never comes up the
                     // cluster cannot form (likely a sandboxed-loopback box), so
                     // self-skip green.
-                    if !wait_tcp(epmd_port, Duration::from_secs(60)) {
-                        eprintln!(
-                            "SKIP ClusterLab::boot: the shared embedded EPMD never came up on \
-                             {epmd_addr} before booting the CBeam node {} (cluster cannot form).",
+                    if !wait_tcp(
+                        epmd_port,
+                        boot_deadline.saturating_duration_since(Instant::now()),
+                    ) {
+                        panic!(
+                            "ClusterLab::boot: shared EPMD at {epmd_addr} was unavailable \
+                             before booting CBeam node {}",
                             spec.name
                         );
-                        return None;
                     }
                     match spawn_cbeam(
                         erl.as_deref().expect("CBeam nodes require erl"),
@@ -669,17 +714,83 @@ impl ClusterLab {
                         spec,
                     ) {
                         Ok(guard) => cbeam_nodes.push(guard),
-                        Err(e) => {
-                            eprintln!(
-                                "SKIP ClusterLab::boot: could not spawn CBeam node {}: {e}",
-                                spec.name
-                            );
-                            return None;
-                        }
+                        Err(error) => panic!(
+                            "ClusterLab::boot: could not spawn CBeam node {}: {error}",
+                            spec.name
+                        ),
                     }
                 }
             }
         }
+
+        // Launch every peer before waiting: a sync_nodes boot may need a
+        // sibling daemon to join before either node can publish READY=1.
+        // The same boot deadline covers every READY notice.
+        let mut ready = vec![false; daemons.len()];
+        while ready.iter().any(|state| !*state) {
+            for (guard, state) in daemons.iter_mut().zip(&mut ready) {
+                if *state {
+                    continue;
+                }
+                match guard
+                    .child
+                    .as_mut()
+                    .expect("launched daemon has a child")
+                    .try_wait()
+                {
+                    Ok(Some(status)) => {
+                        panic!(
+                            "ClusterLab::boot: DREAM daemon {} exited before READY=1: {status}",
+                            guard.name
+                        );
+                    }
+                    Err(error) => {
+                        panic!(
+                            "ClusterLab::boot: cannot inspect DREAM daemon {}: {error}",
+                            guard.name
+                        );
+                    }
+                    Ok(None) => {}
+                }
+                let mut notice = [0u8; 64];
+                match guard.ready_socket.recv(&mut notice) {
+                    Ok(length) if &notice[..length] == b"READY=1\n" => *state = true,
+                    Ok(length) => {
+                        panic!(
+                            "ClusterLab::boot: DREAM daemon {} sent unexpected readiness notice {:?}",
+                            guard.name,
+                            &notice[..length]
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        panic!(
+                            "ClusterLab::boot: cannot read readiness for {}: {error}",
+                            guard.name
+                        );
+                    }
+                }
+            }
+            if ready.iter().all(|state| *state) {
+                break;
+            }
+            if Instant::now() >= boot_deadline {
+                let pending = daemons
+                    .iter()
+                    .zip(&ready)
+                    .filter_map(|(guard, state)| (!*state).then_some(guard.name.as_str()))
+                    .collect::<Vec<_>>();
+                panic!(
+                    "ClusterLab::boot: DREAM daemons did not publish READY=1 before the boot deadline: {pending:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            Instant::now() < boot_deadline,
+            "ClusterLab::boot: READY=1 arrived after the boot deadline"
+        );
 
         Some(Self {
             bin,
@@ -1116,6 +1227,7 @@ fn spawn_daemon(
     toml: &Path,
     sys_config: Option<&Path>,
     env: &[(String, String)],
+    ready_socket: UnixDatagram,
 ) -> std::io::Result<DaemonGuard> {
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(bin);
@@ -1143,6 +1255,7 @@ fn spawn_daemon(
         toml: toml.to_owned(),
         sys_config: sys_config.map(Path::to_owned),
         env: env.to_vec(),
+        ready_socket,
     })
 }
 
