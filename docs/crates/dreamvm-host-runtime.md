@@ -1,5 +1,11 @@
 # dreamvm-host-runtime
 
+The VM-local file host reads embedded and archive files through the canonical
+code-path reader at open admission. Its original file device owns the returned
+immutable bytes, serving ordinary read, position and get_until requests until
+close or owner death. Write and append opens on this backing return `eacces`.
+No extracted file, separate parser or device registry is introduced.
+
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose

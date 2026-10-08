@@ -8,6 +8,11 @@ come from Rust, none of that has an obvious referent.
 An *application* is OTP's unit of packaging and startup. This page explains
 what that means and where it shows up in DREAM.
 
+Embedded application files are readable through the ordinary file API.
+A read-only `file:open/2` or `file:consult/1` on a resolved archive filename
+uses its immutable bundled bytes without extracting a host file. Write and
+append opens on that backing return `{error, eacces}`.
+
 ## What an application is
 
 Three things bundled under a name:

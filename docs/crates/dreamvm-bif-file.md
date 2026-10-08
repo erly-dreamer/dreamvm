@@ -1,5 +1,10 @@
 # dreamvm-bif-file
 
+Non-raw read-only opens of embedded or archive filenames use the same
+canonical virtual reader and ordinary file-device protocol as host files.
+`file:consult/1` therefore streams the original archive bytes through its
+loaded parser. Immutable file writes and append opens return `eacces`.
+
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose

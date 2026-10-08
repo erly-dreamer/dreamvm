@@ -85,6 +85,7 @@ pub struct SupervisedFileHost {
 /// once the supervisor pid is known.
 pub struct FileHostInbound {
     rx: UnboundedReceiver<PendingMessage<FileMailboxTerm>>,
+    virtual_files: Option<dreamvm_process::SelectedLoaderFileSource>,
 }
 
 /// The scheduler-side wiring a [`SupervisedFileHost`] needs to submit resident
@@ -133,7 +134,10 @@ impl SupervisedFileHost {
                 inbound_tx,
                 pending: PendingMessageTracker::new(),
             },
-            FileHostInbound { rx },
+            FileHostInbound {
+                rx,
+                virtual_files: None,
+            },
         )
     }
 
@@ -212,6 +216,9 @@ impl SupervisedFileHost {
             drive(
                 supervisor_pid.clone(),
                 inbound.rx,
+                inbound
+                    .virtual_files
+                    .unwrap_or_else(dreamvm_process::SelectedLoaderFileSource::host_only),
                 device_msg_rx,
                 lifecycle_tx,
                 host_op_tx,
@@ -269,7 +276,8 @@ pub fn install_file_server_2(
     config: FileHostConfig,
     runtime: &Handle,
 ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
-    let (supervised, inbound) = SupervisedFileHost::new();
+    let (supervised, mut inbound) = SupervisedFileHost::new();
+    inbound.virtual_files = Some(sched.selected_loader_file_source());
     let supervisor_pid = sched
         .admit_root_rust_host(
             supervised,
@@ -776,6 +784,7 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 async fn drive(
     supervisor_pid: DreamPid,
     mut inbound_rx: UnboundedReceiver<PendingMessage<FileMailboxTerm>>,
+    virtual_files: dreamvm_process::SelectedLoaderFileSource,
     mut device_msg_rx: UnboundedReceiver<(DreamPid, FileMailboxTerm)>,
     lifecycle_tx: StdSender<DeviceLifecycle>,
     host_op_tx: HostOpSender,
@@ -825,6 +834,7 @@ async fn drive(
                     &mut tx,
                     &lifecycle_tx,
                     &atom_table,
+                    &virtual_files,
                     dream_term,
                 );
             }
@@ -847,13 +857,14 @@ async fn drive(
     }
 }
 
-/// Decode one `'$gen_call'` envelope and serve it via `handle_event` (through
-/// the observing Tx so an `{open, ...}` device spawn is captured).
+/// Decode one original gen-call, execute its file or virtual-byte admission,
+/// then publish through the observing Tx so the device birth precedes reply.
 fn serve_gen_call(
     host: &mut FileHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
     _atom_table: &AtomTable,
+    virtual_files: &dreamvm_process::SelectedLoaderFileSource,
     dream_term: FileMailboxTerm,
 ) {
     // Convert the DREAM mailbox term to erly's etf::Term, then decode the
@@ -876,9 +887,14 @@ fn serve_gen_call(
     // cap is a BEAM-visible resource result: OTP file:open/2 specifies
     // `{error, system_limit}` when file_io_server cannot create its process.
     let reply_envelope = envelope.clone();
+    let Some(prepared) = host.prepare_event(SubstrateEvent::GenCall { envelope }) else {
+        return;
+    };
+    let completed =
+        prepared.execute_with_virtual_file_reader(|path| virtual_files.read_virtual_file(path));
     if let Err(FileHostError::Substrate(
         dreamvm_node_substrate::SubstrateError::ProcessLimitReached,
-    )) = host.handle_event(&mut obs, SubstrateEvent::GenCall { envelope })
+    )) = host.complete_event(&mut obs, completed)
     {
         let system_limit = erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(Atom::from_utf8(b"error").expect("static atom 'error'")),

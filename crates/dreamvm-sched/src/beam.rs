@@ -3392,6 +3392,26 @@ impl Scheduler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Supply the canonical virtual-file reader to the VM-local file service.
+    ///
+    /// The service resolves an exact pathname at open admission and retains
+    /// only its immutable bytes in the ordinary device. This reader shares
+    /// the same code-path owner used by loaded code and archive lookup.
+    #[doc(hidden)]
+    pub fn selected_loader_file_source(&self) -> dreamvm_process::SelectedLoaderFileSource {
+        let code_path = Arc::clone(&self.env.code_path);
+        dreamvm_process::SelectedLoaderFileSource::new(
+            Arc::from([]),
+            move |path| {
+                code_path
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .read_loader_virtual_file(path)
+            },
+            |_| None,
+        )
+    }
+
     /// Locked access to the runtime code-server registry.
     ///
     /// Runtime observations may borrow through the guard. Initial VM assembly
