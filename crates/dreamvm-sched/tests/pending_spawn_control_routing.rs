@@ -92,9 +92,21 @@ fn pending_non_base_queries_follow_exact_owner_before_static_placement() {
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("sibling queued its exact-owner queries");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut forwarding_done = false;
+    let mut alive = None;
+    let mut summary = None;
     loop {
         let _ = owner.run_one();
-        if done_rx.try_recv().is_ok() {
+        forwarding_done |= done_rx.try_recv().is_ok();
+        if alive.is_none() {
+            alive = alive_rx.try_recv().ok();
+        }
+        if summary.is_none() {
+            summary = summary_rx.try_recv().ok();
+        }
+        // Completing the sibling turn only forwards the queries. Keep the
+        // actual owner running until both original reply channels settle.
+        if forwarding_done && alive.is_some() && summary.is_some() {
             break;
         }
         assert!(
@@ -104,13 +116,8 @@ fn pending_non_base_queries_follow_exact_owner_before_static_placement() {
         std::thread::yield_now();
     }
     worker.join().expect("pure-home scheduler joins");
-    assert!(
-        alive_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("the exact owner answers liveness")
-    );
-    let summary = summary_rx
-        .recv_timeout(std::time::Duration::from_secs(1))
+    assert!(alive.expect("the exact owner answers liveness"));
+    let summary = summary
         .expect("the exact owner answers summary")
         .expect("the live pending child has an owner-side summary");
     assert_eq!(summary.pid, target.to_erly());
