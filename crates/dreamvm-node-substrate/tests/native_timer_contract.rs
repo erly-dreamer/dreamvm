@@ -286,10 +286,17 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
     let (mut substrate, fired_ref) = drive_until(&mut schedulers, &fire_rx);
     fire_call.join().expect("timer caller thread");
     let fired_ref = fired_ref.expect("timer arm succeeds");
-    assert_eq!(
-        schedulers[OWNER_HOME].test_expire_timers(dreamvm_timer::now_ms() + 60_001),
-        1
-    );
+    // Expiry must use the same frozen VM coordinate as timer admission, not
+    // the standalone clock of this test thread between scheduler slots.
+    let virtual_now = schedulers[OWNER_HOME]
+        .vm_registries()
+        .virtual_clock
+        .mono_ns();
+    let expiry = u64::try_from(virtual_now / 1_000_000)
+        .expect("the frozen VM clock is nonnegative")
+        .checked_add(60_001)
+        .expect("the test expiry fits the timer coordinate");
+    assert_eq!(schedulers[OWNER_HOME].test_expire_timers(expiry), 1);
     for _ in 0..8 {
         let _ = schedulers[DEST_HOME].run_one();
     }

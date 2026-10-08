@@ -1006,7 +1006,7 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
 /// - `min_bin_vheap_size`  -> `{min_bin_vheap_size, N}` (TUPLE2, OTP-compat shape)
 /// - `allocated_areas`     -> requested process-heap backing bytes
 /// - `lock_counting`       -> `false` atom (not compiled in)
-/// - `microstate_accounting` -> `undefined` atom (not enabled)
+/// - `system_info(microstate_accounting)` -> `badarg` (statistics-only key)
 /// - `dirty_cpu_schedulers`  -> integer >= 1 (mirrors normal sched count)
 /// - `dirty_cpu_schedulers_online` -> integer >= 1
 /// - `dirty_io_schedulers` -> 10 (OTP fixed default)
@@ -1035,7 +1035,7 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
              MBV = erlang:system_info(min_bin_vheap_size),\n\
              AA  = erlang:system_info(allocated_areas),\n\
              LC  = erlang:system_info(lock_counting),\n\
-             MSA = erlang:system_info(microstate_accounting),\n\
+             MSA = try erlang:system_info(microstate_accounting) catch error:badarg -> badarg end,\n\
              DCS = erlang:system_info(dirty_cpu_schedulers),\n\
              DCSO = erlang:system_info(dirty_cpu_schedulers_online),\n\
              DIS = erlang:system_info(dirty_io_schedulers),\n\
@@ -1094,16 +1094,11 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
         other => panic!("lock_counting must be false atom, got {other:?}"),
     }
 
-    // microstate_accounting: undefined (disabled by default).
-    // OTP: `erl_bif_info.c` `am_microstate_accounting` -> `am_undefined` when
-    // msacc is not enabled.
+    // OTP exposes microstate accounting through statistics/1 and
+    // system_flag/2, never through system_info/1. Preserve the invalid-key law.
     match &elems[3] {
-        Term::Atom(a) => assert_eq!(
-            a.as_str(),
-            "undefined",
-            "microstate_accounting must be undefined"
-        ),
-        other => panic!("microstate_accounting must be undefined atom, got {other:?}"),
+        Term::Atom(a) => assert_eq!(a.as_str(), "badarg"),
+        other => panic!("system_info microstate_accounting must raise badarg, got {other:?}"),
     }
 
     // dirty_cpu_schedulers: integer >= 1. OTP makes dirty schedulers
@@ -4160,17 +4155,21 @@ fn allocated_areas_observes_original_caller_and_sibling_backings_once() {
             _ => {}
         }
     }
-    let expected = Term::List {
-        elements: vec![Term::Tuple(vec![
-            Term::Atom(erly_symbols::Atom::from_utf8(b"process_heap").expect("area atom")),
-            Term::Integer(i32::try_from(expected).expect("bounded byte sum")),
-        ])],
-        tail: Box::new(Term::Nil),
+    let result = result.expect("original query must complete");
+    let Term::List { elements, tail } = &result else {
+        panic!("allocation areas must return a proper list, got {result:?}");
     };
+    assert!(matches!(tail.as_ref(), Term::Nil));
+    assert_eq!(elements.len(), 1);
+    let Term::Tuple(row) = &elements[0] else {
+        panic!("allocation area must return its original row");
+    };
+    assert_eq!(row.len(), 2);
+    assert!(matches!(&row[0], Term::Atom(name) if name.as_str() == "process_heap"));
     assert_eq!(
-        result,
-        Some(expected),
-        "each original heap contributes once"
+        term_to_i64(&row[1]),
+        Some(i64::try_from(expected).expect("bounded byte sum")),
+        "each original heap contributes once regardless of ETF integer encoding"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
