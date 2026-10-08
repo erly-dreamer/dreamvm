@@ -349,8 +349,7 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
             decode(peer_value.expect("the peer exits within its existing drive budget")),
             vec![Token::Atom("peer_ran".to_owned())]
         );
-        let third_value = third_value.expect("the yielder exits within its existing drive budget");
-        third_value
+        third_value.expect("the yielder exits within its existing drive budget")
     });
     assert_eq!(replay_callbacks, 0, "the non-tail callback must not replay");
     assert_eq!(
