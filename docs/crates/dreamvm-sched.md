@@ -5530,3 +5530,12 @@ derived from the exact atom keys and the builder's comparison and ordering
 bound. The exit reason remains the original single owned role, without
 graph traversal in map-key planning. Report preparation admits both maps
 before the original event reaches its configured logger.
+
+A retained final `load_binary` client still serves original parked system
+requests when no trap-interrupting exit is pending. A failed on-load
+coordinator can require a CPC reply from that same client before producing
+the load result. Polling only the original trap would deadlock that cohort.
+The existing parked consumer preserves the client continuation and complete
+root inventory. A fatal-before-CPC final-barrier case remains unfinished:
+its original fatal signal must stay deferred until the accepted load result,
+while the exact internal code-check reply still needs a qualified consumer.

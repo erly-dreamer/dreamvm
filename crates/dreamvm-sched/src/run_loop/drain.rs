@@ -1144,7 +1144,21 @@ impl Scheduler {
                     task.interp.has_retained_load_binary_signal_barrier()
                 })
                 .unwrap_or(false);
-        if retained_load_binary_barrier {
+        // A failed on-load coordinator can ask this original trapped code
+        // client to scan its saved frames. Polling the load result cannot
+        // settle that request: the coordinator awaits this exact CPC reply.
+        // Use the existing parked SystemTask consumer when no interrupting
+        // exit is being retained; preserve the original exit barrier otherwise.
+        let retained_load_system_task = retained_load_binary_barrier
+            && self
+                .kernel
+                .with_resident(pid, |process| {
+                    !process.has_pending_trap_interrupt_exit()
+                        && (process.has_pending_system_task_signal()
+                            || process.has_pending_selected_system_tasks())
+                })
+                .unwrap_or(false);
+        if retained_load_binary_barrier && !retained_load_system_task {
             self.interrupt_trap_with_exit_signal(pid);
             return true;
         }
