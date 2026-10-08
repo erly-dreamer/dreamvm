@@ -14327,13 +14327,15 @@ impl RegionSetTermRef<'_> {
             .word
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if !matches!(decoded, DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed)
-        {
+        let DecodedExecutionWord::Direct(reference) = decoded else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
         self.with_published_source(|source| {
             Ok(self
-                .direct_tuple_in_source(source)?
+                .direct_tuple_in_source(source, reference)?
                 .map(|(_, _, arity)| arity))
         })
     }
@@ -14356,12 +14358,14 @@ impl RegionSetTermRef<'_> {
             .word
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if !matches!(decoded, DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed)
-        {
+        let DecodedExecutionWord::Direct(reference) = decoded else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
         self.with_published_source(|source| {
-            let Some((space, start, arity)) = self.direct_tuple_in_source(source)? else {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)? else {
                 return Ok(None);
             };
             if index >= arity {
@@ -14941,12 +14945,14 @@ impl RegionSetTermRef<'_> {
             .word
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if !matches!(decoded, DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed)
-        {
+        let DecodedExecutionWord::Direct(reference) = decoded else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
         self.with_published_source(|source| {
-            let Some((space, start, arity)) = self.direct_tuple_in_source(source)? else {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)? else {
                 return Ok(None);
             };
             if index >= arity {
@@ -15159,14 +15165,10 @@ impl RegionSetTermRef<'_> {
     fn direct_tuple_in_source(
         &self,
         source: &LiveB5Source<'_>,
+        reference: DirectReference,
     ) -> Result<Option<(DirectSpace, usize, usize)>, RegionSetTermProjectionRejection> {
-        let DecodedExecutionWord::Direct(reference) = self
-            .word
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        else {
-            return Ok(None);
-        };
+        // The caller decodes this same immutable view before lending its source.
+        // Exact owner coordinates and the current header remain qualified below.
         if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
