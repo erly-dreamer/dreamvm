@@ -33,6 +33,12 @@ runtime state and returns the original clock error on failure. Siblings share
 that owner. Slot guards restore the previous thread clock, and off-slot timer
 queries read the scheduler's explicit VM owner.
 
+A custom tracer's retained status probe renews the original General service
+immediately after positive bounded document or comparison work and successful
+cursor reservation. Storage refusal retains exponential retry delay. Each
+service visit still performs one probe slice within the existing FIFO pass;
+the caller's yielding continuation never substitutes for the target owner.
+
 Completing a parked system task retains the original General service through
 its remaining ordered signal suffix and wake selection. A successful CPC
 reply cannot retire that service while a later accepted kill remains queued.

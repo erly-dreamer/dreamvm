@@ -8495,6 +8495,13 @@ enum ResidentRootedStagedDrainStep {
 }
 
 #[cfg(feature = "beam")]
+enum SelectedTraceProbeStep {
+    Ready,
+    Advanced,
+    Retry,
+}
+
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedSystemTaskService {
     Completed,
     Retry,
@@ -81161,6 +81168,8 @@ impl ProcessKernel {
             None,
             #[cfg(feature = "beam")]
             None,
+            #[cfg(feature = "beam")]
+            None,
         )
     }
 
@@ -81174,6 +81183,8 @@ impl ProcessKernel {
         self.drain_native_process_signals_with_service(
             resident_pid,
             false,
+            #[cfg(feature = "beam")]
+            None,
             #[cfg(feature = "beam")]
             None,
             #[cfg(feature = "beam")]
@@ -81197,7 +81208,28 @@ impl ProcessKernel {
         self.drain_native_process_signals_with_service(
             resident_pid,
             service,
+            None,
             Some(port_table),
+            Some(deliveries),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn drain_selected_signals_with_progress(
+        &mut self,
+        pid: &DreamPid,
+        ports: &mut dreamvm_port::PortTable,
+        deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        progress: &mut bool,
+    ) -> bool {
+        if self.resident_has_pending_owner_exit(pid) {
+            return false;
+        }
+        self.drain_native_process_signals_with_service(
+            pid,
+            true,
+            Some(progress),
+            Some(ports),
             Some(deliveries),
         )
     }
@@ -82854,7 +82886,9 @@ impl ProcessKernel {
         request: &dreamvm_error::YieldingTrace4Request,
         admission: &Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>,
         probe: &mut dreamvm_process::SelectedTraceChangeProbe,
-    ) -> std::thread::Result<Result<bool, dreamvm_error::SelectedTraceChangeOutcome>> {
+    ) -> std::thread::Result<
+        Result<SelectedTraceProbeStep, dreamvm_error::SelectedTraceChangeOutcome>,
+    > {
         use dreamvm_bif_traits::{
             NifCallOutcome, NifCallTermDocument as Document,
             NifLoadTermDocumentCapacityRequest as Capacity,
@@ -82906,14 +82940,22 @@ impl ProcessKernel {
             && let Some(comparison) = probe.comparison.as_mut()
         {
             match comparison.resume(1) {
-                Ok(dreamvm_term::OwnedTermExactCompareProgress::Pending { .. }) => {
-                    return Ok(Ok(false));
+                Ok(dreamvm_term::OwnedTermExactCompareProgress::Pending {
+                    work_charged, ..
+                }) => {
+                    return Ok(Ok(if work_charged == 0 {
+                        SelectedTraceProbeStep::Retry
+                    } else {
+                        SelectedTraceProbeStep::Advanced
+                    }));
                 }
                 Ok(dreamvm_term::OwnedTermExactCompareProgress::Ready { ordering, .. }) => {
                     probe.associations_match = Some(ordering == std::cmp::Ordering::Equal);
                     // Keep the completed source workspace for post-guard retirement.
                 }
-                Err(failure) if failure.is_storage_refusal() => return Ok(Ok(false)),
+                Err(failure) if failure.is_storage_refusal() => {
+                    return Ok(Ok(SelectedTraceProbeStep::Retry));
+                }
                 Err(_) => return Ok(Err(Outcome::Retired)),
             }
         }
@@ -82937,10 +82979,10 @@ impl ProcessKernel {
             _ => None,
         };
         let Some(Destination::Module { module, state }) = selected else {
-            return Ok(Ok(true));
+            return Ok(Ok(SelectedTraceProbeStep::Ready));
         };
         if module.as_str() == "erl_tracer" {
-            return Ok(Ok(true));
+            return Ok(Ok(SelectedTraceProbeStep::Ready));
         }
         if probe.callback.is_none() {
             let selected = match admission.qualify_old_module(&module) {
@@ -82963,27 +83005,43 @@ impl ProcessKernel {
             .as_mut()
             .expect("one selected callback is retained");
         if callback.enabled.is_some() {
-            return Ok(Ok(true));
+            return Ok(Ok(SelectedTraceProbeStep::Ready));
         }
         if let Some(session) = callback.state.take() {
             match session.resume(1) {
-                Progress::Pending { session, .. } => {
+                Progress::Pending {
+                    session,
+                    work_charged,
+                    ..
+                } => {
                     callback.state = Some(session);
-                    return Ok(Ok(false));
+                    return Ok(Ok(if work_charged == 0 {
+                        SelectedTraceProbeStep::Retry
+                    } else {
+                        SelectedTraceProbeStep::Advanced
+                    }));
                 }
                 Progress::NeedCapacity {
                     session, request, ..
                 } => {
+                    let mut advanced = false;
                     callback.state = Some(match request {
                         Capacity::CursorWork(required) => {
                             match session.reserve_cursor_capacity(required) {
-                                Ok(session) => session,
+                                Ok(session) => {
+                                    advanced = true;
+                                    session
+                                }
                                 Err(failure) => failure.session,
                             }
                         }
                         Capacity::DocumentWork(_) => session,
                     });
-                    return Ok(Ok(false));
+                    return Ok(Ok(if advanced {
+                        SelectedTraceProbeStep::Advanced
+                    } else {
+                        SelectedTraceProbeStep::Retry
+                    }));
                 }
                 Progress::Failed { source, .. } => {
                     // The request still retains this exact State and its resource edges.
@@ -83045,7 +83103,7 @@ impl ProcessKernel {
                     | NifCallOutcome::Panicked => true,
                 });
                 callback.result = Some(outcome);
-                Ok(Ok(true))
+                Ok(Ok(SelectedTraceProbeStep::Ready))
             }
             Err(_) => Ok(Err(Outcome::Retired)),
         }
@@ -83084,8 +83142,10 @@ impl ProcessKernel {
                 admission,
                 probe,
             ) {
-                Ok(Ok(false)) => return None,
-                Ok(Ok(true)) => {}
+                Ok(Ok(SelectedTraceProbeStep::Advanced | SelectedTraceProbeStep::Retry)) => {
+                    return None;
+                }
+                Ok(Ok(SelectedTraceProbeStep::Ready)) => {}
                 Ok(Err(outcome)) => return Some((outcome, None)),
                 Err(incident) => return Some((Outcome::Retired, Some(incident))),
             }
@@ -83731,6 +83791,7 @@ impl ProcessKernel {
         &mut self,
         resident_pid: &DreamPid,
         allow_selected_system_task_service: bool,
+        #[cfg(feature = "beam")] mut trace_progress: Option<&mut bool>,
         #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
         #[cfg(feature = "beam")] deliveries: Option<
             &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
@@ -84094,14 +84155,21 @@ impl ProcessKernel {
                             admission,
                             probe,
                         ) {
-                            Ok(Ok(false)) => None,
-                            Ok(Ok(true)) => self.settle_selected_owner_trace_change(
-                                &resident_pid,
-                                &snapshot,
-                                port_table.as_deref(),
-                                Some(admission),
-                                Some(probe),
-                            ),
+                            Ok(Ok(SelectedTraceProbeStep::Advanced)) => {
+                                if let Some(progress) = trace_progress.as_deref_mut() {
+                                    *progress = true;
+                                }
+                                None
+                            }
+                            Ok(Ok(SelectedTraceProbeStep::Retry)) => None,
+                            Ok(Ok(SelectedTraceProbeStep::Ready)) => self
+                                .settle_selected_owner_trace_change(
+                                    &resident_pid,
+                                    &snapshot,
+                                    port_table.as_deref(),
+                                    Some(admission),
+                                    Some(probe),
+                                ),
                             Ok(Err(outcome)) => Some((outcome, None)),
                             Err(incident) => Some((
                                 dreamvm_error::SelectedTraceChangeOutcome::Retired,

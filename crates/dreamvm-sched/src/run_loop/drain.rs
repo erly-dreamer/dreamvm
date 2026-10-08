@@ -1037,6 +1037,7 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         service_authority: bool,
+        trace_progress: &mut bool,
     ) -> bool {
         if self
             .kernel
@@ -1176,7 +1177,7 @@ impl Scheduler {
                 .with_resident(pid, dreamvm_process::Process::has_pending_signals)
                 .unwrap_or(false)
             {
-                match self.fold_parked_signals(pid) {
+                match self.fold_parked_signals_with_progress(pid, trace_progress) {
                     ParkedFoldOutcome::Drained => {
                         if self.kernel.resident_has_pending_relationship_trace(pid) {
                             return false;
@@ -1219,7 +1220,7 @@ impl Scheduler {
                     process.status = ProcessStatus::Waiting
                 });
             }
-            match self.fold_parked_signals(pid) {
+            match self.fold_parked_signals_with_progress(pid, trace_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {
                         return false;
@@ -1271,7 +1272,7 @@ impl Scheduler {
                 })
                 .unwrap_or(false)
         {
-            match self.fold_parked_signals(pid) {
+            match self.fold_parked_signals_with_progress(pid, trace_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {
                         return false;
@@ -1323,7 +1324,7 @@ impl Scheduler {
             // signal back and forth forever. Arrival publication can already
             // have changed Waiting to Runnable; the same Service still owns
             // that prefix and must fold it before ordinary dispatch resumes.
-            match self.fold_parked_signals(pid) {
+            match self.fold_parked_signals_with_progress(pid, trace_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {
                         return false;
@@ -1431,7 +1432,7 @@ impl Scheduler {
                         // The target of port_connect/2 can be this same parked
                         // caller. Serve its grant through the original FIFO;
                         // the accepted Home result alone resumes bytecode.
-                        match self.fold_parked_signals(pid) {
+                        match self.fold_parked_signals_with_progress(pid, trace_progress) {
                             ParkedFoldOutcome::Drained => {
                                 if self.kernel.resident_has_pending_relationship_trace(pid) {
                                     return false;
@@ -1475,7 +1476,7 @@ impl Scheduler {
                     })
                     .unwrap_or(false)
                 {
-                    match self.fold_parked_signals(pid) {
+                    match self.fold_parked_signals_with_progress(pid, trace_progress) {
                         ParkedFoldOutcome::Drained => {
                             if self.kernel.resident_has_pending_relationship_trace(pid) {
                                 return false;
@@ -1955,6 +1956,7 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 continue;
             }
+            let mut trace_progress = false;
             let completed = match self
                 .kernel
                 .drain_selected_resident_staging_with_tracer_context(
@@ -2008,7 +2010,7 @@ impl Scheduler {
                             }
                         }
                     } else {
-                        self.finish_drained_resident_signal_wakeup(&pid, true)
+                        self.finish_drained_resident_signal_wakeup(&pid, true, &mut trace_progress)
                     }
                 }
                 crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
@@ -2048,7 +2050,7 @@ impl Scheduler {
                             }
                         }
                     } else {
-                        self.finish_drained_resident_signal_wakeup(&pid, true)
+                        self.finish_drained_resident_signal_wakeup(&pid, true, &mut trace_progress)
                     }
                 }
             };
@@ -2058,8 +2060,16 @@ impl Scheduler {
                 continue;
             }
 
-            let next_attempt = observed.retry.attempt.saturating_add(1);
-            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+            let next_attempt = if trace_progress {
+                0
+            } else {
+                observed.retry.attempt.saturating_add(1)
+            };
+            let delay = if trace_progress {
+                0
+            } else {
+                crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt)
+            };
             let deadline = now.saturating_add(delay);
             match self
                 .kernel
@@ -2198,15 +2208,23 @@ impl Scheduler {
     /// signal it reaches and stops at the one that starts the exit;
     /// `erts_proc_sig_handle_exit` then drains what is left.
     fn fold_parked_signals(&mut self, pid: &DreamPid) -> ParkedFoldOutcome {
+        self.fold_parked_signals_with_progress(pid, &mut false)
+    }
+
+    fn fold_parked_signals_with_progress(
+        &mut self,
+        pid: &DreamPid,
+        progress: &mut bool,
+    ) -> ParkedFoldOutcome {
         {
             // Selected signal payloads and live tokens never cross back into
             // the interpreter. The ProcessKernel owns their exact resident
             // fold and any secondary wake publication under Store authority.
-            let _ = self.kernel.drain_selected_process_signals_with_ports(
+            let _ = self.kernel.drain_selected_signals_with_progress(
                 pid,
-                Some(true),
                 &mut self.io.port_table,
                 &self.env.socket_delivery_registry,
+                progress,
             );
             // A selected owner exit can retain the resident while terminal
             // preparation retries. Terminal selection prevents bytecode
