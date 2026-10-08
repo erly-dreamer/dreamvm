@@ -18,9 +18,8 @@
 //! use nonblocking readiness notifications and never block a scheduler thread.
 //!
 //! These tests compare real `socket:*` calls on DREAM with OTP 29.0.5. The
-//! suite also covers a `gen_tcp {inet_backend, socket}` round-trip; DREAM's
-//! `gen_tcp` BIFs shadow that module, so the backend option is currently a
-//! no-op there.
+//! suite also covers a `gen_tcp {inet_backend, socket}` round-trip through
+//! the loaded OTP backend wrappers and their native socket operations.
 
 mod support;
 
@@ -977,7 +976,10 @@ main(_) ->
         {ok, Got} = gen_tcp:recv(A, 0, 2000),
         gen_tcp:close(C), gen_tcp:close(A), gen_tcp:close(L),
         Got
-    catch Cl:E -> {caught, Cl, E} end,
+    catch Cl:E:Stack ->
+        io:format(standard_error, "BACKEND_ROUNDTRIP_FAILURE ~p:~p ~p~n", [Cl, E, Stack]),
+        {caught, Cl, E}
+    end,
     io:format("backend_roundtrip=~p~n", [R]),
     halt(0).
 "#;
