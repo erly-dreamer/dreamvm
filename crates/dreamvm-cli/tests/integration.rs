@@ -6285,11 +6285,19 @@ fn erl_noshell_s_init_stop_exits_0() {
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     symlink(&bin, &erl_path).expect("create erl symlink");
 
+    // File-backed capture cannot block boot when its output exceeds a pipe.
+    use std::io::{Read, Seek};
+    let mut stdout = tempfile::tempfile().expect("stdout capture");
+    let mut stderr = tempfile::tempfile().expect("stderr capture");
     let mut child = Command::new(&erl_path)
         .args(["-noshell", "-s", "init", "stop"])
         .env("DREAM_OTP_ROOT", &otp_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(
+            stdout.try_clone().expect("clone stdout capture"),
+        ))
+        .stderr(Stdio::from(
+            stderr.try_clone().expect("clone stderr capture"),
+        ))
         .spawn()
         .expect("spawn erl -noshell -s init stop");
 
@@ -6308,14 +6316,24 @@ fn erl_noshell_s_init_stop_exits_0() {
     // Kill if still running (avoid leaving the child dangling).
     let _ = child.kill();
     let _ = child.wait();
-
-    let status = status.expect(
-        "`erl -noshell -s init stop` did not exit within 10s (hang detected -- \
-         likely -s was warned-and-skipped instead of dispatched)",
+    stdout.rewind().expect("rewind stdout");
+    stderr.rewind().expect("rewind stderr");
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    stdout.read_to_end(&mut stdout_bytes).expect("read stdout");
+    stderr.read_to_end(&mut stderr_bytes).expect("read stderr");
+    let captured = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&stdout_bytes),
+        String::from_utf8_lossy(&stderr_bytes)
     );
+
+    let status = status.unwrap_or_else(|| {
+        panic!("erl_noshell_s_init_stop_exits_0 did not exit within 10s\n{captured}")
+    });
     assert!(
         status.success(),
-        "`erl -noshell -s init stop` must exit 0, got {status:?}"
+        "`erl -noshell -s init stop` must exit 0, got {status:?}\n{captured}"
     );
 }
 
@@ -6339,11 +6357,19 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     };
 
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    // File-backed capture cannot block boot when its output exceeds a pipe.
+    use std::io::{Read, Seek};
+    let mut stdout = tempfile::tempfile().expect("stdout capture");
+    let mut stderr = tempfile::tempfile().expect("stderr capture");
     let mut child = Command::new(&bin)
         .args(["erl", "--", "-noshell", "-run", "init", "stop"])
         .env("DREAM_OTP_ROOT", &otp_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(
+            stdout.try_clone().expect("clone stdout capture"),
+        ))
+        .stderr(Stdio::from(
+            stderr.try_clone().expect("clone stderr capture"),
+        ))
         .spawn()
         .expect("spawn dreamvm erl -noshell -run init stop");
 
@@ -6361,14 +6387,24 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
 
     let _ = child.kill();
     let _ = child.wait();
-
-    let status = status.expect(
-        "`dreamvm erl -- -noshell -run init stop` did not exit within 10s \
-         (hang detected -- likely -run was warned-and-skipped)",
+    stdout.rewind().expect("rewind stdout");
+    stderr.rewind().expect("rewind stderr");
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    stdout.read_to_end(&mut stdout_bytes).expect("read stdout");
+    stderr.read_to_end(&mut stderr_bytes).expect("read stderr");
+    let captured = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&stdout_bytes),
+        String::from_utf8_lossy(&stderr_bytes)
     );
+
+    let status = status.unwrap_or_else(|| {
+        panic!("dream_erl_noshell_run_init_stop_exits_0 did not exit within 10s\n{captured}")
+    });
     assert!(
         status.success(),
-        "`dreamvm erl -- -noshell -run init stop` must exit 0, got {status:?}"
+        "`dreamvm erl -- -noshell -run init stop` must exit 0, got {status:?}\n{captured}"
     );
 }
 
