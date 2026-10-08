@@ -67500,18 +67500,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|context| context.term_context)
             .ok_or(InterpError::MissingLexicalTermLender)?;
         let module = with_selected_resident_term(terms, module_word, |value| {
-            value.as_atom().map_err(|_| ())
+            let Some(index) = value.atom_registry_index() else {
+                return Ok(None);
+            };
+            dreamvm_term::atom_registry::resolve(index)
+                .map(|entry| Some(entry.atom_index().clone()))
+                .ok_or(())
         })
         .map_err(|_| InterpError::MalformedLexicalOperand)?;
         let function = with_selected_resident_term(terms, function_word, |value| {
-            value.as_atom().map_err(|_| ())
+            let Some(index) = value.atom_registry_index() else {
+                return Ok(None);
+            };
+            dreamvm_term::atom_registry::resolve(index)
+                .map(|entry| Some(entry.atom_index().clone()))
+                .ok_or(())
         })
         .map_err(|_| InterpError::MalformedLexicalOperand)?;
         Ok(match (module, function) {
-            (Some(module), Some(function)) => Some((
-                AtomIndex::pack(module, 0, 0),
-                AtomIndex::pack(function, 0, 0),
-            )),
+            // These names can become original arguments to a loaded error
+            // handler. Preserve their real resident registry coordinates;
+            // name-only lookup wrappers with a dummy index cannot be repacked.
+            (Some(module), Some(function)) => Some((module, function)),
             _ => None,
         })
     }
