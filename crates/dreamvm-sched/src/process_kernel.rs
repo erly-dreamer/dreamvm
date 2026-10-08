@@ -77429,20 +77429,23 @@ impl ProcessKernel {
                         return RustHostSelectedSendDrive::Installed;
                     }
                     RustHostResidentSendSettlement::Retry(mut pending) => {
-                        if let Err(incident) =
-                            self.advance_rust_host_send_trace_event(port_table, &mut pending)
+                        let channel_committed = match self
+                            .advance_rust_host_send_trace_event(port_table, &mut pending)
                         {
-                            return Self::fatal_rust_host_selected_send(
-                                PendingSelectedRustHostSend::from_state_for(
-                                    purpose,
-                                    PendingSelectedRustHostSendState::Prepared(pending),
-                                ),
-                                Failure::Publication,
-                                incident.is_some(),
-                                incident,
-                            );
-                        }
-                        return self.restore_rust_host_selected_send(
+                            Ok(committed) => committed,
+                            Err(incident) => {
+                                return Self::fatal_rust_host_selected_send(
+                                    PendingSelectedRustHostSend::from_state_for(
+                                        purpose,
+                                        PendingSelectedRustHostSendState::Prepared(pending),
+                                    ),
+                                    Failure::Publication,
+                                    incident.is_some(),
+                                    incident,
+                                );
+                            }
+                        };
+                        let restored = self.restore_rust_host_selected_send(
                             pid,
                             directory,
                             key,
@@ -77451,6 +77454,12 @@ impl ProcessKernel {
                                 PendingSelectedRustHostSendState::Prepared(pending),
                             ),
                         );
+                        return match restored {
+                            RustHostSelectedSendDrive::Retry if channel_committed => {
+                                RustHostSelectedSendDrive::PhaseAdvanced
+                            }
+                            outcome => outcome,
+                        };
                     }
                     RustHostResidentSendSettlement::FatalRetiring {
                         retirement_incident,
@@ -77497,19 +77506,24 @@ impl ProcessKernel {
     }
 
     /// The host FIFO holder is withdrawn here, with no resident or registry loan.
+    /// True reports only a committed channel reply awaiting its final cleanup.
     #[cfg(feature = "beam")]
     fn advance_rust_host_send_trace_event(
         &mut self,
         port_table: Option<&mut dreamvm_port::PortTable>,
         pending: &mut crate::task::PendingResidentSend,
-    ) -> Result<(), Option<crate::host_attachment::HostPanic>> {
+    ) -> Result<bool, Option<crate::host_attachment::HostPanic>> {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
-        if self.commit_selected_channel_reply_after_loan(pending)? {
-            return Ok(());
+        match self.commit_selected_channel_reply_after_loan(pending) {
+            Ok(true) => return Ok(true),
+            // Cleanup capacity refusal precedes all channel publication effects.
+            Err(None) => return Ok(false),
+            Err(incident @ Some(_)) => return Err(incident),
+            Ok(false) => {}
         }
         let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {
-            return Ok(());
+            return Ok(false);
         };
         if ordinary
             .iter()
@@ -77522,7 +77536,7 @@ impl ProcessKernel {
                 .advance_selected_send_port_trace_prefix(table, ordinary)
                 .map_err(Some)?
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         let Some(index) = ordinary.iter().position(|entry| {
@@ -77531,7 +77545,7 @@ impl ProcessKernel {
                 Trace::CustomRecipe { .. } | Trace::ModuleEvent(_) | Trace::CallbackReady(_)
             )
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         let callback = matches!(ordinary[index], Trace::CallbackReady(_));
         let Some((context, scheduler_id)) = self.selected_tracer_runtime() else {
@@ -77561,7 +77575,7 @@ impl ProcessKernel {
             if failed || incident.is_some() {
                 Err(incident)
             } else {
-                Ok(())
+                Ok(false)
             }
         } else {
             let event = if callback {
@@ -77572,7 +77586,7 @@ impl ProcessKernel {
                 Trace::ModuleEvent(event)
             };
             pending.restore_custom_trace_event(index, event);
-            Ok(())
+            Ok(false)
         }
     }
 
