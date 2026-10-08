@@ -730,7 +730,29 @@ impl FragmentCopyPlan {
                 FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
             ));
         }
+        let previous_extent = previous.map_or(0, |(sources, plans)| {
+            sources
+                .iter()
+                .zip(plans)
+                .fold(0_usize, |work, (source, plan)| {
+                    work.saturating_add(1).saturating_add(
+                        plan.objects().len().saturating_mul(
+                            source
+                                .detached_module_literal_origins()
+                                .len()
+                                .saturating_add(1),
+                        ),
+                    )
+                })
+        });
+        let prequalification_lookup_work = resident
+            .literal_origins
+            .len()
+            .saturating_add(previous_extent)
+            .saturating_add(1)
+            .saturating_mul(128);
         let mut all_reused = source.module_literal_source_origin().is_some();
+        let mut prequalification_lookups = 0_usize;
         for index in 0..source.root_count() {
             if !all_reused {
                 break;
@@ -745,14 +767,25 @@ impl FragmentCopyPlan {
                 all_reused = false;
                 break;
             }
-            let coordinate = match resident.lookup_literal_origin(vm, source, root)? {
-                Some(coordinate) => Some(coordinate),
-                None => match previous {
-                    Some(previous) => {
-                        LiveB5Source::lookup_planned_literal_origin(vm, source, root, previous)?
-                    }
-                    None => None,
-                },
+            prequalification_lookups = prequalification_lookups.saturating_add(1);
+            let coordinate =
+                resident
+                    .lookup_literal_origin(vm, source, root)
+                    .and_then(|coordinate| match coordinate {
+                        Some(coordinate) => Ok(Some(coordinate)),
+                        None => match previous {
+                            Some(previous) => LiveB5Source::lookup_planned_literal_origin(
+                                vm, source, root, previous,
+                            ),
+                            None => Ok(None),
+                        },
+                    });
+            let coordinate = match coordinate {
+                Ok(coordinate) => coordinate,
+                Err(failure) => {
+                    charge(prequalification_lookups.saturating_mul(prequalification_lookup_work));
+                    return Err(failure);
+                }
             };
             all_reused = coordinate.is_some();
         }
@@ -760,21 +793,6 @@ impl FragmentCopyPlan {
             // Prequalification and the two ordinary planning lookups may each
             // scan the complete origin metadata. Account for that extent, not
             // the immutable backing graph whose objects are never visited.
-            let previous_extent = previous.map_or(0, |(sources, plans)| {
-                sources
-                    .iter()
-                    .zip(plans)
-                    .fold(0_usize, |work, (source, plan)| {
-                        work.saturating_add(1).saturating_add(
-                            plan.objects().len().saturating_mul(
-                                source
-                                    .detached_module_literal_origins()
-                                    .len()
-                                    .saturating_add(1),
-                            ),
-                        )
-                    })
-            });
             let lookup_extent = resident
                 .literal_origins
                 .len()
@@ -795,6 +813,9 @@ impl FragmentCopyPlan {
             // Root setup and the selected traversal are work. Retaining the
             // whole immutable module backing does not visit its other roots.
             charge(source.root_count().saturating_mul(128));
+            // A tuple/cons miss may already have searched the origin ledger
+            // before selecting discovery. Keep that completed attempt's debit.
+            charge(prequalification_lookups.saturating_mul(prequalification_lookup_work));
         }
         Self::prepare_with_map_mode(
             source,
