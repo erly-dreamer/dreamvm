@@ -365,6 +365,120 @@ pub(crate) struct PreparedSelectedOffVmEval {
 }
 
 #[cfg(feature = "beam")]
+struct PreparedClockOffsetNotifications<OwnerLocal> {
+    generation: u64,
+    deliveries: Vec<dreamvm_process::PreparedTimeOffsetDelivery<OwnerLocal>>,
+}
+
+// Snapshot only canonical locator identities. Offset construction and every
+// destination admission happen after the cohort loan has been released.
+#[cfg(feature = "beam")]
+fn prepare_clock_offset_notifications<O: dreamvm_process::ResidentOwner>(
+    owner: &mut O,
+    vm: &dreamvm_bif_erlang::vm_registries::VmRegistries,
+    offset: Option<dreamvm_timer::OffsetChange>,
+) -> Result<PreparedClockOffsetNotifications<O::PreparedOwnerLocalArrival>, ()> {
+    let (generation, locators) = {
+        let cohort = vm.clock_monitors.lock();
+        let mut locators = Vec::new();
+        let count = if offset.is_some() {
+            cohort.entries().len()
+        } else {
+            0
+        };
+        locators.try_reserve_exact(count).map_err(|_| ())?;
+        locators.extend(
+            cohort
+                .entries()
+                .iter()
+                .take(count)
+                .map(|entry| (entry.observer.clone(), entry.reference.clone())),
+        );
+        (cohort.generation(), locators)
+    };
+    let mut deliveries = Vec::new();
+    deliveries
+        .try_reserve_exact(locators.len())
+        .map_err(|_| ())?;
+    if locators.is_empty() {
+        return Ok(PreparedClockOffsetNotifications {
+            generation,
+            deliveries,
+        });
+    }
+    let offset = offset
+        .expect("a notification cohort has an original offset change")
+        .current_ns;
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+        let value = builder.signed_integer(offset)?;
+        builder.select_result(value)
+    })
+    .map_err(|_| ())?;
+    let (source, incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+        owner.state().term_domain_lease(),
+        Vec::new(),
+        plan,
+        |atom: erly_symbols::Atom| owner.state().atom_table().intern(atom.as_str()),
+    ) {
+        Ok(built) => built,
+        Err(failure) => {
+            if let Some(incident) = retire_selected_send_values(failure) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(());
+        }
+    };
+    if incident {
+        tracing::error!(target: "dreamvm_sched::clock", "offset construction contained source retirement panic");
+    }
+    let result = (|| {
+        for (observer, reference) in locators {
+            let Some(route) = owner.state().prepare_resident_delivery_route(&observer)? else {
+                continue;
+            };
+            let mut roots =
+                dreamvm_term::OwnedTermCohort::reserve_exact_storage(1).map_err(|_| ())?;
+            roots.push(source.clone());
+            let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots).map_err(|_| ())?;
+            let recipe = match dreamvm_process::ResidentSignalPublicationRecipe::time_offset_change(
+                reference, roots,
+            ) {
+                Ok(recipe) => recipe,
+                Err(rejection) => {
+                    if let Some(incident) = retire_selected_send_values((route, rejection)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(());
+                }
+            };
+            match dreamvm_process::prepare_time_offset_delivery(owner, route, recipe) {
+                Ok(delivery) => deliveries.push(delivery),
+                Err(rejected) => {
+                    if let Some(incident) = retire_selected_send_values(rejected) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(());
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Some(incident) = retire_selected_send_values(source) {
+        crate::host_attachment::retire_panic_contained(incident);
+    }
+    if result.is_err() {
+        if let Some(incident) = retire_selected_send_values(deliveries) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        return Err(());
+    }
+    Ok(PreparedClockOffsetNotifications {
+        generation,
+        deliveries,
+    })
+}
+
+#[cfg(feature = "beam")]
 fn off_vm_monitor_target_to_send_dest(target: &OffVmRemoteChannelTarget) -> SendDest {
     match target {
         OffVmRemoteChannelTarget::Pid(pid) => SendDest::RemotePid(pid.clone()),
@@ -2184,6 +2298,10 @@ enum PreparedSelectedProcessBifRelationship {
         setup: PreparedSelectedProcessMonitor,
         options: PreparedSelectedProcessMonitorOptions,
     },
+    TimeOffsetDemonitor {
+        reference: DreamRef,
+        flush: bool,
+    },
     Demonitor {
         reference: Option<DreamRef>,
         target: Option<DreamPid>,
@@ -3626,6 +3744,7 @@ struct PreparedSelectedProcessMonitorOptions {
 #[allow(clippy::large_enum_variant)]
 enum PreparedSelectedProcessMonitor {
     SelfTarget,
+    TimeOffset,
     Immediate {
         origin: OutgoingMonitorTarget,
         down: dreamvm_process::PreparedResidentSignalDelivery,
@@ -42072,6 +42191,95 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         }
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        if matches!(flag, Flag::TimeOffset) {
+            loop {
+                let update = vm
+                    .clock
+                    .prepare_finalize()
+                    .map_err(|_| Failure::TerminalInstall)?;
+                let prior = update
+                    .prior_offset_state()
+                    .ok_or(Failure::TerminalInstall)?;
+                let name = match prior {
+                    dreamvm_timer::TimeOffsetState::Preliminary => "preliminary",
+                    dreamvm_timer::TimeOffsetState::Final => "final",
+                    dreamvm_timer::TimeOffsetState::Volatile => "volatile",
+                };
+                let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let prior = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(prior)
+                })
+                .map_err(|_| Failure::TerminalInstall)?;
+                let built =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                report_running_resident_stateless_build_retirement(
+                    built.retirement_incident,
+                    "clock-finalization-prior-value",
+                );
+                let prepared = prepare_clock_offset_notifications(
+                    &mut self.context,
+                    vm,
+                    update.offset_change(),
+                )
+                .map_err(|_| Failure::TerminalInstall)?;
+                let mut deferred = Vec::new();
+                if deferred
+                    .try_reserve_exact(prepared.deliveries.len())
+                    .is_err()
+                {
+                    if let Some(incident) = retire_selected_send_values(prepared) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(Failure::TerminalInstall);
+                }
+                let cohort = vm.clock_monitors.lock();
+                if cohort.generation() != prepared.generation {
+                    drop(cohort);
+                    if let Some(incident) = retire_selected_send_values(prepared) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    continue;
+                }
+                let clock = match vm.clock.admit(update) {
+                    Ok(clock) => clock,
+                    Err(rejected) => {
+                        drop(cohort);
+                        if let Some(incident) = retire_selected_send_values(prepared) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        if rejected.reason == dreamvm_timer::ClockError::StaleUpdate {
+                            continue;
+                        }
+                        return Err(Failure::TerminalInstall);
+                    }
+                };
+                if let Err(failure) = task
+                    .interp
+                    .finish_direct_process_bif_return_build(call, built.built)
+                {
+                    drop(clock);
+                    drop(cohort);
+                    if let Some(incident) = retire_selected_send_values(prepared) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(failure);
+                }
+                clock.commit();
+                for delivery in prepared.deliveries {
+                    deferred.push(dreamvm_process::enqueue_prepared_time_offset_delivery(
+                        &mut self.context,
+                        delivery,
+                    ));
+                }
+                drop(cohort);
+                for delivery in deferred {
+                    if let Err(incident) = delivery.finish(&mut self.context) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                return Ok(RunningSelectedProcessBifSettlement::Continue);
+            }
+        }
         let _setter = vm.system_flags.lock_selected_setter();
         let defaults = vm.spawn_defaults.get();
         let total = vm.total_schedulers.load(Ordering::Relaxed);
@@ -42477,7 +42685,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
                 Flag::ResetSeqTrace => boolean(true),
                 Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
-                Flag::TimeOffset => Prior::Atom(erly_symbols::Atom::known("volatile")),
+                Flag::TimeOffset => {
+                    unreachable!("clock finalization uses its original owner transaction")
+                }
                 Flag::CpuTopology { .. } => {
                     unreachable!("topology uses the canonical owned-value transaction")
                 }
@@ -42578,7 +42788,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     unreachable!("reset settles through its admitted owner fences")
                 }
                 Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
-                Flag::MultiScheduling(_) | Flag::TimeOffset => {}
+                Flag::MultiScheduling(_) => {}
+                Flag::TimeOffset => unreachable!("clock finalization has already settled"),
                 Flag::CpuTopology { .. } => unreachable!("topology has already settled"),
             }
             *setter =
@@ -43263,12 +43474,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         let demonitor_flush = match effect.as_ref() {
-            Some(dreamvm_process::SelectedProcessBifEffect::Demonitor { flush: true, .. }) => {
+            Some(dreamvm_process::SelectedProcessBifEffect::Demonitor {
+                reference,
+                flush: true,
+                ..
+            }) => {
+                let persistent = reference
+                    .as_ref()
+                    .is_some_and(|reference| self.process().has_time_offset_monitor(reference));
                 let multi = self
                     .context
                     .state
                     .arc_atom_table()
-                    .intern("false")
+                    .intern(if persistent { "true" } else { "false" })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 Some(task.interp.prepare_direct_demonitor_flush(&call, multi)?)
             }
@@ -43558,6 +43776,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
 
+                let mut clock_retirement = None;
+                let clock_registry = self.context.state.clock_monitor_registry();
+                let clock_relationship = prepared_publication
+                    .as_ref()
+                    .and_then(|publication| publication.effect.relationship.as_ref());
+                let mut clock_cohort = match clock_relationship {
+                    Some(PreparedSelectedProcessBifRelationship::Monitor {
+                        setup: PreparedSelectedProcessMonitor::TimeOffset,
+                        ..
+                    })
+                    | Some(PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
+                        ..
+                    }) => Some(clock_registry.lock()),
+                    _ => None,
+                };
+                if let Some(cohort) = &mut clock_cohort {
+                    match clock_relationship {
+                        Some(PreparedSelectedProcessBifRelationship::Monitor {
+                            reference, ..
+                        }) => cohort
+                            .prepare_insert(reference)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                        Some(PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
+                            reference,
+                            ..
+                        }) => {
+                            if !cohort
+                                .prepare_remove(&self.process().pid, reference)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                            {
+                                return Err(ResidentStatelessBifFailure::TerminalInstall);
+                            }
+                        }
+                        _ => {
+                            unreachable!("clock cohort belongs to the exact prepared relationship")
+                        }
+                    }
+                }
                 let (terminal, retirement_incident) = match prepared_terminal {
                     PreparedDirectTerminal::ReturnArgument(index) => (
                         task.interp
@@ -43608,6 +43864,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ),
                 };
                 if let Err(failure) = terminal {
+                    drop(clock_cohort);
                     report_running_resident_stateless_build_retirement(
                         retirement_incident,
                         "direct-process-bif",
@@ -43640,22 +43897,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         resume_ip,
                     });
                 }
-                let settlement =
-                    match self.commit_running_selected_process_bif_effect(prepared_publication) {
-                        RunningSelectedProcessBifEffectCommit::Committed => {
-                            Ok(RunningSelectedProcessBifSettlement::Continue)
-                        }
-                        RunningSelectedProcessBifEffectCommit::TraceDelivered(start) => {
-                            Ok(RunningSelectedProcessBifSettlement::TraceDelivered(start))
-                        }
-                        RunningSelectedProcessBifEffectCommit::PostpublicationIncident(
-                            containment,
-                        ) => Ok(
+                let settlement = match self.commit_running_selected_process_bif_effect_with_clock(
+                    prepared_publication,
+                    clock_cohort.as_mut(),
+                    &mut clock_retirement,
+                ) {
+                    RunningSelectedProcessBifEffectCommit::Committed => {
+                        Ok(RunningSelectedProcessBifSettlement::Continue)
+                    }
+                    RunningSelectedProcessBifEffectCommit::TraceDelivered(start) => {
+                        Ok(RunningSelectedProcessBifSettlement::TraceDelivered(start))
+                    }
+                    RunningSelectedProcessBifEffectCommit::PostpublicationIncident(containment) => {
+                        Ok(
                             RunningSelectedProcessBifSettlement::PostpublicationIncident(
                                 containment,
                             ),
-                        ),
-                    };
+                        )
+                    }
+                };
+                drop(clock_cohort);
+                drop(clock_retirement);
                 report_running_resident_stateless_build_retirement(
                     retirement_incident,
                     "direct-process-bif",
@@ -48796,9 +49058,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedMonitorTarget as Target;
         use dreamvm_process::signal_queue::MonitorObject;
+        if matches!(&target, Target::TimeOffset) {
+            self.process_mut()
+                .try_reserve_selected_process_monitor_origin()
+                .map_err(|_| Failure::TerminalInstall)?;
+            return Ok(PreparedSelectedProcessMonitor::TimeOffset);
+        }
         let observer = self.process().pid.clone();
         let local_node = self.context.state.local_node();
         let (resolved, object, origin, remote_node, registered_name) = match target {
+            Target::TimeOffset => unreachable!("persistent clock target prepared above"),
             Target::Pid(pid) => {
                 let local = pid.local_parts(self.identity_domain()).is_some();
                 let peer = (!local && pid.node_atom() != local_node).then(|| pid.node_atom());
@@ -48996,6 +49265,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         origin: OutgoingMonitorTarget,
     ) {
         match origin {
+            OutgoingMonitorTarget::TimeOffset => self
+                .process_mut()
+                .commit_selected_time_offset_monitor_origin(reference),
             OutgoingMonitorTarget::Pid(target) => self
                 .process_mut()
                 .commit_selected_process_monitor_origin(reference, target),
@@ -49020,8 +49292,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         reference: DreamRef,
         setup: PreparedSelectedProcessMonitor,
+        clock_cohort: Option<&mut dreamvm_process::clock_monitor::ClockMonitorRegistryGuard<'_>>,
     ) -> Result<(), ()> {
         match setup {
+            PreparedSelectedProcessMonitor::TimeOffset => {
+                let cohort =
+                    clock_cohort.expect("clock monitor terminal retains its admitted cohort");
+                let observer = self.process().pid.clone();
+                self.process_mut()
+                    .commit_selected_time_offset_monitor_origin(reference.clone());
+                cohort.insert_prepared(dreamvm_process::clock_monitor::ClockMonitorLocator {
+                    observer,
+                    reference,
+                });
+                Ok(())
+            }
             PreparedSelectedProcessMonitor::SelfTarget => Ok(()),
             PreparedSelectedProcessMonitor::Immediate { origin, down } => {
                 self.commit_running_selected_process_monitor_origin(reference, origin);
@@ -49637,7 +49922,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_process::SelectedProcessBifEffect::Demonitor {
                 reference,
-                flush: _,
+                flush,
                 info: _,
             } => {
                 let observer = self.process().pid.clone();
@@ -49647,6 +49932,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .and_then(|rare| rare.monitors_out.get(reference))
                         .cloned()
                 });
+                if matches!(&origin, Some(OutgoingMonitorTarget::TimeOffset)) {
+                    return Ok(PreparedSelectedProcessBifEffect {
+                        request: None,
+                        failure_reply: None,
+                        pg_request: None,
+                        trace_delivered: None,
+                        relationship: Some(
+                            PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
+                                reference: reference.expect("clock origin retains its reference"),
+                                flush,
+                            },
+                        ),
+                    });
+                }
                 let (target, distribution) = match origin {
                     Some(OutgoingMonitorTarget::Pid(target))
                         if target.local_parts(self.identity_domain()).is_none() =>
@@ -49693,6 +49992,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Some(OutgoingMonitorTarget::Name {
                         resolved_local_pid, ..
                     }) => (resolved_local_pid, None),
+                    Some(OutgoingMonitorTarget::TimeOffset) => {
+                        unreachable!("clock withdrawal prepared above")
+                    }
                     None => (None, None),
                 };
                 let (target, delivery) = match target {
@@ -50357,6 +50659,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn commit_prepared_selected_process_bif_effect(
         &mut self,
         effect: PreparedSelectedProcessBifEffect,
+        mut clock_cohort: Option<
+            &mut dreamvm_process::clock_monitor::ClockMonitorRegistryGuard<'_>,
+        >,
+        clock_retirement: &mut Option<dreamvm_process::clock_monitor::ClockMonitorLocator>,
     ) -> Result<Option<crate::io::SelectedTraceDeliveredStartBatch>, ()> {
         let PreparedSelectedProcessBifEffect {
             request,
@@ -50367,6 +50673,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = effect;
         if let Some(relationship) = relationship {
             match relationship {
+                PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
+                    reference,
+                    flush,
+                } => {
+                    let observer = self.process().pid.clone();
+                    let cohort = clock_cohort
+                        .as_deref_mut()
+                        .expect("clock withdrawal retains its admitted cohort");
+                    let locator = cohort.remove_prepared(&observer, &reference);
+                    ResidentCallbackContext::commit_selected_process_demonitor(
+                        &mut self.context,
+                        &observer,
+                        None,
+                        &reference,
+                        flush,
+                    );
+                    *clock_retirement = Some(locator);
+                }
                 PreparedSelectedProcessBifRelationship::GroupLeader { operation, connect } => {
                     if let Some(connect) = connect {
                         connect.commit();
@@ -50448,7 +50772,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             rare.alias_monitors_out.insert(reference.clone(), mode);
                         }
                     }
-                    self.commit_running_selected_process_monitor(reference, setup)?;
+                    self.commit_running_selected_process_monitor(
+                        reference,
+                        setup,
+                        clock_cohort.as_deref_mut(),
+                    )?;
                 }
                 PreparedSelectedProcessBifRelationship::Demonitor {
                     reference,
@@ -50551,11 +50879,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         publication: Option<PreparedSelectedProcessBifPublication>,
     ) -> RunningSelectedProcessBifEffectCommit {
+        let mut clock_retirement = None;
+        let result = self.commit_running_selected_process_bif_effect_with_clock(
+            publication,
+            None,
+            &mut clock_retirement,
+        );
+        assert!(
+            clock_retirement.is_none(),
+            "ordinary publication has no clock locator retirement"
+        );
+        result
+    }
+
+    fn commit_running_selected_process_bif_effect_with_clock(
+        &mut self,
+        publication: Option<PreparedSelectedProcessBifPublication>,
+        clock_cohort: Option<&mut dreamvm_process::clock_monitor::ClockMonitorRegistryGuard<'_>>,
+        clock_retirement: &mut Option<dreamvm_process::clock_monitor::ClockMonitorLocator>,
+    ) -> RunningSelectedProcessBifEffectCommit {
         match publication {
             Some(PreparedSelectedProcessBifPublication {
                 effect,
                 containment,
-            }) => match self.commit_prepared_selected_process_bif_effect(effect) {
+            }) => match self.commit_prepared_selected_process_bif_effect(
+                effect,
+                clock_cohort,
+                clock_retirement,
+            ) {
                 Ok(Some(start)) => RunningSelectedProcessBifEffectCommit::TraceDelivered(start),
                 Ok(None) => RunningSelectedProcessBifEffectCommit::Committed,
                 Err(()) => {
@@ -81021,6 +81372,38 @@ impl ProcessKernel {
         };
 
         match snapshot {
+            ResidentSignalFoldSnapshot::TimeOffsetChange { ref_id, .. } => {
+                let Some((subscribed, priority)) = self.with_resident(pid, |process| {
+                    (
+                        process.has_time_offset_monitor(&ref_id),
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.priority_monitors_out.contains(&ref_id)),
+                    )
+                }) else {
+                    return SelectedSignalFoldService::Retry;
+                };
+                if !subscribed {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                match self.drive_selected_signal_fold_message(pid, request, priority, None) {
+                    ResidentSignalFoldSliceOutcome::Absent
+                    | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                    ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident,
+                    } => {
+                        if retirement_incident {
+                            self.exit_process(resident_pid, ExitReason::SystemLimit);
+                            SelectedSignalFoldService::Exited
+                        } else {
+                            SelectedSignalFoldService::Progressed
+                        }
+                    }
+                }
+            }
             ResidentSignalFoldSnapshot::Down { ref_id, .. } => {
                 let Some((still_subscribed, priority, deactivate_alias)) =
                     self.with_resident(pid, |process| {
@@ -83530,6 +83913,7 @@ impl ProcessKernel {
                 }
 
                 Signal::Down { .. }
+                | Signal::TimeOffsetChange { .. }
                 | Signal::PortExit { .. }
                 | Signal::AliasMsg { .. }
                 | Signal::ResidentSignalFold { .. } => {
@@ -88333,6 +88717,60 @@ impl ProcessKernel {
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
         };
         ResidentOps::with_callbacks(&mut context, &ResidentCallbackContext::CALLBACKS, None, run)
+    }
+
+    /// Prepare due correction and publish its exact notification cohort before
+    /// another scheduler can admit a later offset update.
+    #[cfg(feature = "beam")]
+    pub(crate) fn service_vm_clock_correction(&mut self) -> Result<(), ()> {
+        let vm = Arc::clone(self.vm_registries.as_ref().ok_or(())?);
+        let Some(update) = vm.clock.prepare_update().map_err(|_| ())? else {
+            return Ok(());
+        };
+        self.with_resident_owner(|owner| {
+            let prepared = prepare_clock_offset_notifications(owner, &vm, update.offset_change())?;
+            let mut deferred = Vec::new();
+            if deferred
+                .try_reserve_exact(prepared.deliveries.len())
+                .is_err()
+            {
+                if let Some(incident) = retire_selected_send_values(prepared) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
+            let cohort = vm.clock_monitors.lock();
+            if cohort.generation() != prepared.generation {
+                drop(cohort);
+                if let Some(incident) = retire_selected_send_values(prepared) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
+            let clock = match vm.clock.admit(update) {
+                Ok(clock) => clock,
+                Err(_) => {
+                    drop(cohort);
+                    if let Some(incident) = retire_selected_send_values(prepared) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(());
+                }
+            };
+            clock.commit();
+            for delivery in prepared.deliveries {
+                deferred.push(dreamvm_process::enqueue_prepared_time_offset_delivery(
+                    owner, delivery,
+                ));
+            }
+            drop(cohort);
+            for delivery in deferred {
+                if let Err(incident) = delivery.finish(owner) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Run one owner-shaped operation against this kernel's resident owner.

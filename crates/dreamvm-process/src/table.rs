@@ -7381,6 +7381,58 @@ fn commit_prepared_selected_owner_exit_publication(
     )
 }
 
+/// Original clock notification with all owner-local seats admitted before commit.
+#[doc(hidden)]
+pub struct PreparedTimeOffsetDelivery<P> {
+    delivery: PreparedResidentSignalDelivery,
+    local: Option<P>,
+    storage: Option<crate::PreparedOwnerLocalArrivalStorage>,
+}
+
+/// Admit the exact original notification before taking the clock cohort guard.
+#[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns the original route and offset recipe"
+)]
+pub fn prepare_time_offset_delivery<O: ResidentOwner>(
+    owner: &mut O,
+    route: PreparedResidentDeliveryRoute,
+    recipe: crate::ResidentSignalPublicationRecipe,
+) -> Result<
+    PreparedTimeOffsetDelivery<O::PreparedOwnerLocalArrival>,
+    (
+        PreparedResidentDeliveryRoute,
+        crate::ResidentSignalPublicationRecipe,
+    ),
+> {
+    assert!(
+        recipe.time_offset_reference().is_some(),
+        "clock preparation keeps its exact recipe"
+    );
+    let (local, storage) = match &route.0 {
+        PreparedResidentDeliveryTarget::OwnerLocal(target) => {
+            let storage = match crate::PreparedOwnerLocalArrivalStorage::try_new() {
+                Ok(storage) => storage,
+                Err(()) => return Err((route, recipe)),
+            };
+            let local = match owner.prepare_owner_local_arrival(target) {
+                Ok(Some(local)) => local,
+                Ok(None) | Err(()) => return Err((route, recipe)),
+            };
+            (Some(local), Some(storage))
+        }
+        PreparedResidentDeliveryTarget::Routed(_) => (None, None),
+    };
+    route
+        .prepare_signal_recipe_recover(recipe)
+        .map(|delivery| PreparedTimeOffsetDelivery {
+            delivery,
+            local,
+            storage,
+        })
+}
+
 /// Commit one stable selected delivery and its wake as one admission unit.
 #[doc(hidden)]
 pub fn commit_prepared_resident_signal_delivery(

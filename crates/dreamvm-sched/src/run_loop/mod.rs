@@ -4359,6 +4359,10 @@ impl Scheduler {
             .claim_resident_home()
             .expect("a scheduler run entry keeps its fixed Store home");
 
+        // A refused correction leaves the original offset unchanged. Its due
+        // owner remains eligible on the next scheduler turn.
+        let _ = self.kernel.service_vm_clock_correction();
+
         // A retry restored during this external scheduler call must cross a
         // real scheduling boundary before it is polled again. Retain only its
         // PID across inner stale-lane retries; the process owns the exact
