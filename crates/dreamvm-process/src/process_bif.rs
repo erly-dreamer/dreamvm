@@ -1047,6 +1047,8 @@ pub enum SelectedMonitorTarget {
         name: erly_symbols::Atom,
         node: erly_symbols::Atom,
     },
+    /// Persistent monitor of this VM's canonical clock service.
+    TimeOffset,
 }
 
 /// One fully validated `erlang:process_flag/2` transition.

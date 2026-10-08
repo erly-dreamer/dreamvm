@@ -446,6 +446,8 @@ pub enum OutgoingMonitorTarget {
         /// Remote registered-name monitors have no process pid on this VM.
         resolved_local_pid: Option<Pid>,
     },
+    /// Persistent monitor of this VM's clock service.
+    TimeOffset,
 }
 
 impl OutgoingMonitorTarget {
@@ -457,6 +459,7 @@ impl OutgoingMonitorTarget {
     )]
     fn assert_gc_field_contract(&self) {
         match self {
+            Self::TimeOffset => {}
             Self::Pid(pid) => {
                 let _: &Pid = pid;
             }
@@ -476,6 +479,7 @@ impl OutgoingMonitorTarget {
     #[must_use]
     pub fn process_pid(&self) -> Option<&Pid> {
         match self {
+            Self::TimeOffset => None,
             Self::Pid(pid) => Some(pid),
             Self::Name {
                 resolved_local_pid, ..
@@ -487,7 +491,7 @@ impl OutgoingMonitorTarget {
     #[must_use]
     pub fn name_object(&self) -> Option<(&AtomIndex, &AtomIndex)> {
         match self {
-            Self::Pid(_) => None,
+            Self::Pid(_) | Self::TimeOffset => None,
             Self::Name { name, node, .. } => Some((name, node)),
         }
     }
@@ -8335,6 +8339,34 @@ impl Process {
             displaced.is_none(),
             "a fresh local name monitor cannot displace an origin"
         );
+    }
+
+    /// Commit a preadmitted outgoing time-offset monitor origin.
+    ///
+    /// The scheduler commits its paired VM target locator under the same
+    /// cohort guard. Tag, priority and alias ownership use the ordinary monitor
+    /// overlays; this origin contains no process heap coordinate.
+    #[doc(hidden)]
+    pub fn commit_selected_time_offset_monitor_origin(&mut self, monitor_ref: DreamRef) {
+        let displaced = self
+            .rare_mut()
+            .monitors_out
+            .insert(monitor_ref, OutgoingMonitorTarget::TimeOffset);
+        assert!(
+            displaced.is_none(),
+            "a fresh time-offset monitor cannot displace an origin"
+        );
+    }
+
+    /// Qualify a persistent clock notification against its original origin.
+    #[doc(hidden)]
+    pub fn has_time_offset_monitor(&self, monitor_ref: &DreamRef) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            matches!(
+                rare.monitors_out.get(monitor_ref),
+                Some(OutgoingMonitorTarget::TimeOffset)
+            )
+        })
     }
 
     /// Remove one selected PID-monitor origin after its target cleanup commits.
