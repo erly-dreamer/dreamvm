@@ -10,38 +10,68 @@ const LONG: i64 = 60 * SECOND;
 /// The immutable boot-time clock policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimeWarpMode {
+    /// Keep the published offset fixed and correct monotonic time.
     No,
+    /// Permit one finalization of the preliminary offset.
     Single,
+    /// Publish qualified offset changes as the host wall clock changes.
     Multi,
 }
 /// The offset state reported by single-mode finalization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimeOffsetState {
+    /// Single mode has not yet finalized its offset.
     Preliminary,
+    /// The published offset is final.
     Final,
+    /// Multi mode permits further published offset changes.
     Volatile,
 }
 /// A qualified host-clock or arithmetic rejection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockError {
+    /// This platform has no qualified corrected host-clock adapter.
     UnsupportedPlatform,
+    /// The host reported a nonpositive clock resolution.
     InvalidResolution,
+    /// A time value or arithmetic result is not representable.
     Range,
+    /// The qualified host monotonic clock moved backwards.
     MonotonicBackwards,
+    /// The original clock generation cannot advance without wrapping.
     GenerationExhausted,
+    /// The proposal belongs to another clock or an earlier generation.
     StaleUpdate,
 }
+impl std::fmt::Display for ClockError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedPlatform => "host clock correction is not qualified on this platform",
+            Self::InvalidResolution => "host clock resolution is invalid",
+            Self::Range => "clock value is outside the supported range",
+            Self::MonotonicBackwards => "host monotonic clock moved backwards",
+            Self::GenerationExhausted => "clock generation is exhausted",
+            Self::StaleUpdate => "clock update identity or generation is stale",
+        })
+    }
+}
+impl std::error::Error for ClockError {}
 /// One committed paired clock observation, in nanoseconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockObservation {
+    /// Corrected elapsed monotonic nanoseconds in this VM.
     pub monotonic_ns: i64,
+    /// Monotonic time plus the currently published offset.
     pub system_ns: i64,
+    /// The committed system-to-monotonic offset in nanoseconds.
     pub offset_ns: i64,
 }
 /// An original offset publication requiring monitor delivery admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OffsetChange {
+    /// Offset published before this admitted change.
     pub previous_ns: i64,
+    /// Offset proposed for publication by the same original update.
     pub current_ns: i64,
 }
 #[derive(Clone, Copy)]
@@ -49,7 +79,7 @@ struct HostSample {
     monotonic: i64,
     system: i64,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct State {
     generation: u64,
     host_anchor: i64,
@@ -63,6 +93,7 @@ struct State {
 }
 /// A source-preserving scalar proposal for this clock's next generation.
 /// No offset is published until `VmClock::commit` accepts this exact update.
+#[derive(Debug)]
 pub struct ClockUpdate {
     clock_identity: std::sync::Arc<()>,
     generation: u64,
@@ -81,10 +112,19 @@ impl ClockUpdate {
     }
 }
 /// Rejection returns the same proposal and leaves the clock unchanged.
+#[derive(Debug)]
 pub struct ClockUpdateRejection {
+    /// The typed reason that left the clock unchanged.
     pub reason: ClockError,
+    /// The unchanged original proposal for retirement or retry.
     pub update: ClockUpdate,
 }
+impl std::fmt::Display for ClockUpdateRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.reason.fmt(formatter)
+    }
+}
+impl std::error::Error for ClockUpdateRejection {}
 /// One VM's paired clock and correction anchor. Sibling schedulers share it;
 /// independent VMs construct separate owners.
 pub struct VmClock {

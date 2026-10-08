@@ -2503,6 +2503,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
+ "rustix",
 ]
 
 [[package]]
