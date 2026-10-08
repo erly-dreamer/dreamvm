@@ -992,6 +992,11 @@ impl PendingSelectedSystemProfiles {
         }
     }
 
+    /// Check fixed FIFO seats before admitting another irreversible callback.
+    pub(crate) fn can_admit_profile_events(&self, count: usize) -> bool {
+        count <= self.entries.len() - self.len
+    }
+
     pub(crate) fn push(&mut self, event: dreamvm_bif_erlang::system_profile::SelectedProfileEvent) {
         assert!(
             self.len < self.entries.len(),

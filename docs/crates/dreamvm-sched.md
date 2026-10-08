@@ -1,5 +1,12 @@
 # dreamvm-sched
 
+Actual immediate Home RAM commands bracket the accepted callback with the
+original caller exclusive inactive and active profile events. Existing fixed
+profile FIFO capacity is checked before admission; RAM preparation refusal
+emits no callback edges. Port inactive retirement precedes caller active,
+matching pinned OTP io.c immediate driver bracketing. Queued commands retain
+their scheduler transitions without a fabricated exclusive caller pair.
+
 RustHost send trace admission reads sensitivity from the same original live
 resident or deferred closing claim before borrowing the trace registry.
 Terminal callbacks retain their original sender and close transaction; they

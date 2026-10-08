@@ -5512,6 +5512,7 @@ impl Scheduler {
                 self.settle_original_home_port_command(
                     port,
                     caller,
+                    dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     Call::BangCommandSource {
                         data,
                         policy,
@@ -5742,6 +5743,8 @@ impl Scheduler {
     fn settle_original_home_flat_command(
         &mut self,
         port: &DreamPort,
+        caller: &DreamPid,
+        execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
         (
@@ -5801,8 +5804,21 @@ impl Scheduler {
                 plan
             }
             Driver::Ram => {
-                let committed = match self.io.port_table.execute_flat_ram_command(port, &bytes) {
-                    Ok(committed) => committed,
+                let exclusive = execution
+                    == dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Immediate;
+                if exclusive && !self.pending_profile_events.can_admit_profile_events(2) {
+                    return Err(retry(Driver::Ram, bytes, source));
+                }
+                let prepared = match self.io.port_table.prepare_ram_file_command(port, &bytes) {
+                    Ok(Some(prepared)) => prepared,
+                    Ok(None) => {
+                        return Self::retire_flat_command_result(
+                            terminal(Err(Error::Badarg)),
+                            bytes,
+                            source,
+                            incident,
+                        );
+                    }
                     Err(dreamvm_port::ResidentPortCommandError::Badarg) => {
                         return Self::retire_flat_command_result(
                             terminal(Err(Error::Badarg)),
@@ -5823,9 +5839,69 @@ impl Scheduler {
                         return Err(retry(Driver::Ram, bytes, source));
                     }
                 };
-                let plan = Ok(Plan::Bool(true));
+                let prepared = prepared.into_callback(port);
+                let profile_mfa = if exclusive {
+                    self.kernel
+                        .with_beam_task(caller, |task| {
+                            let Some(crate::task::PendingResidentMaterialization::PortHome(
+                                pending,
+                            )) = task.pending_resident_materialization.as_ref()
+                            else {
+                                return None;
+                            };
+                            if &pending.port != port
+                                || !pending.validates(&task.interp)
+                                || !matches!(
+                                    pending.phase,
+                                    crate::port_home_operation::PortHomePhase::Running
+                                )
+                            {
+                                return None;
+                            }
+                            let module = task
+                                .interp
+                                .active_module
+                                .as_ref()
+                                .unwrap_or(task.module.as_ref());
+                            super::selected_profile_mfa_at_ip(module, task.interp.ip)
+                        })
+                        .flatten()
+                } else {
+                    None
+                };
+                if exclusive {
+                    if let Some(event) =
+                        dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                            &self.env.vm_registries,
+                            caller.clone(),
+                            false,
+                            profile_mfa.clone(),
+                        )
+                    {
+                        self.pending_profile_events.push(event);
+                    }
+                }
+                crate::process_kernel::retain_first_panic(
+                    prepared.activate().map(|_| ()),
+                    &mut incident,
+                );
+                let committed = prepared.commit_body(&mut self.io.port_table);
+                // Dropping the original activity offloan emits the Port inactive
+                // edge before the original immediate caller becomes active.
                 crate::process_kernel::retain_first_panic(committed.retire(), &mut incident);
-                plan
+                if exclusive {
+                    if let Some(event) =
+                        dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                            &self.env.vm_registries,
+                            caller.clone(),
+                            true,
+                            profile_mfa,
+                        )
+                    {
+                        self.pending_profile_events.push(event);
+                    }
+                }
+                Ok(Plan::Bool(true))
             }
             Driver::Ip => {
                 let mut owned = Vec::new();
@@ -5898,6 +5974,7 @@ impl Scheduler {
         &mut self,
         port: &DreamPort,
         caller: &DreamPid,
+        execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution,
         call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall,
     ) -> Result<
         (
@@ -6105,7 +6182,7 @@ impl Scheduler {
                 }
             }
             call @ Call::FlatCommandPreparing { .. } => {
-                return self.settle_original_home_flat_command(port, call);
+                return self.settle_original_home_flat_command(port, caller, execution, call);
             }
             Call::DatagramPreparing {
                 preparation,
@@ -7190,7 +7267,12 @@ impl Scheduler {
             | SelectedPortHomeCall::BangCommandSource { .. }
             | SelectedPortHomeCall::FlatCommandPreparing { .. }
             | SelectedPortHomeCall::DatagramPreparing { .. }) => {
-                match self.settle_original_home_port_command(&port, completion.pid(), call) {
+                match self.settle_original_home_port_command(
+                    &port,
+                    completion.pid(),
+                    command_execution,
+                    call,
+                ) {
                     Err(call) => {
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {

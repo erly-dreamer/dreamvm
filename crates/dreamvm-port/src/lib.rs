@@ -143,7 +143,7 @@ pub use table::{
     PreparedPortConnect, PreparedPortConnectedDelivery, PreparedPortDataSet, PreparedPortDemonitor,
     PreparedPortInfoActivity, PreparedPortIpTracerCommand, PreparedPortMonitor,
     PreparedPortMonitorNoproc, PreparedPortOpenCommit, PreparedPortOpenIdentity,
-    PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
+    PreparedPortRamCallback, PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
     PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, SelectedClosedPort,
     SelectedFlatPortCommandDriver, SelectedPortCommandPreparation, SelectedPortConnectCommit,
     SelectedPortDataPreparation, SelectedPortDataSet, SelectedPortDataSnapshot,

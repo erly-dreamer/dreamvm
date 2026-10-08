@@ -1714,7 +1714,103 @@ pub fn selected_inet_bind_reply(
     Ok(reply)
 }
 
-impl PreparedPortRamCommand<'_, '_> {
+/// Original admitted RAM callback after releasing its preparation table loan.
+#[doc(hidden)]
+#[must_use = "the original RAM callback must execute or retire"]
+pub struct PreparedPortRamCallback<'command> {
+    port: DreamPort,
+    home: usize,
+    command: Option<crate::ram_file::PreparedRamFileCommand<'command>>,
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+    io_accounting: Arc<IoAccounting>,
+    pending_messages: Arc<AtomicUsize>,
+    payload_len: usize,
+}
+
+impl PreparedPortRamCallback<'_> {
+    /// Capture the original observer outside table and resident loans.
+    ///
+    /// # Errors
+    /// Returns the original observer incident without consuming the callback.
+    pub fn activate(&self) -> std::thread::Result<bool> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.profile_activity.activate()
+        }))
+    }
+
+    /// Mutate the preadmitted file without invoking or dropping its observer.
+    ///
+    /// # Panics
+    /// Panics if the original Home or qualified installed RAM seat changes.
+    pub fn commit_body(self, table: &mut PortTable) -> SelectedPortRetirement {
+        let Self {
+            port,
+            home,
+            command,
+            profile_activity,
+            io_accounting,
+            pending_messages,
+            payload_len,
+        } = self;
+        assert_eq!(
+            table.original_home(),
+            home,
+            "original RAM callback keeps its Home"
+        );
+        let port_id = table
+            .require_local_port(&port)
+            .expect("original RAM callback keeps its VM");
+        assert!(
+            table.port_exists(port_id),
+            "original RAM callback keeps its installed seat"
+        );
+        let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            io_accounting.record_output(payload_len);
+            if let Some(command) = command {
+                let (file, _, _) = table
+                    .ram_files
+                    .get_mut(&port_id)
+                    .expect("original admitted RAM driver remains installed");
+                command.commit(file);
+                pending_messages.fetch_add(1, Ordering::Relaxed);
+            }
+        }))
+        .err();
+        SelectedPortRetirement::callback_sources(None, profile_activity, None, callback)
+    }
+}
+
+impl<'command> PreparedPortRamCommand<'_, 'command> {
+    /// Release the table loan while retaining the exact admitted callback.
+    ///
+    /// # Panics
+    /// Panics if the supplied Port is not this original prepared table seat.
+    pub fn into_callback(self, port: &DreamPort) -> PreparedPortRamCallback<'command> {
+        let Self {
+            table,
+            port_id,
+            command,
+            profile_activity,
+            io_accounting,
+            pending_messages,
+            payload_len,
+        } = self;
+        assert_eq!(
+            table.require_local_port(port),
+            Ok(port_id),
+            "original RAM seat identity"
+        );
+        PreparedPortRamCallback {
+            port: port.clone(),
+            home: table.original_home(),
+            command,
+            profile_activity,
+            io_accounting,
+            pending_messages,
+            payload_len,
+        }
+    }
+
     /// Release unpublished byte-only RAM scratch and retain its observer source.
     pub fn into_retirement(self) -> SelectedPortRetirement {
         let Self {
@@ -6298,24 +6394,6 @@ impl PortTable {
             pending_messages,
             payload_len: data.len(),
         }))
-    }
-
-    /// Execute the original RAM output body after its RECEIVE event settles.
-    ///
-    /// # Errors
-    /// Storage refusal leaves file state unchanged; callback incidents are
-    /// returned separately after this one accepted driver attempt.
-    #[doc(hidden)]
-    pub fn execute_flat_ram_command(
-        &mut self,
-        port: &DreamPort,
-        bytes: &[u8],
-    ) -> Result<SelectedPortRetirement, crate::ResidentPortCommandError> {
-        let Some(prepared) = self.prepare_ram_file_command(port, bytes)? else {
-            return Err(crate::ResidentPortCommandError::Badarg);
-        };
-        let (_, sources) = prepared.commit();
-        Ok(sources)
     }
 
     /// Admit raw TCP shutdown at the exact original canonical Live row.

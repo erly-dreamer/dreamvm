@@ -1,5 +1,10 @@
 # `dreamvm-port`
 
+Home RAM command preparation releases its table loan before observer activation.
+The same admitted callback retains its original command, reply and accounting
+credits; its body mutates only the qualified installed RAM seat. Observer
+retirement occurs after that table loan ends.
+
 OS readers retain original completed raw reads in the existing channel and
 FIFO. The installed Port owns framing, and the original cold Home header owns
 callback progression, once-only accounting, outputs and rearm. This checkpoint
