@@ -47,6 +47,16 @@ use crate::spawn_child::{
 #[cfg(feature = "beam")]
 use dreamvm_fiber::FiberFuture;
 
+thread_local! {
+    // ThreadId is an immutable, destructor-free observation. The store still
+    // compares it with its separately bound home on every checked access.
+    static CURRENT_THREAD_ID: ThreadId = std::thread::current().id();
+}
+
+fn current_thread_id() -> ThreadId {
+    CURRENT_THREAD_ID.with(|id| *id)
+}
+
 const RESCHEDULE_LOW: u8 = 8;
 
 // Transient parts of the original closing transaction, never another holder.
@@ -1930,7 +1940,7 @@ impl ResidentStore {
     /// Bind live execution and terminal destruction to the final scheduler
     /// thread after the aggregate scheduler ownership graph has moved there.
     pub(crate) fn claim_current_thread(&mut self) -> Result<(), ResidentSeatError> {
-        let current = std::thread::current().id();
+        let current = current_thread_id();
         match self.home_thread {
             None => {
                 self.home_thread = Some(current);
@@ -2042,7 +2052,7 @@ impl ResidentStore {
     fn require_home(&self) -> Result<(), ResidentSeatError> {
         match self.home_thread {
             None => Err(ResidentSeatError::HomeUnclaimed),
-            Some(home) if home == std::thread::current().id() => Ok(()),
+            Some(home) if home == current_thread_id() => Ok(()),
             Some(_) => Err(ResidentSeatError::WrongHome),
         }
     }
@@ -5740,7 +5750,7 @@ impl Drop for ResidentStore {
         {
             assert_eq!(
                 home,
-                std::thread::current().id(),
+                current_thread_id(),
                 "claimed resident bodies retire on their scheduler home"
             );
         }
