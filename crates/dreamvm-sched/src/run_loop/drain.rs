@@ -5860,8 +5860,7 @@ impl Scheduler {
                             }
                             let module = task
                                 .interp
-                                .active_module
-                                .as_ref()
+                                .current_dispatch_activated_module()
                                 .unwrap_or(task.module.as_ref());
                             super::selected_profile_mfa_at_ip(module, task.interp.ip)
                         })
