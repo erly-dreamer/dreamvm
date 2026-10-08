@@ -29702,6 +29702,9 @@ impl RegionSetOwner {
             // Qualify every declared root before returning any role, without
             // rebuilding the discovery collections for those resident graphs.
             let mut all_reused = true;
+            // Resident-only qualification remains valid throughout this same
+            // immutable source loan. Earlier plans still need their own lookup.
+            let mut first_resident_miss = None;
             for (index, fragment) in sources.iter().enumerate() {
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
@@ -29724,6 +29727,7 @@ impl RegionSetOwner {
                         )?
                         .is_none()
                     {
+                        first_resident_miss = Some((index, root));
                         all_reused = false;
                         break;
                     }
@@ -29825,6 +29829,9 @@ impl RegionSetOwner {
                     &source,
                     &lease.vm_identity_domain(),
                     Some((&sources[..index], &plans)),
+                    first_resident_miss
+                        .filter(|(source_index, _)| *source_index == index)
+                        .map(|(_, root)| root),
                     &mut charge,
                 )?
                 else {
@@ -30903,6 +30910,7 @@ impl RegionSetOwner {
                     &source,
                     &lease.vm_identity_domain(),
                     Some((&sources[..index], &plans)),
+                    None,
                     &mut charge,
                 )?
                 else {

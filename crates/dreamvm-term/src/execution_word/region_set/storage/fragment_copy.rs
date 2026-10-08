@@ -656,6 +656,7 @@ impl FragmentCopyPlan {
             FragmentCopyMapMode::Canonical,
             None,
             None,
+            None,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
@@ -672,6 +673,7 @@ impl FragmentCopyPlan {
             first_descriptor_slot,
             copy_faults,
             FragmentCopyMapMode::ModuleLiteral,
+            None,
             None,
             None,
         )?
@@ -704,6 +706,7 @@ impl FragmentCopyPlan {
             },
             Some((resident, vm, previous)),
             None,
+            None,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
@@ -723,6 +726,7 @@ impl FragmentCopyPlan {
         resident: &LiveB5Source<'_>,
         vm: &crate::vm_identity::VmIdentityDomain,
         previous: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        resident_miss: Option<ResolvedFragmentRoot>,
         charge: &mut impl FnMut(usize),
     ) -> Result<Option<Self>, FragmentHeapCopyRejection> {
         if !source.vm().same_vm(vm) {
@@ -739,6 +743,7 @@ impl FragmentCopyPlan {
             FragmentCopyMapMode::DirectOnly,
             Some((resident, vm, previous)),
             Some(charge),
+            resident_miss,
         )
     }
 
@@ -759,6 +764,7 @@ impl FragmentCopyPlan {
             Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
         )>,
         mut charge: Option<&mut dyn FnMut(usize)>,
+        resident_miss: Option<ResolvedFragmentRoot>,
     ) -> Result<Option<Self>, FragmentHeapCopyRejection> {
         let root_count = source.root_count();
         let mut roots = Vec::new();
@@ -975,16 +981,16 @@ impl FragmentCopyPlan {
                 )
                 && let Some((resident, vm, previous)) = reuse
             {
-                let coordinate = match resident.lookup_literal_origin_charging(
-                    vm,
-                    source,
-                    frame.root,
-                    |work| {
+                let resident_coordinate = if resident_miss == Some(frame.root) {
+                    None
+                } else {
+                    resident.lookup_literal_origin_charging(vm, source, frame.root, |work| {
                         if let Some(charge) = charge.as_mut() {
                             charge(work);
                         }
-                    },
-                )? {
+                    })?
+                };
+                let coordinate = match resident_coordinate {
                     Some(coordinate) => Some(coordinate),
                     None => match previous {
                         Some(previous) => {
@@ -1256,45 +1262,49 @@ impl FragmentCopyPlan {
                     }
                     continue;
                 }
-                let coordinate =
-                    match resident.lookup_literal_origin_charging(vm, source, *root, |work| {
+                let resident_coordinate = if resident_miss == Some(*root) {
+                    None
+                } else {
+                    resident.lookup_literal_origin_charging(vm, source, *root, |work| {
                         if let Some(charge) = charge.as_mut() {
                             charge(work);
                         }
-                    })? {
-                        Some(coordinate) => Some(coordinate),
-                        None => match previous {
-                            Some(previous) => {
-                                if let Some(charge) = charge.as_mut() {
-                                    let (sources, plans) = previous;
-                                    let work = sources.iter().zip(plans).fold(
-                                        0_usize,
-                                        |work, (source, plan)| {
-                                            work.saturating_add(1).saturating_add(
-                                                plan.objects().len().saturating_mul(
-                                                    source
-                                                        .detached_module_literal_origins()
-                                                        .len()
-                                                        .saturating_add(1),
-                                                ),
-                                            )
-                                        },
-                                    );
-                                    charge(
-                                        work.saturating_add(
-                                            source.detached_module_literal_origins().len(),
+                    })?
+                };
+                let coordinate = match resident_coordinate {
+                    Some(coordinate) => Some(coordinate),
+                    None => match previous {
+                        Some(previous) => {
+                            if let Some(charge) = charge.as_mut() {
+                                let (sources, plans) = previous;
+                                let work = sources.iter().zip(plans).fold(
+                                    0_usize,
+                                    |work, (source, plan)| {
+                                        work.saturating_add(1).saturating_add(
+                                            plan.objects().len().saturating_mul(
+                                                source
+                                                    .detached_module_literal_origins()
+                                                    .len()
+                                                    .saturating_add(1),
+                                            ),
                                         )
-                                        .saturating_add(1)
-                                        .saturating_mul(128),
-                                    );
-                                }
-                                LiveB5Source::lookup_planned_literal_origin(
-                                    vm, source, *root, previous,
-                                )?
+                                    },
+                                );
+                                charge(
+                                    work.saturating_add(
+                                        source.detached_module_literal_origins().len(),
+                                    )
+                                    .saturating_add(1)
+                                    .saturating_mul(128),
+                                );
                             }
-                            None => None,
-                        },
-                    };
+                            LiveB5Source::lookup_planned_literal_origin(
+                                vm, source, *root, previous,
+                            )?
+                        }
+                        None => None,
+                    },
+                };
                 if let Some(coordinate) = coordinate {
                     reused_by_locus
                         .try_reserve(1)
