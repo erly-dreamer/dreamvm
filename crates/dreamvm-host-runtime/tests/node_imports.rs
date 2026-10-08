@@ -7,6 +7,7 @@
 
 #![cfg(feature = "beam")]
 
+use std::str::FromStr;
 use std::sync::{Arc, mpsc::channel};
 use std::time::Duration;
 
