@@ -8092,31 +8092,6 @@ impl Scheduler {
                     // because `fcalls` only reaches < 0 after consuming the full budget.
                     fold_slot_reductions!();
 
-                    if schedule_trace_armed {
-                        if !matches!(
-                            &result,
-                            Ok(_) | Err(InterpError::ResidentExceptionUncaughtReady { .. })
-                        ) {
-                            selected_schedule_out_retained.set(slot.retain_schedule_out(
-                                &active_kernel,
-                                task,
-                                false,
-                            ));
-                        }
-                        schedule_trace_armed = false;
-                    }
-
-                    // Emit the matching scheduler `running` trace at schedule-out.
-                    // Paired with the schedule-IN emit above: `{trace, Pid, out, MFA}` at
-                    // the schedule-OUT boundary (or `out_exiting` under the `exiting`
-                    // flag). The process's PCB is still live here -- `exit_process` runs
-                    // later in the result match below, so reading the trace flags + MFA
-                    // is valid even for a process that finished this slot. The MFA is the
-                    // function the process is suspended at (or `0` if unknown).
-                    // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
-                    // (`erl_trace.c:703`). Keep this at the true schedule-out edge if
-                    // the loop changes.
-
                     // system_profile(runnable_procs / scheduler) schedule-OUT hook.
                     //
                     // Paired with the schedule-IN emit above: `{profile, Pid, inactive,
@@ -9276,6 +9251,26 @@ impl Scheduler {
                 slot.pending_profile_events.restore_gc_retry_seat(
                     gc_retry_seat.take().expect("an admitted empty GC seat"),
                 );
+
+                // OTP emits the complete GC pair while the process remains
+                // scheduled in (erl_gc.c trace_gc start/end, erl_trace.c
+                // trace_sched). Queue OUT only after the matching end edge;
+                // otherwise fprof observes suspend above garbage_collect.
+                // Capture retries remain behind END in the same FIFO, so OUT's
+                // timestamp is sampled after END rather than reordered stale.
+                if schedule_trace_armed {
+                    if !matches!(
+                        &result,
+                        Ok(_) | Err(InterpError::ResidentExceptionUncaughtReady { .. })
+                    ) {
+                        let retained_out = slot.retain_schedule_out(&active_kernel, task, false);
+                        // END alone also gates the completed slot. Evaluate
+                        // OUT capture first, then combine the independent fences.
+                        selected_schedule_out_retained
+                            .set(selected_schedule_out_retained.get() || retained_out);
+                    }
+                    schedule_trace_armed = false;
+                }
 
                 // max_heap_size kill intercept.
                 //

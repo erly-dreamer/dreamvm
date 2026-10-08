@@ -5494,3 +5494,10 @@ rolls back its unpublished Port admission offloan. An infinite accept cannot
 remain detached after caller death merely because its Task survives until
 physical close. Accepted-start result words remain in interpreter roots;
 the original Home start and owed Out retain their existing completion law.
+
+The post-slot collector retains the process's schedule-IN edge through its
+complete GC START/END pair. Its original schedule-OUT capture follows END in
+the same event FIFO, including timestamp capture after END. A refused START
+retains the original GC purpose and published-IN generation until resumption;
+no intervening OUT or duplicate IN is emitted. This preserves OTP fprof's
+garbage_collect stack nesting without changing trace destinations or owners.
