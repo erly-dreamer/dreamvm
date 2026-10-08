@@ -32314,7 +32314,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Err(failure) => abort(task, request, failure),
                     },
                     Ok(false) => abort(task, request, Failure::Table),
-                    Err(Failure::Retry | Failure::Allocation | Failure::RootInventory) => {
+                    // Stale publication consumes the mutation and restores
+                    // the original interpreter query. Release this completed
+                    // action so its next settlement can select that query.
+                    Err(Failure::Retry) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
                         RunningResidentMaterialization::Retry(request)
                     }
                     Err(failure) => abort(task, request, failure),
@@ -32322,7 +32326,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Action::CommitTake => match task.interp.commit_ets_take(&request) {
                 Ok(()) => RunningResidentMaterialization::Installed,
-                Err(Failure::Retry | Failure::Allocation | Failure::RootInventory) => {
+                // A stale consumed take restores its query and clears the old
+                // result. Select the next action before attempting publication.
+                Err(Failure::Retry) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
                     RunningResidentMaterialization::Retry(request)
                 }
                 Err(failure) => abort(task, request, failure),
