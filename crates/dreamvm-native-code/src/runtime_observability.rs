@@ -483,12 +483,12 @@ impl Drop for NativeBoundaryProbe {
 /// Thread-affine scope that attributes recording calls to the selected site.
 ///
 /// A scope is intentionally not `Send`: the matching scope and its recording
-/// calls must remain on the scheduler thread that entered it. Nested scopes
-/// mask their parent and restore it when dropped.
+/// calls must remain on the scheduler thread that entered it. With an active
+/// probe, nested scopes mask their parent and restore it when dropped.
 #[must_use = "the scope must remain live while selected events execute"]
 pub struct NativeBoundaryScope {
     #[cfg(feature = "test-observability")]
-    index: usize,
+    index: Option<usize>,
     _not_send: PhantomData<Rc<()>>,
 }
 
@@ -502,7 +502,7 @@ impl NativeBoundaryScope {
             index
         });
         Self {
-            index,
+            index: Some(index),
             _not_send: PhantomData,
         }
     }
@@ -511,9 +511,12 @@ impl NativeBoundaryScope {
 #[cfg(feature = "test-observability")]
 impl Drop for NativeBoundaryScope {
     fn drop(&mut self) {
+        let Some(index) = self.index else {
+            return;
+        };
         SCOPED_PROBES.with(|scopes| {
             let mut scopes = scopes.borrow_mut();
-            if let Some(scope) = scopes.get_mut(self.index) {
+            if let Some(scope) = scopes.get_mut(index) {
                 scope.take();
             }
             while scopes.last().is_some_and(Option::is_none) {
@@ -524,20 +527,27 @@ impl Drop for NativeBoundaryScope {
 }
 
 #[cfg(feature = "test-observability")]
-fn matching_probe(
+fn enter_probe_scope(
     kind: ScopedProbeKind,
     predicate: impl FnOnce(&NativeBoundarySelector) -> bool,
-) -> Option<ScopedProbe> {
+) -> NativeBoundaryScope {
+    // Snapshot the sole probe once. Its Drop disables retained scopes before
+    // removing this owner, so absence cannot expose a recording outer scope.
     let active = ACTIVE_PROBE
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    active
-        .as_ref()
-        .filter(|state| state.enabled.load(Ordering::Relaxed) && predicate(&state.selector))
-        .map(|state| ScopedProbe {
-            state: Arc::clone(state),
-            kind,
-        })
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let Some(state) = active else {
+        return NativeBoundaryScope {
+            index: None,
+            _not_send: PhantomData,
+        };
+    };
+    // An active nonmatch still masks its parent, even if the probe is dropped
+    // or replaced while metadata is resolved outside the owner lock.
+    let scoped = (state.enabled.load(Ordering::Relaxed) && predicate(&state.selector))
+        .then_some(ScopedProbe { state, kind });
+    NativeBoundaryScope::enter(scoped)
 }
 
 /// Enter native execution for an exact definition.
@@ -552,9 +562,9 @@ pub fn enter_native_boundary_definition(
 ) -> NativeBoundaryScope {
     #[cfg(feature = "test-observability")]
     {
-        NativeBoundaryScope::enter(matching_probe(ScopedProbeKind::Definition, |selector| {
+        enter_probe_scope(ScopedProbeKind::Definition, |selector| {
             selector.definition == definition
-        }))
+        })
     }
     #[cfg(not(feature = "test-observability"))]
     {
@@ -577,27 +587,44 @@ pub fn enter_native_boundary_callsite(
     target_function: &str,
     target_arity: u32,
 ) -> NativeBoundaryScope {
-    #[cfg(feature = "test-observability")]
-    {
-        NativeBoundaryScope::enter(matching_probe(ScopedProbeKind::Callsite, |selector| {
-            selector.matches_callsite(
-                definition,
-                callsite,
-                target_module,
-                target_function,
-                target_arity,
-            )
-        }))
-    }
-    #[cfg(not(feature = "test-observability"))]
-    {
-        let _ = (
+    enter_native_boundary_callsite_lazy(|| {
+        Some((
             definition,
             callsite,
             target_module,
             target_function,
             target_arity,
-        );
+        ))
+    })
+}
+
+/// Enter an external call, resolving its metadata only for an active probe.
+///
+/// The resolver evaluates metadata against one snapshot of the existing probe,
+/// outside the probe lock. Missing or nonmatching metadata masks an active
+/// outer scope. With no active probe, or without `test-observability`, it is
+/// never invoked.
+#[inline]
+pub fn enter_native_boundary_callsite_lazy<'metadata>(
+    resolve: impl FnOnce() -> Option<(
+        SharedNativeDefinitionIdentity,
+        NativeSourceLocation,
+        &'metadata str,
+        &'metadata str,
+        u32,
+    )>,
+) -> NativeBoundaryScope {
+    #[cfg(feature = "test-observability")]
+    {
+        enter_probe_scope(ScopedProbeKind::Callsite, |selector| {
+            resolve().is_some_and(|(definition, callsite, module, function, arity)| {
+                selector.matches_callsite(definition, callsite, module, function, arity)
+            })
+        })
+    }
+    #[cfg(not(feature = "test-observability"))]
+    {
+        let _ = resolve;
         NativeBoundaryScope {
             _not_send: PhantomData,
         }
@@ -826,6 +853,18 @@ mod tests {
         assert_eq!(probe.snapshot(), expected);
         probe.reset();
         assert_eq!(probe.snapshot(), NativeBoundarySnapshot::default());
+    }
+
+    #[test]
+    fn inactive_callsite_does_not_resolve_metadata_or_enter_tls_scope() {
+        let _test = lock_tests();
+        let depth = SCOPED_PROBES.with(|scopes| scopes.borrow().len());
+        let scope = enter_native_boundary_callsite_lazy(|| {
+            panic!("an inactive probe must not resolve callsite metadata")
+        });
+        SCOPED_PROBES.with(|scopes| assert_eq!(scopes.borrow().len(), depth));
+        drop(scope);
+        SCOPED_PROBES.with(|scopes| assert_eq!(scopes.borrow().len(), depth));
     }
 
     #[test]

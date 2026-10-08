@@ -173,7 +173,8 @@ pub use registration::{
 pub use runtime_observability::{
     NativeBoundaryEvent, NativeBoundaryProbe, NativeBoundaryProbeError, NativeBoundaryScope,
     NativeBoundarySelector, NativeBoundarySnapshot, enter_native_boundary_callsite,
-    enter_native_boundary_definition, record_native_boundary_event,
+    enter_native_boundary_callsite_lazy, enter_native_boundary_definition,
+    record_native_boundary_event,
 };
 pub use symbol::{
     ARTIFACT_SYMBOL_ENCODING_VERSION, ArtifactFunctionSymbol, NativeFunctionIdentity,

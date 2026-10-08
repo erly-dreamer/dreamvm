@@ -123,7 +123,7 @@ use dreamvm_ir::{ModuleTermIndex, PortableModuleTermRef};
 #[cfg(feature = "test-observability")]
 use dreamvm_native_code::{
     NativeBoundaryEvent, NativeBoundaryScope, NativeFunctionIdentity, NativeFunctionRole,
-    NativeSourceLocation, SharedNativeDefinitionIdentity, enter_native_boundary_callsite,
+    NativeSourceLocation, SharedNativeDefinitionIdentity, enter_native_boundary_callsite_lazy,
     record_native_boundary_event,
 };
 use dreamvm_persistent_term::PersistentTermTable;
@@ -166,19 +166,21 @@ fn enter_interpreter_external_callsite(
     ip: usize,
     dest: &ExtFunc,
 ) -> Option<NativeBoundaryScope> {
-    let function = module.function_at_ip(ip)?;
-    let definition = SharedNativeDefinitionIdentity::new(
-        module.metadata.source_identity,
-        NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
-    );
-    let offset = u64::try_from(ip).expect("BEAM instruction offset must fit u64");
-    Some(enter_native_boundary_callsite(
-        definition,
-        NativeSourceLocation::BeamInstruction { offset },
-        module.atom(dest.module).atom().as_str(),
-        module.atom(dest.function).atom().as_str(),
-        dest.arity,
-    ))
+    Some(enter_native_boundary_callsite_lazy(|| {
+        let function = module.function_at_ip(ip)?;
+        let definition = SharedNativeDefinitionIdentity::new(
+            module.metadata.source_identity,
+            NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
+        );
+        let offset = u64::try_from(ip).expect("BEAM instruction offset must fit u64");
+        Some((
+            definition,
+            NativeSourceLocation::BeamInstruction { offset },
+            module.atom(dest.module).atom().as_str(),
+            module.atom(dest.function).atom().as_str(),
+            dest.arity,
+        ))
+    }))
 }
 
 mod code_service;
