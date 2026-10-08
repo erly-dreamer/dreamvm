@@ -3736,7 +3736,9 @@ bounds:
 - `max_message_queue_len` terminates the owner with
   `{message_queue_overflow, N}` at its next owner boundary.
 - `max_signal_queue_len` terminates the owner with
-  `{signal_queue_overflow, N}` at slot entry.
+  `{signal_queue_overflow, N}` at slot entry, before generic signal service can
+  fold the accepted backlog. Reason admission refusal retains that backlog and
+  retries the original owner without signal service or bytecode execution.
 
 A zero queue cap disables the DREAM-specific bound. Sibling schedulers share
 the VM defaults, and process-local constraints compose by taking the tighter

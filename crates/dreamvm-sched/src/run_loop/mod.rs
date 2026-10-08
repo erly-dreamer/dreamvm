@@ -5084,6 +5084,56 @@ impl Scheduler {
                     };
                 }
 
+                if sigq_over_cap {
+                    tracing::warn!(
+                        pid = %erl_pid,
+                        signal_queue_len = signal_queue_len,
+                        cap = sig_cap,
+                        "signal-queue hard cap (max_signal_queue_len) breached; terminating \
+                         process with {{signal_queue_overflow, N}}"
+                    );
+
+                    let limit = i64::from(sig_limit.expect("positive cap has a checked limit"));
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+                        let tag =
+                            builder.atom(erly_symbols::Atom::known("signal_queue_overflow"))?;
+                        let limit = builder.small(limit)?;
+                        let reason = builder.tuple(&[tag, limit])?;
+                        builder.select_result(reason)
+                    });
+                    let reason = plan.ok().and_then(|plan| {
+                        active_kernel
+                            .build_running_owned_terminal(task, &mut heap_scope, plan)
+                            .ok()
+                    });
+                    if let Some(reason) = reason {
+                        {
+                            let result = OwnedTerm::portable_small(0)
+                                .expect("zero belongs to the portable small domain");
+                            let completion = PendingActiveBeamCompletion::new(
+                                erl_pid.clone(),
+                                result,
+                                PostBeamSlotEffect::None,
+                            );
+                            active_kernel
+                                .exit(
+                                    task,
+                                    &mut heap_scope,
+                                    crate::process_kernel::ActiveSelectedExitReason::from_owned(
+                                        reason,
+                                    ),
+                                    completion,
+                                )
+                                .expect(
+                                    "active BEAM terminal prevalidation must match its exact lease",
+                                );
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
+                    }
+                    active_kernel.process_mut().status = ProcessStatus::Runnable;
+                    finish_slot!(RunResult::Yielded(erl_pid));
+                }
+
                 {
                     let terminal_signal_pending = {
                         let process = active_kernel.process();
@@ -5259,49 +5309,6 @@ impl Scheduler {
                     }
                     }
                 }
-                if sigq_over_cap {
-                    tracing::warn!(
-                        pid = %erl_pid,
-                        signal_queue_len = signal_queue_len,
-                        cap = sig_cap,
-                        "signal-queue hard cap (max_signal_queue_len) breached; terminating \
-                         process with {{signal_queue_overflow, N}}"
-                    );
-
-                    let reason = slot.build_pending_work_overflow_reason(
-                        &mut active_kernel,
-                        task,
-                        &mut heap_scope,
-                        erly_symbols::Atom::from_utf8(b"signal_queue_overflow")
-                            .expect("static atom is valid UTF-8"),
-                        i64::from(sig_limit.expect("positive cap has a checked limit")),
-                    );
-                    if let Some(reason) = reason {
-                        {
-                            let result = OwnedTerm::portable_small(0)
-                                .expect("zero belongs to the portable small domain");
-                            let completion = PendingActiveBeamCompletion::new(
-                                erl_pid.clone(),
-                                result,
-                                PostBeamSlotEffect::None,
-                            );
-                            active_kernel
-                                .exit(
-                                    task,
-                                    &mut heap_scope,
-                                    crate::process_kernel::ActiveSelectedExitReason::from_owned(
-                                        reason,
-                                    ),
-                                    completion,
-                                )
-                                .expect(
-                                    "active BEAM terminal prevalidation must match its exact lease",
-                                );
-                            finish_slot!(RunResult::Waiting(erl_pid));
-                        }
-                    }
-                }
-
                 // The trace-flag and save-calls caches were synced in the entry
                 // exact resident borrow above, next to the Running transition and
                 // signal-cap check.

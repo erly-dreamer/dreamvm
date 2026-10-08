@@ -143,6 +143,23 @@ fn signal_queue_cap_breach_kills_with_typed_reason() {
     sched.wake_for_signal(pid.clone());
 
     let slot = sched.run_one();
+    assert!(
+        matches!(slot, RunResult::Waiting(ref p) if p == &pid),
+        "overflow selects its original terminal before queued signals can fold: {slot:?}"
+    );
+    assert_eq!(
+        sched.test_with_resident(&pid, |process| {
+            process.rare_opt().map_or(0, |rare| rare.links.len())
+        }),
+        Some(0),
+        "overflow terminal nomination must not apply queued Link signals"
+    );
+    let slot = (0..64)
+        .find_map(|_| {
+            let result = sched.run_one();
+            matches!(&result, RunResult::Exited(p, _, _) if p == &pid).then_some(result)
+        })
+        .expect("the original overflow terminal must finish its bounded cleanup");
     match slot {
         RunResult::Exited(ref p, SchedulerExitReason::Abnormal(reason), _) if p == &pid => {
             let (tag, n) = expect_tagged_int(reason);
@@ -266,6 +283,23 @@ fn signal_queue_cap_fires_exactly_at_boundary() {
     sched.wake_for_signal(pid.clone());
 
     let slot = sched.run_one();
+    assert!(
+        matches!(slot, RunResult::Waiting(ref p) if p == &pid),
+        "overflow selects its original terminal before queued signals can fold: {slot:?}"
+    );
+    assert_eq!(
+        sched.test_with_resident(&pid, |process| {
+            process.rare_opt().map_or(0, |rare| rare.links.len())
+        }),
+        Some(0),
+        "overflow terminal nomination must not apply queued Link signals"
+    );
+    let slot = (0..64)
+        .find_map(|_| {
+            let result = sched.run_one();
+            matches!(&result, RunResult::Exited(p, _, _) if p == &pid).then_some(result)
+        })
+        .expect("the original overflow terminal must finish its bounded cleanup");
     match slot {
         RunResult::Exited(ref p, SchedulerExitReason::Abnormal(reason), _) if p == &pid => {
             let (tag, n) = expect_tagged_int(reason);
