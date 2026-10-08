@@ -1389,8 +1389,9 @@ impl PendingResidentIndex {
     }
 
     fn insert_prepared(&mut self, address: ResidentAddress) {
-        let _ = self.members.insert(address.slot);
-        self.order.push(address);
+        if self.members.insert(address.slot) {
+            self.order.push(address);
+        }
     }
 
     #[cfg(any(feature = "beam", test))]
@@ -9624,6 +9625,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn overlapping_prepared_actions_coalesce_at_publication() {
+        let mut fixture = Fixture::new();
+        let (pid, address) = fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
+        let first = fixture
+            .store
+            .prepare_pending_pid(&pid, PendingResidentKind::Action)
+            .expect("first action is admitted");
+        let second = fixture
+            .store
+            .prepare_pending_pid(&pid, PendingResidentKind::Action)
+            .expect("another monitor admits the same resident before publication");
+        fixture.store.commit_prepared_pending(first);
+        fixture.store.commit_prepared_pending(second);
+        assert_eq!(
+            fixture.store.take_pending(PendingResidentKind::Action),
+            vec![address]
+        );
+    }
 
     struct Fixture {
         table: ProcessTable,

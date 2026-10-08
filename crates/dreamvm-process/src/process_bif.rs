@@ -424,6 +424,8 @@ pub enum SelectedSystemInfoVmQuery {
     TimeWarpMode,
     /// Whether this VM corrects its monotonic clock against host observations.
     TimeCorrection,
+    /// Actual preliminary, final or volatile offset state of the VM clock.
+    TimeOffsetState,
     /// Current node creation from the calling VM's distribution identity.
     Creation,
     /// Configured distribution buffer busy limit in bytes from this VM.

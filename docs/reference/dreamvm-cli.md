@@ -334,6 +334,12 @@ Test node it resolves the program to run from `progname`, then appends runtime
 flags with no subcommand word, so a launcher that answered those with a usage
 error could never host a child node.
 
+The runtime defaults to `+C multi_time_warp`. Use `+C no_time_warp` or
+`+C single_time_warp` to choose a different clock policy at startup. Each VM
+owns its clock policy; starting another VM does not change it. Monotonic time,
+system time, and the published time offset come from the same clock. Startup
+reports an error if the host clock cannot be qualified.
+
 The consequence is that an unrecognised flag starts a VM instead of failing.
 `dreamvm -v` opens an interactive shell that waits on standard input, where a
 usage error would have exited immediately, and `dreamvm -eval '...'` evaluates

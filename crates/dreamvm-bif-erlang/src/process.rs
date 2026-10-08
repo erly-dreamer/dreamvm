@@ -229,6 +229,7 @@ fn bif_system_info_selected<'call>(
             "creation" => Query::Vm(Vm::Creation),
             "time_warp_mode" => Query::Vm(Vm::TimeWarpMode),
             "time_correction" => Query::Vm(Vm::TimeCorrection),
+            "time_offset" => Query::Vm(Vm::TimeOffsetState),
             "info" => Query::Vm(Vm::DiagnosticInfo),
             "otp_release" => Query::Identity(Identity::OtpRelease),
             "system_version" => Query::Identity(Identity::SystemVersion),
@@ -326,7 +327,6 @@ fn bif_system_info_selected<'call>(
             | "procs"
             | "sequential_tracer"
             | "thread_pool_size"
-            | "time_offset"
             | "all_schedulers_state"
             | "beam_jump_table"
             | "check_io"
@@ -2182,7 +2182,9 @@ fn selected_monitor_target(
     }
 }
 
-/// Lexical process-monitor producer. The scheduler commits the relation only
+/// Monitor a process or the persistent `time_offset` of `clock_service`.
+/// Clock changes deliver `{CHANGE, Ref, time_offset, clock_service, Offset}`
+/// until the monitor is withdrawn. The scheduler commits the relation only
 /// after the reference build and exact source roots have passed validation.
 #[bif(
     module = "erlang",
@@ -2208,7 +2210,8 @@ fn bif_monitor_2_selected<'call>(
 /// Alias modes are `demonitor`, `reply_demonitor`, and `explicit_unalias`.
 /// A reply alias withdraws the monitor after its first delivered reply;
 /// an explicit alias survives DOWN until `unalias/1`. Invalid options raise
-/// `badarg`. This selected producer implements process targets.
+/// `badarg`. A time-offset monitor accepts `clock_service` and delivers each
+/// change with the same custom tag until demonitoring.
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -2249,9 +2252,13 @@ fn selected_monitor<'call>(
             Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
         }
     } else if kind.as_str() == "time_offset" {
-        // The selected runtime has no time-offset change or cancellation
-        // authority yet. Never publish an untracked reference.
-        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+        match args.with_term_ref(1, |value| value.as_atom()) {
+            Ok(Ok(Some(target))) if target.as_str() == "clock_service" => {
+                SelectedMonitorTarget::TimeOffset
+            }
+            Ok(Ok(_)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+            _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        }
     } else {
         return selected_process_observation_raise(call, ExceptionSpec::Badarg);
     };

@@ -5,7 +5,7 @@ Layer: 5
 ## Purpose
 
 `dreamvm-timer` owns the deadline-ordered one-shot timer store and the
-process-wide monotonic clock. It does not deliver messages or wake processes.
+VM-owned paired clock. It does not deliver messages or wake processes.
 The same clock epoch serves timer BIFs and scheduler expiry, so an absolute
 deadline computed by `erlang:monotonic_time(millisecond)` is comparable to
 the scheduler's poll time.
@@ -76,7 +76,7 @@ resolution, cross-scheduler routing, timeout wakeup, monotonic bounds, and
 reference identity against the `mise.toml`-pinned OTP. OTP's reference for
 timer behavior is `erts/emulator/beam/erl_hl_timer.c`.
 
-## VM clock prerequisite
+## VM clock
 
 `VmClock` owns a paired clock, correction anchor, immutable warp mode and
 single-mode finalization state. Ordinary observation extrapolates the committed
@@ -99,10 +99,11 @@ finalization publishes one admitted change and returns its prior state.
 owner. Its first freeze seeds the owner's committed monotonic observation;
 the original override and test capability retain their existing identity.
 
-This is an inactive prerequisite. Existing production clock readers remain
-unchanged until the VM registry,
-scheduler scope, BIF readers, mode configuration and time-offset monitor
-producer/terminal consumers switch together. Other Unix hosts retain OTP's bounded drift measurement window in the same
+VM construction qualifies the clock before publishing runtime state. Registry
+and scheduler siblings retain that exact owner, and production BIF readers use
+its paired observations. Monitor producer and terminal integration must preserve
+the same notification admission boundary. Other Unix hosts retain OTP's
+bounded drift measurement window in the same
 clock owner and generation-qualified update. The window uses reported host
 resolution, excludes wall-clock steps, and limits frequency corrections using
 pinned `erl_time_sup.c` rules. Its publication remains part of the original

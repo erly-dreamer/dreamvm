@@ -41460,6 +41460,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         dreamvm_timer::TimeWarpMode::Multi => "multi_time_warp",
                     },
                 ))?,
+                Query::TimeOffsetState => builder.atom(erly_symbols::Atom::known(
+                    match vm.clock.offset_state() {
+                        dreamvm_timer::TimeOffsetState::Preliminary => "preliminary",
+                        dreamvm_timer::TimeOffsetState::Final => "final",
+                        dreamvm_timer::TimeOffsetState::Volatile => "volatile",
+                    },
+                ))?,
                 Query::TimeCorrection => builder.atom(erly_symbols::Atom::known(
                     if vm.clock.has_time_correction() { "true" } else { "false" },
                 ))?,
@@ -42309,14 +42316,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(failure);
                 }
                 clock.commit();
-                for delivery in prepared.deliveries {
-                    deferred.push(dreamvm_process::enqueue_prepared_time_offset_delivery(
-                        &mut self.context,
-                        delivery,
-                    ));
+                let mut remaining = prepared.deliveries.into_iter();
+                let mut first_incident = None;
+                while let Some(delivery) = remaining.next() {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dreamvm_process::enqueue_prepared_time_offset_delivery(
+                            &mut self.context,
+                            delivery,
+                        )
+                    })) {
+                        Ok(delivery) => deferred.push(delivery),
+                        Err(incident) => {
+                            first_incident = Some(incident);
+                            break;
+                        }
+                    }
                 }
                 drop(cohort);
-                let mut first_incident = None;
                 for delivery in deferred {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         delivery.finish(&mut self.context)
@@ -42325,6 +42341,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Ok(Err(incident)) | Err(incident) => {
                             retain_first_panic(Err(incident), &mut first_incident);
                         }
+                    }
+                }
+                for delivery in remaining {
+                    if let Some(incident) = retire_selected_send_values(delivery) {
+                        retain_first_panic(Err(incident), &mut first_incident);
                     }
                 }
                 if let Some(incident) = first_incident {
@@ -88895,13 +88916,20 @@ impl ProcessKernel {
                 }
             };
             clock.commit();
-            for delivery in prepared.deliveries {
-                deferred.push(dreamvm_process::enqueue_prepared_time_offset_delivery(
-                    owner, delivery,
-                ));
+            let mut remaining = prepared.deliveries.into_iter();
+            let mut first_incident = None;
+            while let Some(delivery) = remaining.next() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dreamvm_process::enqueue_prepared_time_offset_delivery(owner, delivery)
+                })) {
+                    Ok(delivery) => deferred.push(delivery),
+                    Err(incident) => {
+                        first_incident = Some(incident);
+                        break;
+                    }
+                }
             }
             drop(cohort);
-            let mut first_incident = None;
             for delivery in deferred {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     delivery.finish(owner)
@@ -88910,6 +88938,11 @@ impl ProcessKernel {
                     Ok(Err(incident)) | Err(incident) => {
                         retain_first_panic(Err(incident), &mut first_incident);
                     }
+                }
+            }
+            for delivery in remaining {
+                if let Some(incident) = retire_selected_send_values(delivery) {
+                    retain_first_panic(Err(incident), &mut first_incident);
                 }
             }
             if let Some(incident) = first_incident {
