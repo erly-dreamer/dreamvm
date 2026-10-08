@@ -5594,3 +5594,11 @@ advances only to actual VM timer deadlines.
 OS clock-source queries qualify native metadata before selected result
 admission. Their original plan builds the pinned OTP source-info proplist;
 refusal leaves the existing call and result ownership protocol unchanged.
+
+Selected `system_info(allocated_areas)` admits a scalar query for each other
+normal Home and samples the caller's Home through its original active lease.
+The caller's active heap replaces the visitor's absent installed heap exactly
+once. Checked requested-backing subtotals remain in the original trap recipe
+through terminal-build refusal. Each Home is observed independently; concurrent
+allocation, retirement and migration can affect this non-atomic observation.
+The row is not a coherent VM total and includes no external or borrowed owners.

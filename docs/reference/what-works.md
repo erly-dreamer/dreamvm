@@ -138,3 +138,13 @@ with each message's payload, source address, controls, and truncation flags.
 Its `nowait` handle uses the same socket selection and cancellation protocol
 as `socket:recvmsg/5`. The original received batch remains retained until its
 result is installed, so a result allocation retry does not receive again.
+
+## Allocation observations
+
+`erlang:system_info(allocated_areas)` reports `[{process_heap, Bytes}]`.
+`Bytes` is the requested backing size of published DREAM process heaps,
+including their reserved space. It excludes borrowed module literals, external
+binary owners and temporary collection candidates. Scheduler observations are
+non-atomic, so concurrent allocation, process retirement and migration can
+affect the result. This implementation-dependent row is neither allocator usable
+bytes nor a total of all VM memory.

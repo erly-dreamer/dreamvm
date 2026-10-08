@@ -656,6 +656,38 @@ impl dreamvm_error::ResumeRecipe for SelectedInetSubscriptionResumeRecipe {
     }
 }
 
+/// Sole scalar result owner of a non-atomic process-heap area observation.
+#[cfg(feature = "beam")]
+struct SelectedAllocatedAreasResumeRecipe {
+    bytes: Option<usize>,
+}
+
+#[cfg(feature = "beam")]
+impl dreamvm_error::ResumeRecipe for SelectedAllocatedAreasResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let Some(bytes) = self.bytes else {
+            return Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::DestinationUnavailable,
+                false,
+            ));
+        };
+        context.return_term_or_retry(self, |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let name = builder.atom(erly_symbols::Atom::known("process_heap"))?;
+            let bytes = builder.unsigned_integer(bytes as u64)?;
+            let row = builder.tuple(&[name, bytes])?;
+            let nil = builder.nil()?;
+            let result = builder.cons(row, nil)?;
+            builder.select_result(result)
+        })
+    }
+}
+
 /// Retain the checked reset outcome while all ordered owner fences settle.
 #[cfg(feature = "beam")]
 struct SelectedAllocatorResumeRecipe {
@@ -2275,6 +2307,13 @@ enum PreparedSelectedProcessBifRelationship {
         connect: Option<dreamvm_resources::connect_queue::PreparedAutoConnect>,
     },
     Allocator {
+        requests: Vec<(
+            std::sync::mpsc::Sender<SubstrateQuery>,
+            Arc<tokio::sync::Notify>,
+            SubstrateQuery,
+        )>,
+    },
+    AllocatedAreas {
         requests: Vec<(
             std::sync::mpsc::Sender<SubstrateQuery>,
             Arc<tokio::sync::Notify>,
@@ -41053,6 +41092,92 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    /// Retain one checked scalar per original home in the existing trap.
+    fn settle_running_selected_allocated_areas(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let router = self.query_router.ok_or(Failure::Dispatch)?;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        let count = vm
+            .total_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if count == 0
+            || router.senders.len() != count
+            || router.notifies.len() != count
+            || router.home >= count
+        {
+            return Err(Failure::Dispatch);
+        }
+        // The leased visitor includes the exact caller with no installed heap.
+        // Substitute its original active scope once; never query this home again.
+        let active_bytes = heap_scope.observation().allocated_backing_bytes;
+        let mut bytes = Some(0usize);
+        self.context
+            .residents
+            .visit_residents_with_heap_observation(|_, heap| {
+                let allocated = heap.map_or(active_bytes, |heap| heap.allocated_backing_bytes);
+                bytes = bytes.and_then(|sum| sum.checked_add(allocated));
+            });
+        let mut requests = Vec::new();
+        let mut waits = Vec::new();
+        requests
+            .try_reserve_exact(count - 1)
+            .map_err(|_| Failure::HolderAllocation)?;
+        waits
+            .try_reserve_exact(count - 1)
+            .map_err(|_| Failure::HolderAllocation)?;
+        for home in 0..count {
+            if home == router.home {
+                continue;
+            }
+            let (reply, wait) = tokio::sync::oneshot::channel();
+            requests.push((
+                router.senders[home].clone(),
+                router.notifies[home].clone(),
+                SubstrateQuery::ProcessHeapAllocatedBytes {
+                    domain: self.context.state.identity_domain().clone(),
+                    home,
+                    reply: reply.into(),
+                },
+            ));
+            waits.push((home, wait));
+        }
+        let containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let future: dreamvm_error::TrapFuture = Box::pin(async move {
+            for (home, wait) in waits {
+                bytes = match wait.await {
+                    Ok(Some((observed, subtotal))) if observed == home => {
+                        bytes.and_then(|sum| sum.checked_add(subtotal))
+                    }
+                    _ => None,
+                };
+            }
+            dreamvm_error::TrapCompletion::Resume(Box::new(SelectedAllocatedAreasResumeRecipe {
+                bytes,
+            }))
+        });
+        Ok(RunningSelectedProcessBifSettlement::Trap {
+            call,
+            future,
+            publication: Some(PreparedSelectedProcessBifPublication {
+                effect: PreparedSelectedProcessBifEffect {
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: Some(PreparedSelectedProcessBifRelationship::AllocatedAreas {
+                        requests,
+                    }),
+                },
+                containment,
+            }),
+        })
+    }
+
     /// Admit the complete scalar owner fanout before trapping and publication.
     #[allow(
         clippy::too_many_arguments,
@@ -41403,6 +41528,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedSystemInfoVmQuery as Query;
         use std::sync::atomic::Ordering;
+        if matches!(query, Query::AllocatedAreas) {
+            return self.settle_running_selected_allocated_areas(heap_scope, call);
+        }
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         if matches!(
             query,
@@ -41461,6 +41589,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                Query::AllocatedAreas => unreachable!("allocated areas retains its owner fanout"),
                 Query::OsMonotonicTimeSource | Query::OsSystemTimeSource => {
                     let source = host_source.expect("source metadata was qualified before building");
                     let mut pairs = Vec::new();
@@ -50814,7 +50943,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     self.context.state.commit_dist_group_leader(operation);
                 }
-                PreparedSelectedProcessBifRelationship::Allocator { requests } => {
+                PreparedSelectedProcessBifRelationship::Allocator { requests }
+                | PreparedSelectedProcessBifRelationship::AllocatedAreas { requests } => {
                     for (sender, notify, request) in requests {
                         sender.send(request).map_err(|_| ())?;
                         notify.notify_one();
@@ -71345,6 +71475,37 @@ impl ProcessKernel {
         }
     }
 
+    /// Observe only original installed heaps on this exact normal home.
+    pub(crate) fn service_process_heap_allocated_bytes(
+        &self,
+        domain: &dreamvm_term::VmIdentityDomain,
+        home: usize,
+    ) -> Option<(usize, usize)> {
+        #[cfg(feature = "beam")]
+        {
+            let router = self.query_router.as_ref()?;
+            if !self.state.identity_domain().same_vm(domain)
+                || router.home != home
+                || home >= router.senders.len()
+            {
+                return None;
+            }
+            let mut bytes = Some(0usize);
+            self.residents
+                .visit_residents_with_heap_observation(|_, heap| {
+                    bytes = bytes.and_then(|sum| {
+                        heap.and_then(|heap| sum.checked_add(heap.allocated_backing_bytes))
+                    });
+                });
+            bytes.map(|bytes| (home, bytes))
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (domain, home);
+            None
+        }
+    }
+
     /// Observe one home's heap-backed live processes without exporting words.
     pub(crate) fn largest_local_process_memory(&self) -> Option<(DreamPid, usize)> {
         let mut largest: Option<(DreamPid, usize)> = None;
@@ -80415,6 +80576,13 @@ impl ProcessKernel {
                     );
                 }
 
+                SubstrateQuery::ProcessHeapAllocatedBytes {
+                    domain,
+                    home,
+                    reply,
+                } => {
+                    let _ = reply.send(self.service_process_heap_allocated_bytes(&domain, home));
+                }
                 SubstrateQuery::AllocatorObservation {
                     domain,
                     home,

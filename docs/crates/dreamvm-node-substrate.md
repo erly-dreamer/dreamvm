@@ -490,3 +490,7 @@ call IP through that same Home ingress. Their existing resident envelope
 qualifies the caller generation. A changed unregister target returns the
 original uneffected operation for re-adjudication; accepted name events retain
 that sole completion independently of caller cancellation.
+
+The allocation-area query transports only an exact VM/Home-qualified checked
+process-heap requested-backing subtotal through the original query ingress.
+It exports no term words, allocator text, used-byte estimate or VM total.

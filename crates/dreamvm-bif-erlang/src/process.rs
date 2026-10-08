@@ -307,6 +307,7 @@ fn bif_system_info_selected<'call>(
             "debug_compiled" => Query::DebugCompiled,
             "lock_checking" => Query::LockChecking,
             "lock_counting" => Query::LockCounting,
+            "allocated_areas" => Query::Vm(Vm::AllocatedAreas),
             "cpu_topology" => Query::CpuTopology(Cpu::Used),
             "defined_cpu_topology"
             | "cpu_topology_used"
@@ -317,7 +318,6 @@ fn bif_system_info_selected<'call>(
             // These OTP keys still require a selected provider. Keep that
             // missing authority distinct from an invalid user key.
             "alloc_util_allocators"
-            | "allocated_areas"
             | "allocator"
             | "break_ignored"
             | "compat_rel"

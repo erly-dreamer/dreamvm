@@ -537,16 +537,14 @@ first, and then rebuild DREAM against the result.
   boundary. Windows clock code compiles for its target; native Windows replay
   still needs that platform. Preserve pinned `erl_time_sup.c` correction laws
   and the existing virtual-clock controls through final integrated validation.
-- **Expose truthful selected allocation areas.** Ordinary
-  `system_info(allocated_areas)` has no selected provider. The existing
-  system-information shape test still expects the retired empty-list stub,
-  which is not pinned-OTP evidence. Obtain exact backing extents from the
-  current table owners and carry them through the existing VM query
-  transaction. Atom counts, configured limits, and logical heap words are
-  not allocated bytes; canonical atom storage also spans VMs. Follow pinned
-  OTP `erl_alloc.c` allocation-area tuples while documenting DREAM's actual
-  implementation areas. Do not fabricate ERTS table rows or restore the
-  empty-list fallback to satisfy the stale assertion.
+- **Validate selected allocation-area observations.** The selected
+  `system_info(allocated_areas)` provider carries exact published B5 backing
+  extents through the original query ingress and retained trap result. Replay
+  the existing real-BEAM system-information proof and cover the new sibling
+  Home contribution, including the extracted caller exactly once. Preserve
+  return refusal and cancellation through the original holder. The reported
+  `process_heap` row is implementation-dependent and non-atomic, not a VM
+  memory total. Do not fabricate ERTS table rows or restore an empty-list stub.
 - **Implement selected `process_flag(scheduler, N)` at scheduler ownership.**
   The selected process-owned BIF row handles the current-process flags whose
   effects live in process and heap state. OTP's `scheduler` flag instead binds

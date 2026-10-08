@@ -418,6 +418,8 @@ pub enum SelectedSystemInfoHostQuery {
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSystemInfoVmQuery {
+    /// Non-atomic requested backing bytes of published process heaps.
+    AllocatedAreas,
     /// Text diagnostic using available observations and omitted unknown totals.
     DiagnosticInfo,
     /// Current node clock mode from its canonical launcher configuration.

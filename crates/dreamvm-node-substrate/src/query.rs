@@ -932,6 +932,18 @@ pub enum SubstrateQuery {
         reply: QueryReply<SchedulerBindingControlResult>,
     },
 
+    /// Observe this home's published process-heap requested backing bytes.
+    ///
+    /// This is an independent owner observation, not a VM-wide atomic total.
+    ProcessHeapAllocatedBytes {
+        /// Exact VM identity of the admitted requesting owner.
+        domain: dreamvm_term::VmIdentityDomain,
+        /// Original normal scheduler home.
+        home: usize,
+        /// Checked home and byte subtotal, or refusal on mismatch/overflow.
+        reply: QueryReply<Option<(usize, usize)>>,
+    },
+
     /// Publish one allocation-complete allocator response from its exact home.
     ///
     /// The selected caller admits every source role and destination route before
@@ -993,7 +1005,9 @@ impl SubstrateQuery {
             | Self::KillProcess { pid, .. }
             | Self::ProcessSummary { pid, .. } => Some(pid),
 
-            Self::AllocatorObservation { .. } | Self::SchedulerBindChange { .. } => None,
+            Self::AllocatorObservation { .. }
+            | Self::ProcessHeapAllocatedBytes { .. }
+            | Self::SchedulerBindChange { .. } => None,
             Self::CanonicalLocalPid { .. }
             | Self::Whereis { .. }
             | Self::BreakInfo { .. }

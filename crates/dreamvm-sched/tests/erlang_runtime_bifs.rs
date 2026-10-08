@@ -1004,7 +1004,7 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
 /// by the boot-critical or counter sets:
 ///
 /// - `min_bin_vheap_size`  -> `{min_bin_vheap_size, N}` (TUPLE2, OTP-compat shape)
-/// - `allocated_areas`     -> `[]` (stub; feature not tracked at v0.6)
+/// - `allocated_areas`     -> requested process-heap backing bytes
 /// - `lock_counting`       -> `false` atom (not compiled in)
 /// - `microstate_accounting` -> `undefined` atom (not enabled)
 /// - `dirty_cpu_schedulers`  -> integer >= 1 (mirrors normal sched count)
@@ -1066,10 +1066,19 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
         other => panic!("min_bin_vheap_size must be a 2-tuple, got {other:?}"),
     }
 
-    // allocated_areas: [] (empty list, stub; feature not tracked at v0.6)
+    // DREAM reports its original requested B5 backing, not ERTS allocator names.
     match &elems[1] {
-        Term::Nil => {}
-        other => panic!("allocated_areas must be [], got {other:?}"),
+        Term::List { elements, tail }
+            if elements.len() == 1 && matches!(tail.as_ref(), Term::Nil) =>
+        {
+            let Term::Tuple(row) = &elements[0] else {
+                panic!("allocated_areas row must be a tuple");
+            };
+            assert_eq!(row.len(), 2);
+            assert!(matches!(&row[0], Term::Atom(name) if name.as_str() == "process_heap"));
+            assert!(term_to_i64(&row[1]).is_some_and(|bytes| bytes > 0));
+        }
+        other => panic!("allocated_areas must report process_heap bytes, got {other:?}"),
     }
 
     // lock_counting: false (not compiled in, same as a release build of OTP
