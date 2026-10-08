@@ -71,8 +71,8 @@ fn application_boot_preserves_the_executor_and_beam_failure_reason() {
 "#;
     let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
         .expect("committed pinned erlang wrapper");
-    let lists = dreamvm_test_fixtures::otp_fixture_bytes("lists")
-        .expect("committed pinned lists wrapper");
+    let lists =
+        dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("committed pinned lists wrapper");
     let mut archive = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut archive));
