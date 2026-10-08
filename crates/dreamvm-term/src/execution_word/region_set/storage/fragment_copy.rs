@@ -655,6 +655,7 @@ impl FragmentCopyPlan {
             copy_faults,
             FragmentCopyMapMode::Canonical,
             None,
+            None,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
@@ -671,6 +672,7 @@ impl FragmentCopyPlan {
             first_descriptor_slot,
             copy_faults,
             FragmentCopyMapMode::ModuleLiteral,
+            None,
             None,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
@@ -701,12 +703,13 @@ impl FragmentCopyPlan {
                 FragmentCopyMapMode::Canonical
             },
             Some((resident, vm, previous)),
+            None,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
-    /// Charge qualified tuple/cons reuse by its root and metadata work; all
-    /// discovery attempts retain the sealed-backing debit. Unsupported families
+    /// Charge qualified reuse and selected discovery by their actual work.
+    /// The immutable backing may contain unrelated module literals. Unsupported families
     /// retain the caller's original source for complete installation.
     #[allow(
         clippy::too_many_arguments,
@@ -789,13 +792,9 @@ impl FragmentCopyPlan {
                 ),
             );
         } else {
-            let bytes =
-                usize::try_from(source.registered_backing_requested_bytes()).unwrap_or(usize::MAX);
-            charge(
-                bytes
-                    .saturating_add(source.root_count().saturating_mul(128))
-                    .saturating_mul(128),
-            );
+            // Root setup and the selected traversal are work. Retaining the
+            // whole immutable module backing does not visit its other roots.
+            charge(source.root_count().saturating_mul(128));
         }
         Self::prepare_with_map_mode(
             source,
@@ -804,12 +803,14 @@ impl FragmentCopyPlan {
             copy_faults,
             FragmentCopyMapMode::DirectOnly,
             Some((resident, vm, previous)),
+            if all_reused { None } else { Some(charge) },
         )
     }
 
     #[allow(
         clippy::type_complexity,
-        reason = "borrowed current destination and earlier validated plans remain invocation-local"
+        clippy::too_many_arguments,
+        reason = "borrowed source, destination, earlier plans and work receipt remain invocation-local"
     )]
     fn prepare_with_map_mode(
         source: &FragmentHeapCopySource,
@@ -822,6 +823,7 @@ impl FragmentCopyPlan {
             &crate::vm_identity::VmIdentityDomain,
             Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
         )>,
+        mut charge: Option<&mut dyn FnMut(usize)>,
     ) -> Result<Option<Self>, FragmentHeapCopyRejection> {
         let root_count = source.root_count();
         let mut roots = Vec::new();
@@ -936,6 +938,10 @@ impl FragmentCopyPlan {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
 
         while let Some(frame) = stack.pop() {
+            if let Some(charge) = charge.as_mut() {
+                // Includes repeated edges, cycle checks, and refusing frames.
+                charge(128);
+            }
             if matches!(map_mode, FragmentCopyMapMode::DirectOnly)
                 && !matches!(
                     frame.root.shape(),
@@ -1022,6 +1028,32 @@ impl FragmentCopyPlan {
                 )
                 && let Some((resident, vm, previous)) = reuse
             {
+                if let Some(charge) = charge.as_mut() {
+                    let previous_extent = previous.map_or(0, |(sources, plans)| {
+                        sources
+                            .iter()
+                            .zip(plans)
+                            .fold(0_usize, |work, (source, plan)| {
+                                work.saturating_add(1).saturating_add(
+                                    plan.objects().len().saturating_mul(
+                                        source
+                                            .detached_module_literal_origins()
+                                            .len()
+                                            .saturating_add(1),
+                                    ),
+                                )
+                            })
+                    });
+                    charge(
+                        resident
+                            .literal_origins
+                            .len()
+                            .saturating_add(previous_extent)
+                            .saturating_add(source.detached_module_literal_origins().len())
+                            .saturating_add(1)
+                            .saturating_mul(128),
+                    );
+                }
                 let coordinate = match resident.lookup_literal_origin(vm, source, frame.root)? {
                     Some(coordinate) => Some(coordinate),
                     None => match previous {
@@ -1068,6 +1100,9 @@ impl FragmentCopyPlan {
                     .storage()
                     .object_fields(frame.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
+                if let Some(charge) = charge.as_mut() {
+                    charge(fields.len().saturating_mul(128));
+                }
                 stack
                     .try_reserve(fields.len())
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -1108,6 +1143,9 @@ impl FragmentCopyPlan {
                     .storage()
                     .native_record_projection(frame.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
+                if let Some(charge) = charge.as_mut() {
+                    charge(projection.values.len().saturating_mul(128));
+                }
                 stack
                     .try_reserve(projection.values.len())
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -1144,6 +1182,13 @@ impl FragmentCopyPlan {
                         bit_len,
                         data,
                     } => {
+                        if let Some(charge) = charge.as_mut() {
+                            charge(
+                                data.len()
+                                    .saturating_mul(size_of::<FragmentStorageWord>())
+                                    .saturating_mul(128),
+                            );
+                        }
                         let mut copied = Vec::new();
                         copied
                             .try_reserve_exact(data.len())
@@ -1245,6 +1290,32 @@ impl FragmentCopyPlan {
         let mut reused_by_locus = HashMap::new();
         if let Some((resident, vm, previous)) = reuse {
             for root in &discovered {
+                if let Some(charge) = charge.as_mut() {
+                    let previous_extent = previous.map_or(0, |(sources, plans)| {
+                        sources
+                            .iter()
+                            .zip(plans)
+                            .fold(0_usize, |work, (source, plan)| {
+                                work.saturating_add(1).saturating_add(
+                                    plan.objects().len().saturating_mul(
+                                        source
+                                            .detached_module_literal_origins()
+                                            .len()
+                                            .saturating_add(1),
+                                    ),
+                                )
+                            })
+                    });
+                    charge(
+                        resident
+                            .literal_origins
+                            .len()
+                            .saturating_add(previous_extent)
+                            .saturating_add(source.detached_module_literal_origins().len())
+                            .saturating_add(1)
+                            .saturating_mul(128),
+                    );
+                }
                 let coordinate = match resident.lookup_literal_origin(vm, source, *root)? {
                     Some(coordinate) => Some(coordinate),
                     None => match previous {
@@ -1270,6 +1341,9 @@ impl FragmentCopyPlan {
         binary_lease_by_carrier.retain(|carrier, _| binary_by_locus.values().any(|binary|
             matches!(binary, UnplacedFragmentBinary::Leased { carrier: used, .. } if used == carrier)));
 
+        if let Some(charge) = charge.as_mut() {
+            charge(discovered.len().saturating_mul(128));
+        }
         let object_count = discovered.len();
         #[cfg(test)]
         let discovered_capacity = discovered.capacity();

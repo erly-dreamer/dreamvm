@@ -52,10 +52,12 @@ source word and local-to-complete ordinal is validated before the prepared plan
 is rebound. Other imported shapes retain the complete-root transaction.
 The fitting literal planner checks the source VM directly. Exact original
 tuple and cons roots already present in the destination or an earlier batch
-plan charge their root and origin-metadata work. Other attempts charge the
-registered backing extent before discovery. Unsupported families decline
-before map or descriptor payload preparation; no unrelated owner census is
-needed for that charge.
+plan charge their root and origin-metadata work. Other attempts charge only
+selected discovery frames, fields, origin lookups, inline payload copies and
+local planning scratch as that work is attempted. The sealed module backing
+can contain unrelated literals; retaining it does not charge those unvisited
+roots. Refusal preserves completed work charges and the original source.
+Unsupported families decline before map or descriptor payload preparation.
 
 Call-trace argument publication can normalize a qualified match context's
 remaining bits through the term builder. Small tails copy at most the inline
