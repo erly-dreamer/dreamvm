@@ -545,3 +545,10 @@ those tests does not establish missing EEP-54 or optional-provider parity.
 Any BEAM-visible change needs a value or error differential against the pinned
 OTP release, not only an internal round trip. Finish cross-crate changes with
 `just gate`; use `just preflight` at integration checkpoints.
+
+Selected key generation distinguishes unknown EVP key names from admitted
+provider capabilities. Unknown names retain OTP's structured `evp.c` error.
+Malformed ECDH curve definitions retain the distinct generation and agreement
+errors from `ec.c`; valid named curves keep their existing capability result.
+These projections borrow the original arguments before key effects and use the
+same selected exception builder and original roots.

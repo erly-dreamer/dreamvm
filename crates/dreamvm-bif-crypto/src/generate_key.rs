@@ -23,6 +23,9 @@ enum KeyFailure {
     Error,
     Allocation,
     Cancelled,
+    UnknownKeyType,
+    GenerateCurveDefinition,
+    ComputeCurveDefinition,
 }
 
 fn reason(failure: KeyFailure) -> ExceptionSpec {
@@ -32,6 +35,27 @@ fn reason(failure: KeyFailure) -> ExceptionSpec {
         KeyFailure::Error => ExceptionSpec::ErrorName("error"),
         KeyFailure::Allocation => ExceptionSpec::SystemLimit,
         KeyFailure::Cancelled => ExceptionSpec::RustPanic,
+        KeyFailure::UnknownKeyType => ExceptionSpec::CryptoNifError {
+            file: "evp.c",
+            kind: "badarg",
+            line: 259,
+            argument: 0,
+            message: "Bad key type",
+        },
+        KeyFailure::GenerateCurveDefinition => ExceptionSpec::CryptoNifError {
+            file: "ec.c",
+            kind: "badarg",
+            line: 391,
+            argument: 0,
+            message: "Couldn't get Curve definition",
+        },
+        KeyFailure::ComputeCurveDefinition => ExceptionSpec::CryptoNifError {
+            file: "ec.c",
+            kind: "error",
+            line: 84,
+            argument: 1,
+            message: "Bad curve def. Expect 5-tuple.",
+        },
     }
 }
 
@@ -123,6 +147,17 @@ fn read_curve_name(args: BifArgs<'_>, index: usize) -> Result<String, KeyFailure
             .ok_or(KeyFailure::Badarg)
     });
     result.map_err(access_failure)?
+}
+
+fn has_curve_definition(args: BifArgs<'_>, index: usize) -> Result<bool, KeyFailure> {
+    args.with_term_ref(index, |curve| {
+        curve.with_tuple_element(0, |definition| definition.tuple_arity())
+    })
+    .map_err(access_failure)?
+    .map_err(projection_failure)?
+    .ok_or(KeyFailure::Badarg)?
+    .map(|arity| arity == Some(5))
+    .map_err(projection_failure)
 }
 
 fn read_dh_params(args: BifArgs<'_>, index: usize) -> Result<(BigUint, BigUint), KeyFailure> {
@@ -508,6 +543,13 @@ pub fn bif_ec_generate_key_nif_2_selected<'call>(
         Ok(private) => private,
         Err(failure) => return raise(call, failure),
     };
+    if private.is_none() {
+        match has_curve_definition(args, 0) {
+            Ok(false) => return raise(call, KeyFailure::GenerateCurveDefinition),
+            Err(failure) => return raise(call, failure),
+            Ok(true) => {}
+        }
+    }
     match generate_ec_named(&curve, private.as_deref()) {
         Ok((public, private)) => return_binary_pair(call, args, public, private),
         Err(failure) => raise(call, failure),
@@ -529,6 +571,11 @@ pub fn bif_ecdh_compute_key_nif_3_selected<'call>(
         Ok(bytes) => bytes,
         Err(failure) => return raise(call, failure),
     };
+    match has_curve_definition(args, 1) {
+        Ok(false) => return raise(call, KeyFailure::ComputeCurveDefinition),
+        Err(failure) => return raise(call, failure),
+        Ok(true) => {}
+    }
     let curve = match read_curve_name(args, 1) {
         Ok(curve) => curve,
         Err(failure) => return raise(call, failure),
@@ -661,6 +708,33 @@ pub fn bif_evp_generate_key_nif_2_selected<'call>(
         Ok(curve) => curve,
         Err(failure) => return raise(call, failure),
     };
+    if !matches!(
+        curve.as_str(),
+        "x25519"
+            | "x448"
+            | "ed25519"
+            | "ed448"
+            | "mlkem512"
+            | "mlkem768"
+            | "mlkem1024"
+            | "mldsa44"
+            | "mldsa65"
+            | "mldsa87"
+            | "slh_dsa_shake_128s"
+            | "slh_dsa_shake_128f"
+            | "slh_dsa_sha2_128s"
+            | "slh_dsa_sha2_128f"
+            | "slh_dsa_shake_192s"
+            | "slh_dsa_shake_192f"
+            | "slh_dsa_sha2_192s"
+            | "slh_dsa_sha2_192f"
+            | "slh_dsa_shake_256s"
+            | "slh_dsa_shake_256f"
+            | "slh_dsa_sha2_256s"
+            | "slh_dsa_sha2_256f"
+    ) {
+        return raise(call, KeyFailure::UnknownKeyType);
+    }
     let private = match read_optional_binary(args, 1) {
         Ok(private) => private,
         Err(failure) => return raise(call, failure),
