@@ -2245,9 +2245,8 @@ fn dream_socket_shutdown_directions_match_otp() {
 }
 
 /// The `gen_tcp {inet_backend, socket}` connect/accept/send/recv round-trip
-/// must work and be byte-identical on DREAM and OTP 29.0.5. DREAM's `gen_tcp`
-/// BIFs shadow the whole module, so the backend option is a no-op and the
-/// round-trip rides the same inet path either way.
+/// must work and be byte-identical on DREAM and OTP 29.0.5 through the
+/// requested socket backend.
 #[test]
 fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {

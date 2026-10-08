@@ -3515,23 +3515,54 @@ fn daemon_check_shutdown_time_flag_is_accepted() {
 #[test]
 fn daemon_shutdown_time_flag_exits_within_deadline() {
     use std::io::Read;
+    use std::os::unix::net::UnixDatagram;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    let readiness_dir = tempfile::Builder::new()
+        .prefix("sd-")
+        .tempdir()
+        .expect("create readiness socket directory");
+    let readiness_path = readiness_dir.path().join("ready");
+    let readiness = UnixDatagram::bind(&readiness_path).expect("bind readiness socket");
+    readiness
+        .set_nonblocking(true)
+        .expect("make readiness observation nonblocking");
 
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args(["daemon", "--shutdown-time", "100"])
+        .env("NOTIFY_SOCKET", &readiness_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn daemon");
 
-    // Give the daemon time to reach the idle wait.
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        child.try_wait().expect("try_wait").is_none(),
-        "daemon must still be running before the signal"
-    );
+    // A startup sleep does not establish readiness. Before READY=1,
+    // SIGTERM cancels boot without entering the orderly shutdown drain.
+    // Reuse the daemon startup bound, then measure only post-ready shutdown.
+    let boot_deadline = Instant::now() + Duration::from_secs(90);
+    let mut notification = [0_u8; 64];
+    loop {
+        match readiness.recv(&mut notification) {
+            Ok(length) => {
+                assert_eq!(&notification[..length], b"READY=1\n");
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("read daemon readiness: {error}"),
+        }
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "daemon must remain running until readiness"
+        );
+        if Instant::now() >= boot_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("daemon did not publish READY=1 within its startup budget");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let pid = child.id().to_string();
     let t0 = Instant::now();
