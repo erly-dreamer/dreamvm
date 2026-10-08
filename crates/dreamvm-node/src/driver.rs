@@ -1033,7 +1033,7 @@ impl SelectedDistSpawnHead {
                 options,
                 arguments,
             } => {
-                let Ok(term_budget) = node.selected_dist_spawn_request_term_budget(
+                let term_budget = match node.selected_dist_spawn_request_term_budget(
                     &identity.peer,
                     &identity.request_id,
                     &identity.from,
@@ -1041,9 +1041,18 @@ impl SelectedDistSpawnHead {
                     &identity.module,
                     &identity.function,
                     identity.arity,
-                ) else {
-                    retire_selected_dist_spawn_initial(options, arguments);
-                    return self.fail_noconnection(scheduler);
+                ) {
+                    Ok(budget) => budget,
+                    Err(error) => {
+                        tracing::trace!(
+                            target: "dreamvm_distribution::dist_spawn_request",
+                            peer = %identity.peer,
+                            ?error,
+                            "selected distribution spawn budget rejected",
+                        );
+                        retire_selected_dist_spawn_initial(options, arguments);
+                        return self.fail_noconnection(scheduler);
+                    }
                 };
                 SelectedDistSpawnStage::EncodingOptions {
                     identity,
@@ -1276,6 +1285,11 @@ impl SelectedDistSpawnHead {
                     request,
                     ..
                 }) => {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_spawn_request",
+                        %peer,
+                        "selected distribution spawn frame lost its connection",
+                    );
                     drop(request);
                     retained.retire();
                     return self.fail_noconnection(scheduler);
@@ -1289,6 +1303,12 @@ impl SelectedDistSpawnHead {
                             retained,
                         }
                     } else {
+                        tracing::trace!(
+                            target: "dreamvm_distribution::dist_spawn_request",
+                            %peer,
+                            ?kind,
+                            "selected distribution spawn frame rejected",
+                        );
                         drop(request);
                         retained.retire();
                         return self.fail_noconnection(scheduler);
