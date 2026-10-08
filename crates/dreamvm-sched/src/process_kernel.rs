@@ -52682,6 +52682,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if matches!(
             request.target,
             dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                | dreamvm_error::YieldingTraceTarget::NewPorts
         ) {
             use dreamvm_trace::registry::{
                 SelectedTraceDestination as Destination, SelectedTraceeAssociation as Association,
@@ -52731,8 +52732,21 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             };
             let port_only =
                 dreamvm_trace::flags::TRACE_PORTS | dreamvm_trace::flags::TRACE_SCHED_PORTS;
-            let mask = request.flags & !port_only;
-            let old = sessions.selected_new_process_trace(request.session_id);
+            let ports = matches!(request.target, dreamvm_error::YieldingTraceTarget::NewPorts);
+            let mask = if ports {
+                request.flags
+                    & (dreamvm_trace::flags::TRACE_PORTS
+                        | dreamvm_trace::flags::TRACE_SILENT
+                        | dreamvm_trace::flags::TRACE_TS_TYPE_MASK
+                        | dreamvm_trace::flags::TRACE_SCHED_NO)
+            } else {
+                request.flags & !port_only
+            };
+            let old = if ports {
+                sessions.selected_new_port_trace(request.session_id)
+            } else {
+                sessions.selected_new_process_trace(request.session_id)
+            };
             let flags = if request.enable {
                 old.map_or(0, |(flags, _)| *flags) | mask
             } else {
@@ -52777,15 +52791,18 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     )
                     .publish(built.take().expect("one future-process scalar return"));
                 if mask != 0 {
+                    let source = publication
+                        .take()
+                        .expect("one original future-default publication");
                     displaced = Some(
-                        sessions
-                            .publish_selected_new_process_trace(
-                                &reservation,
-                                publication.take().expect("one future-process publication"),
-                            )
-                            .unwrap_or_else(|_| {
-                                panic!("reserved session remains locked through publication")
-                            }),
+                        (if ports {
+                            sessions.publish_selected_new_port_trace(&reservation, source)
+                        } else {
+                            sessions.publish_selected_new_process_trace(&reservation, source)
+                        })
+                        .unwrap_or_else(|_| {
+                            panic!("reserved session remains locked through publication")
+                        }),
                     );
                 }
             });
@@ -52888,6 +52905,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if !self.task.interp.has_resident_yielding_trace_change() {
             let tracee = match &request.target {
                 dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                | dreamvm_error::YieldingTraceTarget::NewPorts
                 | dreamvm_error::YieldingTraceTarget::DisableAllProcesses
                 | dreamvm_error::YieldingTraceTarget::DisableAll => {
                     unreachable!("process-domain branch precedes target resolution")

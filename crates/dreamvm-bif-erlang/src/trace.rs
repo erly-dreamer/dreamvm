@@ -2942,8 +2942,7 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                     }
                     if matches!(target, dreamvm_error::YieldingTraceTarget::Port(_))
                         && parsed.flags
-                            & (dreamvm_trace::flags::TRACE_SEND
-                                | dreamvm_trace::flags::TRACE_RECEIVE
+                            & (dreamvm_trace::flags::TRACE_RECEIVE
                                 | dreamvm_trace::flags::TRACE_SCHED_PORTS)
                             != 0
                     {
@@ -2964,6 +2963,20 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                             reductions,
                         );
                     }
+                    if matches!(target, dreamvm_error::YieldingTraceTarget::NewPorts)
+                        && parsed.flags
+                            & (dreamvm_trace::flags::TRACE_SEND
+                                | dreamvm_trace::flags::TRACE_RECEIVE
+                                | dreamvm_trace::flags::TRACE_SCHED_PORTS)
+                            != 0
+                    {
+                        self.error = Some(SelectedTrace4Error::Badarg);
+                        return selected_trace4_raise(
+                            context,
+                            SelectedTrace4Error::Badarg,
+                            reductions,
+                        );
+                    }
                     // Future-default disable still replaces its tracer in OTP.
                     // Preserve an explicit tracer, but never supply the caller or
                     // session tracer for a false request with no tracer option.
@@ -2971,6 +2984,7 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                         || matches!(
                             target,
                             dreamvm_error::YieldingTraceTarget::NewProcesses { .. }
+                                | dreamvm_error::YieldingTraceTarget::NewPorts
                                 | dreamvm_error::YieldingTraceTarget::Port(_)
                         ) {
                         match parsed.explicit_tracer {
@@ -3333,6 +3347,8 @@ pub fn bif_erts_internal_trace_3_selected<'call>(
     let target = match args.with_term_ref(0, |term| {
         if let Some(pid) = term.with_pid(Clone::clone)? {
             Ok(Some(dreamvm_error::YieldingTraceTarget::Process(pid)))
+        } else if let Some(port) = term.as_port()? {
+            Ok(Some(dreamvm_error::YieldingTraceTarget::Port(port)))
         } else {
             term.as_atom().map(|atom| {
                 atom.and_then(|atom| match atom.as_str() {
@@ -3340,6 +3356,7 @@ pub fn bif_erts_internal_trace_3_selected<'call>(
                     "new" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
                         include_ports: true,
                     }),
+                    "new_ports" => Some(dreamvm_error::YieldingTraceTarget::NewPorts),
                     "new_processes" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
                         include_ports: false,
                     }),
@@ -3418,6 +3435,8 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
     let target = match args.with_term_ref(1, |term| {
         if let Some(pid) = term.with_pid(Clone::clone)? {
             Ok(Some(dreamvm_error::YieldingTraceTarget::Process(pid)))
+        } else if let Some(port) = term.as_port()? {
+            Ok(Some(dreamvm_error::YieldingTraceTarget::Port(port)))
         } else {
             term.as_atom().map(|atom| {
                 atom.and_then(|atom| match atom.as_str() {
@@ -3425,6 +3444,7 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
                     "new" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
                         include_ports: true,
                     }),
+                    "new_ports" => Some(dreamvm_error::YieldingTraceTarget::NewPorts),
                     "new_processes" => Some(dreamvm_error::YieldingTraceTarget::NewProcesses {
                         include_ports: false,
                     }),

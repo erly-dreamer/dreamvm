@@ -87,3 +87,18 @@ DREAM is pre-1.0 and built from source. The
 [OTP parity gaps](otp-parity-gaps.md) name incomplete surfaces. A difference
 from pinned OTP behavior is a bug unless it is a documented additive
 extension.
+
+## Port lifecycle tracing
+
+Enable future Port lifecycle events before opening a Port:
+
+```erlang
+0 = erlang:trace(new_ports, true, [ports, {tracer, self()}]).
+```
+
+A traced birth delivers `{trace, Port, open, Owner, DriverAtom}`; closing
+it delivers `{trace, Port, closed, Reason}`. `trace_info/2` reports the inherited
+flags and tracer. An exact Port accepts `send` tracing, including the raw binary
+control reply in `{trace, Port, send, {Port, {control, Binary}}, Receiver}`.
+Future SEND defaults, Port RECEIVE and `running_ports` are not yet supported.
+The combined `new` target does not accept Port event masks.

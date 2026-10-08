@@ -2840,6 +2840,8 @@ pub enum YieldingTraceTarget {
     Registered(erly_symbols::Atom),
     /// Future processes, optionally requested through the all-domain `new` atom.
     NewProcesses { include_ports: bool },
+    /// Future Ports in the canonical session default.
+    NewPorts,
     /// Internal process-domain disable operation, including future processes.
     /// The public all-domain mapper must join ports before selecting this path.
     DisableAllProcesses,

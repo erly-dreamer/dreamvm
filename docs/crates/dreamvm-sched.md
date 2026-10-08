@@ -5456,3 +5456,11 @@ writable resident lookup. A retained prepared closing claim is validated and
 reported as unavailable before body extraction; live peers retain exact
 directory, route and slot qualification through restoration. Read-only
 observations keep their separate existing contract.
+
+The public future-Port lifecycle request uses the canonical session default
+and existing birth inheritance. Its zero result is built before the trace
+write guard; the same original permission publishes that result and the
+reserved Port default together. Direct Port SEND requests use the serialized
+Home probe, callback and final publication already owned by the original
+request. RECEIVE, running_ports, future SEND defaults and all-domain new
+remain refused pending their complete producer joins.
