@@ -210,3 +210,45 @@ impl ClockMonitorRegistryGuard<'_> {
             .ok_or(ClockMonitorRegistryRejection::GenerationExhausted)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_insert_credit_preserves_exact_terminal_withdrawal() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let observer = domain.mint_pid(1, 0).expect("local observer");
+        let reference = domain.mint_ref([1, 0, 0]).expect("original reference");
+        let next_reference = domain.mint_ref([2, 0, 0]).expect("next reference");
+        let registry = ClockMonitorRegistry::default();
+        let mut cohort = registry.lock();
+        cohort.cohort.generation = u64::MAX - 2;
+        cohort
+            .prepare_insert(&reference)
+            .expect("last admitted origin");
+        cohort.insert_prepared(ClockMonitorLocator {
+            observer: observer.clone(),
+            reference: reference.clone(),
+        });
+        assert_eq!(cohort.generation(), u64::MAX - 1);
+        assert_eq!(
+            cohort.prepare_insert(&next_reference),
+            Err(ClockMonitorRegistryRejection::GenerationExhausted),
+        );
+        assert_eq!(cohort.generation(), u64::MAX - 1);
+        assert_eq!(cohort.entries().len(), 1);
+        assert_eq!(cohort.entries()[0].reference, reference);
+        assert!(
+            cohort
+                .prepare_remove(&observer, &reference)
+                .expect("reserved withdrawal")
+        );
+        let retired = cohort.remove_prepared(&observer, &reference);
+        assert_eq!(cohort.generation(), u64::MAX);
+        assert!(cohort.entries().is_empty());
+        drop(cohort);
+        assert_eq!(retired.observer, observer);
+        assert_eq!(retired.reference, reference);
+    }
+}

@@ -4390,12 +4390,6 @@ impl PreparedSignalTarget {
                 storage: _,
                 purpose,
             } => match purpose {
-                PreparedTwoRootSignal::TimeOffsetChange { ref_id } => {
-                    ResidentSignalRecipeKind::TimeOffsetChange {
-                        ref_id,
-                        tagged: true,
-                    }
-                }
                 PreparedOneRootSignal::ExitReason {
                     from,
                     origin,
@@ -4472,6 +4466,12 @@ impl PreparedSignalTarget {
                 storage: _,
                 purpose,
             } => match purpose {
+                PreparedTwoRootSignal::TimeOffsetChange { ref_id } => {
+                    ResidentSignalRecipeKind::TimeOffsetChange {
+                        ref_id,
+                        tagged: true,
+                    }
+                }
                 PreparedTwoRootSignal::DownTagAndReason { ref_id, object } => {
                     ResidentSignalRecipeKind::Down {
                         ref_id,
@@ -15537,22 +15537,31 @@ impl Inbox {
         Some(reply)
     }
 
-    /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`
-    /// (backs `demonitor(Ref, [flush])`'s in-flight-DOWN scrub). Down signals
-    /// are never high-priority, so only the arrival-ordered deque is scanned.
+    /// Remove the terminal DOWN or all queued persistent CHANGE signals for
+    /// this reference. Published messages use the original loaded flush loop.
     pub fn flush_down_signal(&mut self, target_ref: &Ref) {
         self.debug_assert_signal_floor();
-        let pos = (self.signal_floor..self.entries.len()).find(|&i| {
-            matches!(
-                &self.entries[i],
-                InboxEntry::Signal(s)
-                    if matches!(&**s, Signal::Down { ref_id, .. } | Signal::TimeOffsetChange { ref_id, .. } if ref_id == target_ref)
-            )
-        });
-        if let Some(i) = pos {
-            self.remove_entry(i);
-            self.signal_count -= 1;
+        let mut index = self.signal_floor;
+        while index < self.entries.len() {
+            let (matches, persistent) = match &self.entries[index] {
+                InboxEntry::Signal(signal) => match &**signal {
+                    Signal::Down { ref_id, .. } => (ref_id == target_ref, false),
+                    Signal::TimeOffsetChange { ref_id, .. } => (ref_id == target_ref, true),
+                    _ => (false, false),
+                },
+                InboxEntry::Message { .. } => (false, false),
+            };
+            if matches {
+                self.remove_entry(index);
+                self.signal_count -= 1;
+                if !persistent {
+                    break;
+                }
+            } else {
+                index += 1;
+            }
         }
+        self.debug_assert_signal_floor();
     }
 }
 

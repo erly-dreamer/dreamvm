@@ -306,8 +306,11 @@ pub enum Signal {
     /// The receiver qualifies the active time-offset origin before conversion;
     /// conversion never consumes that monitor or its custom tag owner.
     TimeOffsetChange {
+        /// Exact persistent outgoing monitor reference.
         ref_id: Ref,
+        /// Canonical integer offset installed in the receiving owner.
         offset: ResidentSignalRoot,
+        /// Original custom monitor tag, when supplied by the observer.
         tag: Option<ResidentSignalRoot>,
     },
 

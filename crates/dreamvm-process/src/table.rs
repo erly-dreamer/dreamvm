@@ -13007,6 +13007,7 @@ impl ProcessState {
             pending_dist_spawn_monitors,
             dist_spawn_cleanup,
             pending_dist_spawn_req_replies,
+            clock_monitors,
             alias_table,
             name_registry,
             timers,
@@ -13062,6 +13063,7 @@ impl ProcessState {
         let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
 
         let _: &OwnedBatchQueue<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
+        let _: &Arc<crate::clock_monitor::ClockMonitorRegistry> = clock_monitors;
         let _: &SharedAliasRegistry = alias_table;
         let _: &SharedNameRegistry = name_registry;
         let _: &TimerWheel = timers;
