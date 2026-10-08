@@ -2191,7 +2191,7 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
              run() ->\n\
                  Parent = self(),\n\
                  Loader = spawn(fun() ->\n\
-                     Parent ! started,\n\
+                     Parent ! {{started, self()}},\n\
                      Result = code:load_abs(\"{}\"),\n\
                      Parent ! {{unexpected_result, Result}}\n\
                  end),\n\
@@ -2254,10 +2254,38 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
         SpawnOpts::default(),
     );
     let mut admitted = false;
+    let mut reader_admitted = false;
+    let mut loader = None;
     let mut release = Some(release_tx);
     let mut value = None;
     for _ in 0..4_000 {
-        if !admitted && admitted_rx.try_recv().is_ok() {
+        if loader.is_none()
+            && let Some(message) = sched
+                .test_take_mailbox_message(&entry)
+                .expect("take the original started handshake")
+        {
+            let Term::Tuple(fields) = owned_to_etf(message).expect("project started handshake")
+            else {
+                panic!("the original loader publishes its identity tuple");
+            };
+            assert_eq!(fields.len(), 2);
+            assert_eq!(
+                fields[0],
+                Term::Atom(erly_symbols::Atom::from_str("started").unwrap())
+            );
+            let Term::Pid(wire_loader) = &fields[1] else {
+                panic!("the original started handshake retains the loader PID");
+            };
+            loader = Some(
+                sched
+                    .test_resident_pids()
+                    .into_iter()
+                    .find(|pid| pid.to_erly() == *wire_loader)
+                    .expect("the exact original loader is still resident before cancellation"),
+            );
+        }
+        reader_admitted |= admitted_rx.try_recv().is_ok();
+        if !admitted && reader_admitted && loader.is_some() {
             admitted = true;
             assert!(
                 sched.test_deliver_owned_message(
@@ -2274,24 +2302,21 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
                 value = Some(owned_to_etf(result).expect("decode original caller result"));
                 break;
             }
-            RunResult::Exited(_, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
-                if admitted =>
-            {
-                assert_eq!(
-                    owned_to_etf(reason).expect("project original loader exit"),
-                    Term::Atom(erly_symbols::Atom::from_str("killed").unwrap())
-                );
-                if let Some(release) = release.take() {
-                    release
-                        .send(())
-                        .expect("release original reader after loader death");
-                }
-            }
             RunResult::Exception(pid, error) if pid == entry => {
                 panic!("cancellation supervisor raised: {error:?}");
             }
             RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => {}
+        }
+        if admitted
+            && loader
+                .as_ref()
+                .is_some_and(|pid| !sched.test_contains_resident(pid))
+            && let Some(release) = release.take()
+        {
+            release
+                .send(())
+                .expect("release original reader after exact loader removal");
         }
     }
     assert!(admitted, "the original FIFO load must be admitted");
