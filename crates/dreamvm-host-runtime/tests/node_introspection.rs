@@ -28,9 +28,10 @@ fn spawn_waiting_process(
 
 fn scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
-    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     #[cfg(not(feature = "beam"))]
-    let scheduler = Scheduler::new();
+    let scheduler = Scheduler::new().expect("qualified test VM clock");
     scheduler
 }
 

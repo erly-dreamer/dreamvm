@@ -38,7 +38,8 @@ fn staged_send_fatal_aborts_holder_resources_and_exact_module_attempt() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse selected load_nif fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower load_nif fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let clock = scheduler.enable_virtual_clock();
     clock.freeze();
     scheduler.refuse_next_nif_init_cursor_reservation_for_test();

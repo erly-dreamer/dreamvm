@@ -14109,7 +14109,8 @@ mod tests {
             Scheduler::new(
                 dreamvm_atom_table::AtomTable::default(),
                 dreamvm_bif_erlang::BifTable::new(),
-            ),
+            )
+            .expect("qualified test VM clock"),
             3,
         );
         let retained_environment = set.primary().arc_environment();
@@ -14395,7 +14396,8 @@ mod tests {
         use dreamvm_bif_erlang::BifTable;
         use dreamvm_sched::Scheduler;
 
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
         // Pre-condition: the loader-config persistent_term is absent, exactly
         // the lazy-load state that made `get_loader_config/0` raise `badarg`.
@@ -14898,7 +14900,8 @@ mod tests {
         ];
 
         for (function, args, expected_code) in cases {
-            let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table());
+            let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table())
+                .expect("qualified test VM clock");
             scheduler.code_path_mut().add_paths(ebins.clone());
             init_otp_sticky_and_preloaded(&mut scheduler, &ebins, &ebins, None)
                 .expect("the real erlang halt/0 wrapper is current before driver admission");
@@ -19337,7 +19340,8 @@ mod tests {
         let mut scheduler = dreamvm_sched::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
 
         let sync = dreamvm_config::SyncNodesConfig::default();
         let result = wait_sync_nodes(&mut node, &mut scheduler, &sync).await;
@@ -19364,7 +19368,8 @@ mod tests {
         let mut scheduler = dreamvm_sched::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
 
         let sync = dreamvm_config::SyncNodesConfig::default();
         let start = Instant::now();
@@ -19468,7 +19473,8 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
         let beam = std::fs::read(dir.path().join("my_epmd.beam")).expect("read .beam");
 
         let build_scheduler = |beam: &[u8]| -> Scheduler {
-            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new())
+                .expect("qualified test VM clock");
             let repr = dreamvm_loader::parse_beam(beam).expect("parse .beam");
             let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
             let _module = sched
@@ -19737,6 +19743,7 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
             dreamvm_atom_table::AtomTable::default(),
             crate::build_bif_table(),
         )
+        .expect("qualified test VM clock")
     }
 
     fn assert_registered_live(sched: &dreamvm_sched::Scheduler, name: &str) {

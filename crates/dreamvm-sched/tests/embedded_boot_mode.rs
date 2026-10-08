@@ -88,7 +88,8 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 ///
 /// Returns the scheduler and the spawned process pid.
 fn setup(dir: &Path, caller_name: &str, mode: BootMode) -> (Scheduler, dreamvm_term::Pid) {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     sched.set_boot_mode(mode);
 

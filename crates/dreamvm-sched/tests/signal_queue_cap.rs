@@ -52,7 +52,7 @@ fn sender_pid(n: u32) -> dreamvm_term::Pid {
 fn make_scheduler() -> Scheduler {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    Scheduler::new(atom_table, bif_table)
+    Scheduler::new(atom_table, bif_table).expect("qualified test VM clock")
 }
 
 /// Spawn a parked receive-any process and return its pid. After this call the

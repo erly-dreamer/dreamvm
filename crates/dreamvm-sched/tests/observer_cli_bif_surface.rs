@@ -127,7 +127,7 @@ fn drive_on_scheduler_stack(dir: &Path, name: &str, max_slots: usize) -> Term {
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP runtime");
     for application in ["kernel", "stdlib", "erts"] {

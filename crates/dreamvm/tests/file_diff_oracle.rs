@@ -272,7 +272,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
 /// `file_diff_oracle:run(Sandbox)`, and return the result term.
 fn dream_result(otp_root: &Path, beam_dir: &Path, ebins: &[PathBuf], sandbox: &Path) -> EtfTerm {
     let _ = otp_root;
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

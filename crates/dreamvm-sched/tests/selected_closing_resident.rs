@@ -278,7 +278,7 @@ fn selected_scheduler() -> Scheduler {
             origin: module_path!(),
         },
     ));
-    Scheduler::new(AtomTable::default(), bif_table)
+    Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock")
 }
 
 fn drive_exact_close(

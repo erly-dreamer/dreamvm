@@ -92,7 +92,8 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
     fault_inject::disarm_all();
     let _reset = FaultReset;
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let mut receiver = schedulers.remove(0);

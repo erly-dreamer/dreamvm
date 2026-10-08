@@ -71,7 +71,8 @@ fn send_trace_streams_to_ip_tracer_client() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
         .expect("parse trace fixture");
     let module: DreamModule = lower(&repr, &bif_table).expect("lower trace fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     // port_connect/2 is an OTP wrapper over the private internal NIF. Run
     // those real modules rather than relying on a deleted public duplicate.
     for name in ["otp/erlang", "otp/erts_internal"] {

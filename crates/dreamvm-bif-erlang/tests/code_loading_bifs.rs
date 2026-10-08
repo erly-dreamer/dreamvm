@@ -40,7 +40,8 @@ fn persistent_scheduler() -> dreamvm_sched::Scheduler {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     let mut scheduler =
-        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), table);
+        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), table)
+            .expect("qualified test VM clock");
     for fixture in ["otp/erlang", "otp/erts_internal", "fun_call_test"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse actual selected call wrapper");

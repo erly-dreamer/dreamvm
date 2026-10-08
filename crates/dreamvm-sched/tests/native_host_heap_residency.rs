@@ -33,7 +33,8 @@ fn structured_message(n: i64) -> Vec<i64> {
 
 #[test]
 fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let consumed = Arc::new(AtomicUsize::new(0));
     let pid = sched
         .admit_root_rust_host(
@@ -102,7 +103,8 @@ fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
 /// (which is `on_heap`) still comes up `off_heap`.
 #[test]
 fn spawn_rust_process_forces_off_heap_message_residency() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let pid = sched
         .admit_root_rust_host(
             Sink(Arc::new(AtomicUsize::new(0))),

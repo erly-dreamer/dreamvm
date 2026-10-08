@@ -36,7 +36,8 @@ fn fixture_scheduler() -> Scheduler {
         .expect("the pinned OTP erlang wrapper module is present");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse OTP erlang support module");
     let module = lower(&repr, &table).expect("lower OTP erlang support module");
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate actual OTP halt and spawn-monitor wrappers");

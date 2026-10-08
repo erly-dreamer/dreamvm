@@ -98,7 +98,8 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 }
 
 fn sched_with_code_path(dir: &std::path::Path) -> Scheduler {
-    let sched = Scheduler::new(AtomTable::default(), bif_table_with_persistent_term());
+    let sched = Scheduler::new(AtomTable::default(), bif_table_with_persistent_term())
+        .expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     sched
 }
@@ -165,7 +166,7 @@ fn accepted_image_executes_on_load_before_the_module_becomes_visible() {
     let prepared = prepare_resolved_module(&name, &resolved, &bifs).unwrap();
     assert!(matches!(prepared.admission, BootImageAdmission::Accepted));
 
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     *sched.code_path_mut() = path;
     let driver = fixture_module(&sched, "on_load_driver");
     let driver = sched
@@ -627,7 +628,8 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
         origin: module_path!(),
     }]);
     bif_table.require_wrapper_module("on_load_ok");
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bif_table.clone()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let driver_bytes = dreamvm_test_fixtures::fixture_bytes("native_wrapper_call");
@@ -705,7 +707,8 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
         origin: module_path!(),
     }]);
     bif_table.require_wrapper_module("on_load_ok");
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bif_table.clone()).expect("qualified test VM clock");
 
     let driver_repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_wrapper_call"))
@@ -773,7 +776,8 @@ fn native_only_call_does_not_probe_the_code_path() {
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }]);
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bif_table.clone()).expect("qualified test VM clock");
     for tag in [
         "native-only-first",
         "native-only-second",

@@ -33,7 +33,8 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 
 #[test]
 fn tcp_active_with_trap_waiting() {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     // Load gen_tcp and its wrappers from the pinned OTP code path, as the
     // ordinary sibling socket probe does.
     let otp =

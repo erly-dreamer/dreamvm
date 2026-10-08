@@ -169,7 +169,8 @@ impl Scenario {
             "probe/0 receive removal is the exact boundary before observed_ports/0",
         );
 
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         for name in ["ets", "maps"] {
             let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
                 .unwrap_or_else(|| panic!("the pinned OTP {name} fixture is present"));

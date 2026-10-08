@@ -665,7 +665,8 @@ mod tests {
 
     #[test]
     fn drain_waits_for_an_accepted_delivery_behind_saturated_host_work() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let slow_pid = scheduler
             .admit_root_rust_host(
@@ -707,7 +708,8 @@ mod tests {
 
     #[test]
     fn drain_repeatedly_fences_an_immediate_idle_vm_send() {
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let vm = LiveVm::start_scheduler(scheduler);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

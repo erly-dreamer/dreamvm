@@ -305,7 +305,8 @@ fn run_scheduler_owner(
     commands: Receiver<SchedulerCommand>,
     runtime: tokio::runtime::Handle,
 ) {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let mut observations = Vec::new();
     let mut node = None;
     ready

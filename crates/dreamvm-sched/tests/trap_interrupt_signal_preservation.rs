@@ -131,7 +131,8 @@ fn sender_pid(scheduler: &Scheduler, id: u32) -> Pid {
 
 /// Spawn watcher + victim and drive until the victim is trap-parked.
 fn park_a_victim(trap_exit: bool) -> (Scheduler, Pid, Pid) {
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_park());
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_park())
+        .expect("qualified test VM clock");
 
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     for fixture in ["otp/erlang", "otp/erts_internal"] {

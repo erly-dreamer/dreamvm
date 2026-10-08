@@ -84,7 +84,7 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, Arc<ActivatedExecutio
             .expect("parse via resolver fixture");
     let via_resolver: DreamModule =
         lower(&via_repr, &bif_table).expect("lower via resolver fixture");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     if let Some(node) = node {
         let token = sched
             .vm_identity_domain()
@@ -3243,7 +3243,8 @@ fn fiber_foreign_owned_resource_build_terminates_without_replay() {
             let drops = Arc::new(AtomicUsize::new(0));
             let encodes = Arc::new(AtomicUsize::new(0));
             let resumed = Arc::new(AtomicBool::new(false));
-            let mut foreign = Scheduler::new(AtomTable::default(), BifTable::new());
+            let mut foreign = Scheduler::new(AtomTable::default(), BifTable::new())
+                .expect("qualified test VM clock");
             let resource = dreamvm_term::ResourceRef::from_erased(
                 Arc::new(RetirementProbe(Arc::clone(&drops))),
                 "fiber_effects::RetirementProbe",

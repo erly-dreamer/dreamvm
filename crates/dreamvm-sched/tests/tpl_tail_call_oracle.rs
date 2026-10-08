@@ -62,7 +62,7 @@ fn run_entry(entry_name: &str) -> Vec<Term> {
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     for name in ["erlang", "erts_internal", "lists"] {
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
             .expect("committed pinned trace dependency");

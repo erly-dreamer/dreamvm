@@ -429,6 +429,7 @@ mod startup_wait_tests {
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         )
+        .expect("qualified test VM clock")
     }
 
     #[test]

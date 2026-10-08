@@ -62,7 +62,7 @@ fn scheduler_with_trap_bif(callback: BifFn) -> (Scheduler, Pid) {
         origin: module_path!(),
     }]);
     let module = dreamvm_ir::lower(&repr, &table).expect("lower real selected trap caller");
-    let mut sched = Scheduler::new(AtomTable::default(), table);
+    let mut sched = Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let owner = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate real caller");

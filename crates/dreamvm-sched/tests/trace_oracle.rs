@@ -183,7 +183,7 @@ fn build_sched(fixture: &str) -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let owner = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
@@ -388,7 +388,8 @@ fn run_dbg_smoke() -> Vec<String> {
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
     for name in ["erlang", "lists"] {
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name).expect("pinned trace wrapper");
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse pinned wrapper");
@@ -506,7 +507,8 @@ fn run_fixture_result(fixture: &str, entry_fn: &str) -> Vec<String> {
     let _entered = runtime.enter();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
     let repr = dreamvm_loader::parse_beam(
         dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
     )

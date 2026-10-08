@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     fn registries() -> Arc<VmRegistries> {
-        Arc::new(VmRegistries::default())
+        Arc::new(VmRegistries::new().expect("qualified test VM clock"))
     }
 
     fn peer() -> NodeName {

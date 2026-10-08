@@ -39,7 +39,7 @@ fn build_scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_length"))
         .expect("parse fairness_length beam");
     let module = lower(&repr, &bif_table).expect("lower fairness_length");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

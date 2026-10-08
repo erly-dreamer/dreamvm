@@ -44,7 +44,7 @@ fn scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
     let scheduler = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
-    let scheduler = Scheduler::new();
+    let scheduler = Scheduler::new().expect("qualified test VM clock");
     scheduler
 }
 
@@ -64,6 +64,7 @@ fn scheduler_with_process_capacity(user_slots: u32) -> Scheduler {
             ProcessLimit::new(user_slots).expect("test process capacity is nonzero"),
             PendingWorkLimits::new(),
         )
+        .expect("qualified test VM clock")
     }
 }
 

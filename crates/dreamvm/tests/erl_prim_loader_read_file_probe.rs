@@ -191,7 +191,8 @@ fn erl_prim_loader_read_file_round_trips_real_bytes() {
     let payload_path = dir.join("payload.bin");
     std::fs::write(&payload_path, payload).expect("write payload");
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

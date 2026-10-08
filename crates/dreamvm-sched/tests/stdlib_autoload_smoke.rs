@@ -151,7 +151,8 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
     // Register lists + maps (harness baseline; many stdlib modules need them).
     for mod_name in &["lists", "maps"] {

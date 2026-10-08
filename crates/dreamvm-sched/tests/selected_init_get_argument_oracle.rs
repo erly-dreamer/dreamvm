@@ -52,7 +52,8 @@ fn configured_scheduler() -> (
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse init_get_argument_probe.beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower init argument fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     scheduler.set_init_args(InitArgs::from_pairs([
         ("-dream_probe", vec!["alpha".to_owned(), "beta".to_owned()]),
         ("-dream_probe", vec!["gamma".to_owned()]),

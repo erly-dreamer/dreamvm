@@ -104,7 +104,8 @@ fn telemetry_handler_fires_via_native_dispatch() {
         return;
     };
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
 
     // OTP ebin dirs (gen_server, lists, proc_lib, persistent_term, ...).
     for ebin in collect_otp_ebin_dirs(&otp_root) {

@@ -35,7 +35,8 @@ fn drive_until_exit(sched: &mut Scheduler, pid: &dreamvm_term::Pid, budget: usiz
 
 #[test]
 fn unclaimed_scheduler_move_pins_every_fiber_poll_to_the_owner_thread() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let log: ThreadLog = Arc::new(Mutex::new(Vec::new()));
     let owner_log = Arc::clone(&log);
     let construction_thread = std::thread::current().id();

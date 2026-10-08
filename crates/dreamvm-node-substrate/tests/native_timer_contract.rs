@@ -57,7 +57,8 @@ impl OwnedTermVisitor for TimerMessageVisitor {
 fn two_schedulers() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build_with_home_of(
         primary,
         2,
@@ -152,7 +153,8 @@ fn substrate_on_destination(schedulers: &[Scheduler]) -> DreamSubstrateTx {
 
 #[test]
 fn synchronous_timer_ack_completes_on_a_borrowed_current_thread_runtime() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let owner = scheduler.test_admit_resident(SpawnOpts::default());
     let dest = scheduler.test_admit_resident(SpawnOpts::default());
     let mut substrate = DreamSubstrateTx::new(

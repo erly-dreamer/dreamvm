@@ -88,7 +88,7 @@ fn scheduler_and_driver() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bifs = bif_table();
     let target = lower_fixture("native_ho_native_target", &bifs);
     let driver = lower_fixture("native_ho_native_callback", &bifs);
-    let mut scheduler = Scheduler::new(atoms, bifs);
+    let mut scheduler = Scheduler::new(atoms, bifs).expect("qualified test VM clock");
     // Higher-order maps and lists calls execute the pinned OTP wrappers.
     for name in ["erlang", "maps", "lists"] {
         let bytes =

@@ -9,7 +9,7 @@ use dreamvm_sched::{Scheduler, SchedulerId};
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
 
 fn scheduler() -> Scheduler {
-    Scheduler::new(AtomTable::default(), BifTable::new())
+    Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
 }
 
 fn owner(scheduler: &Scheduler, id: u32) -> DreamPid {

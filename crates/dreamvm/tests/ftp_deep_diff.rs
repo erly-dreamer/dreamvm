@@ -378,7 +378,8 @@ fn ftp_deep_command_surface_byte_identical_to_otp() {
     let dir = unique_tmpdir("ftp-deep");
     compile(&erlc, &dir, "ftp_deep_probe", DRIVER_SRC);
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

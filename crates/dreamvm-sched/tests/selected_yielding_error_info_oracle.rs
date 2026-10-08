@@ -94,7 +94,8 @@ fn run_dream() -> EtfTerm {
         "common_suffix_tail/1 executes one real selected yielding BIF",
     );
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact bif_reduction_cost owner");

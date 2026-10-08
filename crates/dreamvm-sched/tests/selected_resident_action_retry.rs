@@ -48,7 +48,8 @@ fn resident_action_retry_retains_one_exact_front_until_next_run() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("purge_live_frame"))
         .expect("parse purge_live_frame.beam");
     let module = dreamvm_ir::lower(&repr, &bif_table).expect("lower purge_live_frame.beam");
-    let mut primary = Scheduler::new(AtomTable::default(), bif_table);
+    let mut primary =
+        Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     let module = primary
         .activate_portable_module(Arc::new(module))
         .expect("activate the parked-process fixture");
@@ -224,7 +225,7 @@ fn rust_host_action_retry_retains_rooted_front_until_exact_inventory_install() {
             origin: module_path!(),
         },
     ));
-    let primary = Scheduler::new(AtomTable::default(), bif_table);
+    let primary = Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     let set = SchedulerSet::build(primary, 2);
     let mut schedulers = set.into_schedulers();
     let mut sender = schedulers.remove(0);

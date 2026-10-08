@@ -91,7 +91,8 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once() {
 }
 
 fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_stack() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let module = load_fixture(&mut scheduler);
     // Sibling wiring installs the stable routing directory. The deterministic
     // resolver keeps this oracle's requester and pending child on home zero;
@@ -206,7 +207,8 @@ fn internal_cpc_remains_unresolved_until_pending_spawn_activates_once_on_beam_st
 
 #[test]
 fn exit_before_activation_settles_internal_cpc_false_and_cleans_all_holders() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let module = load_fixture(&mut scheduler);
     // Sibling wiring installs the stable routing directory. The deterministic
     // resolver keeps this oracle's requester and pending child on home zero;

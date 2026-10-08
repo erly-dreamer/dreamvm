@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn bind_is_a_noop_when_unbound() {
-        let vm = dreamvm_bif_erlang::VmRegistries::new();
+        let vm = dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock");
         let foreign = dreamvm_process::SchedulerBindings::default();
         let prepared = foreign.prepare("spread", 1).unwrap();
         assert!(matches!(
@@ -532,7 +532,8 @@ mod tests {
         let n = available.len().min(4);
         assert!(n >= 1, "expected at least one available core");
 
-        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        let vm =
+            Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"));
 
         // The cores schedulers 1..n are expected to pin to: the `spread` order
         // over the detected topology, filtered to the cpuset. On a flat / no

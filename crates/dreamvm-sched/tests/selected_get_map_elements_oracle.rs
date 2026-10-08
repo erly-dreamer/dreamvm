@@ -7112,7 +7112,8 @@ impl Scenario {
                 "map_get_guard/3 must retain its Bif2 fail-label route",
             );
         }
-        let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact selected map owner");

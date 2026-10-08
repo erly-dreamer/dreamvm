@@ -209,7 +209,8 @@ impl Scenario {
     fn new(mode: &str) -> Self {
         let table = fixture_bif_table();
         let module = lower_fixture(&table);
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         scheduler
             .vm_settings()
             .set_native_name_encoding(Some(NativeNameEncoding::Utf8));

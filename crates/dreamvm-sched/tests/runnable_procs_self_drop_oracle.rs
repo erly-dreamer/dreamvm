@@ -48,7 +48,7 @@ fn build_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

@@ -51,7 +51,8 @@ fn lower_beam(_sched: &Scheduler, beam: &Path) -> DreamModule {
 /// the `{Before, After}` pair of `hot_reload_target:val/0` results straddling a
 /// `code:load_binary/3` hot reload.
 fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> EtfTerm {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     // `hot_reload_target` v1 is autoloaded from the code path on first call.
     sched.code_path_mut().add_pathz(v1_dir.to_path_buf());
     sched.code_path_mut().add_pathz(driver_dir.to_path_buf());

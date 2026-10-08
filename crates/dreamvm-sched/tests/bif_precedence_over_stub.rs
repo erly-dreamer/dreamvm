@@ -187,7 +187,8 @@ fn setup(
     caller_name: &str,
     args: Vec<dreamvm_nif::SelectedEncodeSource>,
 ) -> (Scheduler, Pid) {
-    let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub());
+    let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub())
+        .expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     // Preload otp/lists, the apply_fun-external precedence test below
@@ -355,7 +356,7 @@ fn expect_host_eval_badarg(reply: SelectedEvalCompletion) {
 #[test]
 fn host_eval_preserves_native_precedence_traps_and_raises() {
     let bifs = build_bif_table_with_stub();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
 
     expect_host_eval_return(
         host_eval(&mut sched, "stub_fn", vec![7]),

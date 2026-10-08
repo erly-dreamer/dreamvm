@@ -996,7 +996,8 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
 // a plain I/O trap, which does not.
 
 fn named_scheduler() -> Scheduler {
-    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let domain = scheduler.vm_identity_domain();
     let incarnation = domain
         .begin_distribution_incarnation()

@@ -1426,7 +1426,8 @@ mod tests {
                 let weak = Arc::downgrade(&payload);
                 let resource = dreamvm_resources::Resource::new_unregistered(payload);
                 let reference = resource.as_resource_ref();
-                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new())
+                    .expect("qualified test VM clock");
                 scheduler
                     .kernel
                     .claim_resident_home()
@@ -1607,7 +1608,8 @@ mod tests {
         let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let user_pid = bring_up_user_io(&mut sched);
         // Load `io_lib` from stdlib so the test covers a successful I/O
         // round-trip rather than an `undef` failure.
@@ -1686,7 +1688,8 @@ mod tests {
         let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let _user_pid = bring_up_user_io(&mut sched);
         // Loading `io_lib` ensures `badarg` comes from the `~s` bound rather
         // than an unavailable formatter.
@@ -1741,7 +1744,8 @@ mod tests {
         let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let _user_pid = bring_up_user_io(&mut sched);
 
         load_beam(&mut sched, &dir, "gltest_gl_user");
@@ -1765,7 +1769,8 @@ mod tests {
         let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         load_io_dependencies(&mut sched);
         let user_idx = sched.atom_table().intern("user").expect("intern user");
         // Precondition: no `user` registered yet.
@@ -1832,7 +1837,8 @@ mod tests {
                  end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         BootExecutor::new(&mut sched)
             .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
             .expect("ensure_init_relay must register init without registering user");
@@ -1865,7 +1871,8 @@ mod tests {
 
     #[test]
     fn user_port_registration_is_not_a_boot_group_leader() {
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let user_idx = sched.atom_table().intern("user").expect("intern user");
         let port = sched
             .vm_identity_domain()
@@ -1889,7 +1896,8 @@ mod tests {
 
     #[test]
     fn boot_driver_is_observable_before_its_first_slot() {
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let script = apply_script("dreamvm_user_io", "ensure_kernel_io");
         let driver =
             start_boot_driver(&mut sched, &script, None, &std::collections::HashMap::new())
@@ -2010,7 +2018,7 @@ mod tests {
                 );
                 let mut bifs = BifTable::new();
                 bifs.extend_process_bif_resolver();
-                let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+                let mut scheduler = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
                 load_io_dependencies(&mut scheduler);
                 let otp = dreamvm_test_toolchain::OtpInstallation::discover()
                     .expect("the pinned compiler installation remains available");
@@ -2101,7 +2109,8 @@ mod tests {
              go() -> go().\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module = load_beam(&mut sched, &dir, "boot_progress_hook");
         let go_idx = sched.atom_table().intern("go").expect("intern go");
 
@@ -2183,7 +2192,8 @@ mod tests {
                  end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module = load_beam(&mut sched, &dir, "boot_socket_race");
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
@@ -2294,7 +2304,8 @@ mod tests {
                  nap(N - 1).\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module = load_beam(&mut sched, &dir, "boot_idle_streak");
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
@@ -2367,7 +2378,8 @@ mod tests {
                  end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module = load_beam(&mut sched, &dir, "boot_wakeup_loss");
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
@@ -2484,7 +2496,8 @@ mod tests {
                  receive after 400 -> ok end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module = load_beam(&mut sched, &dir, "boot_timer_park");
 
         let go_idx = sched.atom_table().intern("go").expect("intern go");
@@ -2599,7 +2612,8 @@ mod tests {
 
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         // The public callback wrapper owns the scheduled Ref receive and
         // error translation. Exercise it before the primitive Port boundary.
         let wrappers =
@@ -2679,7 +2693,8 @@ mod tests {
             ],
         };
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         // No `-pa` or pre-seeded code path: the ebin dir is absent initially.
         assert!(
             sched.code_path().is_empty()
@@ -2744,7 +2759,8 @@ mod tests {
             ],
         };
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
         // With root_dir: $ROOT expands correctly -> apply must succeed.
         let result = BootExecutor::new(&mut sched)
@@ -2787,7 +2803,8 @@ mod tests {
             ],
         };
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         // No root_dir: the $ROOT entry is skipped; no_such_module is never
         // on the path; the apply fails (not a crash of the executor itself).
         let result = BootExecutor::new(&mut sched).run(&script);
@@ -2874,7 +2891,8 @@ mod tests {
              go() -> receive never -> never after 300 -> slept end.\n",
         );
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module = load_beam(&mut sched, &dir, "boot_timer_budget");
         let go_idx = sched.atom_table().intern("go").expect("intern go");
         let target = sched.spawn_activated_module(
@@ -2939,7 +2957,8 @@ mod tests {
 
         let mut waiters = Vec::new();
         for latch_ingress in [false, true] {
-            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new())
+                .expect("qualified test VM clock");
             if latch_ingress {
                 latch_hosted_ingress(&mut sched);
             }

@@ -265,7 +265,8 @@ mod tests {
 
     #[test]
     fn capture_does_not_wait_for_busy_target_registry() {
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let handle = scheduler.crashdump_handle();
         let _registry_guard = handle.inner.targets.lock().expect("target registry lock");
         let mut dump = dreamvm_logging::CrashDump::new("busy registry", "now", "DREAM test");
@@ -279,7 +280,8 @@ mod tests {
 
     #[test]
     fn cooperative_reply_matches_the_quiescent_local_projection() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let (reply, replies) = mpsc::channel();
         scheduler
             .crashdump

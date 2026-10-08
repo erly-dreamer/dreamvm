@@ -219,7 +219,7 @@ fn stage_two_version_with_parked_old_process(
     let module_v1 = lower_fixture(&atom_table, &bif_table);
     let module_name = module_v1.module_name().clone();
 
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     activate_cpc_wrappers(&mut sched);
     let arc_v1 = sched
         .activate_portable_module(Arc::new(module_v1))

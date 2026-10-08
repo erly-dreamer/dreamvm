@@ -24,7 +24,8 @@ use dreamvm_sched::Scheduler;
 /// the foreign registries are folded in.
 #[test]
 fn erlang_self_still_resolves_after_aggregation() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let env = sched.arc_environment();
     let table = &env.bifs.process_bif_table;
 
@@ -40,7 +41,8 @@ fn erlang_self_still_resolves_after_aggregation() {
 /// belongs in the process-BIF table.
 #[test]
 fn inet_controlling_process_is_not_in_the_process_bif_table() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let env = sched.arc_environment();
     let table = &env.bifs.process_bif_table;
 

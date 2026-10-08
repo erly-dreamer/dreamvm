@@ -75,7 +75,8 @@ fn compile(src: &str) -> Option<Vec<u8>> {
 
 /// Build a scheduler with the compiled `my_epmd` module loaded.
 fn scheduler_with_module(bytes: &[u8]) -> Scheduler {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
     let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
     sched

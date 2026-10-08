@@ -114,7 +114,7 @@ fn load_shutdown_fixture(
 fn make_scheduler() -> Scheduler {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    Scheduler::new(atom_table, bif_table)
+    Scheduler::new(atom_table, bif_table).expect("qualified test VM clock")
 }
 
 /// Seed an application environment row in the named `ac_tab` owned by the

@@ -53,7 +53,8 @@ fn phase3_application_ensure_all_started_kernel() {
 
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

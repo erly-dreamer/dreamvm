@@ -142,7 +142,8 @@ fn error_logger_format_depth_reflects_post_boot_set_env() {
     // Step 1: boot a scheduler with the real OTP AC (creates + owns `ac_tab`).
     // Crucially we do NOT seed `error_logger_format_depth`: the boot default is
     // `unlimited`, and the probe sets it at runtime.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

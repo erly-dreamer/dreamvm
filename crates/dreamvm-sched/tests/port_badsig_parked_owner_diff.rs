@@ -130,7 +130,8 @@ fn dream_subject(dir: &Path) -> Term {
 
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
     for name in ["otp/erlang", "otp/erts_internal", "otp/io"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse pinned I/O wrapper");

@@ -92191,7 +92191,8 @@ mod tests {
         lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
         lease.finish_parked();
 
-        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        let vm =
+            Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"));
         {
             let mut sessions = vm.trace.write().expect("test trace registry");
             for target in [&taskless, &host] {
@@ -92277,7 +92278,7 @@ mod tests {
                 let mut scheduler = crate::Scheduler::new(
                     dreamvm_atom_table::AtomTable::default(),
                     bifs,
-                );
+                ).expect("qualified test VM clock");
                 let environment = scheduler.arc_environment();
                 let beam = dreamvm_loader::parse_beam(
                     dreamvm_test_fixtures::fixture_bytes("arith"),
@@ -96828,7 +96829,8 @@ mod tests {
         }
 
         let mut kernel = claimed_kernel();
-        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        let vm =
+            Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"));
         kernel.set_vm_registries(Arc::clone(&vm));
         let pid = kernel
             .admit_root_rust_host(

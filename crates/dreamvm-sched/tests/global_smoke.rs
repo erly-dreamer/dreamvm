@@ -168,7 +168,7 @@ fn drive(
 ) -> Result<EtfTerm, String> {
     let atom_table = AtomTable::default();
     let bif_table = fixture_bif_table();
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     for name in ["otp/erlang", "otp/erts_internal"] {
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse actual OTP spawn wrapper");

@@ -92,7 +92,8 @@ fn drive_caller(dir: &Path, caller: &str) -> EtfTerm {
 }
 
 fn drive_caller_with_otp(dir: &Path, caller: &str, load_otp: bool) -> EtfTerm {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     if load_otp {
         // spawn_opt/2 and spawn/1 are genuine preloaded Erlang wrappers.
@@ -957,7 +958,7 @@ run() ->
         std::fs::read(dir.join("spawn_request_cross_home.beam")).expect("read cross-home fixture");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse cross-home fixture");
     let module = lower(&repr, &bifs).expect("lower cross-home fixture");
-    let mut primary = Scheduler::new(AtomTable::default(), bifs);
+    let mut primary = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let owner = primary
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate cross-home fixture");

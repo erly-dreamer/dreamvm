@@ -30,7 +30,8 @@ fn scenario() -> (
         .expect("committed pinned OTP spawn/1 wrapper");
     let erlang = dreamvm_loader::parse_beam(erlang).expect("parse pinned erlang module");
     let erlang = lower(&erlang, &bifs).expect("lower pinned erlang module");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     scheduler
         .activate_portable_module(Arc::new(erlang))
         .expect("activate pinned erlang module");

@@ -311,7 +311,8 @@ fn file_streaming_surface_matches_otp_inner() {
     );
     compile(&erlc, &dir, "file_streaming_diff_probe", &probe_src);
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

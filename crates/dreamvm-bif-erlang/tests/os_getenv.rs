@@ -47,7 +47,7 @@ fn call_os(
     let prior = snapshot_current_vm();
     let vm = prior
         .clone()
-        .unwrap_or_else(|| Arc::new(VmRegistries::new()));
+        .unwrap_or_else(|| Arc::new(VmRegistries::new().expect("qualified test VM clock")));
     let _restore = RegistryRestore(prior);
     set_current_vm(Arc::clone(&vm));
     if func != "cmd" {
@@ -67,7 +67,8 @@ fn call_os(
         dreamvm_atom_table::AtomTable::default(),
         bifs,
         Arc::clone(&vm.environment),
-    );
+    )
+    .expect("qualified test VM clock");
     let otp =
         dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP command code path");
     otp.require_canonical_beam()
@@ -343,10 +344,13 @@ fn env_and_children_preserve_non_utf8_host_bytes() {
         OsString::from_vec(vec![b'B', b'A', b'D', 0xff]),
         OsString::from_vec(vec![b'V', 0xfe]),
     )]));
-    let registries = Arc::new(VmRegistries::with_spawn_defaults_and_environment(
-        Arc::new(SpawnDefaultsStore::new()),
-        environment,
-    ));
+    let registries = Arc::new(
+        VmRegistries::with_spawn_defaults_and_environment(
+            Arc::new(SpawnDefaultsStore::new()),
+            environment,
+        )
+        .expect("qualified test VM clock"),
+    );
     set_current_vm(registries);
 
     let table = BifTable::new();

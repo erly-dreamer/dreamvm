@@ -31,7 +31,7 @@ fn assert_pct(actual: f64, expected: f64) {
 }
 
 fn scheduler() -> Scheduler {
-    Scheduler::new(AtomTable::default(), BifTable::new())
+    Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
 }
 
 #[test]

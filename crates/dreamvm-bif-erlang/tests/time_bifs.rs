@@ -91,7 +91,8 @@ fn make_ref_values_are_unique() {
     let mut bifs = dreamvm_bif_erlang::BifTable::new();
     bifs.extend_process_bif_resolver();
     let mut scheduler =
-        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs);
+        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs)
+            .expect("qualified test VM clock");
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fun_call_test"))
         .expect("parse real apply wrapper");
     let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())

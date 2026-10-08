@@ -102,7 +102,7 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
     let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
 
     // Register lists + maps eagerly (json depends on them).
     for mod_name in &["lists", "maps"] {

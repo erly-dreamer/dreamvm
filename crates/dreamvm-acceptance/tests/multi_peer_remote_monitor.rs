@@ -174,7 +174,8 @@ impl MonitorNode {
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let scheduler = Scheduler::new(AtomTable::default(), bifs);
+        let scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let name = NodeName::parse(name).expect("node name");
         let mut node = DreamNode::with_epmd_in_domain(
             name.clone(),

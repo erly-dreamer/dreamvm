@@ -224,7 +224,8 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
-    let primary = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let primary =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -366,7 +367,8 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
 fn selected_close_and_shutdown_retire_posted_and_claimed_arrivals() {
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let primary =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -485,7 +487,10 @@ fn selected_close_and_shutdown_retire_posted_and_claimed_arrivals() {
 #[test]
 #[cfg(feature = "test-observability")]
 fn selected_taskless_pending_limit_counts_owner_local_claim() {
-    let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), fixture_bif_table()), 1);
+    let set = SchedulerSet::build(
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock"),
+        1,
+    );
     let mut schedulers = set.into_schedulers();
     assert_eq!(schedulers.len(), 1);
     let mut scheduler = schedulers.remove(0);
@@ -555,7 +560,8 @@ fn idle_owner_park_wakes_on_actual_sibling_route() {
 
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let primary =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     let resolver_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,

@@ -272,7 +272,8 @@ impl Scenario {
             1,
             "gc_requester/0 must use the selected process-BIF system-task route",
         );
-        let mut primary = Scheduler::new(AtomTable::default(), table);
+        let mut primary =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let owner = primary
             .activate_portable_module(Arc::new(module))
             .expect("activate selected persistent-term fixture");

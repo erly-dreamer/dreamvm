@@ -138,7 +138,8 @@ impl TargetNode {
         peer_node: &str,
         epmd_addr: SocketAddr,
     ) -> Result<(Self, DistConnection), String> {
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let atoms = scheduler.arc_atom_table();
         scheduler.code_path_mut().add_pathz(
             dreamvm_test_fixtures::fixture_path("waiting_suspend")

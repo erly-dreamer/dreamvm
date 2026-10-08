@@ -131,7 +131,8 @@ fn two_scheds() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -344,7 +345,8 @@ fn concurrent_register_whereis_burst_is_consistent() {
     // Give the registrar and every lookup thread its own resident owner. The
     // semantic operations must still observe one node-global registry.
     const N: usize = 1 + LOOKUP_THREADS;
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build_with_home_of(primary, N, Arc::new(|_pid: &DreamPid| 0usize));
     let scheds = set.into_schedulers();
 

@@ -73,7 +73,8 @@ fn seed_runnable(sched: &mut Scheduler, count: usize) {
 fn observer_reports_n_entries_and_reflects_live_queue_depth() {
     const N: usize = 3;
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let mut set = SchedulerSet::build(primary, N);
     assert_eq!(set.len(), N);
 

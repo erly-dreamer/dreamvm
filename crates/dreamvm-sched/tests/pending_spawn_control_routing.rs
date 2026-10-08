@@ -49,7 +49,8 @@ fn pending_non_base_queries_follow_exact_owner_before_static_placement() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
         .expect("real receiver fixture");
     let module = dreamvm_ir::lower(&repr, &bif_table).expect("lower receiver fixture");
-    let mut primary = Scheduler::new(AtomTable::default(), bif_table);
+    let mut primary =
+        Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     primary
         .activate_portable_module(Arc::new(module))
         .expect("activate receiver fixture");

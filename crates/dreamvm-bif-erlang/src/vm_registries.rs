@@ -1478,7 +1478,7 @@ mod selected_profile_order_tests {
 
     #[test]
     fn canceled_sibling_source_does_not_block_later_profile_event() {
-        let vm = VmRegistries::new();
+        let vm = VmRegistries::new().expect("qualified test VM clock");
         let first = vm.capture_selected_system_profile_stamp(0).0;
         let canceled = vm.capture_selected_system_profile_stamp(0).0;
         let last = vm.capture_selected_system_profile_stamp(0).0;
@@ -1597,8 +1597,8 @@ mod tests {
 
     #[test]
     fn unique_integer_source_is_per_vm_and_never_wraps() {
-        let a = VmRegistries::new();
-        let b = VmRegistries::new();
+        let a = VmRegistries::new().expect("qualified test VM clock");
+        let b = VmRegistries::new().expect("qualified test VM clock");
         assert_eq!(a.next_unique_integer(), Some(1));
         assert_eq!(a.next_unique_integer(), Some(2));
         assert_eq!(b.next_unique_integer(), Some(1));
@@ -1610,8 +1610,8 @@ mod tests {
 
     #[test]
     fn debugger_boot_mode_is_isolated_per_vm() {
-        let enabled = VmRegistries::new();
-        let default = VmRegistries::new();
+        let enabled = VmRegistries::new().expect("qualified test VM clock");
+        let default = VmRegistries::new().expect("qualified test VM clock");
         assert!(!enabled.debugger_enabled());
         assert!(!default.debugger_enabled());
         enabled.set_debugger_enabled(true);
@@ -1621,8 +1621,8 @@ mod tests {
 
     #[test]
     fn registry_and_vm_context_slots_move_together() {
-        let a = Arc::new(VmRegistries::new());
-        let b = Arc::new(VmRegistries::new());
+        let a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+        let b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
 
         set_current_vm(Arc::clone(&a));
         assert!(Arc::ptr_eq(&current_vm().expect("current VM A"), &a));

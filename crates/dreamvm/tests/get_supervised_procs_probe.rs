@@ -208,7 +208,8 @@ fn get_supervised_procs_enumerates_file_server_2() {
              [Name || {_Sup, Name, _Pid, _Mods} <- Procs].\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

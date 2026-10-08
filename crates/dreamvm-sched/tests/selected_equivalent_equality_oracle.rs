@@ -50,7 +50,8 @@ fn scenario() -> (
     Arc<dreamvm_code_server::ActivatedExecutionModule>,
 ) {
     let module = lower_fixture(FIXTURE);
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact compare owner");

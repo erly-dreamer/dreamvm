@@ -187,7 +187,8 @@ fn build_sched(
     Scheduler,
     Arc<dreamvm_code_server::ActivatedExecutionModule>,
 ) {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     // spawn_monitor/1 is the real erlang wrapper over spawn_opt/4. Monitor
     // cleanup also enters the selected erts_internal wrapper on this VM.
     for name in ["otp/erlang", "otp/erts_internal"] {

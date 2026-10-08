@@ -323,7 +323,8 @@ fn release_handler_which_releases_and_error_returns_match_c_beam() {
     compile(&erlc, &dir, "release_handler_query_probe", &driver_src);
 
     // Boot the scheduler with the full kernel boot sequence.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

@@ -220,7 +220,8 @@ fn committed_beam_consult_transaction_reaches_native_file_device() {
         .to_string_lossy()
         .into_owned();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     let deadline = Instant::now() + TEST_BUDGET;
     activate_test_node(&scheduler);
     for ebin in otp.ebin_dirs().expect("pinned OTP ebin directories") {

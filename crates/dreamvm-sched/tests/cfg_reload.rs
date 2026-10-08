@@ -132,7 +132,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> EtfTerm {
 
     let atom_table = AtomTable::default();
     let bif_table = fixture_bif_table();
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
 
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
@@ -284,7 +284,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> EtfTerm {
 
     let atom_table = AtomTable::default();
     let bif_table = fixture_bif_table();
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
 
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());

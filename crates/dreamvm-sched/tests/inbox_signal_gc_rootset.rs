@@ -208,7 +208,8 @@ fn run_inbox_backlog_lifetime() -> OwnedTerm {
     let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
         .expect("parse pinned OTP erlang wrapper");
     let erlang = lower(&erlang, &bifs).expect("lower pinned OTP erlang wrapper");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     scheduler
         .activate_portable_module(Arc::new(erlang))
         .expect("activate ordinary erlang self-GC wrapper");
@@ -353,7 +354,8 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
     let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
         .expect("parse pinned self-GC wrapper");
     let erlang = lower(&erlang, &bifs).expect("lower pinned self-GC wrapper");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     scheduler
         .activate_portable_module(Arc::new(erlang))
         .expect("activate self-GC");

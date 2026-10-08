@@ -81,7 +81,8 @@ fn scheduler_with_probe(dir: &Path, erlc: &Path) -> Scheduler {
         .expect("spawn erlc");
     assert!(status.success(), "erlc failed for native_cb_probe");
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let bytes = std::fs::read(dir.join("native_cb_probe.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");

@@ -13,7 +13,8 @@ fn explicit_running_process_gc_records_verified_root_composition() {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let mut entry_owner = None;
     for name in ["otp/erlang", "otp/erts_internal", "observed_gc"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))

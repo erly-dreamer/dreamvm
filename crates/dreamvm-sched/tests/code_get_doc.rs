@@ -57,7 +57,7 @@ fn drive_caller(dir: &Path, caller: &str) -> (Scheduler, Term) {
     let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP runtime");
     for application in ["kernel", "stdlib", "erts"] {

@@ -447,8 +447,8 @@ mod tests {
 
     #[test]
     fn alternating_vms_with_the_same_nonode_handle_are_isolated() {
-        let vm_a = crate::VmRegistries::new();
-        let vm_b = crate::VmRegistries::new();
+        let vm_a = crate::VmRegistries::new().expect("qualified test VM clock");
+        let vm_b = crate::VmRegistries::new().expect("qualified test VM clock");
         let reference = handle(7);
         vm_a.prepared_code
             .stash(reference.clone(), atom("alpha"), vec![1]);
@@ -465,13 +465,13 @@ mod tests {
     #[test]
     fn recreated_registry_starts_empty() {
         let reference = handle(9);
-        let old_vm = crate::VmRegistries::new();
+        let old_vm = crate::VmRegistries::new().expect("qualified test VM clock");
         old_vm
             .prepared_code
             .stash(reference.clone(), atom("old"), vec![1]);
         drop(old_vm);
 
-        let recreated_vm = crate::VmRegistries::new();
+        let recreated_vm = crate::VmRegistries::new().expect("qualified test VM clock");
         assert!(recreated_vm.prepared_code.peek(&reference).is_none());
     }
 

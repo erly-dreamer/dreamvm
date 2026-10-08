@@ -24,7 +24,7 @@ impl LogHandler for CountingHandler {
 }
 
 fn scheduler() -> Scheduler {
-    Scheduler::new(AtomTable::default(), BifTable::new())
+    Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
 }
 
 fn emit_current(level: Level, marker: &str) {

@@ -35,7 +35,7 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> EtfTerm {
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse pinned wrapper");

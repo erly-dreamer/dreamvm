@@ -114,7 +114,8 @@ fn run_arm_result_on_beam_stack(
     module_name: &str,
     arm: &str,
 ) -> EtfTerm {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in extra_ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
@@ -409,7 +410,8 @@ fn load_file_forces_reload_of_already_loaded_module_on_beam_stack() {
 
     // Build the scheduler, pre-load v1 into the registry, and put the
     // code path (with v2 on disk) where load_file can reach it.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

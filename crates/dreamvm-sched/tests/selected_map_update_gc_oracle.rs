@@ -314,7 +314,8 @@ fn configured_scheduler() -> (
             }),
         "GC requester must use the selected process-BIF system-task route",
     );
-    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact selected map-update owner");

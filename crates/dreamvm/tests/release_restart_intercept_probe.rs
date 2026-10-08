@@ -143,7 +143,8 @@ fn scheduler_with_root(
 ) {
     let marker = root.join("lib").join("kernel-11.0.1").join("ebin");
     std::fs::create_dir_all(&marker).expect("mkdir synthetic kernel ebin marker");
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(marker);
     let module = preload_bytes(
         &mut sched,

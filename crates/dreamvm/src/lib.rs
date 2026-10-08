@@ -2534,7 +2534,8 @@ mod tests {
                 let scheduler = dreamvm_sched::Scheduler::new(
                     dreamvm_atom_table::AtomTable::default(),
                     build_bif_table(),
-                );
+                )
+                .expect("qualified test VM clock");
                 assert!(
                     scheduler
                         .arc_environment()

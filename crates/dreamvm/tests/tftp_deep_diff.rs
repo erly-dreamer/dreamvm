@@ -235,7 +235,8 @@ fn tftp_sustained_multiblock_transfer_byte_identical_to_otp() {
     let dir = unique_tmpdir("tftp-deep");
     compile(&erlc, &dir, "tftp_deep_probe", DRIVER_SRC);
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

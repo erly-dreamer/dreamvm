@@ -144,7 +144,8 @@ fn boot_kernel_instructions(sched: &mut Scheduler) -> Vec<BootInstruction> {
 }
 
 fn new_scheduler_with_otp(ebins: &[PathBuf]) -> Scheduler {
-    let sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

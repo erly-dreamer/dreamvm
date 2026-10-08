@@ -266,7 +266,8 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
             .name("r4-releases-lifecycle-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
-                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+                    .expect("qualified test VM clock");
                 for ebin in &otp_ebins {
                     sched.code_path_mut().add_pathz(ebin.clone());
                 }
@@ -397,7 +398,8 @@ fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
             .name("r4-rename-link-smoke".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
-                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+                    .expect("qualified test VM clock");
                 for ebin in &otp_ebins {
                     sched.code_path_mut().add_pathz(ebin.clone());
                 }

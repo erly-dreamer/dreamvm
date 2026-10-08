@@ -138,7 +138,8 @@ fn phase3_otp_boot_modules_lower_cleanly() {
         return;
     };
 
-    let sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
     for e in &ebins {
         sched.code_path_mut().add_pathz(e.clone());

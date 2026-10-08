@@ -49,7 +49,8 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 
 /// Drive a single `caller:f/1` arm and return its exit value.
 fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> EtfTerm {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in extra_ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

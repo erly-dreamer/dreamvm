@@ -120,7 +120,8 @@ impl PumpedScheduler {
         let thread = std::thread::Builder::new()
             .name("pg-converge-scheduler-pump".to_owned())
             .spawn(move || {
-                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new())
+                    .expect("qualified test VM clock");
                 handles_tx
                     .send(SchedulerHandles {
                         wiring: PgSchedulerWiring::from_scheduler(&scheduler),

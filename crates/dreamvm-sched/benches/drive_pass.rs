@@ -56,7 +56,7 @@ impl RustProcess for Sink {
 const N_HOSTS: usize = 6;
 
 fn fresh_scheduler() -> Scheduler {
-    Scheduler::new(AtomTable::default(), BifTable::new())
+    Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
 }
 
 /// A scheduler with `N_HOSTS` installed `Sink` hosts; returns their pids too.

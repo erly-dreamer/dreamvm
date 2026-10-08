@@ -23,7 +23,8 @@ impl ScalarHarness {
         let _ = dreamvm_logging::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP runtime");
         for application in ["kernel", "stdlib", "erts"] {
             scheduler

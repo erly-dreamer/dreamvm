@@ -5111,6 +5111,7 @@ mod tests {
         #[cfg(feature = "beam")]
         {
             crate::Scheduler::new(atom_table, dreamvm_bif_erlang::BifTable::new())
+                .expect("qualified test VM clock")
         }
         #[cfg(not(feature = "beam"))]
         {

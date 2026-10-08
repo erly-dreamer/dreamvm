@@ -49,7 +49,8 @@ impl BenchFixture {
     fn new() -> Self {
         let atom_table = Arc::new(AtomTable::default());
         let bif_table = BifTable::new();
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
         let module = activate_default(
@@ -79,7 +80,8 @@ impl ModuleFixture {
     fn from_bytes(bytes: &[u8], entry: &str) -> Self {
         let atom_table = Arc::new(AtomTable::default());
         let bif_table = BifTable::new();
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
         let module = activate_default(
             lower(&module_repr, &bif_table).expect("lower must succeed"),
@@ -311,7 +313,8 @@ impl SelectValFixture {
             instructions,
             label_offsets,
         );
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let module = activate_default(module, &mut scheduler);
 
         Self {

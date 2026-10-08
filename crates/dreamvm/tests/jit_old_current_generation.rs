@@ -26,7 +26,8 @@ fn int_value(term: &dreamvm_term::OwnedTerm) -> i64 {
 
 #[test]
 fn old_and_current_processes_use_their_exact_generation() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     let old = lower_fixture(&scheduler, "delete_reload_target");
     let current = lower_fixture(&scheduler, "delete_reload_target_v2");
     let run = scheduler.atom_table().intern("run").expect("intern run");

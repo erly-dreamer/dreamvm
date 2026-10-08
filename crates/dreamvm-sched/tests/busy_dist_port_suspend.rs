@@ -93,7 +93,7 @@ fn make_scheduler_with_async_sender() -> (
     ))
     .expect("parse selected process_flag fixture");
     let module = lower(&repr, &table).expect("lower async_dist fixture");
-    let mut sched = Scheduler::new(AtomTable::default(), table);
+    let mut sched = Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let owner = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate async_dist fixture");

@@ -150,7 +150,8 @@ fn application_get_env_via_real_ac() {
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     // Step 1: build and boot a scheduler with the real OTP AC.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

@@ -156,7 +156,7 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
 
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(atoms, bifs);
+    let primary = Scheduler::new(atoms, bifs).expect("qualified test VM clock");
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,

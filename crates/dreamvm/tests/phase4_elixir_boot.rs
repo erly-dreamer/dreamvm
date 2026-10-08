@@ -112,7 +112,8 @@ fn phase4_application_ensure_all_started_elixir() {
             .name("phase4-bootexec".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
-                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+                    .expect("qualified test VM clock");
                 for ebin in &ebins {
                     sched.code_path_mut().add_pathz(ebin.clone());
                 }

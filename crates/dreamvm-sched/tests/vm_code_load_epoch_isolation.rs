@@ -30,8 +30,9 @@ fn module(scheduler: &Scheduler, name: &str) -> Arc<DreamModule> {
 
 #[test]
 fn independent_vms_do_not_share_code_load_epochs() {
-    let mut a = Scheduler::new(AtomTable::default(), BifTable::new());
-    let b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut a =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let b = Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let a_epoch = Arc::clone(&a.arc_environment().code_load_epoch);
     let b_epoch = Arc::clone(&b.arc_environment().code_load_epoch);
 
@@ -52,7 +53,8 @@ fn independent_vms_do_not_share_code_load_epochs() {
 
 #[test]
 fn scheduler_siblings_share_the_vm_epoch() {
-    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let sibling = primary.new_sibling(SchedulerId(2));
     let primary_epoch = Arc::clone(&primary.arc_environment().code_load_epoch);
     let sibling_epoch = Arc::clone(&sibling.arc_environment().code_load_epoch);
@@ -68,7 +70,8 @@ fn scheduler_siblings_share_the_vm_epoch() {
 #[test]
 fn recreated_vm_starts_with_a_fresh_epoch() {
     let (old_epoch, fresh_generation) = {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let epoch = Arc::clone(&scheduler.arc_environment().code_load_epoch);
         let fresh_generation = epoch.load();
         scheduler
@@ -78,7 +81,8 @@ fn recreated_vm_starts_with_a_fresh_epoch() {
         (epoch, fresh_generation)
     };
 
-    let recreated = Scheduler::new(AtomTable::default(), BifTable::new());
+    let recreated =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let recreated_epoch = Arc::clone(&recreated.arc_environment().code_load_epoch);
     assert!(!Arc::ptr_eq(&old_epoch, &recreated_epoch));
     assert_eq!(recreated_epoch.load(), fresh_generation);

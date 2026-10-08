@@ -62,7 +62,7 @@ fn build_fiber_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let sibling = lower(&repr, &bif_table).expect("lower fairness_balanced");
 
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let sibling = sched
         .activate_portable_module(Arc::new(sibling))
         .expect("fairness sibling activates");
@@ -92,7 +92,7 @@ fn build_fiber_sched_with_sender() -> (
             .expect("parse trace_events beam");
     let sender = lower(&sender_repr, &bif_table).expect("lower trace_events");
 
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let sibling = sched
         .activate_portable_module(Arc::new(sibling))
         .expect("fairness sibling activates");

@@ -36,7 +36,7 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
     let atoms = AtomTable::default();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut scheduler = Scheduler::new(atoms, bifs.clone());
+    let mut scheduler = Scheduler::new(atoms, bifs.clone()).expect("qualified test VM clock");
     for bytes in [
         dreamvm_test_fixtures::fixture_bytes("otp/ets"),
         dreamvm_test_fixtures::fixture_bytes("embedded_shutdown_hook"),
@@ -106,7 +106,7 @@ fn scheduler_service_brackets_graceful_drain_and_aborts_on_drop() {
     let graceful_events = Arc::new(Mutex::new(Vec::new()));
     let service_events = Arc::clone(&graceful_events);
     let runtime = SchedulerRuntime::spawn_with_service(
-        Scheduler::new(AtomTable::default(), BifTable::new()),
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock"),
         move |_, _| {
             Ok::<_, std::convert::Infallible>(RecordingService {
                 events: service_events,
@@ -139,7 +139,7 @@ fn scheduler_service_brackets_graceful_drain_and_aborts_on_drop() {
     let abort_events = Arc::new(Mutex::new(Vec::new()));
     let service_events = Arc::clone(&abort_events);
     let runtime = SchedulerRuntime::spawn_with_service(
-        Scheduler::new(AtomTable::default(), BifTable::new()),
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock"),
         move |_, _| {
             Ok::<_, std::convert::Infallible>(RecordingService {
                 events: service_events,
@@ -157,7 +157,7 @@ fn scheduler_service_brackets_graceful_drain_and_aborts_on_drop() {
 #[test]
 fn scheduler_service_boot_panic_is_a_typed_runtime_error() {
     let error = match SchedulerRuntime::spawn_with_service(
-        Scheduler::new(AtomTable::default(), BifTable::new()),
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock"),
         |_, _| -> Result<RecordingService, std::convert::Infallible> {
             panic!("injected scheduler service boot panic")
         },

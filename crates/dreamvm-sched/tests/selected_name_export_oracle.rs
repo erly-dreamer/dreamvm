@@ -190,7 +190,8 @@ impl Scenario {
                 .expect("parse export-table fixture");
         let target_module: DreamModule =
             lower(&target_repr, &table).expect("lower export-table fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let observer = scheduler
             .activate_portable_module(Arc::new(observer_module))
             .expect("activate selected observation owner");

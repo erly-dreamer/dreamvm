@@ -71,7 +71,8 @@ fn selected_internal_integer_protocol_matches_pinned_otp() {
         .expect("run ordinary integer oracle bytecode");
     let actual = dreamvm_etf::owned_to_etf(actual).expect("portable integer oracle result");
 
-    let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     let function = scheduler
         .atom_table()
         .intern("comparison")

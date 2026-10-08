@@ -66,7 +66,8 @@ fn spawn_parked_receiver(scheduler: &mut Scheduler) -> dreamvm_term::Pid {
 }
 
 fn build_schedulers(count: usize) -> Vec<Scheduler> {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     SchedulerSet::build(primary, count).into_schedulers()
 }
 

@@ -327,7 +327,9 @@ mod tests {
     /// `current_or_fallback` to this fresh Arc, and the thread-local is
     /// per-thread, so parallel tests never share state.
     fn with_test_vm<F: FnOnce()>(f: F) {
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let vm = std::sync::Arc::new(
+            crate::vm_registries::VmRegistries::new().expect("qualified test VM clock"),
+        );
         crate::vm_registries::set_current_vm(vm);
         f();
         crate::vm_registries::clear_current_vm();

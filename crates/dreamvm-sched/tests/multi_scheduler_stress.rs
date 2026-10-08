@@ -120,7 +120,8 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
     // it is correct as long as the map is populated before any send is routed
     // (it is: we seed receivers fully before spawning the producer threads).
     let placement_for_resolver = Arc::clone(&placement);
-    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let portable = dreamvm_ir::lower(
         &dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
             .expect("parse committed receiver"),

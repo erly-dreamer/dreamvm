@@ -32,7 +32,8 @@ fn new_scheduler() -> Scheduler {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let script = dreamvm_code_server::BootScript {
         name: "init-started-gate".into(),
         version: "1".into(),

@@ -3721,7 +3721,8 @@ mod selected_tests {
         ))
         .expect("parse selected receive fixture");
         let module = dreamvm_ir::lower(&repr, &bifs).expect("lower selected receive fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let module = scheduler
             .activate_portable_module(std::sync::Arc::new(module))
             .expect("activate selected receive fixture");
@@ -3879,7 +3880,8 @@ mod selected_tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         activate_selected_test_identity(&scheduler, "selected-dist-ack@identity.test");
         let mut node = DreamNode::with_epmd_in_domain(
             NodeName::parse("selected-dist-ack@identity.test").unwrap(),

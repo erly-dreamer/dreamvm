@@ -267,7 +267,8 @@ impl Scenario {
                 "{function}/{arity} must execute one real process-qualified node/1 Bif1",
             );
         }
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact selected node/1 owner");

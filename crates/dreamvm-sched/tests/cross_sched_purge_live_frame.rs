@@ -120,7 +120,7 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     let module_v1 = lower_fixture(&bifs);
     let module_name_atom = module_v1.module_name().clone();
 
-    let mut primary = Scheduler::new(atoms, bifs);
+    let mut primary = Scheduler::new(atoms, bifs).expect("qualified test VM clock");
     activate_cpc_wrappers(&mut primary);
     // Public registration joins this exact Arc to both CodeServer and
     // dispatch. A second direct CodeServer load would falsely demote v1
@@ -532,7 +532,7 @@ fn process_born_after_candidate_snapshot_enters_the_current_generation() {
     let (current, _) = version_module(&atoms, 2);
     let module_name_atom = old.module_name().clone();
 
-    let mut primary = Scheduler::new(atoms, BifTable::new());
+    let mut primary = Scheduler::new(atoms, BifTable::new()).expect("qualified test VM clock");
     primary
         .activate_portable_module(Arc::new(old))
         .expect("activate exact old owner");

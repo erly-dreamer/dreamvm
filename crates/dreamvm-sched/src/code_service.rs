@@ -4453,35 +4453,51 @@ impl Scheduler {
         &self,
         caller: &DreamPid,
     ) -> Option<(Atom, DreamPid)> {
-        if !self.kernel.with_beam_task(caller, |task| {
-            task.interp.has_retained_load_binary_signal_barrier()
-        }).unwrap_or(false) {
+        if !self
+            .kernel
+            .with_beam_task(caller, |task| {
+                task.interp.has_retained_load_binary_signal_barrier()
+            })
+            .unwrap_or(false)
+        {
             return None;
         }
         let active = self.code_operations.active.as_ref()?;
         active.load_binary_purge.as_ref()?;
         let ActivePhase::AwaitingOnLoadCoordinator {
-            module, runner: Some(runner), ..
-        } = &active.phase else {
+            module,
+            runner: Some(runner),
+            ..
+        } = &active.phase
+        else {
             return None;
         };
-        let claim_matches = self.env.code_operations.lock()
+        let claim_matches = self
+            .env
+            .code_operations
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active.as_ref().is_some_and(|claim| {
+            .active
+            .as_ref()
+            .is_some_and(|claim| {
                 claim.id == active.id && claim.owner == self.id && &claim.caller == caller
             });
         if !claim_matches {
             return None;
         }
-        let runner_matches = self.kernel.with_beam_task(runner, |task| {
-            matches!(task.on_load_destination.as_ref(),
+        let runner_matches = self
+            .kernel
+            .with_beam_task(runner, |task| {
+                matches!(task.on_load_destination.as_ref(),
                 Some(crate::task::OnLoadCoordinatorDestination::CodeService { operation })
                 if *operation == active.id)
-                && task.interp.on_load_coordinator().is_some_and(|state| {
-                    state.module() == module
-                        && state.phase() == dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed
-                })
-        }).unwrap_or(false);
+                    && task.interp.on_load_coordinator().is_some_and(|state| {
+                        state.module() == module
+                            && state.phase()
+                                == dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed
+                    })
+            })
+            .unwrap_or(false);
         runner_matches.then(|| (module.clone(), runner.clone()))
     }
 
@@ -5137,7 +5153,8 @@ mod tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let registry = Arc::clone(&scheduler.env.vm_registries.prepared_code);
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
         let module = dreamvm_loader::parse_beam(&bytes).unwrap().name;

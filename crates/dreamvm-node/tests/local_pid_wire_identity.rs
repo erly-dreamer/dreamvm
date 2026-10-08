@@ -213,7 +213,8 @@ async fn send_selected_reg(
 async fn registered_local_pid_resolves_on_wire() {
     let daemon = EpmdGuard::start();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
     let identity_domain = scheduler.vm_identity_domain().clone();
     let node_name = "dream_c4c@127.0.0.1";
@@ -307,7 +308,8 @@ async fn registered_local_pid_resolves_on_wire() {
 async fn registered_payload_nested_pids_resolve_on_wire() {
     let daemon = EpmdGuard::start();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
     let identity_domain = scheduler.vm_identity_domain().clone();
     let node_name = "dream_c4c_pl@127.0.0.1";
@@ -454,7 +456,8 @@ async fn pre_registration_local_pid_stays_nonode() {
     // Give the acceptor a moment to register with EPMD before DREAM dials.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
     let identity_domain = scheduler.vm_identity_domain().clone();
     // DREAM does NOT listen -- it is a non-distributed (client-only) node, so it

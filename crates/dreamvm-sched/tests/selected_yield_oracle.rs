@@ -159,7 +159,8 @@ impl Scenario {
             "tail/0 retains one direct ProcessBIF CallExtOnly",
         );
 
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact selected yield owner");
@@ -464,7 +465,8 @@ fn selected_process_flag_priority_controls_the_next_requeue() {
         "the real BEAM caller retains its selected process_flag/2 external call",
     );
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate selected priority fixture");

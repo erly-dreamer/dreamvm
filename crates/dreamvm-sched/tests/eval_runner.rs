@@ -83,7 +83,7 @@ fn scheduler_with_probe(dir: &Path, erlc: &Path) -> Scheduler {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let bytes = std::fs::read(dir.join("eval_probe.beam")).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     let module: DreamModule =

@@ -102,7 +102,8 @@ fn drive_to_exit(
 
 #[test]
 fn tcp_client_active_probe() {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     // The probe's captured-function spawn uses the real erlang:spawn/1 wrapper.
     let otp =
         dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");

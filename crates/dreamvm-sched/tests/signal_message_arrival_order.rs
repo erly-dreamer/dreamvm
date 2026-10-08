@@ -207,7 +207,7 @@ fn nonparked_link_exit_before_later_message() {
 fn make_scheduler() -> Scheduler {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    Scheduler::new(atom_table, bif_table)
+    Scheduler::new(atom_table, bif_table).expect("qualified test VM clock")
 }
 
 /// Run slots until `pid` exits; return its `X[0]` return value.

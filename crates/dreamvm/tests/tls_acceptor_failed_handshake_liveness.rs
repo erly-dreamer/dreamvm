@@ -101,7 +101,8 @@ fn tls_acceptor_survives_failed_handshake() {
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     let handle = std::thread::spawn(move || {
-        let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+        let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+            .expect("qualified test VM clock");
         let otp = OtpInstallation::discover().expect("pinned OTP installation");
         for ebin in otp.ebin_dirs().expect("pinned OTP ebin directories") {
             sched.code_path_mut().add_pathz(ebin);

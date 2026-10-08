@@ -74,7 +74,8 @@ fn owned_pid(sched: &mut Scheduler, identity: Pid) -> OwnedTerm {
     panic!("PID producer exceeded 2000 slots")
 }
 fn run_dream_two_home() -> EtfTerm {
-    let primary = Scheduler::new(AtomTable::default(), fixture_bifs());
+    let primary =
+        Scheduler::new(AtomTable::default(), fixture_bifs()).expect("qualified test VM clock");
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let module = Arc::new(lower_fixture());

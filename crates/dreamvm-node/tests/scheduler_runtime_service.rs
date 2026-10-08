@@ -89,7 +89,8 @@ async fn scheduler_services_keep_same_named_embedded_nodes_isolated() -> Result<
 }
 
 fn start_distributed_vm() -> Result<(SchedulerRuntime, Endpoint), TestError> {
-    let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), BifTable::new());
+    let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), BifTable::new())
+        .expect("qualified test VM clock");
     let (endpoint_tx, endpoint_rx) = mpsc::sync_channel(1);
     let runtime = SchedulerRuntime::spawn_with_service(
         scheduler,

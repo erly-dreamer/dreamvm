@@ -213,7 +213,8 @@ impl Scenario {
     fn new() -> Self {
         let table = fixture_bif_table();
         let module = lower_fixture(&table);
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let module = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate selected get_state fixture");

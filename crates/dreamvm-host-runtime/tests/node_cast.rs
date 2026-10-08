@@ -96,9 +96,10 @@ fn atom(name: &str) -> Atom {
 
 fn runtime() -> SchedulerRuntime {
     #[cfg(feature = "beam")]
-    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     #[cfg(not(feature = "beam"))]
-    let scheduler = Scheduler::new();
+    let scheduler = Scheduler::new().expect("qualified test VM clock");
     SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts")
 }
 

@@ -8,7 +8,7 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{Scheduler, SchedulerId};
 
 fn scheduler() -> Scheduler {
-    Scheduler::new(AtomTable::default(), BifTable::new())
+    Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
 }
 
 #[test]

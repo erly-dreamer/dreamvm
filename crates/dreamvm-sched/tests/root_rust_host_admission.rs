@@ -52,7 +52,8 @@ fn terminate_and_drive(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {
 fn sibling_root_host_publishes_and_retires_its_exact_static_home() {
     const N: usize = 2;
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let domain = primary.vm_identity_domain().clone();
     let mut schedulers = SchedulerSet::build(primary, N).into_schedulers();
     let mut owner = schedulers.remove(1);
@@ -113,7 +114,8 @@ fn sibling_root_name_race_keeps_one_exact_live_host() {
         placement_after_close: Option<usize>,
     }
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let name = primary
         .atom_table()
         .intern("sibling_root_race")

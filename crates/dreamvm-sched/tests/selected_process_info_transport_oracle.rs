@@ -333,7 +333,7 @@ impl Scenario {
         let atoms = AtomTable::default();
         let bifs = fixture_bif_table();
         let module = lower_fixture(&bifs);
-        let mut primary = Scheduler::new(atoms, bifs);
+        let mut primary = Scheduler::new(atoms, bifs).expect("qualified test VM clock");
         let module = primary
             .activate_portable_module(Arc::new(module))
             .expect("publish the fixture through joined activation");
@@ -990,7 +990,8 @@ fn direct_process_bif_continuation_survives_requested_major_gc_while_parked() {
 #[cfg(feature = "test-observability")]
 #[test]
 fn direct_process_bif_trap_seat_returns_every_refused_future_intact() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     let resident = scheduler.test_admit_resident(SpawnOpts::default());
 
     let installed: TrapFuture = Box::pin(std::future::pending());
@@ -1027,7 +1028,8 @@ fn direct_process_bif_trap_seat_returns_every_refused_future_intact() {
     assert!(occupied_panic.is_err());
     assert!(occupied_drop.load(Ordering::SeqCst));
 
-    let mut foreign_scheduler = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut foreign_scheduler =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     let absent = foreign_scheduler.test_admit_resident(SpawnOpts::default());
     let absent_drop = Arc::new(AtomicBool::new(false));
     let absent_future = scheduler
@@ -1645,7 +1647,8 @@ fn selected_save_calls_records_real_external_calls_in_process_info() {
     ))
     .expect("parse selected process_flag fixture");
     let module = lower(&repr, &table).expect("lower save_calls fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate save_calls fixture");

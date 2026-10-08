@@ -57,7 +57,8 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// the exact bytes it sent.
 #[test]
 fn ranch_acceptor_model_echo_round_trip() {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
 
     // Captured-function spawn uses the genuine erlang:spawn/1 wrapper.
     let otp =

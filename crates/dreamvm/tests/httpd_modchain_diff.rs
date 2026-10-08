@@ -135,7 +135,8 @@ fn dream_run(otp_ebins: &[PathBuf], fixtures_dir: &Path) -> String {
     let root = fresh_tempdir("dream_root");
     let out_file = fresh_tempdir("dream_out").join("responses.txt");
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in otp_ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

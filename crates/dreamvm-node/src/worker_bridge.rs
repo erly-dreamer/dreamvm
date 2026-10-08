@@ -1012,6 +1012,7 @@ mod tests {
 
     fn scheduler() -> Scheduler {
         Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+            .expect("qualified test VM clock")
     }
 
     fn test_pid(scheduler: &Scheduler, node: &str, id: u32, creation: u32) -> dreamvm_term::Pid {

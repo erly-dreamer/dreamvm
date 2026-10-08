@@ -161,7 +161,7 @@ fn setup_fixture_function(fixture_name: &str, function: &str) -> (Scheduler, dre
     let bif_table = fixture_bif_table();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
 
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
@@ -191,7 +191,8 @@ fn setup_selected_fixture_function_with_args(
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let bif_table = fixture_bif_table();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");

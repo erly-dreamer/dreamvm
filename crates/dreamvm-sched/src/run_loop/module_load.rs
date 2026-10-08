@@ -868,6 +868,7 @@ mod tests {
             Arc::new(dreamvm_resources::env_store::EnvStore::default()),
             owner,
         )
+        .expect("qualified test VM clock")
     }
 
     fn prepared_fixture(scheduler: &Scheduler, name: &str) -> PreparedModule {
@@ -982,7 +983,8 @@ mod tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let module = scheduler.env.atom_table.intern("factorial").unwrap();
         let waiter = caller(&scheduler, 1);
         let flight = match scheduler
@@ -1024,7 +1026,8 @@ mod tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let module = scheduler
             .activate_portable_module(prepared_fixture(&scheduler, "factorial").candidate)
             .expect("the fixture publishes one exact dispatch owner");
@@ -1114,7 +1117,8 @@ mod tests {
         let scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let first = prepared_fixture(&scheduler, "factorial").candidate;
         let second = prepared_fixture(&scheduler, "on_load_fail").candidate;
         let registry = scheduler.env.modules.export_lookup();
@@ -1299,7 +1303,8 @@ mod tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let module = scheduler.env.atom_table.intern("on_load_ok").unwrap();
         let waiter = caller(&scheduler, 2);
         let flight = match scheduler
@@ -1340,7 +1345,8 @@ mod tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let (wrapper, _) = intercepted_wrapper_fixture(1);
         let module = scheduler
             .env
@@ -1374,7 +1380,8 @@ mod tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let (current, info) = intercepted_wrapper_fixture(1);
         let module = scheduler
             .env

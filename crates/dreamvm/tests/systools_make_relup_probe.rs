@@ -413,7 +413,8 @@ fn systools_make_relup_term_bytes_match_c_beam() {
             .name("systools-make-relup-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
-                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+                    .expect("qualified test VM clock");
                 for ebin in &otp_ebins {
                     sched.code_path_mut().add_pathz(ebin.clone());
                 }

@@ -528,7 +528,9 @@ mod tests {
 
     #[test]
     fn live_phases_preserve_reset_noop_and_nested_restoration() {
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let vm = std::sync::Arc::new(
+            crate::vm_registries::VmRegistries::new().expect("qualified test VM clock"),
+        );
         let home = HomePhaseScope::enter(std::sync::Arc::clone(&vm), 1, MsaccState::Emulator);
         assert!(!set_enabled_on(&vm, Some(true)));
         drop(settle_live_home_prefixes(&vm));
@@ -556,7 +558,9 @@ mod tests {
         assert!(set_wall_time_enabled(&vm, true));
         assert_eq!(vm.msacc_counters.lock().unwrap()[&1], before_wall_noop);
 
-        let inner_vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let inner_vm = std::sync::Arc::new(
+            crate::vm_registries::VmRegistries::new().expect("qualified test VM clock"),
+        );
         {
             let inner = HomePhaseScope::enter(std::sync::Arc::clone(&inner_vm), 2, MsaccState::Aux);
             assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());

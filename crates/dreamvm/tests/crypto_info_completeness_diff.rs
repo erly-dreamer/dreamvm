@@ -79,7 +79,8 @@ fn every_advertised_hash_and_cipher_info_matches_pinned_otp() {
     let scheduler = dreamvm_sched::Scheduler::new(
         dreamvm_atom_table::AtomTable::default(),
         dreamvm::build_bif_table(),
-    );
+    )
+    .expect("qualified test VM clock");
     let function = scheduler
         .atom_table()
         .intern("comparison")

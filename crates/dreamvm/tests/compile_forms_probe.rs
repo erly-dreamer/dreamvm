@@ -240,7 +240,8 @@ fn compile_forms_produces_loadable_beam_binary() {
         "erlc compilation of compile_forms_runner.erl failed"
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
 
     // Populate the code path with OTP ebins so the full compiler module
     // auto-load chain resolves at runtime.
@@ -430,7 +431,8 @@ fn compile_file_produces_beam_file() {
         "erlc compilation of compile_file_runner.erl failed"
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

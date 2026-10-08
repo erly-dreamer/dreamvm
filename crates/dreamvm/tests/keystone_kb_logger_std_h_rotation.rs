@@ -168,7 +168,8 @@ fn rotation_smoke_inner() {
     std::fs::create_dir_all(&probe_dir).expect("mkdir probe");
     compile(&erlc, &probe_dir, "kb_rot_probe", &probe_src(&log_file));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

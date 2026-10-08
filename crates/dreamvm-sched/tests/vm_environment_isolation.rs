@@ -14,6 +14,7 @@ const KEY: &str = "DREAMVM_TEST_PORT_VM_ENV_604f";
 
 fn scheduler(environment: Arc<EnvStore>) -> Scheduler {
     Scheduler::with_environment(AtomTable::default(), BifTable::new(), environment)
+        .expect("qualified test VM clock")
 }
 
 fn open_env_reader(

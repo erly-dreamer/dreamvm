@@ -183,7 +183,8 @@ fn drive_caller_with_bif_table(
 ) -> Term {
     bif_table.extend_process_bif_resolver();
     let lowering_bif_table = bif_table.clone();
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table);
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bif_table).expect("qualified test VM clock");
     activate_code_wrappers(&mut sched);
     configure(&mut sched);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
@@ -609,7 +610,8 @@ fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
     compile(&erlc, &dir, "load_binary_hook_fatal_caller", &fatal_caller);
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
     activate_code_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes =
@@ -841,7 +843,8 @@ fn load_binary_external_fatal_during_local_hard_scan_drains_before_post_call_cod
     );
     compile(&erlc, &dir, "load_binary_exit_caller", &caller);
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     activate_code_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes = std::fs::read(dir.join("load_binary_exit_caller.beam")).expect("read caller");
@@ -2367,7 +2370,7 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
 
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     activate_code_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes = std::fs::read(dir.join("cancel_load_caller.beam")).expect("read caller");
@@ -2541,7 +2544,8 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
          run() -> code:load_file(explicit_on_load_spin).\n",
     );
 
-    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     primary.code_path_mut().add_pathz(dir.clone());
     let bytes =
         std::fs::read(dir.join("explicit_on_load_spin_caller.beam")).expect("read caller beam");

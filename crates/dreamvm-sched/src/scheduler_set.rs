@@ -557,7 +557,7 @@ mod tests {
     use dreamvm_term::{TermPublicationPhase, VmIdentityRuntimeOwner};
 
     fn primary() -> Scheduler {
-        Scheduler::new(AtomTable::default(), BifTable::new())
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
     }
 
     fn primary_with_cleanup_limit(
@@ -574,6 +574,7 @@ mod tests {
                 limit,
             ),
         )
+        .expect("qualified test VM clock")
     }
 
     #[test]
@@ -810,7 +811,8 @@ mod tests {
     #[test]
     fn scheduler_siblings_share_one_configured_atom_limit() {
         let limit = AtomLimit::new(32_768).expect("supported atom limit");
-        let primary = Scheduler::new(AtomTable::with_limit(limit), BifTable::new());
+        let primary = Scheduler::new(AtomTable::with_limit(limit), BifTable::new())
+            .expect("qualified test VM clock");
         let set = SchedulerSet::build(primary, 4);
         let shared = set.schedulers[0].arc_atom_table();
 

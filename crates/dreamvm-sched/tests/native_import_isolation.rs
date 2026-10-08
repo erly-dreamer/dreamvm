@@ -20,6 +20,7 @@ fn scheduler() -> Scheduler {
         dreamvm_atom_table::AtomTable::default(),
         dreamvm_bif_erlang::BifTable::new(),
     )
+    .expect("qualified test VM clock")
 }
 
 fn import_target_module(exports_required: bool) -> DreamModule {

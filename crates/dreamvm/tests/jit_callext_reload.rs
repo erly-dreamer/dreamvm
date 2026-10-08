@@ -68,7 +68,8 @@ fn run_scenario(
     b_v1_dir: &Path,
     new_b_bin: Vec<u8>,
 ) -> dreamvm_term::OwnedTerm {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     // `a_caller` and `b_target` v1 autoload from the code path on first call.
     sched.code_path_mut().add_pathz(b_v1_dir.to_path_buf());
     sched.code_path_mut().add_pathz(a_dir.to_path_buf());

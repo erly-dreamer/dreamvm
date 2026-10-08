@@ -75,7 +75,8 @@ fn spawn_start_caller(scheduler: &mut Scheduler, name: &str) -> DreamPid {
 }
 
 fn scheduler_with_start(name: &str) -> (Scheduler, DreamPid) {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let pid = spawn_start_caller(&mut scheduler, name);
     (scheduler, pid)
 }
@@ -224,7 +225,8 @@ fn siblings_share_the_queue_and_recreated_vms_do_not() {
 /// trapped caller on scheduler 1.
 #[test]
 fn sibling_resident_start_traps_and_resumes_through_the_shared_queue() {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 1));
     let mut schedulers = set.into_schedulers();
     let caller = spawn_start_caller(&mut schedulers[1], "sibling_owner");

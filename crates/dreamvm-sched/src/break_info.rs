@@ -514,7 +514,7 @@ mod tests {
     /// the seam returns real OTP-layout text rather than the blank screen the
     /// break menu would otherwise show.
     fn scheduler() -> Scheduler {
-        Scheduler::new(AtomTable::default(), BifTable::new())
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
     }
 
     /// `l` -- loaded modules. OTP `break.c::loaded` opens with the two code
@@ -578,7 +578,8 @@ mod tests {
     /// exercising the actual controller publication through the diagnostic.
     #[test]
     fn distribution_renders_connected_peer_entries() {
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let token = sched
             .vm_identity_domain()
             .begin_distribution_incarnation()
@@ -722,7 +723,7 @@ mod tests {
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_balanced"))
                 .expect("parse BEAM fixture");
         let module = lower(&repr, &bif_table).expect("lower BEAM fixture");
-        let mut sched = Scheduler::new(atom_table, bif_table);
+        let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
         let module = sched
             .activate_portable_module(Arc::new(module))
             .expect("activate BEAM fixture");

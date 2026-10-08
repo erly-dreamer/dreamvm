@@ -16457,7 +16457,8 @@ mod selected_apply_route_fail_close_tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         // These tests invoke owner-local publication directly, before a run
         // entry can claim the canonical Store home.
         scheduler
@@ -17981,7 +17982,8 @@ mod resident_locality_tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let retired = scheduler.test_admit_resident(SpawnOpts::default());
         let retired_generation = scheduler
             .test_resident_generation(&retired)
@@ -18044,7 +18046,8 @@ mod resident_locality_tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         scheduler
             .kernel
             .claim_resident_home()
@@ -18102,7 +18105,8 @@ mod resident_locality_tests {
         let primary = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         let mut schedulers = crate::SchedulerSet::build(primary, 2).into_schedulers();
         let mut scheduler = schedulers.remove(1);
         scheduler
@@ -18177,7 +18181,8 @@ mod resident_locality_tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         scheduler
             .kernel
             .claim_resident_home()
@@ -18324,7 +18329,8 @@ mod resident_locality_tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         scheduler
             .kernel
             .claim_resident_home()
@@ -18406,7 +18412,8 @@ mod resident_locality_tests {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         scheduler
             .kernel
             .claim_resident_home()

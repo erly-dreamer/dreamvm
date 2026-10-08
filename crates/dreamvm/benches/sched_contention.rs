@@ -232,7 +232,8 @@ fn drive_fixed_slots(schedulers: Vec<Scheduler>, slots: usize) {
 /// Fixed residency keeps every loop on the scheduler where the benchmark
 /// admitted it.
 fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build(primary, n);
     let mut schedulers = set.into_schedulers();
     for (k, sched) in schedulers.iter_mut().enumerate() {
@@ -251,7 +252,8 @@ fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
 /// receiver stays on its admission scheduler, so a sibling's send always takes
 /// the production cross-scheduler route before the timed drain.
 fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build(primary, n);
 
     let mut schedulers = set.into_schedulers();

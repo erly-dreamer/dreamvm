@@ -43,7 +43,8 @@ mod probe {
 }
 
 fn boot() -> SchedulerRuntime {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_import_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");

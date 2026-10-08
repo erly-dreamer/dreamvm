@@ -26,7 +26,8 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
     const N: usize = 4;
     const K: i64 = 32;
 
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -121,7 +122,8 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
 
 #[test]
 fn one_scheduler_admission_needs_no_placement_override() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let (module, run) = spawn_burst_module(&scheduler);
     let module = scheduler
         .activate_portable_module(Arc::new(module))

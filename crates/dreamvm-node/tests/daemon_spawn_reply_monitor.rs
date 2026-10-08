@@ -207,7 +207,8 @@ fn queue_selected_reply(
 async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
     let daemon = EpmdGuard::start();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
 
     let node_name = "dream_dsm@127.0.0.1";
@@ -275,7 +276,8 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
 async fn daemon_spawn_reply_link_and_monitor_sets_both_flags() {
     let daemon = EpmdGuard::start();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
 
     let node_name = "dream_dslm@127.0.0.1";

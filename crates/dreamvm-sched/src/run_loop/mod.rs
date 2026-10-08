@@ -11082,7 +11082,8 @@ mod vm_global_tests {
 
     #[test]
     fn scheduler_globals_install_this_vms_blocking_pool_accounting() {
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let expected = Arc::clone(&scheduler.env.vm_registries.blocking_pool);
 
         {
@@ -11099,7 +11100,8 @@ mod vm_global_tests {
             resource_registry::set_current_process(outer_pid.clone());
             let outer_clock = Arc::new(dreamvm_timer::VirtualClock::new());
             dreamvm_timer::set_virtual_clock(Arc::clone(&outer_clock));
-            let mut inner = Scheduler::new(AtomTable::default(), BifTable::new());
+            let mut inner = Scheduler::new(AtomTable::default(), BifTable::new())
+                .expect("qualified test VM clock");
             let inner_pid = inner.vm_identity_domain().mint_pid(8, 3).unwrap();
             let assert_outer = || {
                 assert!(Arc::ptr_eq(
@@ -11341,7 +11343,7 @@ mod suspended_signal_service_tests {
     }
 
     fn new_scheduler() -> Scheduler {
-        Scheduler::new(AtomTable::default(), BifTable::new())
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
     }
 
     /// `receive _ -> ok end`: parks on `Wait` while the mailbox is empty,

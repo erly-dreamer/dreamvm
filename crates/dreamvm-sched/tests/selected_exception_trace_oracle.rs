@@ -23,7 +23,8 @@ fn run_dream() -> String {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse selected exception-trace fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     // trace/3 is the genuine OTP erlang wrapper around the selected
     // erts_internal provider; the tracer also calls lists:reverse/1.
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()

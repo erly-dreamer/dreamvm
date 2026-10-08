@@ -172,7 +172,8 @@ fn committed_beam_list_request_reaches_native_file_host() {
     let missing = root.path().join("missing").to_string_lossy().into_owned();
     let plain = root.path().join("plain.txt").to_string_lossy().into_owned();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     activate_test_node(&scheduler);
     for ebin in otp.ebin_dirs().expect("pinned OTP ebin directories") {
         scheduler.code_path_mut().add_pathz(ebin);

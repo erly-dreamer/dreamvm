@@ -144,7 +144,8 @@ fn code_root_dir_returns_non_empty_charlist() {
              {ok, Root, Lib}.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
 
     // Populate the code path with all OTP ebin dirs so
     // `derive_otp_root_from_code_path` finds an OTP-layout entry and can

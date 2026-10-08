@@ -22,7 +22,7 @@ use dreamvm_bif_erlang::{
 #[test]
 fn fresh_vm_creation_is_zero() {
     // OTP: `nonode@nohost` nodes have `erts_this_node->creation == 0`.
-    let vm = Arc::new(VmRegistries::new());
+    let vm = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
     set_current_vm(Arc::clone(&vm));
     let creation = node_creation_value();
     clear_current_vm();
@@ -36,7 +36,7 @@ fn fresh_vm_creation_is_zero() {
 #[test]
 fn seeded_creation_is_returned() {
     // Post-EPMD registration: `erts_set_this_node(name, creation)`.
-    let vm = Arc::new(VmRegistries::new());
+    let vm = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
     seed_node_creation(&vm, 42);
     set_current_vm(Arc::clone(&vm));
     let creation = node_creation_value();
@@ -51,8 +51,8 @@ fn seeded_creation_is_returned() {
 #[test]
 fn creation_isolates_per_vm() {
     // Two independent VmRegistries instances must not share creation state.
-    let vm_a = Arc::new(VmRegistries::new());
-    let vm_b = Arc::new(VmRegistries::new());
+    let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+    let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
 
     seed_node_creation(&vm_a, 7);
     seed_node_creation(&vm_b, 99);

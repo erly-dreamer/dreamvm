@@ -12,7 +12,8 @@ use dreamvm_term::{OwnedTerm, Pid as DreamPid};
 use erly_symbols::Pid as ErlPid;
 
 fn fixed_schedulers(home: usize) -> Vec<Scheduler> {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     SchedulerSet::build_with_home_of(primary, 2, Arc::new(move |_| home)).into_schedulers()
 }
 

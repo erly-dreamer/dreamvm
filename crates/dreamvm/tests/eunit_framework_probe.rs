@@ -123,7 +123,8 @@ fn eunit_framework_driver_matches_otp_oracle() {
                     .build()
                     .expect("build eunit host runtime");
                 let _runtime_context = runtime.enter();
-                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+                    .expect("qualified test VM clock");
                 for ebin in &otp_ebins {
                     sched.code_path_mut().add_pathz(ebin.clone());
                 }

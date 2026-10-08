@@ -349,7 +349,8 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
     RESUMES.store(0, Ordering::SeqCst);
 
     let rt = runtime();
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let server = spawn_hibernating_gen_server::<Cached>(
         &mut sched,
         atom("cached_service"),
@@ -402,7 +403,8 @@ fn hibernate_after_never_means_never() {
     RESUMES.store(0, Ordering::SeqCst);
 
     let rt = runtime();
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let server = spawn_hibernating_gen_server::<Cached>(
         &mut sched,
         atom("never_service"),
@@ -437,7 +439,8 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
     CACHE_DROPS.store(0, Ordering::SeqCst);
     RESUMES.store(0, Ordering::SeqCst);
 
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let server = vm
         .node()
@@ -483,7 +486,8 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
 #[test]
 fn named_hibernating_typed_service_is_reachable_through_the_registry() {
     let _counters = exclusive_counters();
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     vm.node()
@@ -516,7 +520,8 @@ fn raw_hibernating_services_start_through_node() {
     CACHE_DROPS.store(0, Ordering::SeqCst);
     RESUMES.store(0, Ordering::SeqCst);
 
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let anonymous = vm
         .node()
@@ -557,7 +562,8 @@ fn raw_hibernating_services_start_through_node() {
 
 #[test]
 fn typed_resume_failure_preserves_its_owned_exit_reason() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let server = vm
         .node()

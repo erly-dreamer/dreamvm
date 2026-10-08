@@ -341,7 +341,8 @@ fn rebar3_cliff4_post_compile() {
     let _runtime = runtime.handle().enter();
 
     // Start the real file server used by ordinary OTP file wrappers.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

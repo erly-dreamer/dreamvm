@@ -59,8 +59,10 @@ fn projected_message(message: OwnedMessageEnvelope) -> EtfTerm {
 
 #[test]
 fn two_schedulers_have_disjoint_socket_registries() {
-    let sched_a = Scheduler::new(AtomTable::default(), BifTable::new());
-    let sched_b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched_a =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let sched_b =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
     let reg_a = sched_a.socket_delivery_registry();
     let reg_b = sched_b.socket_delivery_registry();
@@ -136,8 +138,10 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     // by VM A (whose `contains` normalises creation away and matches its own
     // `<x.7.0>`), delivered to A's unrelated process, and lost for B -- the
     // intermittent `{error, closed}`. Per-VM inboxes make the collision moot.
-    let sched_a = Scheduler::new(AtomTable::default(), BifTable::new());
-    let sched_b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched_a =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let sched_b =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
     let inbox_a = sched_a.native_message_inbox();
     let inbox_b = sched_b.native_message_inbox();

@@ -9,7 +9,8 @@ use dreamvm_sched::{Scheduler, SchedulerId};
 
 #[test]
 fn sibling_schedulers_share_spawn_defaults() {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let mut sibling = primary.new_sibling(SchedulerId(2));
 
     let primary_defaults = primary.spawn_defaults_store();
@@ -28,8 +29,8 @@ fn sibling_schedulers_share_spawn_defaults() {
 
 #[test]
 fn concurrent_independent_vm_mutation_and_spawn_do_not_cross_contaminate() {
-    let a = Scheduler::new(AtomTable::default(), BifTable::new());
-    let b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let a = Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let b = Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let barrier = Arc::new(std::sync::Barrier::new(2));
 
     let a_barrier = Arc::clone(&barrier);
@@ -63,8 +64,10 @@ fn concurrent_independent_vm_mutation_and_spawn_do_not_cross_contaminate() {
 
 #[test]
 fn independent_schedulers_have_independent_spawn_defaults() {
-    let mut a = Scheduler::new(AtomTable::default(), BifTable::new());
-    let mut b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut a =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let mut b =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
     let a_defaults = a.spawn_defaults_store();
     let b_defaults = b.spawn_defaults_store();

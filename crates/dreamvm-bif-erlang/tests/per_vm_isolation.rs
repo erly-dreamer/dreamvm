@@ -26,8 +26,8 @@ use dreamvm_trace::registry::{MatchSpecValue, MfaKey, SESSION_DEFAULT};
 
 #[test]
 fn cookie_store_isolates_per_vm() {
-    let vm_a = Arc::new(VmRegistries::new());
-    let vm_b = Arc::new(VmRegistries::new());
+    let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+    let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
 
     seed_default_cookie(&vm_a, "alpha_cookie");
     seed_default_cookie(&vm_b, "beta_cookie");
@@ -57,8 +57,8 @@ fn cookie_store_isolates_per_vm() {
 
 #[test]
 fn is_alive_override_isolates_per_vm() {
-    let vm_a = Arc::new(VmRegistries::new());
-    let vm_b = Arc::new(VmRegistries::new());
+    let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+    let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
 
     seed_node_alive(&vm_a, true);
     seed_node_alive(&vm_b, false);
@@ -75,8 +75,8 @@ fn is_alive_override_isolates_per_vm() {
 
 #[test]
 fn live_node_atom_isolates_per_vm() {
-    let vm_a = Arc::new(VmRegistries::new());
-    let vm_b = Arc::new(VmRegistries::new());
+    let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+    let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
 
     seed_live_node(&vm_a, "alpha@host");
     seed_live_node(&vm_b, "beta@host");
@@ -100,8 +100,8 @@ fn live_node_atom_isolates_per_vm() {
 
 #[test]
 fn trace_registry_isolates_per_vm() {
-    let vm_a = Arc::new(VmRegistries::new());
-    let vm_b = Arc::new(VmRegistries::new());
+    let vm_a = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+    let vm_b = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
 
     // Write distinct patterns into each VM's trace registry.
     let key_a = MfaKey {

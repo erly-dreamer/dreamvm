@@ -279,7 +279,8 @@ fn rebar3_escript_startup_probe() {
     compile_probe(&erlc, &dir);
 
     // Build the scheduler with the OTP code path.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

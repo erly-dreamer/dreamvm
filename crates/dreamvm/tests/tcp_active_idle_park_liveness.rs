@@ -66,7 +66,8 @@ fn active_once_idle_owner_wakes_on_late_send() {
     let (tx, rx) = std::sync::mpsc::channel::<Result<Duration, String>>();
 
     let handle = std::thread::spawn(move || {
-        let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+        let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+            .expect("qualified test VM clock");
         // Socket calls and captured-function spawn use their genuine OTP wrappers.
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
             .expect("pinned OTP must be installed");

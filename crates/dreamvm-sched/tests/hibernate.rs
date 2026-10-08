@@ -18,7 +18,8 @@ use erly_symbols::Atom;
 fn build_scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let table = scheduler.arc_environment().bifs.bif_table.clone();
     for name in ["otp/erlang", "hibernate_entry"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))

@@ -118,7 +118,7 @@ fn spinner_module(
 }
 
 fn scheduler() -> Scheduler {
-    Scheduler::new(AtomTable::default(), BifTable::new())
+    Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock")
 }
 
 /// Drive the scheduler until the owner mailbox is non-empty or a generous

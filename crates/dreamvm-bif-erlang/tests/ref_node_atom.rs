@@ -64,7 +64,8 @@ fn make_ref_carries_live_node_after_dist_up() {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs.clone());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
     let domain = scheduler.vm_identity_domain().clone();
     let owner = domain
         .begin_distribution_incarnation()

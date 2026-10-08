@@ -51,7 +51,7 @@ fn runtime() -> SchedulerRuntime {
         Some("wait@127.0.0.1"),
     );
     #[cfg(not(feature = "beam"))]
-    let scheduler = Scheduler::new();
+    let scheduler = Scheduler::new().expect("qualified test VM clock");
     SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts")
 }
 

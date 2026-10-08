@@ -1360,7 +1360,8 @@ mod selected_node_teardown_tests {
 
     #[test]
     fn local_teardown_enters_the_resident_signal_terminal_and_wakes() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let target = scheduler.test_admit_resident(SpawnOpts::default());
         scheduler
             .test_with_resident_mut_rescheduled(&target, |process| {

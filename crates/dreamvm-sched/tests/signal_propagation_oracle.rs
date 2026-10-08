@@ -136,7 +136,8 @@ fn selected_process_flag_trap_exit_converts_linked_abnormal_exit() {
     ))
     .expect("parse selected process_flag fixture");
     let module = lower(&repr, &bifs).expect("lower selected trap_exit fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let module = scheduler
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate selected trap_exit fixture");
@@ -220,7 +221,8 @@ fn selected_nontrapping_linked_exit_cleans_link_and_preserves_kill() {
     ))
     .expect("parse selected process_flag fixture");
     let module = lower(&repr, &bifs).expect("lower selected trap_exit fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let module = scheduler
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate selected trap_exit fixture");
@@ -359,7 +361,8 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
     ))
     .expect("parse selected process_flag fixture");
     let module = lower(&repr, &bifs).expect("lower selected reason observer");
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let module = scheduler
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate selected reason observer");

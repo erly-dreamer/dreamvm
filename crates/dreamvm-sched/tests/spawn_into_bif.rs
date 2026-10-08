@@ -107,7 +107,7 @@ fn drive_caller(dir: &Path, caller: &str) -> EtfTerm {
 
 fn drive_caller_with_bifs(dir: &Path, caller: &str, mut bifs: BifTable) -> EtfTerm {
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     for name in ["erlang", "lists"] {
         let bytes =
             dreamvm_test_fixtures::otp_fixture_bytes(name).expect("committed pinned OTP module");

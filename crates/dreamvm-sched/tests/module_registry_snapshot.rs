@@ -21,7 +21,8 @@ fn lower_fixture(name: &str) -> DreamModule {
 
 #[test]
 fn dispatch_snapshot_stays_stable_across_joined_activation() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let before = scheduler
         .activate_portable_module_batch(Vec::new())
         .expect("empty batch returns the exact current snapshot");
@@ -48,7 +49,8 @@ fn dispatch_snapshot_stays_stable_across_joined_activation() {
 
 #[test]
 fn snapshot_between_activations_keeps_only_its_exact_generation_set() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let factorial = Arc::new(lower_fixture("factorial"));
     let factorial_name = factorial.module_name().clone();
     let middle = scheduler
@@ -77,7 +79,8 @@ fn snapshot_between_activations_keeps_only_its_exact_generation_set() {
 
 #[test]
 fn joined_activation_publishes_the_module_export_surface() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     scheduler
         .activate_portable_module(Arc::new(lower_fixture("factorial")))
         .expect("fixture activation publishes");

@@ -35,7 +35,8 @@ fn scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("async_bif_trap"))
         .expect("parse committed passive TCP fixture");
     let module = dreamvm_ir::lower(&repr, &table).expect("lower passive TCP fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     activate_otp_wrappers(&mut scheduler);
     let module = scheduler
         .activate_portable_module(Arc::new(module))
@@ -786,7 +787,8 @@ fn setup_controlled_trap() -> (
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("pending_trap_resume"))
             .expect("real controlled trap caller");
     let module = dreamvm_ir::lower(&repr, &table).expect("lower controlled caller");
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     activate_otp_wrappers(&mut scheduler);
     let module = scheduler
         .activate_portable_module(Arc::new(module))

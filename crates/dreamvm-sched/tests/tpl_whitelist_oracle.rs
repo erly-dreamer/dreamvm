@@ -64,7 +64,7 @@ fn run_entry() -> Vec<Term> {
         .expect("committed pinned OTP lists fixture");
     let lists = dreamvm_loader::parse_beam(lists).expect("parse pinned lists.beam");
     let lists = lower(&lists, &bif_table).expect("lower the tracer's lists reverse dependency");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     for name in ["erlang", "erts_internal"] {
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
             .expect("committed pinned trace dependency");

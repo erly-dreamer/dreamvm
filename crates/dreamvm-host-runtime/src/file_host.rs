@@ -963,7 +963,8 @@ mod tests {
 
     #[test]
     fn disconnected_device_service_has_no_resident_identity_and_is_reaped() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, _device_msg_rx) =
             tokio_unbounded_channel::<(DreamPid, FileMailboxTerm)>();
@@ -1000,7 +1001,8 @@ mod tests {
 
     #[test]
     fn device_reply_to_sibling_waits_for_exact_scheduler_publication() {
-        let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+        let primary =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let mut schedulers = SchedulerSet::build(primary, 2).into_schedulers();
         let mut owner = schedulers.remove(0);
         let mut caller_home = schedulers.remove(0);

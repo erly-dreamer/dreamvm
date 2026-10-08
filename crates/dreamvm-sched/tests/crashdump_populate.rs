@@ -64,7 +64,7 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
     let bif_table = BifTable::new();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower factorial");
 
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let arc_mod = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact factorial owner");
@@ -106,7 +106,7 @@ fn scheduler_with_park_entry() -> (
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let module = lower(&repr, &bif_table).expect("lower purge_live_frame");
-    let mut scheduler = Scheduler::new(atom_table, bif_table);
+    let mut scheduler = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact parked owner");
@@ -257,7 +257,8 @@ fn fill_quiescent_crashdump_populates_modules_and_process_fields_on_beam_stack()
 /// an exact zero count.
 #[test]
 fn fill_quiescent_crashdump_on_fresh_scheduler_is_valid() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let mut dump = CrashDump::new("test", "2026-06-06T00:00:00Z", "DREAM test");
     sched.fill_quiescent_crashdump(&mut dump);
 
@@ -404,7 +405,8 @@ fn emit_text_from_quiescent_scheduler_produces_valid_otp_format_on_beam_stack() 
 /// writes its one-based `no` (`erl_crash_dump.c::do_crash_dump`).
 #[test]
 fn sibling_capture_reports_the_triggering_scheduler() {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let sibling = primary.new_sibling(SchedulerId(7));
     let mut dump = CrashDump::new("sibling crash", "now", "DREAM test");
 
@@ -428,7 +430,8 @@ fn crashdump_atom_output_uses_its_vms_admission_order() {
     let first = "crashdump_vm_order_first_after_sibling_v1";
     sibling_vm.intern(second).expect("sibling pre-interns atom");
 
-    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     scheduler
         .atom_table()
         .intern(first)
@@ -467,7 +470,8 @@ fn two_scheduler_crashdump_includes_every_scheduler() {
 }
 
 fn two_scheduler_crashdump_includes_every_scheduler_on_beam_stack() {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     // The daemon installs its signal and panic handlers before SchedulerSet is
     // built. A handle cloned at that point must observe the later N-way wiring.
     let handle = primary.crashdump_handle();
@@ -591,7 +595,10 @@ fn crashdump_deadline_omits_a_stalled_scheduler() {
 }
 
 fn crashdump_deadline_omits_a_stalled_scheduler_on_beam_stack() {
-    let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), BifTable::new()), 2);
+    let set = SchedulerSet::build(
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock"),
+        2,
+    );
     let handle = set.primary().crashdump_handle();
     let mut schedulers = set.into_schedulers();
     let mut responsive = schedulers.remove(0);
@@ -638,7 +645,10 @@ fn crashdump_skips_the_faulting_scheduler_without_waiting_for_it() {
 }
 
 fn crashdump_skips_the_faulting_scheduler_without_waiting_for_it_on_beam_stack() {
-    let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), BifTable::new()), 2);
+    let set = SchedulerSet::build(
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock"),
+        2,
+    );
     let handle = set.primary().crashdump_handle();
     let mut schedulers = set.into_schedulers();
     let _faulting = schedulers.remove(0);

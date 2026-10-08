@@ -165,7 +165,8 @@ fn busy_ports(scheduler: &Scheduler, sender: &DreamPid) -> Vec<DreamPort> {
 #[tokio::test]
 async fn fast_peer_never_parks_and_stays_fast() {
     let daemon = EpmdGuard::start();
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let node_name = "dream_fast@127.0.0.1";
     let peer_node = "peer_fast@127.0.0.1";
     let peer = NodeName::parse(peer_node).unwrap();
@@ -278,7 +279,8 @@ async fn fast_peer_never_parks_and_stays_fast() {
 #[tokio::test]
 async fn slow_peer_parks_then_resumes_end_to_end() {
     let daemon = EpmdGuard::start();
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let node_name = "dream_slow@127.0.0.1";
     let peer_node = "peer_slow@127.0.0.1";
     let peer = NodeName::parse(peer_node).unwrap();

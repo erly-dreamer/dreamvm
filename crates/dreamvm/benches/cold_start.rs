@@ -118,7 +118,8 @@ fn atom(s: &str) -> Atom {
 /// This is the bare-init cost beneath the boot: atom table, BIF inventory, the
 /// pre-loaded boot driver, code-path registration. No kernel runs here.
 fn scheduler_init(ebins: &[PathBuf]) -> Scheduler {
-    let sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

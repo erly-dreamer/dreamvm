@@ -112,7 +112,8 @@ fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let _guard = rt.enter();
 
-    let mut sched = Scheduler::new(AtomTable::default(), selected_bifs());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), selected_bifs()).expect("qualified test VM clock");
     activate_erlang_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
@@ -656,7 +657,8 @@ fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let _guard = rt.enter();
-    let mut sched = Scheduler::new(AtomTable::default(), selected_bifs());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), selected_bifs()).expect("qualified test VM clock");
     activate_erlang_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes =
@@ -840,7 +842,8 @@ fn check_classic_port_original_home(parent_home: usize) {
         .expect("the pinned OTP paths supply genuine inet wrappers");
     let runtime = tokio::runtime::Runtime::new().expect("socket callback runtime");
     let _runtime_guard = runtime.enter();
-    let mut primary = Scheduler::new(AtomTable::default(), selected_bifs());
+    let mut primary =
+        Scheduler::new(AtomTable::default(), selected_bifs()).expect("qualified test VM clock");
     activate_erlang_wrappers(&mut primary);
     for ebin in otp.ebin_dirs().expect("pinned OTP paths") {
         primary.code_path_mut().add_pathz(ebin);

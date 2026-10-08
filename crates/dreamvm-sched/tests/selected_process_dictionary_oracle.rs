@@ -144,7 +144,8 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
         }),
         "the pinned OTP fixture must contain the real Bif1 erlang:get/1 route"
     );
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact process-dictionary owner");

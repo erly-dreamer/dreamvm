@@ -135,7 +135,8 @@ fn postpublication_atom_limit_closes_with_owned_system_limit() {
     const CAP: u32 = 5_000;
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _runtime_context = runtime.enter();
-    let mut scheduler = Scheduler::new(AtomTable::new(CAP), selected_bif_table());
+    let mut scheduler =
+        Scheduler::new(AtomTable::new(CAP), selected_bif_table()).expect("qualified test VM clock");
     scheduler
         .atom_table()
         .intern("system_limit")
@@ -207,7 +208,8 @@ fn postpublication_atom_limit_closes_with_owned_system_limit() {
 fn builder_failure_refusal_retries_exact_ticket_reason_name_and_host_once() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _runtime_context = runtime.enter();
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let baseline = scheduler.test_resident_count();
     scheduler.set_max_processes(
         u32::try_from(baseline)
@@ -332,7 +334,8 @@ fn builder_failure_refusal_retries_exact_ticket_reason_name_and_host_once() {
 fn occupied_name_preserves_owner_and_closes_rejected_generation() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _runtime_context = runtime.enter();
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let occupant = scheduler
         .try_test_admit_resident(SpawnOpts::default())
         .expect("the fixture seats the existing name owner");
@@ -406,7 +409,8 @@ fn occupied_name_preserves_owner_and_closes_rejected_generation() {
 fn builder_panic_survives_panicking_holder_cleanup() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _runtime_context = runtime.enter();
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let baseline = scheduler.test_resident_count();
     scheduler.set_max_processes(
         u32::try_from(baseline)
@@ -465,7 +469,8 @@ fn builder_panic_survives_panicking_holder_cleanup() {
 fn fiber_builder_failure_closes_the_same_exact_startup_ticket() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _runtime_context = runtime.enter();
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let baseline = scheduler.test_resident_count();
     scheduler.set_max_processes(
         u32::try_from(baseline)

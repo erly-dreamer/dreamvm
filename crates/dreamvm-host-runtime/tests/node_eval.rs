@@ -37,7 +37,8 @@ use erly_symbols::{AtomError, Mfa};
 fn scheduler() -> Scheduler {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), bifs.clone()).expect("qualified test VM clock");
     for name in [
         "node_eval_probe",
         "native_spawn_contract",
@@ -143,7 +144,8 @@ fn node_without_runtime(sched: &Scheduler) -> Node {
 
 #[test]
 fn eval_blocking_rejects_an_invalid_function_name_without_dispatching() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let node = node_without_runtime(&sched);
     let function = "f".repeat(256);
 
@@ -165,7 +167,8 @@ fn eval_blocking_rejects_an_invalid_function_name_without_dispatching() {
 
 #[tokio::test]
 async fn eval_async_rejects_an_invalid_module_name_without_dispatching() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let node = node_without_runtime(&sched);
     let module = "m".repeat(256);
 
@@ -184,7 +187,8 @@ async fn eval_async_rejects_an_invalid_module_name_without_dispatching() {
 
 #[test]
 fn eval_mfa_blocking_checks_arity_before_dispatching() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let node = node_without_runtime(&sched);
     let target: Mfa = "node_eval_probe:add/2".parse().expect("valid MFA");
 
@@ -319,7 +323,8 @@ fn eval_blocking_timeout_reclaims_the_alias_and_runner() {
 
 #[test]
 fn compile_blocking_applies_its_deadline_to_the_first_stage() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let node = runtime_assembly::node_from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
@@ -445,7 +450,8 @@ async fn eval_async_times_out_and_kills_a_stuck_runner() {
 
 #[tokio::test]
 async fn eval_timeout_includes_the_ingress_wait() {
-    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let node = node_with_saturated_ingress(&sched);
 
     let outcome: Result<i64, EvalError> = node

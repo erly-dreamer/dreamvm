@@ -86,7 +86,8 @@ impl Scenario {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
             .expect("parse maps_iterator_fun.beam");
         let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower iterator fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         // Fun comparators run through the real OTP maps body and lists:sort/2.
         for name in ["maps", "lists"] {
             let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)

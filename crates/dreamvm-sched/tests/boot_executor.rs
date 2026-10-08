@@ -135,7 +135,7 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     // spawn/1 is an OTP erlang module wrapper over the process spawn provider.
     let erlang_bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
         .expect("committed pinned erlang wrapper");
@@ -234,7 +234,8 @@ fn executor_drives_prim_load_and_apply_end_to_end() {
 /// do not run.
 #[test]
 fn executor_surfaces_primload_nofile() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
     let script = make_script(vec![BootInstruction::PrimLoad(vec![atom(
         "module_that_does_not_exist_anywhere",
@@ -275,7 +276,8 @@ fn executor_preserves_apply_exception() {
         "-module(boot_apply_crasher).\n-export([go/0]).\ngo() -> error(boot_crash_under_test).\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let script = make_script(vec![
@@ -352,7 +354,8 @@ fn executor_resolves_cross_module_closure_after_autoload() {
              {ok, Result}.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
     // Preload lists.beam so the higher-order call resolves outside this
     // fixture-only code path.
@@ -399,7 +402,8 @@ fn executor_discards_apply_returning_error_tuple() {
          go() -> {error, my_specific_reason}.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let script = make_script(vec![
@@ -440,7 +444,8 @@ fn executor_surfaces_undef_from_apply_entry() {
         "-module(boot_apply_undef).\n-export([present/0]).\npresent() -> ok.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let script = make_script(vec![
@@ -475,7 +480,8 @@ fn executor_surfaces_undef_from_apply_entry() {
 /// A failed `kernelProcess` stops the script before later instructions run.
 #[test]
 fn kernel_process_failure_stops_subsequent_instructions() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     // No code path; the kernelProcess module is not on disk -> ModuleNotFound.
 
     let script = make_script(vec![
@@ -538,7 +544,8 @@ fn kernel_process_accepts_a_self_registered_child() {
          child() -> receive _ -> child() end.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let script = make_script(vec![
@@ -596,7 +603,8 @@ fn kernel_process_accepts_a_self_registered_child() {
 ///   calls `{list_to_atom(User), start, []}`.
 #[test]
 fn dreamvm_user_io_kernel_process_registers_user() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
     // default_opts/0 uses the genuine OTP lists:keystore/4 wrapper.
     preload_otp_lists(&mut sched);

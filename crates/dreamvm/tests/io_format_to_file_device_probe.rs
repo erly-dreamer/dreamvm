@@ -192,7 +192,8 @@ fn io_format_to_write_device_lands_in_file_inner() {
     );
     compile(&erlc, &dir, "io_format_to_file_device_probe", &probe_src);
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

@@ -35,7 +35,8 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
         .expect("parse pinned OTP erlang wrapper");
     let module = dreamvm_ir::lower(&repr, &table).expect("lower real erlang wrapper");
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let wrapper = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate real erlang wrapper");

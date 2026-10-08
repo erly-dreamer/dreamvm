@@ -192,7 +192,8 @@ impl Scenario {
             ),
             "dynamic fixture must retain a tail apply call",
         );
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact load_nif fixture owner");

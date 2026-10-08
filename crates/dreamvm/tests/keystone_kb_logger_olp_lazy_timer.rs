@@ -120,7 +120,8 @@ fn logger_olp_uses_the_supervised_logger_and_lazy_timer() {
         .build()
         .expect("build logger probe host runtime");
     let _runtime_context = runtime.enter();
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

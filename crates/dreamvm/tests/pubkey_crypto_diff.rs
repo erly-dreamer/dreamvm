@@ -719,7 +719,8 @@ fn pubkey_crypto_surface_matches_otp() {
         .expect("spawn erlc for driver");
     assert!(status.success(), "driver compilation failed");
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

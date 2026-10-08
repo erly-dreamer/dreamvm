@@ -159,7 +159,8 @@ fn configured_source_detach_dream() -> (
             .expect("parse pinned OTP trace dependency");
         lower(&repr, &table).expect("lower pinned OTP trace dependency")
     });
-    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     for dependency in dependencies {
         scheduler
             .activate_portable_module(Arc::new(dependency))
@@ -190,7 +191,8 @@ fn configured_runtime_module() -> (
             .expect("parse pinned OTP trace dependency");
         lower(&repr, &target_table).expect("lower pinned OTP trace dependency")
     });
-    let mut scheduler = Scheduler::new(AtomTable::default(), target_table);
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), target_table).expect("qualified test VM clock");
     for dependency in dependencies {
         scheduler
             .activate_portable_module(Arc::new(dependency))

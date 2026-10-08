@@ -98,7 +98,8 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
         .build()
         .expect("runtime services selected port demonitor authority");
     let _runtime_context = runtime.enter();
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let helper_path = otp

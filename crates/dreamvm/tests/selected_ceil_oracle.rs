@@ -71,7 +71,8 @@ fn selected_ceil_matches_pinned_otp_for_integer_float_big_and_badarg() {
     // ETF equality distinguishes integer wire tags. Decode only at the
     // assertion boundary to compare exact Erlang values, including rejecting
     // a float in place of an equal integer.
-    let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     let function = scheduler
         .atom_table()
         .intern("comparison")

@@ -232,7 +232,7 @@ fn selected_receive_removal_ignores_an_overwritten_match_register() {
         "run/2 must execute exactly one selected process-BIF system-task call",
     );
 
-    let mut primary = Scheduler::new(AtomTable::default(), bifs);
+    let mut primary = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let owner = primary
         .activate_portable_module(Arc::new(module))
         .expect("activate dynamic system-task fixture");

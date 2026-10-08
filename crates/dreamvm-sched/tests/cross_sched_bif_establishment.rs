@@ -72,7 +72,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut primary = Scheduler::new(AtomTable::default(), bifs);
+    let mut primary = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
         activate_fixture(&mut primary, name);
     }

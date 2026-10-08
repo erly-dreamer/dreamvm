@@ -172,7 +172,8 @@ fn init_otp_logger_ets_creates_logger_named_table() {
 }
 
 fn init_otp_logger_ets_creates_logger_named_table_on_stack() {
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
 
     // Table must NOT exist before the call.
     assert!(
@@ -282,7 +283,8 @@ fn proc_lib_crash_report_surfaces_real_reason_on_stack() {
              Result.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
 
     // KEY CALL: seed the logger ETS table so proc_lib:crash_report does not
     // badarg on ets:lookup(undefined, ...) inside logger_config:get/2.

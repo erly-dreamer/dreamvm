@@ -37,7 +37,8 @@ use dreamvm_sched::{Scheduler, SchedulerSet};
 #[test]
 fn sibling_schedulers_have_distinct_attribution_slots() {
     const N: usize = 4;
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build(primary, N);
     let scheds = set.into_schedulers();
     assert_eq!(scheds.len(), N);
@@ -70,7 +71,8 @@ fn sibling_schedulers_have_distinct_attribution_slots() {
 #[test]
 fn sibling_pid_stamp_does_not_bleed_across_schedulers() {
     const N: usize = 2;
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let set = SchedulerSet::build(primary, N);
     let scheds = set.into_schedulers();
 

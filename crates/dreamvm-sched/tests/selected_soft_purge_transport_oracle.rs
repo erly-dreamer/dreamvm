@@ -81,7 +81,7 @@ impl Scenario {
         let bifs = selected_bifs();
         let module_v1 = lower_fixture(&bifs);
         let module_name_atom = module_v1.module_name().clone();
-        let mut primary = Scheduler::new(atoms, bifs);
+        let mut primary = Scheduler::new(atoms, bifs).expect("qualified test VM clock");
         activate_cpc_wrappers(&mut primary);
         let arc_v1 = primary
             .activate_portable_module(Arc::new(module_v1))

@@ -39,7 +39,8 @@ impl RustProcess for RecordingHost {
 
 #[test]
 fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let net_kernel = scheduler
         .atom_table()

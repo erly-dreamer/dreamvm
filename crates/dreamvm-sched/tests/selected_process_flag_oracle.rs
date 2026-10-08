@@ -221,7 +221,8 @@ impl Scenario {
             .expect("parse process_flag_selected.beam");
         let table = fixture_bif_table();
         let module: DreamModule = lower(&repr, &table).expect("lower process_flag fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact process_flag fixture owner");
@@ -461,7 +462,8 @@ impl ConstructedScenario {
         .collect();
         let module =
             DreamModule::with_defaults(atom_image, loci[0], functions, instructions, label_offsets);
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate constructed Bif2 process_flag owner");

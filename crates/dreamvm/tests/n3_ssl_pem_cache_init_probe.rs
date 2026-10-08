@@ -91,7 +91,8 @@ fn run_probe(name: &str, src: &str) -> String {
     let erlc = support::otp_executable(&otp_root, "erlc");
     let ebins = collect_otp_ebin_dirs(&otp_root);
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

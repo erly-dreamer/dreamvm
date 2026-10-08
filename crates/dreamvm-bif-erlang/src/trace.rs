@@ -6815,7 +6815,8 @@ mod selected_profile_tests {
             Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
             Arc::new(dreamvm_resources::env_store::EnvStore::default()),
             domain,
-        );
+        )
+        .expect("qualified test VM clock");
         {
             let mut sessions = vm.trace.write().expect("fresh trace registry");
             let reservation = sessions

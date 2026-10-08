@@ -36,7 +36,8 @@ fn tcp_active_with_otp_path() {
 
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
 
     // Add OTP ebin dirs to the code path (same as inets probe does).
     for ebin in &otp_ebins {

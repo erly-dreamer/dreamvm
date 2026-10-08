@@ -89,7 +89,7 @@ fn run_fixture_exit(
 ) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
-    let mut scheduler = Scheduler::new(atom_table, bif_table);
+    let mut scheduler = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let module = load_fixture(&mut scheduler, fixture);
     let tracer = spawn_parked(&mut scheduler);
     let function = scheduler

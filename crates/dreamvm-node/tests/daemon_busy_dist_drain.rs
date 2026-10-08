@@ -113,7 +113,8 @@ impl RustProcess for BusyMonitor {
 }
 
 fn make_scheduler() -> (Scheduler, BusyMessages) {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let messages = Arc::new(Mutex::new(Vec::new()));
     let monitor = scheduler
         .admit_root_rust_host(

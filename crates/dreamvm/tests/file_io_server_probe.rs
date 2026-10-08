@@ -293,7 +293,8 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     compile(&erlc, &dir, "file_io_server_probe", &probe_src);
 
     // Boot the scheduler with the full kernel boot sequence (so file_server_2 is registered).
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

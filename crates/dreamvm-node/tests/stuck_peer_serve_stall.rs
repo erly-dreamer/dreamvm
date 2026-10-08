@@ -103,7 +103,8 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
     let identity_domain = scheduler.vm_identity_domain().clone();
     let local_target = scheduler

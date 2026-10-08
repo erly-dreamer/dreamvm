@@ -599,7 +599,8 @@ fn fixture() -> (
     .expect("parse committed OTP erlang dependency");
     let erlang = dreamvm_ir::lower(&erlang, &bifs).expect("lower committed OTP erlang dependency");
     let mut scheduler =
-        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs);
+        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs)
+            .expect("qualified test VM clock");
     scheduler
         .activate_portable_module(std::sync::Arc::new(erlang))
         .expect("activate committed OTP erlang dependency");

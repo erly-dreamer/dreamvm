@@ -69,7 +69,7 @@ fn build_sched(fixture: &str) -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let mut bif_table = BifTable::new();
     bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
-    let mut sched = Scheduler::new(atom_table, bif_table.clone());
+    let mut sched = Scheduler::new(atom_table, bif_table.clone()).expect("qualified test VM clock");
     let erlang = dreamvm_loader::parse_beam(
         dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
     )

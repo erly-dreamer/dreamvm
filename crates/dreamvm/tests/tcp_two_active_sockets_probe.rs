@@ -25,7 +25,8 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 
 #[test]
 fn tcp_two_active_sockets_probe() {
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     // The probe's captured-function spawn uses the real erlang:spawn/1 wrapper.
     let otp =
         dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");

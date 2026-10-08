@@ -45,7 +45,7 @@ fn scheduler(node: Option<&str>) -> Scheduler {
     #[cfg(not(feature = "beam"))]
     {
         assert!(node.is_none(), "native-only tests cannot name a node");
-        Scheduler::new()
+        Scheduler::new().expect("qualified test VM clock")
     }
 }
 

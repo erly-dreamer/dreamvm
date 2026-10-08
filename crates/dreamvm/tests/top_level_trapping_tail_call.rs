@@ -166,7 +166,8 @@ fn inner() {
          sync_tail(Fd) -> prim_file:sync(Fd).\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("trap_tail_probe.beam")).expect("read probe .beam");

@@ -119,7 +119,8 @@ impl Scenario {
             native_impl: env!("CARGO_PKG_NAME"),
             origin: module_path!(),
         }]);
-        let mut sched = Scheduler::new(AtomTable::default(), table);
+        let mut sched =
+            Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
         let mut module = None;
         for name in ["dreamvm_native_get_state_mailbox", "mailbox_await_selected"] {
             let repr =

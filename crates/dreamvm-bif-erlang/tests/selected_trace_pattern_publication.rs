@@ -35,7 +35,7 @@ impl SelectedTraceMatchProgram for FixtureProgram {
 
 #[test]
 fn generation_conflict_returns_exact_program_before_atomic_retry() {
-    let vm = dreamvm_bif_erlang::VmRegistries::new();
+    let vm = dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock");
     let domain = dreamvm_term::VmIdentityDomain::new();
     let tracee = domain.mint_pid(301, 0).expect("fixture tracee");
     let tracer = domain.mint_pid(302, 0).expect("fixture tracer");

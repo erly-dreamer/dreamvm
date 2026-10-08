@@ -55,7 +55,7 @@ fn drive_caller(dir: &Path, caller: &str, debugger_enabled: bool) -> Term {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    let mut sched = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     sched.vm_registries().set_debugger_enabled(debugger_enabled);
     for name in ["otp/erlang", "otp/erts_internal"] {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))

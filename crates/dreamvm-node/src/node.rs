@@ -4751,7 +4751,8 @@ mod tests {
         let scheduler = dreamvm_sched::Scheduler::new(
             AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
-        );
+        )
+        .expect("qualified test VM clock");
         PgSchedulerWiring::from_scheduler(&scheduler)
     }
 

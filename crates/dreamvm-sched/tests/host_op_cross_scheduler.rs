@@ -107,7 +107,8 @@ fn pinned_pair_with(
 ) -> (Vec<Scheduler>, DreamPid, DreamPid) {
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let primary = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -173,7 +174,8 @@ fn seed_host_token(scheduler: &mut Scheduler, host: &DreamPid) {
 fn pinned_trio() -> (Vec<Scheduler>, DreamPid, DreamPid, DreamPid) {
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let primary = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -370,7 +372,8 @@ fn host_exit_reaches_a_sibling_owned_process() {
 
 #[test]
 fn host_exit_to_remote_pid_queues_exit2() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let token = scheduler
         .vm_identity_domain()
         .begin_distribution_incarnation()
@@ -641,7 +644,8 @@ fn deferred_sibling_link_turns_post_prepare_exit_into_noproc_link_exit() {
 
 #[test]
 fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let source = spawn_parked(&mut scheduler, "ordered_link_source");
     let target = spawn_parked(&mut scheduler, "ordered_link_target");
     let watcher = spawn_parked(&mut scheduler, "ordered_link_watcher");
@@ -775,7 +779,8 @@ fn abandoned_deferred_prepare_preserves_a_preexisting_sibling_link() {
 
 #[test]
 fn deferred_remote_link_publishes_only_when_committed() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let token = scheduler
         .vm_identity_domain()
         .begin_distribution_incarnation()
@@ -954,7 +959,8 @@ fn quiescence_fence_orders_sibling_work_before_a_node_wide_memory_read() {
 
 #[test]
 fn quiescence_fence_orders_local_ingress_before_a_liveness_query() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table())
+        .expect("qualified test VM clock");
     let first = spawn_parked(&mut scheduler, "local_first");
     let second = spawn_parked(&mut scheduler, "local_second");
     queue_and_drain(

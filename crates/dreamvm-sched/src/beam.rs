@@ -7476,7 +7476,8 @@ mod tests {
 
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let mut sched = Scheduler::new(AtomTable::default(), bifs);
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         sched
             .kernel
             .claim_resident_home()
@@ -8677,7 +8678,8 @@ mod tests {
 
     #[test]
     fn host_dynamic_name_uses_otp_persistent_term_key() {
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::default());
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::default())
+            .expect("qualified test VM clock");
         let key = || {
             let module = scheduler.atom_table().intern("erts_internal").unwrap();
             let name = scheduler.atom_table().intern("dynamic_node_name").unwrap();
@@ -8847,7 +8849,8 @@ mod tests {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         sched
             .kernel
             .claim_resident_home()
@@ -9460,7 +9463,7 @@ mod tests {
     /// Build a scheduler wired with a fresh atom table and BIF table.
     fn make_scheduler_with_atom_table(atom_table: AtomTable) -> Scheduler {
         let bif_table = BifTable::new();
-        Scheduler::new(atom_table, bif_table)
+        Scheduler::new(atom_table, bif_table).expect("qualified test VM clock")
     }
 
     fn drain_os_signal_queue(scheduler: &mut Scheduler) {
@@ -16836,7 +16839,7 @@ mod tests {
 
         let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
-        let mut sched = Scheduler::new(atom_table, bif_table);
+        let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
 
         let config = PortConfig {
             program: "/bin/echo".to_string(),
@@ -16891,7 +16894,7 @@ mod tests {
 
         let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
-        let mut sched = Scheduler::new(atom_table, bif_table);
+        let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
 
         // Open an /bin/echo port so the port table is non-empty and `data_notify`
         // will fire as soon as the reader task delivers the first byte.
@@ -17279,7 +17282,7 @@ mod tests {
 
         let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
-        let mut sched = Scheduler::new(atom_table, bif_table);
+        let mut sched = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
 
         let owner = sched.test_admit_resident(SpawnOpts::default());
 

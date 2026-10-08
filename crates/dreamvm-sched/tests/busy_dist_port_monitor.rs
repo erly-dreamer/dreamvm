@@ -41,7 +41,7 @@ fn make_scheduler() -> Scheduler {
     {
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        Scheduler::new(AtomTable::default(), bifs)
+        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock")
     }
 }
 

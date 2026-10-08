@@ -88,7 +88,8 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
     let identity_domain = scheduler.vm_identity_domain().clone();
 

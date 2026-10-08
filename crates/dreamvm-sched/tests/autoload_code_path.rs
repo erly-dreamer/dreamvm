@@ -377,7 +377,8 @@ fn setup_with_preloads(
 ) -> (Scheduler, dreamvm_term::Pid) {
     // Scheduler first: the caller is lowered against the SAME atom table the
     // scheduler + the auto-load lowering closure use.
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     for path in extra_code_paths {
         sched.code_path_mut().add_pathz((*path).to_path_buf());
@@ -1235,7 +1236,8 @@ fn nested_apply_3_callable_purge_restores_all_outer_inputs_on_beam_stack() {
          invoke(M, F, Args) -> erlang:apply(erlang, apply, [M, F, Args]).\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let old = activate_disk_module(&mut sched, &dir, "d1b_apply3_purge_source");
     let make = sched.atom_table().intern("make").expect("intern make");
@@ -2280,7 +2282,8 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting_on_beam_stack() {
         "-module(d1b_missing_local_handler).\n-export([marker/0]).\nmarker() -> ok.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_missing_local_handler");
     let source_owner = activate_disk_module(&mut sched, &dir, "d1b_tail_local_source");
@@ -2425,7 +2428,8 @@ fn apply_local_fun_ignores_configured_external_handler_on_beam_stack() {
          undefined_function(M, F, Args) -> {wrong_external_handler, M, F, Args}.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched =
+        Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_apply_local_handler");
     let source_owner = activate_disk_module(&mut sched, &dir, "d1b_apply_local_source");

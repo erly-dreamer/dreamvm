@@ -78,7 +78,7 @@ fn selected_monitor_nodes_duplicate_registration_fans_out_once() {
     ))
     .expect("parse selected process_flag fixture");
     let module = dreamvm_ir::lower(&repr, &table).expect("lower monitor_nodes fixture");
-    let mut sched = Scheduler::new(AtomTable::default(), table);
+    let mut sched = Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
     let owner = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate monitor_nodes fixture");

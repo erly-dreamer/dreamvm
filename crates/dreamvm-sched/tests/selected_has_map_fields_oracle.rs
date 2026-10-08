@@ -128,7 +128,8 @@ impl Scenario {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
             .expect("parse map_ops_test.beam");
         let module: DreamModule = lower(&repr, &bifs).expect("lower map fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact selected map owner");

@@ -123,7 +123,8 @@ fn filename_join_isolated_does_not_crash() {
     // same as the phase3 probe. With a fresh BifTable the autoload path
     // surfaces a different bug (undef on lists:reverse/2) which is
     // unrelated to the iter-3 wedge.
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     let _ = BifTable::new; // keep the import used.
     for ebin in collect_otp_ebin_dirs(&otp_root) {
         sched.code_path_mut().add_pathz(ebin);

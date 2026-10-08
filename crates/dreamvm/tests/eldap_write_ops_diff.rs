@@ -551,7 +551,8 @@ fn eldap_write_ops_and_filters_ber_encode_byte_identical_to_otp() {
         &[lib_root.as_path()],
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

@@ -63,7 +63,8 @@ fn assert_shutdown_idle(scheduler: &mut Scheduler) {
 
 #[test]
 fn graceful_shutdown_tracks_exact_live_set_publication() {
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
 
     let taskless_pid = scheduler.test_admit_resident(SpawnOpts::default());
     scheduler
@@ -123,7 +124,8 @@ fn graceful_shutdown_tracks_exact_live_set_publication() {
     seed_application_master(&mut scheduler, &unpublished_pid);
     assert_shutdown_idle(&mut scheduler);
 
-    let mut foreign = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut foreign =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let foreign_pid = foreign.test_admit_resident(SpawnOpts::default());
     assert!(
         matches!(

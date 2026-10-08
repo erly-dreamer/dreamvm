@@ -81181,7 +81181,9 @@ mod tests {
             }
         }
         let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
-        dreamvm_bif_erlang::set_current_vm(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
+        dreamvm_bif_erlang::set_current_vm(Arc::new(
+            dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"),
+        ));
         dispatch_net_kernel(function, arity, init_args)
     }
 
@@ -82527,7 +82529,8 @@ mod tests {
             }
         }
         let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
-        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        let vm =
+            Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"));
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
         heap.with_term_scope(|mut scope| {
             let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
@@ -82676,7 +82679,7 @@ mod tests {
             .unwrap();
         process.x_regs[1] = proof.small(47).unwrap();
         let providers = ProcessBifTable::new();
-        let vm = dreamvm_bif_erlang::VmRegistries::new();
+        let vm = dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock");
         heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
             let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
@@ -83173,7 +83176,9 @@ mod tests {
             }
         }
         let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
-        dreamvm_bif_erlang::set_current_vm(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
+        dreamvm_bif_erlang::set_current_vm(Arc::new(
+            dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"),
+        ));
         let bifs = BifTable::new();
         let (atom_image, [module_name, erlang, get]) = portable_test_atoms([
             erly_symbols::Atom::known("pdict_reduction_test"),
@@ -83286,7 +83291,9 @@ mod tests {
             }
         }
         let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
-        dreamvm_bif_erlang::set_current_vm(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
+        dreamvm_bif_erlang::set_current_vm(Arc::new(
+            dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"),
+        ));
         let bifs = BifTable::new();
         let caller = activated_portable_test_module(
             [

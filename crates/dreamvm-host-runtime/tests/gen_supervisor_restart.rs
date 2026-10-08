@@ -286,7 +286,8 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
     let mut sched = Scheduler::new(
         dreamvm_atom_table::AtomTable::default(),
         dreamvm_bif_erlang::BifTable::new(),
-    );
+    )
+    .expect("qualified test VM clock");
 
     let tx = sched.spawn_child_sender();
     let (request, reply_rx) = dreamvm_sched::SpawnChildRequest::new_blocking(ChildPlan::new(
@@ -334,7 +335,8 @@ fn dropping_a_spawn_reply_before_owner_acceptance_runs_no_builder() {
     let mut sched = Scheduler::new(
         dreamvm_atom_table::AtomTable::default(),
         dreamvm_bif_erlang::BifTable::new(),
-    );
+    )
+    .expect("qualified test VM clock");
 
     let tx = sched.spawn_child_sender();
     let resident_count = sched.test_resident_count();
@@ -367,7 +369,8 @@ fn losing_an_accepted_spawn_reply_closes_in_the_same_drain() {
     let mut sched = Scheduler::new(
         dreamvm_atom_table::AtomTable::default(),
         dreamvm_bif_erlang::BifTable::new(),
-    );
+    )
+    .expect("qualified test VM clock");
 
     let (pid_tx, pid_rx) = std::sync::mpsc::channel();
     let (continue_tx, continue_rx) = std::sync::mpsc::channel();

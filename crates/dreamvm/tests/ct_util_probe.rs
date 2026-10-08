@@ -94,7 +94,8 @@ fn common_test_runtime_smoke() {
             .name("ct-util-probe-bootexec".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
-                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+                let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+                    .expect("qualified test VM clock");
                 let init_args = std::sync::Arc::clone(&*sched.init_args());
                 sched.set_init_args(
                     init_args

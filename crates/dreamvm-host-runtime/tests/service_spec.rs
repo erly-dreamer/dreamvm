@@ -62,9 +62,10 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
 
 fn runtime() -> SchedulerRuntime {
     #[cfg(feature = "beam")]
-    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     #[cfg(not(feature = "beam"))]
-    let scheduler = Scheduler::new();
+    let scheduler = Scheduler::new().expect("qualified test VM clock");
     SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts")
 }
 
@@ -200,7 +201,8 @@ fn assert_init_reason(error: SpawnError, expected: &InitReason) {
 #[test]
 fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
     const CAP: u32 = 5_000;
-    let scheduler = Scheduler::new(AtomTable::new(CAP), BifTable::new());
+    let scheduler =
+        Scheduler::new(AtomTable::new(CAP), BifTable::new()).expect("qualified test VM clock");
     scheduler
         .atom_table()
         .intern("generation")
@@ -235,7 +237,8 @@ fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
 #[test]
 fn raw_unadmitted_request_atom_rejects_caller_without_stopping_service() {
     const CAP: u32 = 5_000;
-    let scheduler = Scheduler::new(AtomTable::new(CAP), BifTable::new());
+    let scheduler =
+        Scheduler::new(AtomTable::new(CAP), BifTable::new()).expect("qualified test VM clock");
     let mut suffix = 0u32;
     while scheduler.atom_table().len() < CAP - 1 {
         scheduler

@@ -167,7 +167,7 @@ fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, DreamPid, DreamPid) {
 
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let primary = Scheduler::new(AtomTable::default(), bifs);
+    let primary = Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,

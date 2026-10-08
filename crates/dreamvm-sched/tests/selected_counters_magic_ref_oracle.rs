@@ -82,7 +82,8 @@ impl CrossScenario {
     fn new() -> Self {
         let bifs = fixture_bif_table();
         let module = lower_fixture(&bifs);
-        let mut primary = Scheduler::new(AtomTable::default(), bifs);
+        let mut primary =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let module = primary
             .activate_portable_module(Arc::new(module))
             .expect("activate selected counters fixture");
@@ -228,7 +229,8 @@ impl Scenario {
     fn new() -> Self {
         let bifs = fixture_bif_table();
         let module = lower_fixture(&bifs);
-        let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let module = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate selected counters fixture");

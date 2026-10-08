@@ -22,7 +22,8 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
     let atom_table = Arc::new(AtomTable::default());
     let local_name = NodeName::parse("cleanup_owner@127.0.0.1").expect("valid local node");
     let peer_name = NodeName::parse("cleanup_peer@127.0.0.1").expect("valid peer node");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let mut node = DreamNode::with_epmd_in_domain(
         local_name.clone(),
         COOKIE,

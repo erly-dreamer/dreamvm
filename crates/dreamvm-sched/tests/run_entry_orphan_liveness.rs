@@ -82,7 +82,8 @@ fn run_entry_returns_while_a_spinning_orphan_is_still_runnable() {
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new())
+                .expect("qualified test VM clock");
 
             let spinner = lower_fixture("fairness_balanced");
             let spinner = sched

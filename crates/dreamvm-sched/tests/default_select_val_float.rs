@@ -26,7 +26,8 @@ fn real_float_select_val_matches_the_pinned_otp_table() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("float_arith"))
         .expect("parse float_arith fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower float_arith fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("fixture activation publishes one exact dispatch owner");
@@ -91,7 +92,8 @@ fn real_dense_and_atom_select_val_match_pinned_otp_hits_misses_and_float() {
             }),
         "the real fixture must retain a dense indexed select_val"
     );
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate dense selector fixture");

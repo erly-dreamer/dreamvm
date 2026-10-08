@@ -213,7 +213,8 @@ pub fn run_probe_hex(probe: Probe) {
     };
     compile(&erlc, &dir, probe.module, probe.driver_src, &includes);
 
-    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }

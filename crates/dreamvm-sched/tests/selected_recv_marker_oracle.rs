@@ -25,7 +25,8 @@ fn scenario() -> (
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse recv_marker_test.beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower receive-marker fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact receive-marker fixture owner");

@@ -94,7 +94,8 @@ impl MeshNode {
     /// Build a visible, mutual-TLS `DreamNode` registered with the private EPMD,
     /// and bind its dist listener.
     async fn start(name: &str, epmd_addr: SocketAddr, cert: &Path, key: &Path, ca: &Path) -> Self {
-        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
         let atoms = scheduler.arc_atom_table();
         let identity_domain = scheduler.vm_identity_domain().clone();
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);

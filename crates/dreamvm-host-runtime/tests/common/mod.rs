@@ -56,7 +56,7 @@ fn scheduler_with_reservation(
     bif_table: BifTable,
     reservation: Option<NodeIdentityReservation>,
 ) -> Scheduler {
-    let scheduler = Scheduler::new(atom_table, bif_table);
+    let scheduler = Scheduler::new(atom_table, bif_table).expect("qualified test VM clock");
     let Some(mut reservation) = reservation else {
         return scheduler;
     };

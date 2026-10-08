@@ -927,7 +927,8 @@ impl Vm {
             }
             seed.build_persistent_scheduler_with_environment(environment)
         }))
-        .map_err(|_| BootError::BootPanicked)?;
+        .map_err(|_| BootError::BootPanicked)?
+        .map_err(|source| BootError::from(BeamBootError::from_runtime_service(Box::new(source))))?;
 
         scheduler
             .native_import_state()
