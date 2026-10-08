@@ -41,7 +41,10 @@ fn start<'call>(
                 ));
             }
             Some(crate::classic_port::SelectedSocketInput::ClosedPort(_)) => {
-                return Ok(Some(false));
+                // prim_inet:getstat/2 guards the Port term, not driver liveness.
+                // Retain normal statistics validation before the closed-driver
+                // projection returns einval.
+                return Ok(Some(true));
             }
             Some(crate::classic_port::SelectedSocketInput::UnresolvedPort(_)) => return Ok(None),
             None => {}

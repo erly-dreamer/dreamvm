@@ -33,8 +33,9 @@ tracks the exact buffer remainder through FIFO writes and cancellation; native
 sendfile does not enter that ordinary output backlog or packet accounting.
 
 An invalid classic socket or non-list Stats argument raises `function_clause`
-at the real `prim_inet:getstat/2` guard boundary. The frame retains the original
-socket and Stats graph; `getstat/1` uses its default names from the same provider
+at the real `prim_inet:getstat/2` guard boundary. A closed canonical Port still
+satisfies that term guard; its validated request returns driver `einval`.
+The frame retains the original socket and Stats graph; `getstat/1` uses its default names from the same provider
 list in an existing inventoried root. No resource argument passes through ETF.
 Real port and module-backend socket forms keep their own dispatch boundary.
 An improper statistics-list tail raises the genuine `function_clause`
