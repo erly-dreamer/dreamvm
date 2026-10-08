@@ -1,0 +1,533 @@
+//! VM-owned Linux corrected clock prerequisite. Observation never publishes
+//! an offset change; its original prepared update must first be admitted by
+//! the scheduler's time-offset monitor owner.
+use std::sync::Mutex;
+
+const SECOND: i64 = 1_000_000_000;
+const SHORT: i64 = 15 * SECOND;
+const LONG: i64 = 60 * SECOND;
+
+/// The immutable boot-time clock policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimeWarpMode {
+    No,
+    Single,
+    Multi,
+}
+/// The offset state reported by single-mode finalization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimeOffsetState {
+    Preliminary,
+    Final,
+    Volatile,
+}
+/// A qualified host-clock or arithmetic rejection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClockError {
+    UnsupportedPlatform,
+    InvalidResolution,
+    Range,
+    MonotonicBackwards,
+    GenerationExhausted,
+    StaleUpdate,
+}
+/// One committed paired clock observation, in nanoseconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClockObservation {
+    pub monotonic_ns: i64,
+    pub system_ns: i64,
+    pub offset_ns: i64,
+}
+/// An original offset publication requiring monitor delivery admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OffsetChange {
+    pub previous_ns: i64,
+    pub current_ns: i64,
+}
+#[derive(Clone, Copy)]
+struct HostSample {
+    monotonic: i64,
+    system: i64,
+}
+#[derive(Clone, Copy)]
+struct State {
+    generation: u64,
+    host_anchor: i64,
+    mono_anchor: i64,
+    offset: i64,
+    shadow: i64,
+    error: i64,
+    next_check: i64,
+    short_checks: u8,
+    preliminary: bool,
+}
+/// A source-preserving scalar proposal for this clock's next generation.
+/// No offset is published until `VmClock::commit` accepts this exact update.
+pub struct ClockUpdate {
+    clock_identity: std::sync::Arc<()>,
+    generation: u64,
+    state: State,
+    change: Option<OffsetChange>,
+    prior: Option<TimeOffsetState>,
+}
+impl ClockUpdate {
+    /// The original publication to preadmit, including single finalization.
+    pub fn offset_change(&self) -> Option<OffsetChange> {
+        self.change
+    }
+    /// The prior offset state returned by finalization.
+    pub fn prior_offset_state(&self) -> Option<TimeOffsetState> {
+        self.prior
+    }
+}
+/// Rejection returns the same proposal and leaves the clock unchanged.
+pub struct ClockUpdateRejection {
+    pub reason: ClockError,
+    pub update: ClockUpdate,
+}
+/// One VM's paired clock and correction anchor. Sibling schedulers share it;
+/// independent VMs construct separate owners.
+pub struct VmClock {
+    identity: std::sync::Arc<()>,
+    mode: TimeWarpMode,
+    small: i64,
+    large: i64,
+    state: Mutex<State>,
+}
+impl VmClock {
+    /// Qualify Linux's frequency-adjusted CLOCK_MONOTONIC and CLOCK_REALTIME.
+    /// Other platforms require their own corrected-host-clock qualification.
+    pub fn new(mode: TimeWarpMode) -> Result<Self, ClockError> {
+        Self::from_sample(mode, host_sample()?, host_resolution()?)
+    }
+    fn from_sample(
+        mode: TimeWarpMode,
+        host: HostSample,
+        resolution: i64,
+    ) -> Result<Self, ClockError> {
+        if resolution <= 0 {
+            return Err(ClockError::InvalidResolution);
+        }
+        let large = resolution
+            .checked_mul(50)
+            .ok_or(ClockError::Range)?
+            .max(500_000);
+        let offset = truncate_microseconds(host.system);
+        Ok(Self {
+            identity: std::sync::Arc::new(()),
+            mode,
+            small: large / 10,
+            large,
+            state: Mutex::new(State {
+                generation: 0,
+                host_anchor: host.monotonic,
+                mono_anchor: 0,
+                offset,
+                shadow: 0,
+                error: 0,
+                next_check: host
+                    .monotonic
+                    .checked_add(SHORT / 10)
+                    .ok_or(ClockError::Range)?,
+                short_checks: 10,
+                preliminary: mode == TimeWarpMode::Single,
+            }),
+        })
+    }
+    /// Correction is enabled only for this successfully qualified owner.
+    pub fn has_time_correction(&self) -> bool {
+        true
+    }
+    /// The immutable mode of this VM's original clock owner.
+    pub fn mode(&self) -> TimeWarpMode {
+        self.mode
+    }
+    /// The currently published offset state, without finalizing it.
+    pub fn offset_state(&self) -> TimeOffsetState {
+        match self.mode {
+            TimeWarpMode::No => TimeOffsetState::Final,
+            TimeWarpMode::Multi => TimeOffsetState::Volatile,
+            TimeWarpMode::Single => {
+                if self
+                    .state
+                    .lock()
+                    .expect("VM clock lock is not poisoned")
+                    .preliminary
+                {
+                    TimeOffsetState::Preliminary
+                } else {
+                    TimeOffsetState::Final
+                }
+            }
+        }
+    }
+    /// Extrapolate the committed correction anchor without consuming updates.
+    pub fn observe(&self) -> Result<ClockObservation, ClockError> {
+        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        observation(*state, host_sample()?.monotonic)
+    }
+    #[cfg(test)]
+    fn observe_at(&self, host: i64) -> Result<ClockObservation, ClockError> {
+        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        observation(*state, host)
+    }
+    /// Prepare a due correction update; observation remains on the old anchor.
+    pub fn prepare_update(&self) -> Result<Option<ClockUpdate>, ClockError> {
+        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        self.prepare_from(*state, host_sample()?, false)
+    }
+    /// Prepare single-mode finalization and its exact prior state.
+    pub fn prepare_finalize(&self) -> Result<ClockUpdate, ClockError> {
+        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        self.prepare_from(*state, host_sample()?, true)?
+            .ok_or(ClockError::Range)
+    }
+    #[cfg(test)]
+    fn prepare_at(
+        &self,
+        host: HostSample,
+        finalize: bool,
+    ) -> Result<Option<ClockUpdate>, ClockError> {
+        let original = *self.state.lock().expect("VM clock lock is not poisoned");
+        self.prepare_from(original, host, finalize)
+    }
+    fn prepare_from(
+        &self,
+        original: State,
+        host: HostSample,
+        finalize: bool,
+    ) -> Result<Option<ClockUpdate>, ClockError> {
+        if !finalize && host.monotonic < original.next_check {
+            return Ok(None);
+        }
+        let observed = observation(original, host.monotonic)?;
+        let mut next = original;
+        next.host_anchor = host.monotonic;
+        next.mono_anchor = observed.monotonic_ns;
+        let prior = finalize.then_some(match self.mode {
+            TimeWarpMode::No => TimeOffsetState::Final,
+            TimeWarpMode::Multi => TimeOffsetState::Volatile,
+            TimeWarpMode::Single if original.preliminary => TimeOffsetState::Preliminary,
+            TimeWarpMode::Single => TimeOffsetState::Final,
+        });
+        let mut change = None;
+        if finalize {
+            if self.mode == TimeWarpMode::Single && original.preliminary {
+                next.offset = truncate_microseconds(
+                    host.system
+                        .checked_sub(observed.monotonic_ns)
+                        .ok_or(ClockError::Range)?,
+                );
+                next.preliminary = false;
+                change = Some(OffsetChange {
+                    previous_ns: original.offset,
+                    current_ns: next.offset,
+                });
+            }
+        } else {
+            let mut difference = observed
+                .system_ns
+                .checked_sub(host.system)
+                .ok_or(ClockError::Range)?;
+            if original.preliminary {
+                difference = difference
+                    .checked_add(original.shadow)
+                    .ok_or(ClockError::Range)?;
+            }
+            if difference.unsigned_abs() > (self.small as u64) * 2
+                && (self.mode == TimeWarpMode::Multi || original.preliminary)
+            {
+                if self.mode == TimeWarpMode::Multi {
+                    next.offset = truncate_microseconds(
+                        host.system
+                            .checked_sub(observed.monotonic_ns)
+                            .ok_or(ClockError::Range)?,
+                    );
+                    change = Some(OffsetChange {
+                        previous_ns: original.offset,
+                        current_ns: next.offset,
+                    });
+                } else {
+                    next.shadow = original
+                        .shadow
+                        .checked_sub(difference)
+                        .ok_or(ClockError::Range)?;
+                }
+                difference = 0;
+            }
+            next.error = if original.error == 0 {
+                if difference < -self.small {
+                    if difference < -self.large { 20 } else { 1 }
+                } else if difference > self.small {
+                    if difference > self.large { -20 } else { -1 }
+                } else {
+                    0
+                }
+            } else if original.error > 0 && difference < 0 {
+                if difference < -self.large {
+                    20
+                } else {
+                    original.error
+                }
+            } else if original.error < 0 && difference > 0 {
+                if difference > self.large {
+                    -20
+                } else {
+                    original.error
+                }
+            } else if difference > self.small {
+                if difference > self.large { -20 } else { -1 }
+            } else if difference < -self.small {
+                if difference < -self.large { 20 } else { 1 }
+            } else {
+                0
+            };
+            if change.is_some() || next.shadow != original.shadow || next.error != original.error {
+                next.short_checks = 10;
+            } else if host.monotonic - original.host_anchor >= SHORT - SECOND {
+                next.short_checks = next.short_checks.saturating_sub(1);
+            }
+            let mut interval = if next.error == 0 {
+                LONG
+            } else {
+                i64::try_from(
+                    (i128::from(difference).abs() * 2048 / i128::from(next.error).abs())
+                        .min(i128::from(LONG)),
+                )
+                .map_err(|_| ClockError::Range)?
+                .max(10_000_000)
+            };
+            // OTP schedules correction checks at integral milliseconds.
+            interval = interval / 1_000_000 * 1_000_000;
+            if next.short_checks != 0 {
+                interval = interval.min(SHORT);
+            }
+            next.next_check = host
+                .monotonic
+                .checked_add(interval)
+                .ok_or(ClockError::Range)?;
+        }
+        Ok(Some(ClockUpdate {
+            clock_identity: self.identity.clone(),
+            generation: original.generation,
+            state: next,
+            change,
+            prior,
+        }))
+    }
+    /// Publish after the original monitor cohort has been admitted. A stale
+    /// proposal cannot overwrite another scheduler's committed correction.
+    pub fn commit(&self, update: ClockUpdate) -> Result<(), ClockUpdateRejection> {
+        self.commit_with_host(update, || Ok(host_sample()?.monotonic))
+    }
+    fn commit_with_host(
+        &self,
+        update: ClockUpdate,
+        host: impl FnOnce() -> Result<i64, ClockError>,
+    ) -> Result<(), ClockUpdateRejection> {
+        let mut state = self.state.lock().expect("VM clock lock is not poisoned");
+        if !std::sync::Arc::ptr_eq(&self.identity, &update.clock_identity)
+            || state.generation != update.generation
+        {
+            return Err(ClockUpdateRejection {
+                reason: ClockError::StaleUpdate,
+                update,
+            });
+        }
+        let Some(generation) = state.generation.checked_add(1) else {
+            return Err(ClockUpdateRejection {
+                reason: ClockError::GenerationExhausted,
+                update,
+            });
+        };
+        let host = match host() {
+            Ok(host) => host,
+            Err(reason) => return Err(ClockUpdateRejection { reason, update }),
+        };
+        let observed = match observation(*state, host) {
+            Ok(observed) => observed,
+            Err(reason) => return Err(ClockUpdateRejection { reason, update }),
+        };
+        // Preparation can span other readers. Start the new correction rate
+        // at publication, preserving every already observed monotonic value.
+        *state = State {
+            generation,
+            host_anchor: host,
+            mono_anchor: observed.monotonic_ns,
+            ..update.state
+        };
+        Ok(())
+    }
+}
+fn truncate_microseconds(ns: i64) -> i64 {
+    ns / 1000 * 1000
+}
+fn observation(state: State, host: i64) -> Result<ClockObservation, ClockError> {
+    let delta = host
+        .checked_sub(state.host_anchor)
+        .ok_or(ClockError::Range)?;
+    if delta < 0 {
+        return Err(ClockError::MonotonicBackwards);
+    }
+    let mono = i128::from(state.mono_anchor)
+        + i128::from(delta)
+        + i128::from(state.error) * i128::from(delta) / 2048;
+    let monotonic_ns = i64::try_from(mono).map_err(|_| ClockError::Range)?;
+    let system_ns = monotonic_ns
+        .checked_add(state.offset)
+        .ok_or(ClockError::Range)?;
+    Ok(ClockObservation {
+        monotonic_ns,
+        system_ns,
+        offset_ns: state.offset,
+    })
+}
+#[cfg(target_os = "linux")]
+fn host_sample() -> Result<HostSample, ClockError> {
+    use rustix::time::{ClockId, clock_gettime};
+    let mono = clock_gettime(ClockId::Monotonic);
+    let sys = clock_gettime(ClockId::Realtime);
+    let ns = |value: rustix::time::Timespec| {
+        i64::try_from(i128::from(value.tv_sec) * i128::from(SECOND) + i128::from(value.tv_nsec))
+            .map_err(|_| ClockError::Range)
+    };
+    Ok(HostSample {
+        monotonic: ns(mono)?,
+        system: ns(sys)?,
+    })
+}
+#[cfg(target_os = "linux")]
+fn host_resolution() -> Result<i64, ClockError> {
+    use rustix::time::{ClockId, clock_getres};
+    let ns = |value: rustix::time::Timespec| {
+        i64::try_from(i128::from(value.tv_sec) * i128::from(SECOND) + i128::from(value.tv_nsec))
+            .map_err(|_| ClockError::Range)
+    };
+    Ok(ns(clock_getres(ClockId::Monotonic))?.max(ns(clock_getres(ClockId::Realtime))?))
+}
+#[cfg(not(target_os = "linux"))]
+fn host_sample() -> Result<HostSample, ClockError> {
+    Err(ClockError::UnsupportedPlatform)
+}
+#[cfg(not(target_os = "linux"))]
+fn host_resolution() -> Result<i64, ClockError> {
+    Err(ClockError::UnsupportedPlatform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn clock(mode: TimeWarpMode) -> VmClock {
+        VmClock::from_sample(
+            mode,
+            HostSample {
+                monotonic: 0,
+                system: 100 * SECOND,
+            },
+            1,
+        )
+        .unwrap()
+    }
+    fn commit(clock: &VmClock, update: ClockUpdate) {
+        let host = update.state.host_anchor;
+        assert!(clock.commit_with_host(update, || Ok(host)).is_ok());
+    }
+    #[test]
+    fn multi_change_is_unpublished_until_original_candidate_commits() {
+        let clock = clock(TimeWarpMode::Multi);
+        let host = HostSample {
+            monotonic: 2 * SECOND,
+            system: 107 * SECOND,
+        };
+        let update = clock.prepare_at(host, false).unwrap().unwrap();
+        let change = update.offset_change().unwrap();
+        assert_eq!(change.previous_ns, 100 * SECOND);
+        assert_eq!(change.current_ns, 105 * SECOND);
+        assert_eq!(
+            clock.observe_at(2 * SECOND).unwrap().system_ns,
+            102 * SECOND
+        );
+        let stale = clock.prepare_at(host, false).unwrap().unwrap();
+        commit(&clock, update);
+        assert_eq!(
+            clock.observe_at(2 * SECOND).unwrap().system_ns,
+            107 * SECOND
+        );
+        let rejected = clock.commit(stale).err().unwrap();
+        assert_eq!(rejected.reason, ClockError::StaleUpdate);
+        assert_eq!(rejected.update.offset_change(), Some(change));
+    }
+    #[test]
+    fn no_warp_slews_without_changing_offset_or_reversing_monotonic_time() {
+        let clock = clock(TimeWarpMode::No);
+        let update = clock
+            .prepare_at(
+                HostSample {
+                    monotonic: 2 * SECOND,
+                    system: 97 * SECOND,
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.offset_change(), None);
+        commit(&clock, update);
+        let later = clock.observe_at(3 * SECOND).unwrap();
+        assert_eq!(later.monotonic_ns, 3 * SECOND - 20 * SECOND / 2048);
+        assert_eq!(later.system_ns, later.monotonic_ns + later.offset_ns);
+        assert_eq!(later.offset_ns, 100 * SECOND);
+    }
+    #[test]
+    fn single_shadow_is_private_and_finalization_reports_previous_state() {
+        let clock = clock(TimeWarpMode::Single);
+        let host = HostSample {
+            monotonic: 2 * SECOND,
+            system: 107 * SECOND,
+        };
+        let update = clock.prepare_at(host, false).unwrap().unwrap();
+        assert_eq!(update.offset_change(), None);
+        commit(&clock, update);
+        assert_eq!(
+            clock.observe_at(2 * SECOND).unwrap().system_ns,
+            102 * SECOND
+        );
+        let finalize = clock.prepare_at(host, true).unwrap().unwrap();
+        assert_eq!(
+            finalize.prior_offset_state(),
+            Some(TimeOffsetState::Preliminary)
+        );
+        assert_eq!(finalize.offset_change().unwrap().current_ns, 105 * SECOND);
+        commit(&clock, finalize);
+        assert_eq!(
+            clock
+                .prepare_at(host, true)
+                .unwrap()
+                .unwrap()
+                .prior_offset_state(),
+            Some(TimeOffsetState::Final)
+        );
+    }
+    #[test]
+    fn foreign_candidate_and_exhausted_generation_preserve_original_state() {
+        let first = clock(TimeWarpMode::Multi);
+        let second = clock(TimeWarpMode::Multi);
+        let host = HostSample {
+            monotonic: 2 * SECOND,
+            system: 107 * SECOND,
+        };
+        let update = first.prepare_at(host, false).unwrap().unwrap();
+        assert_eq!(
+            second.commit(update).err().unwrap().reason,
+            ClockError::StaleUpdate
+        );
+        first.state.lock().unwrap().generation = u64::MAX;
+        let update = first.prepare_at(host, false).unwrap().unwrap();
+        let rejected = first.commit(update).err().unwrap();
+        assert_eq!(rejected.reason, ClockError::GenerationExhausted);
+        assert_eq!(
+            first.observe_at(2 * SECOND).unwrap().offset_ns,
+            100 * SECOND
+        );
+        assert!(rejected.update.offset_change().is_some());
+    }
+}

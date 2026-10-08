@@ -75,3 +75,29 @@ real-BEAM differential tests cover wrapped and bare delivery, fire-time name
 resolution, cross-scheduler routing, timeout wakeup, monotonic bounds, and
 reference identity against the `mise.toml`-pinned OTP. OTP's reference for
 timer behavior is `erts/emulator/beam/erl_hl_timer.c`.
+
+## VM clock prerequisite
+
+`VmClock` owns a paired clock, correction anchor, immutable warp mode and
+single-mode finalization state. Ordinary observation extrapolates the committed
+anchor and published offset. A due correction or finalization produces one
+scalar `ClockUpdate`; the scheduler must preadmit the original time-offset
+monitor cohort before committing it. Exact clock identity and a nonwrapping
+generation reject stale proposals while returning the original proposal.
+No observation discards an offset-change notification.
+
+The current safe host adapter qualifies Linux `CLOCK_MONOTONIC` and
+`CLOCK_REALTIME` through rustix, including their reported resolutions. Linux
+MONOTONIC is nondecreasing and subject to NTP frequency adjustments, unlike
+MONOTONIC_RAW ([Linux clock_gettime manual](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)). The corrected-OS-clock branch uses
+pinned OTP `erl_time_sup.c` error correction: signed coefficients over 2048,
+resolution-derived thresholds, short correction checks and microsecond offset
+publication. Preliminary single mode retains an unpublished shadow offset;
+finalization publishes one admitted change and returns its prior state.
+
+This is an inactive prerequisite. Existing production clock readers and the
+virtual-clock test authority remain unchanged until the VM registry,
+scheduler scope, BIF readers, mode configuration and time-offset monitor
+producer/terminal consumers switch together. Non-Linux host qualification is
+explicitly unfinished and returns `UnsupportedPlatform`; it must be completed
+before that platform's ordinary VM construction switches to this owner.

@@ -1146,3 +1146,9 @@ mod virtual_clock_tests {
         assert!(!clock.is_enabled());
     }
 }
+
+mod clock;
+pub use clock::{
+    ClockError, ClockObservation, ClockUpdate, ClockUpdateRejection, OffsetChange, TimeOffsetState,
+    TimeWarpMode, VmClock,
+};
