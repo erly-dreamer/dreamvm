@@ -66605,6 +66605,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(source) => source,
                 Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
             };
+            // OTP erl_bif_trace.c rejects profiling operations for event atoms.
+            if matches!(&subject, SelectedTracePatternSubject::Message(_))
+                && matches!(
+                    source,
+                    SelectedTracePatternSourceKind::Pause | SelectedTracePatternSourceKind::Restart
+                )
+            {
+                return Err(self.selected_trace_pattern_badarg(module, arity));
+            }
             if options.call_count.is_some() {
                 use dreamvm_bif_erlang::trace::SelectedCallCountOperation as Operation;
                 options.call_count = Some(match source {

@@ -2234,7 +2234,9 @@ Every public and internal `trace_pattern` entry point obtains the installed
 trace-dialect validator through `ResidentOps`. As in OTP, it validates options
 first and selects Call, Send, or Receive from the raw subject before validating
 that subject's MFA shape. Only the exact atoms `send` and `receive` select the
-event dialects; tuples containing module atoms named `$event$` or `$on_load$`
+event dialects. Their `pause` and `restart` sources raise `badarg` before
+publication, as in OTP `erl_bif_trace.c`; those operations remain valid for
+function profiling. Tuples containing module atoms named `$event$` or `$on_load$`
 remain ordinary MFA subjects. A typed subject then controls publication, so
 those legal module names cannot collide with an event or on-load slot. MFA
 wildcards must form a suffix: `{M,F,'_'}`, `{M,'_','_'}`, and
