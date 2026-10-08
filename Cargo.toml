@@ -575,3 +575,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(accepta
 [workspace.lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
+
+# Exercise the interpreter with optimization while retaining runtime invariant
+# and arithmetic checks. Workload deadlines and oracle comparisons stay intact.
+[profile.test]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true

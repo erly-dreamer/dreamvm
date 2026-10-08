@@ -51,6 +51,16 @@ bounded independent tasks, avoid overlapping edits, and keep design decisions
 with the integrating maintainer. Every subagent brief names the documentation
 classification and the public or maintainer surfaces it owns.
 
+## Test build class
+
+The workspace test profile uses `opt-level = 1` with debug assertions and
+overflow checks enabled. Interpreter workloads retain their original inputs,
+oracles, deadlines, and resource limits. Full nextest and preflight remain the
+acceptance checks. Separate dev builds, including external SDK consumers, use
+their own build profiles; qualify timing observations by the actual executable
+class. Required optimized release checks and foundation safety checks remain
+part of their existing stages.
+
 ## Route what you find
 
 Fix clear local defects in the current slice. Place unresolved work once, in
