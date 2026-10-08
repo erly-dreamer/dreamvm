@@ -7420,20 +7420,13 @@ fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
     let shim_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&shim_dir).expect("create shim directory");
     let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/supervised-counter");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cold_mix_helper");
     let project = tmp.path().join("project");
-    std::fs::create_dir_all(project.join("lib/supervised_counter"))
-        .expect("create copied lib directory");
+    std::fs::create_dir_all(project.join("lib")).expect("create copied lib directory");
     std::fs::create_dir_all(project.join("test")).expect("create copied test directory");
-    for relative in [
-        "mix.exs",
-        "lib/supervised_counter.ex",
-        "lib/supervised_counter/application.ex",
-        "lib/supervised_counter/demo.ex",
-        "test/test_helper.exs",
-    ] {
+    for relative in ["mix.exs", "lib/cold_mix_helper.ex", "test/test_helper.exs"] {
         std::fs::copy(fixture.join(relative), project.join(relative))
-            .unwrap_or_else(|error| panic!("copy supervised-counter {relative}: {error}"));
+            .unwrap_or_else(|error| panic!("copy cold Mix helper fixture {relative}: {error}"));
     }
 
     let dreamvm = assert_cmd::cargo::cargo_bin("dreamvm");
@@ -7452,12 +7445,12 @@ fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
     command
         // Requiring only the helper keeps this focused on the recursive
         // File.read -> Code.require_file path selection. The lifecycle test
-        // itself is covered by the example workflow.
+        // itself is covered by the full Mix ExUnit differential below.
         .args(["test", "--no-start", "test/test_helper.exs"])
         .current_dir(&project)
         // Exercise the stock CLI's embedded-runtime shim shape: no host OTP or
         // Elixir roots, with the compat directory first on PATH. A generated
-        // binary is covered separately by the supervised-counter workflow.
+        // binary assembly is covered by the separate application tests.
         .env_remove("DREAM_OTP_ROOT")
         .env_remove("DREAM_ELIXIR_ROOT")
         .env("DREAM_LOG", "warn")
