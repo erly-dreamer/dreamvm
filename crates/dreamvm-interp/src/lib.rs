@@ -43428,9 +43428,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let ResidentBifTarget::Stateless(bif) = holder.target else {
             unreachable!("resident compatibility intercepts return before stateless BIF dispatch")
         };
-        let raw_cost = table
-            .reduction_cost(bif, args)
-            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+        // Arithmetic Bif/GcBif instructions do not enter OTP's call dispatch
+        // and carry no fixed function-call charge (emu/macros.tab and the
+        // arithmetic instructions in emu/arith_instrs.tab). Keep dynamic models and
+        // the body's separate proportional-work receipt unchanged.
+        let opcode_arithmetic_baseline = matches!(
+            holder.site,
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
+        ) && table.entry_view(bif).is_some_and(|entry| {
+            entry.module == "erlang"
+                && entry.cost_model.constant().is_some()
+                && matches!(
+                    (entry.function, entry.arity),
+                    ("+" | "-", 1)
+                        | ("+" | "-" | "*" | "/" | "div" | "rem", 2)
+                        | ("abs" | "ceil" | "floor" | "float" | "trunc" | "round", 1)
+                )
+        });
+        let raw_cost = if opcode_arithmetic_baseline {
+            0
+        } else {
+            table
+                .reduction_cost(bif, args)
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+        };
         let scaled = raw_cost
             .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)

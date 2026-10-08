@@ -1142,7 +1142,11 @@ Callable bodies run interpreted when the `unsafe-jit` feature is enabled.
 `LatencyPolicy` starts a slot with 4,000 reductions and yields at a call
 boundary once the budget is exhausted. BIFs add their declared cost to the
 instruction cost; scans and other proportional operations must charge for the
-work they perform. Normal registry BIFs enter through one process-owned
+work they perform. Arithmetic reached through `Bif` or `GcBif` suppresses its
+registered fixed function-call baseline, matching OTP's inline arithmetic
+instructions. Dynamic registered models and the original body's extra-work
+receipt still charge, and native or external-call arithmetic retains its
+registered baseline. Normal registry BIFs enter through one process-owned
 accounted dispatch operation, including external funs, opcode-specific paths,
 and native intercepts that delegate to a registry body. It evaluates dynamic
 costs from the live arguments, applies the active policy multiplier, and drains
