@@ -79,12 +79,16 @@ fn run_dream_two_home() -> EtfTerm {
     let mut schedulers = set.into_schedulers();
     let module = Arc::new(lower_fixture());
     for scheduler in &mut schedulers {
-        let repr =
-            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang")).unwrap();
-        let erlang = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
-        scheduler
-            .activate_portable_module(Arc::new(erlang))
-            .unwrap();
+        // Demonitor's optional flush receive is the genuine preloaded body,
+        // including the sibling cancellation path exercised by this fixture.
+        for name in ["otp/erlang", "otp/erts_internal"] {
+            let repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+            let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .unwrap();
+        }
     }
     let mut owners = Vec::new();
     for scheduler in &mut schedulers {
