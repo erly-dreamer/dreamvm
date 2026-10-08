@@ -61,8 +61,14 @@ resolved-root identity; lookup still qualifies activation, VM and resident word.
 Selected lookups charge attempted key comparisons and equal-key activation
 checks. One immutable planning invocation reuses its qualified lookup results,
 including misses. Refusal preserves completed work charges and the original
-source. Metadata insertion and relocation require a work charge before
-publication.
+source. Fitting selected installation prepares only newly qualified origin
+rows and their insertion positions. Every fault and destination check precedes
+the original vector's final capacity admission. A refusal keeps the original
+sources and ledger unchanged; successful admission proceeds directly to the
+infallible tail publication. No unchanged resident origin is cloned or rewritten.
+Moving installation and collection still rewrite their original origin rows.
+Comparison and word operations retain their work debit; physical copied and
+shifted bytes carry byte work rather than a graph check for each byte.
 Unsupported families decline before map or descriptor payload preparation.
 
 Call-trace argument publication can normalize a qualified match context's

@@ -759,7 +759,6 @@ impl FragmentCopyPlan {
                 root.shape(),
                 FragmentObjectShape::Tuple | FragmentObjectShape::Cons
             ) {
-                all_reused = false;
                 break;
             }
             prequalification_lookups = prequalification_lookups.saturating_add(1);
@@ -1196,11 +1195,9 @@ impl FragmentCopyPlan {
                         data,
                     } => {
                         if let Some(charge) = charge.as_mut() {
-                            charge(
-                                data.len()
-                                    .saturating_mul(size_of::<FragmentStorageWord>())
-                                    .saturating_mul(128),
-                            );
+                            charge(data.len().saturating_mul(8).saturating_add(
+                                data.len().saturating_mul(size_of::<FragmentStorageWord>()),
+                            ));
                         }
                         let mut copied = Vec::new();
                         copied

@@ -22521,6 +22521,99 @@ impl<'owner> LiveB5Source<'owner> {
         Ok(())
     }
 
+    fn prepare_selected_literal_origin_append(
+        &self,
+        lease: &SchedulerTermLease,
+        fragments: &[FragmentHeapCopySource],
+        plans: &[FragmentCopyPlan],
+        mut charge: impl FnMut(usize),
+    ) -> Result<Vec<(usize, ResidentLiteralOrigin)>, FragmentHeapCopyRejection> {
+        if fragments.len() != plans.len() {
+            return Err(FragmentHeapCopyRejection::InvalidRoot);
+        }
+        let mut rows: Vec<(usize, ResidentLiteralOrigin)> = Vec::new();
+        let vm = lease.vm_identity_domain();
+        for (fragment, plan) in fragments.iter().zip(plans) {
+            for object in plan.objects() {
+                charge(128);
+                if object.reused.is_some() {
+                    continue;
+                }
+                charge(
+                    fragment
+                        .detached_module_literal_origins()
+                        .len()
+                        .saturating_add(1)
+                        .saturating_mul(128),
+                );
+                let Some((origin, source_root)) =
+                    Self::literal_origin_for_fragment(fragment, object.root)
+                else {
+                    continue;
+                };
+                if !origin.belongs_to_vm(&vm) {
+                    return Err(FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                    ));
+                }
+                if rows.len() == rows.capacity() {
+                    charge(
+                        rows.len()
+                            .saturating_mul(size_of::<(usize, ResidentLiteralOrigin)>()),
+                    );
+                }
+                rows.try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let word = fragment_root_word(plan, object.root, self.base, &self.direct)?;
+                let insertion = rows.partition_point(|(_, entry)| {
+                    charge(128);
+                    entry
+                        .origin
+                        .compare_origin(origin)
+                        .then_with(|| entry.source_root.compare_origin_key(source_root))
+                        .is_le()
+                });
+                charge(
+                    rows.len()
+                        .saturating_sub(insertion)
+                        .saturating_add(1)
+                        .saturating_mul(size_of::<(usize, ResidentLiteralOrigin)>()),
+                );
+                rows.insert(
+                    insertion,
+                    (
+                        0,
+                        ResidentLiteralOrigin {
+                            origin: origin.clone(),
+                            source_root,
+                            word,
+                        },
+                    ),
+                );
+            }
+        }
+        for (ordinal, (index, entry)) in rows.iter_mut().enumerate() {
+            let old_index = self.literal_origins.partition_point(|old| {
+                charge(128);
+                old.origin
+                    .compare_origin(&entry.origin)
+                    .then_with(|| old.source_root.compare_origin_key(entry.source_root))
+                    .is_le()
+            });
+            *index = old_index
+                .checked_add(ordinal)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            charge(
+                self.literal_origins
+                    .len()
+                    .saturating_sub(old_index)
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<ResidentLiteralOrigin>()),
+            );
+        }
+        Ok(rows)
+    }
+
     fn prepare_nonmoving_literal_origins(
         &self,
         lease: &SchedulerTermLease,
@@ -27618,6 +27711,31 @@ impl RegionSetOwner {
         }))
     }
 
+    fn reserve_selected_literal_origin_append(
+        &mut self,
+        additional: usize,
+        mut charge: impl FnMut(usize),
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let handle = self.handle.ok_or(FragmentHeapCopyRejection::Destination)?;
+        // SAFETY: exclusive access to the sole live owner permits capacity
+        // admission in its initialized header. No source loan survives here.
+        // This is the last fallible step before the existing tail publication.
+        let origins = unsafe { &mut (*handle.0.as_ptr()).literal_origins };
+        if additional > origins.capacity() - origins.len() {
+            charge(
+                origins
+                    .len()
+                    .saturating_mul(size_of::<ResidentLiteralOrigin>()),
+            );
+        }
+        origins
+            .try_reserve_exact(additional)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)
+    }
+
     /// Publish an already checked tail with no allocation or refusal afterward.
     fn commit_prepared_term_tail(&mut self, tail: PreparedTermBuildTail<'_>) {
         self.commit_prepared_term_tail_with_literal_origins(tail, None);
@@ -27627,6 +27745,15 @@ impl RegionSetOwner {
         &mut self,
         tail: PreparedTermBuildTail<'_>,
         literal_origins: Option<Vec<ResidentLiteralOrigin>>,
+    ) {
+        self.commit_prepared_term_tail_with_origin_append(tail, literal_origins, Vec::new());
+    }
+
+    fn commit_prepared_term_tail_with_origin_append(
+        &mut self,
+        tail: PreparedTermBuildTail<'_>,
+        literal_origins: Option<Vec<ResidentLiteralOrigin>>,
+        append: Vec<(usize, ResidentLiteralOrigin)>,
     ) {
         let PreparedTermBuildTail {
             base,
@@ -27642,7 +27769,11 @@ impl RegionSetOwner {
         // An all-inline or wholly reused graph has no physical tail to
         // publish. In particular, a header-only owner has no canonical
         // descriptor section, so even forming its backing pointers is invalid.
-        if words.is_empty() && starts.is_empty() && records.is_empty() && literal_origins.is_none()
+        if words.is_empty()
+            && starts.is_empty()
+            && records.is_empty()
+            && literal_origins.is_none()
+            && append.is_empty()
         {
             assert_eq!(young_end, descriptor.young_len);
             assert_eq!(cold_end, descriptor.cold_len);
@@ -27675,6 +27806,11 @@ impl RegionSetOwner {
         unsafe {
             if let Some(origins) = literal_origins {
                 (*base.as_ptr().cast::<B5Header>()).literal_origins = origins;
+            }
+            let origins = &mut (*base.as_ptr().cast::<B5Header>()).literal_origins;
+            assert!(append.len() <= origins.capacity() - origins.len());
+            for (index, entry) in append {
+                origins.insert(index, entry);
             }
             let destination = base
                 .as_ptr()
@@ -29833,8 +29969,12 @@ impl RegionSetOwner {
                         .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
                 }
             }
-            let literal_origins =
-                source.prepare_nonmoving_literal_origins(lease, &sources, &plans)?;
+            let literal_origins = source.prepare_selected_literal_origin_append(
+                lease,
+                &sources,
+                &plans,
+                &mut charge,
+            )?;
             tail.records = Self::prepare_selected_literal_tail_records(
                 &source,
                 &sources,
@@ -29853,16 +29993,19 @@ impl RegionSetOwner {
                     )
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
+            drop(source);
+            self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             Ok(Some((Some((tail, starts, literal_origins)), outputs)))
         })();
         match attempt {
             Ok(Some((publication, outputs))) => {
                 if let Some((tail, starts, literal_origins)) = publication {
-                    self.commit_prepared_term_tail_with_literal_origins(
+                    self.commit_prepared_term_tail_with_origin_append(
                         PreparedTermBuildTail {
                             starts: &starts,
                             ..tail
                         },
+                        None,
                         literal_origins,
                     );
                 }
@@ -31005,8 +31148,12 @@ impl RegionSetOwner {
             .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
             let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
-            let literal_origins =
-                source.prepare_nonmoving_literal_origins(lease, &sources, &plans)?;
+            let literal_origins = source.prepare_selected_literal_origin_append(
+                lease,
+                &sources,
+                &plans,
+                &mut charge,
+            )?;
             tail.records = Self::prepare_selected_literal_tail_records(
                 &source,
                 &sources,
@@ -31034,6 +31181,8 @@ impl RegionSetOwner {
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
             tail.young_end = young_end;
+            drop(source);
+            self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             Ok(Some((
                 tail,
                 starts,
@@ -31052,11 +31201,12 @@ impl RegionSetOwner {
                 constructed_objects,
                 constructed_words,
             ))) => {
-                self.commit_prepared_term_tail_with_literal_origins(
+                self.commit_prepared_term_tail_with_origin_append(
                     PreparedTermBuildTail {
                         starts: &starts,
                         ..tail
                     },
+                    None,
                     literal_origins,
                 );
                 let mut retirement_incident = false;
