@@ -40,11 +40,11 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # the old behaviour on one run.
 fail-fast = false
 
-# CLI integration tests frequently launch several DREAM, OTP, Mix, or rebar3
-# subprocesses apiece. Unbounded package parallelism oversubscribes the host
-# before reaching its PID cgroup limit and makes healthy child processes miss
-# their own deadlines. Eight concurrent binaries keep that lane bounded while
-# ordinary tests outside the package remain fully parallel.
+# CLI, facade and acceptance tests drive real VMs and frequently launch
+# several DREAM, OTP, Mix, or rebar3 subprocesses apiece. Unbounded package
+# parallelism oversubscribes the host before reaching its PID cgroup limit
+# and makes healthy child processes miss their own deadlines. Eight concurrent
+# binaries bound this shared workload while other packages remain parallel.
 [test-groups.cli-subprocesses]
 max-threads = 8
 
@@ -104,7 +104,7 @@ filter = 'test(application_crash_matrix_matches_otp)'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'package(dreamvm-cli)'
+filter = 'package(dreamvm-cli) | package(dreamvm) | package(dreamvm-acceptance)'
 test-group = 'cli-subprocesses'
 
 [[profile.default.overrides]]
@@ -122,6 +122,10 @@ binary(macro_tests)
 | binary(surface_ui)
 | binary(region_set_ui)
 | binary(root_scan_identity_ui)
+| binary(term_domain_ui)
+| binary(root_inventory_ui)
+| binary(resident_ops_ui)
+| binary(selected_derive)
 '''
 test-group = 'trybuild'
 
