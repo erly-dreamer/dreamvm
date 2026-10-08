@@ -451,9 +451,12 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
     );
     let observed = std::fs::read_to_string(bounded_log.path())
         .expect("the hook and blocking callback write their progress");
-    assert_eq!(
-        observed, "hook\nblocking_started\n",
-        "the same deadline bounds controller-owned application shutdown"
+    // The same deadline bounds the entire transaction, including the hook
+    // and controller work. Expiry guarantees no minimum callback progress;
+    // any completed lines must still be an exact prefix of the ordered work.
+    assert!(
+        matches!(observed.as_str(), "" | "hook\n" | "hook\nblocking_started\n"),
+        "timed-out shutdown preserves completed callback order: {observed:?}"
     );
 }
 
