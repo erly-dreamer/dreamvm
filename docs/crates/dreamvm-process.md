@@ -2372,3 +2372,7 @@ message role through the existing trace recipe. Process destinations, Port ETF
 frames and custom tracer documents consume that same role. Optional
 `enabled_receive` and `trace_receive` callbacks fall back to the existing generic
 callbacks; a Port subject never becomes a synthetic process identity.
+
+The system-information query carries a time-warp-mode key without
+another configuration value or owner. Its consumer reads the existing
+canonical launcher clock mode.

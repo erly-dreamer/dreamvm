@@ -227,6 +227,7 @@ fn bif_system_info_selected<'call>(
     let query = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(key))) => match key.as_str() {
             "creation" => Query::Vm(Vm::Creation),
+            "time_warp_mode" => Query::Vm(Vm::TimeWarpMode),
             "otp_release" => Query::Identity(Identity::OtpRelease),
             "system_version" => Query::Identity(Identity::SystemVersion),
             "version" => Query::Identity(Identity::ErtsVersion),
@@ -363,7 +364,6 @@ fn bif_system_info_selected<'call>(
             | "taints"
             | "thread_progress"
             | "time_correction"
-            | "time_warp_mode"
             | "tolerant_timeofday"
             | "total_scheduling_statistics"
             | "ultrasparc_read_pic1"

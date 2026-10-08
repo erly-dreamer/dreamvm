@@ -5501,3 +5501,8 @@ the same event FIFO, including timestamp capture after END. A refused START
 retains the original GC purpose and published-IN generation until resumption;
 no intervening OUT or duplicate IN is emitted. This preserves OTP fprof's
 garbage_collect stack nesting without changing trace destinations or owners.
+
+Selected time-warp-mode observation reads the canonical launcher clock
+setting and builds its atom through the original system-information
+result transaction, including complete-root admission and source-
+preserving refusal.

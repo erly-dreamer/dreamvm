@@ -41236,6 +41236,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                Query::TimeWarpMode => builder.atom(erly_symbols::Atom::known(
+                    dreamvm_process::time_warp_mode_atom_name(),
+                ))?,
                 // OTP erl_bif_info.c builds erts_this_node->creation as unsigned.
                 Query::DistBufBusyLimit => builder.unsigned_integer(
                     dist_buf_busy_limit.expect("the query borrowed its canonical environment owner"),

@@ -2907,3 +2907,8 @@ callback identity in its existing BIF table. A replacement registration with
 the same MFA cannot inherit the scalar discharge; external calls retain the
 registered provider path. Operand and result qualification belong to the
 interpreter and its original process term scope.
+
+The selected system_info(time_warp_mode) producer forwards the typed key
+to the existing VM reply transaction. It reads the same canonical clock-
+mode configuration seeded by the launcher, matching erl_bif_info.c time-
+warp atom selection.
