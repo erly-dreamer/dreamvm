@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Ordinary Cons fitting settlement borrows the same running heap scope and saved
+dispatch owner. It resolves both original inputs before destination publication
+and uses the existing bounded nonmoving Cons transaction. A miss installs the
+canonical stateless holder before any inventory or relocation; success resumes
+the same inner slot without that holder or a terminal replay.
+
 Clock finalization prepares its original prior-state return and every persistent
 CHANGE destination before offset publication. The canonical cohort generation
 is revalidated under its original guard before clock admission. Notification

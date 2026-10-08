@@ -1,5 +1,13 @@
 # dreamvm-interp
 
+Ordinary `PutList` first requests same-slot fitting construction using only
+original operand coordinates, stopped IP and its nonwrapping admission nonce.
+The saved dispatch owner and X/Y registers retain every source. A fitting
+nonmoving Cons publishes its reserved destination and opcode cost once; module
+image operands or capacity misses promote into the same canonical stateless
+holder before literal import or complete-root growth. Promotion consumes the
+original nonce, rather than reserving a second operation.
+
 Selected `prim_file:open/2` receives the same original code-path virtual-reader
 projection as selected loader reads. Its file continuation owns that snapshot;
 no new registry or file-server dispatch is introduced.

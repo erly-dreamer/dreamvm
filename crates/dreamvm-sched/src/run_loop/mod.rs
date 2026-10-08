@@ -7384,13 +7384,42 @@ impl Scheduler {
                             }
                         }
                             }
-                            Err(InterpError::StatelessBifDispatchRequested { request }) => {
+                            Err(
+                                error @ (InterpError::StatelessBifDispatchRequested { .. }
+                                | InterpError::PutListConstructionRequested { .. }),
+                            ) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
                                 *slot.deleted_modules_scratch = iteration_deleted_modules;
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
+                                let request = match error {
+                                    InterpError::StatelessBifDispatchRequested { request } => {
+                                        request
+                                    }
+                                    InterpError::PutListConstructionRequested { request } => {
+                                        match active_kernel.settle_running_put_list(
+                                            task,
+                                            &mut heap_scope,
+                                            request,
+                                        ) {
+                                            Ok(None) => continue,
+                                            Ok(Some(request)) => request,
+                                            Err(error) => {
+                                                break (
+                                                    Err(error),
+                                                    slot.take_default_message_wakes(),
+                                                    slot.take_default_signal_wakes(),
+                                                    std::mem::take(slot.deleted_modules_scratch),
+                                                    iteration_elapsed
+                                                        .map(|_| operand_materialization_elapsed),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => unreachable!("selected construction or stateless request"),
+                                };
                                 let materialization = {
                                     let _attribution = ProcessSlotAttributionGuard::install(
                                         slot.async_bif_vm_state,

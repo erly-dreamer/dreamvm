@@ -2537,6 +2537,14 @@ pub enum InterpError {
         request: ResidentStatelessBifRequest,
     },
 
+    /// Source-free ordinary Cons construction at the same withdrawn slot.
+    #[doc(hidden)]
+    #[error("put_list requires fitting resident construction")]
+    PutListConstructionRequested {
+        /// Original opcode coordinates, with no copied execution roots.
+        request: ResidentPutListRequest,
+    },
+
     /// One selected process BIF has completed its lexical invocation.
     ///
     /// The scheduler consumes the already validated terminal and optional
@@ -7508,6 +7516,31 @@ pub enum ResidentStatelessBifFailure {
     /// A yielding recipe rejected the exact argument cohort.
     #[error("stateless BIF yielding admission failed")]
     YieldingAdmission,
+}
+
+/// Source-free original PutList coordinates for same-slot settlement.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ResidentPutListRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    destination: Register,
+    operands: [ResidentPutListOperand; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ResidentPutListOperand {
+    Register(Register),
+    Literal(ModuleValue),
+}
+
+impl ResidentPutListOperand {
+    fn from_operand(value: &Operand) -> Self {
+        match value {
+            Operand::Register(register) => Self::Register(*register),
+            Operand::Literal(value) => Self::Literal(**value),
+        }
+    }
 }
 
 /// Move-only selected stateless-BIF request consumed under the withdrawn slot.
@@ -30869,6 +30902,150 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .make_fun3 = Some(answer);
         }
         result
+    }
+
+    /// Complete a fitting original Cons, or promote into its canonical holder.
+    ///
+    /// The saved dispatch owner and original registers remain the only sources.
+    /// No callback or moving installation is allowed before promotion.
+    ///
+    /// # Errors
+    /// Rejects stale coordinates, invalid sources, or canonical preparation.
+    #[doc(hidden)]
+    pub fn settle_running_put_list(
+        &mut self,
+        request: ResidentPutListRequest,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+        if self.next_resident_stateless_bif_generation != Some(request.generation)
+            || self.ip != request.resume_ip
+            || self.resident_stateless_bif.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let instruction = owner
+            .module()
+            .instructions
+            .get(request.resume_ip)
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let Instruction::PutList { head, tail, dst } = instruction else {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        };
+        if *dst != request.destination
+            || [
+                ResidentPutListOperand::from_operand(head),
+                ResidentPutListOperand::from_operand(tail),
+            ] != request.operands
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
+        let cost = P::CostModel::cost(instruction);
+        let mut pins = Vec::new();
+        let mut roles = [None; 2];
+        let fitting = !request.operands.iter().any(|operand| {
+            matches!(
+                operand,
+                ResidentPutListOperand::Literal(ModuleValue::Image(_))
+            )
+        });
+        for (ordinal, operand) in request.operands.iter().enumerate().filter(|_| fitting) {
+            match operand {
+                ResidentPutListOperand::Register(register) => {
+                    let word = self.resident_process_word(*register)?;
+                    pins.try_reserve(1)
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    let pin = heap
+                        .with_term_ref(word, |value| value.pin())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    roles[ordinal] = Some(pins.len());
+                    pins.push(pin);
+                }
+                ResidentPutListOperand::Literal(_) => {}
+            }
+        }
+        if fitting {
+            let owner = self
+                .dispatch_module
+                .as_ref()
+                .expect("validated original module");
+            let plan = PreparedTermBuildPlan::build(pins.len(), |builder, roots| {
+                let mut value = |ordinal: usize| -> Result<_, RegionSetTermBuildRejection> {
+                    Ok(match &request.operands[ordinal] {
+                        ResidentPutListOperand::Register(_) => builder.existing(
+                            roots
+                                .get(roles[ordinal].expect("registered role"))
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?,
+                        ResidentPutListOperand::Literal(ModuleValue::Small(value)) => {
+                            builder.small(*value)?
+                        }
+                        ResidentPutListOperand::Literal(ModuleValue::Atom(index)) => builder.atom(
+                            owner
+                                .activated_module()
+                                .atom(*index)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                                .atom()
+                                .clone(),
+                        )?,
+                        ResidentPutListOperand::Literal(ModuleValue::Nil) => builder.nil()?,
+                        ResidentPutListOperand::Literal(ModuleValue::Image(_)) => {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                    })
+                };
+                let head = value(0)?;
+                let tail = value(1)?;
+                let value = builder.cons(head, tail)?;
+                builder.select_result(value)
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let destination = self.reserve_operand_destination(request.destination)?;
+            match heap
+                .try_bounded_cons_build(lease, plan, pins, |atom| resolve_atom.resolve(atom))
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            {
+                dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(built) => {
+                    built.publish_into(self.prepared_operand_destination_slot(destination));
+                    self.next_resident_stateless_bif_generation = request
+                        .generation
+                        .get()
+                        .checked_add(1)
+                        .and_then(core::num::NonZeroU64::new);
+                    self.fcalls = self.fcalls.saturating_sub(cost as i32);
+                    self.ip += 1;
+                    return Ok(None);
+                }
+                dreamvm_gc::ProcessRegionConsBuildAttempt::NeedsGrowth(pending) => drop(pending),
+            }
+        }
+        // The failed fitting attempt publishes nothing. Canonical admission
+        // consumes the same still-available nonce and inventories original inputs.
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .expect("validated original module")
+            .dispatch_borrow();
+        let Instruction::PutList { head, tail, .. } = &owner.instructions[request.resume_ip] else {
+            unreachable!("validated PutList opcode");
+        };
+        match self.prepare_resident_data_construction(
+            request.destination,
+            owner.shared(),
+            [head, tail].into_iter(),
+            ResidentDataConstructionAnswer::Cons,
+            None,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
+            Err(error) => Err(error),
+            Ok(()) => Err(ResidentStatelessBifFailure::StaleRequest.into()),
+        }
     }
 
     fn prepare_resident_data_construction<'operand, I>(
@@ -55100,6 +55277,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
 
+                Err(DispatchStop::Error(e @ InterpError::PutListConstructionRequested { .. })) => {
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     request,
                 })) => {
@@ -75169,6 +75352,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if self.process.resident_stateless_bif.is_none() {
+            let generation = self
+                .process
+                .next_resident_stateless_bif_generation
+                .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
+            return Err(InterpError::PutListConstructionRequested {
+                request: ResidentPutListRequest {
+                    generation,
+                    resume_ip: self.process.ip,
+                    destination: *dst,
+                    operands: [
+                        ResidentPutListOperand::from_operand(head),
+                        ResidentPutListOperand::from_operand(tail),
+                    ],
+                },
+            });
+        }
 
         {
             let operands = [head, tail];
