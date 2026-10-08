@@ -147,7 +147,12 @@ echo(X) -> X.
 %% to a stable token. Compared byte-for-byte against the OTP oracle.
 run(Peer) ->
     Probes = probes(Peer, self()),
-    Results = [ {K, classify(catch_run(F))} || {K, F} <- Probes ],
+    Results = [ begin
+                    erlang:display_string(stderr, "RPC_PROBE before " ++ atom_to_list(K) ++ "\n"),
+                    Result = classify(catch_run(F)),
+                    erlang:display_string(stderr, "RPC_PROBE after " ++ atom_to_list(K) ++ "\n"),
+                    {K, Result}
+                end || {K, F} <- Probes ],
     string:join([ atom_to_list(K) ++ "=" ++ V || {K, V} <- Results ], "|").
 
 %% Run a single named probe (bisection helper). Returns "KEY=VALUE".
