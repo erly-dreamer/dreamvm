@@ -86070,7 +86070,7 @@ impl ProcessKernel {
         function_name: &str,
         arity: u32,
     ) -> bool {
-        if self.residents.resident_has_pending_action(pid) != Ok(false)
+        if !matches!(self.residents.resident_has_pending_action(pid), Ok(false))
             || self.with_resident(pid, |process| {
                 matches!(process.status, dreamvm_process::ProcessStatus::Waiting)
                     && process.pending_trap.is_none()
