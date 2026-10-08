@@ -74327,6 +74327,57 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         gc_aware: bool,
         live: u32,
     ) -> Result<DispatchStep, InterpError> {
+        // A fitting Small arithmetic result needs no graph construction or
+        // heap admission. Retained operations must finish through their
+        // original holder; every unsupported scalar case keeps that path.
+        let semantic = &self.process.resident_lexical_semantic;
+        let clear = self.process.resident_stateless_bif.is_none()
+            && self.process.selected_call_trace.is_none()
+            && semantic.identity.is_none()
+            && semantic.roots.is_empty()
+            && semantic.semantic_root_admission.is_none()
+            && semantic.semantics.is_clear()
+            && self.proc_ctx.as_deref().is_some_and(|context| {
+                context.lexical_semantics.as_ref().is_some_and(|context| {
+                    context.workspace.is_clear() && !context.workspace.has_instruction_barrier()
+                }) && self
+                    .cur_module
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+            });
+        if clear
+            && let [left, right] = operands
+            && let Some(operator) = self.bif_table.selected_small_arithmetic_operator(bif)
+            && let Some(terms) = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|context| context.term_context)
+        {
+            let module = self.cur_module.activated_module();
+            let left = with_lexical_operand(left, self.process, module, terms, |term| {
+                term.as_small()
+                    .map_err(|_| InterpError::MalformedLexicalOperand)
+            })?;
+            let right = with_lexical_operand(right, self.process, module, terms, |term| {
+                term.as_small()
+                    .map_err(|_| InterpError::MalformedLexicalOperand)
+            })?;
+            if let (Some(left), Some(right)) = (left, right) {
+                let value = match operator {
+                    "+" => left.checked_add(right),
+                    "-" => left.checked_sub(right),
+                    "*" => left.checked_mul(right),
+                    _ => unreachable!("the exact canonical arithmetic callback qualified"),
+                };
+                if let Some(value) = value
+                    && let Ok(word) = terms.small_word(value)
+                {
+                    self.process.write_process_word(destination, word)?;
+                    self.process.ip += 1;
+                    return Ok(DispatchStep::Continue);
+                }
+            }
+        }
         if let Some(operation) = self.selected_pdict_target(bif)? {
             if gc_aware {
                 return Err(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute.into());

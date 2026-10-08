@@ -1034,6 +1034,35 @@ impl BifTable {
             })
     }
 
+    /// Identify a fitting-Small opcode provider without bypassing a replacement row.
+    ///
+    /// Only the original arithmetic callbacks qualify. This does not admit an
+    /// operand or apply to external calls.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_small_arithmetic_operator(&self, bif: BifRef) -> Option<&'static str> {
+        let entry = self.entry_view(bif)?;
+        if entry.module != "erlang"
+            || entry.arity != 2
+            || entry.cost_model.constant() != Some(2)
+            || entry.resolved_cost_provenance != ResolvedBifCostProvenance::SourceExplicit
+        {
+            return None;
+        }
+        let callback: dreamvm_bif_traits::BifFn = match entry.function {
+            "+" => crate::arith::bif_add_selected_shim,
+            "-" => crate::arith::bif_sub_selected_shim,
+            "*" => crate::arith::bif_mul_selected_shim,
+            _ => return None,
+        };
+        std::ptr::fn_addr_eq(entry.func, callback).then_some(match entry.function {
+            "+" => "+",
+            "-" => "-",
+            "*" => "*",
+            _ => unreachable!("the canonical arithmetic callback qualified"),
+        })
+    }
+
     /// Evaluate one selected stateless reduction cost against the exact
     /// lexical operand cohort used by dispatch.
     ///

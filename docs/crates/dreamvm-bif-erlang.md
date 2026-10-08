@@ -2895,3 +2895,9 @@ original host input for saturation retry. Permanent worker closure completes
 the original host-failure recipe instead of spinning. Read retains its
 already-detached select token in the same cold continuation, so retries neither detach it nor consume input
 again. Completed host work retains the existing destination resume recipes.
+
+The arithmetic opcode consumer qualifies the original `+`, `-`, and `*`
+callback identity in its existing BIF table. A replacement registration with
+the same MFA cannot inherit the scalar discharge; external calls retain the
+registered provider path. Operand and result qualification belong to the
+interpreter and its original process term scope.

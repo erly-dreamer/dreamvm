@@ -2723,3 +2723,9 @@ Dynamic `apply/2,3` restores its original invocation registers when a selected
 map query suspends. The original map holder already owns and inventories its
 expanded operands and result; its qualified same-IP replay publishes that
 result once. The key and map cannot become the module and function on replay.
+
+Canonical inline `+`, `-`, and `*` callbacks qualify both original operands
+through the same-VM lexical loan before discharging a fitting Small result.
+The opcode destination and GC-live declaration remain original. Overflow,
+non-Small operands and retained operations use the original staged provider.
+No graph holder or result-build owner is opened for that scalar terminal.
