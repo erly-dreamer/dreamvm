@@ -8484,14 +8484,17 @@ pub struct ResidentProcessBifCompletion {
     effect: Option<dreamvm_process::SelectedProcessBifEffect>,
 }
 
-// OTP gen_tcp selects an explicit backend from the first option. Preserve
-// that wrapper decision before the classic native provider parses options.
+// Public TCP births preserve OTP backend selection, including configured
+// defaults and first-option overrides. Module sockets keep their own handler.
 fn selected_socket_backend_wrapper(
     module: &str,
     function: &str,
     arity: usize,
     args: BifArgs<'_>,
 ) -> bool {
+    if module == "gen_tcp" && matches!((function, arity), ("listen", 2) | ("connect", 2..=4)) {
+        return true;
+    }
     if !matches!(module, "gen_tcp" | "inet") {
         return false;
     }
@@ -8502,60 +8505,18 @@ fn selected_socket_backend_wrapper(
             .flatten()
             .is_some_and(|atom| atom.as_str() == expected)
     };
-    let module_socket = args
-        .with_term_ref(0, |value| {
-            value.tuple_arity().ok().flatten() == Some(3)
-                && value
-                    .with_tuple_element(0, |tag| atom_is(tag, "$inet"))
-                    .ok()
-                    .flatten()
-                    == Some(true)
-                && value
-                    .with_tuple_element(1, |handler| handler.as_atom().ok().flatten().is_some())
-                    .ok()
-                    .flatten()
-                    == Some(true)
-        })
-        .unwrap_or(false);
-    if module_socket {
-        return true;
-    }
-    let index = match (module, function, arity) {
-        ("gen_tcp", "listen", 2) => 1,
-        ("gen_tcp", "connect", 3)
-            if args
-                .with_term_ref(0, |value| {
-                    matches!(
-                        value.class(),
-                        Ok(dreamvm_term::LexicalTermClass::Map { .. })
-                    )
-                })
-                .unwrap_or(false) =>
-        {
-            1
-        }
-        ("gen_tcp", "connect", 3 | 4) => 2,
-        _ => return false,
-    };
-    args.with_term_ref(index, |options| {
-        let mut socket = false;
-        let _ = options.visit_list(1, |item| {
-            if let dreamvm_bif_traits::TermRefListItem::Element(option) = item {
-                socket = option.tuple_arity().ok().flatten() == Some(2)
-                    && option
-                        .with_tuple_element(0, |name| atom_is(name, "inet_backend"))
-                        .ok()
-                        .flatten()
-                        == Some(true)
-                    && option
-                        .with_tuple_element(1, |backend| atom_is(backend, "socket"))
-                        .ok()
-                        .flatten()
-                        == Some(true);
-            }
-            false
-        });
-        socket
+    args.with_term_ref(0, |value| {
+        value.tuple_arity().ok().flatten() == Some(3)
+            && value
+                .with_tuple_element(0, |tag| atom_is(tag, "$inet"))
+                .ok()
+                .flatten()
+                == Some(true)
+            && value
+                .with_tuple_element(1, |handler| handler.as_atom().ok().flatten().is_some())
+                .ok()
+                .flatten()
+                == Some(true)
     })
     .unwrap_or(false)
 }
@@ -8575,10 +8536,10 @@ pub fn prepare_classic_birth_recipe(
         return None;
     }
     let parsed = match (module, function, arity) {
-        ("gen_tcp" | "inet_tcp", "listen", 2) => ClassicBirthPlan::tcp_listen(args)
+        ("inet_tcp", "listen", 2) => ClassicBirthPlan::tcp_listen(args)
             .map(Some)
             .map_err(ClassicBirthFailure::Raise),
-        ("gen_tcp" | "inet_tcp", "connect", 3 | 4) => {
+        ("inet_tcp", "connect", 3 | 4) => {
             ClassicBirthPlan::tcp_connect(args, arity).map_err(ClassicBirthFailure::Raise)
         }
         ("gen_udp", "open", 1 | 2) | ("inet_udp", "open", 1 | 2) => {
@@ -68410,8 +68371,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn is_direct_classic_birth_target(module: &str, function: &str, arity: u32) -> bool {
         matches!(
             (module, function, arity),
-            ("gen_tcp" | "inet_tcp", "listen", 2)
-                | ("gen_tcp" | "inet_tcp", "connect", 3 | 4)
+            ("inet_tcp", "listen", 2)
+                | ("inet_tcp", "connect", 3 | 4)
                 | ("gen_tcp" | "inet_tcp", "accept", 1 | 2)
                 | ("gen_udp" | "inet_udp", "open", 1 | 2)
         )

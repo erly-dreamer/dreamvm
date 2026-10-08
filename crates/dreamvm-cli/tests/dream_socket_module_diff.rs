@@ -984,6 +984,44 @@ main(_) ->
     halt(0).
 "#;
 
+/// Backend overrides and the kernel default belong to the loaded OTP wrapper.
+const BACKEND_SELECTION_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Key = {kernel, inet_backend},
+    Saved = try {present, persistent_term:get(Key)}
+            catch error:badarg -> absent end,
+    Results = try
+        Explicit = roundtrip([{inet_backend, inet}, binary, {active, false}]),
+        persistent_term:put(Key, socket),
+        Configured = roundtrip([binary, {active, false}]),
+        Invalid = try gen_tcp:listen(0, [{inet_backend, invalid_backend}])
+                  catch Class:Reason -> {caught, Class, Reason} end,
+        {Explicit, Configured, Invalid}
+    after
+        case Saved of
+            {present, Value} -> persistent_term:put(Key, Value);
+            absent -> persistent_term:erase(Key)
+        end
+    end,
+    io:format("backend_selection=~0p~n", [Results]),
+    halt(0).
+
+roundtrip(Options) ->
+    {ok, L} = gen_tcp:listen(0, Options),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect("127.0.0.1", Port, Options),
+    {ok, A} = gen_tcp:accept(L),
+    ok = gen_tcp:send(C, <<"hello-sock">>),
+    {ok, Got} = gen_tcp:recv(A, 0, 2000),
+    Handle = case L of
+                 {'$inet', gen_tcp_socket, _} -> socket;
+                 _ when is_port(L) -> inet
+             end,
+    ok = gen_tcp:close(C), ok = gen_tcp:close(A), ok = gen_tcp:close(L),
+    {Handle, Got}.
+"#;
+
 /// The supported inet/inet6 stream/datagram open matrix. Successful handles
 /// are closed and normalized to `ok`; failures retain OTP's public error term.
 /// The option cases lock the NIF's permissive behavior for debug,
@@ -2267,6 +2305,25 @@ fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
         "DREAM gen_tcp {{inet_backend, socket}} round-trip diverged from OTP 29.0.5:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
+}
+
+#[test]
+fn dream_gen_tcp_backend_selection_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.5");
+        return;
+    };
+    let script = write_probe("dream-tcp-backend-selection", BACKEND_SELECTION_PROBE);
+    let otp = otp_line(&otp_root, &script, "backend_selection=");
+    let dream = dream_line(&script, "backend_selection=");
+    assert_eq!(
+        otp.as_deref(),
+        Some(
+            "backend_selection={{inet,<<\"hello-sock\">>},{socket,<<\"hello-sock\">>},{caught,error,function_clause}}"
+        ),
+        "pinned OTP backend selection baseline changed"
+    );
+    assert_eq!(dream, otp, "TCP backend selection diverged from OTP");
 }
 
 /// Domain, type, protocol, and ordinary option validation must match the

@@ -2744,9 +2744,11 @@ Local public-provider resolution preserves the canonical Port UDP send wrapper
 exclusion used for external calls. The entered loaded function retains its
 original frame and IP; Resource arguments still resolve the native provider.
 
-Explicit first-option `{inet_backend, socket}` TCP births execute the loaded
-OTP `gen_tcp` wrapper rather than the classic Port birth parser. Subsequent
-`$inet` module-socket handles retain that wrapper for backend dispatch, including
-local and tail calls. Default classic births and native Resource sockets retain
-their existing selected consumers. The wrapper owns argument validation and
-backend selection; this routing adds no socket owner or provider registry.
+Public TCP listen/connect calls execute the loaded OTP `gen_tcp` wrapper,
+which selects the configured backend or consumes its first-option override.
+Classic `inet_tcp` selection retains the original native Port birth transaction;
+IPv6 and local wrappers retain their canonical `prim_inet` Port operations.
+Subsequent `$inet` module-socket handles retain their backend wrapper dispatch,
+including local and tail calls. Native Resource sockets retain their existing
+selected consumers. The wrapper owns argument validation and backend selection;
+this routing adds no socket owner or provider registry.
