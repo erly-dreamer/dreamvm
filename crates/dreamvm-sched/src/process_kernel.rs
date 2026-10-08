@@ -951,6 +951,8 @@ pub(crate) enum RustHostSelectedSendDrive {
 
     /// Ordinary trace, sequential trace, and payload publication completed.
     Installed,
+    /// A successful finite preparation phase restored the same FIFO head.
+    PhaseAdvanced,
     /// The exact holder was restored behind the HostOp cutoff.
     Retry,
     /// The exact source was retired. The caller owns host terminal selection.
@@ -77213,10 +77215,12 @@ impl ProcessKernel {
 
         let purpose = pending.purpose();
         let state = pending.into_state();
+        let mut phase_advanced = false;
         let next = match state {
             PendingSelectedRustHostSendState::Unprepared { target, source } => {
                 match self.prepare_rust_host_selected_send_preflight_for(&pid, target, purpose) {
                     RustHostResidentSendPreflightOutcome::Ready(preflight) => {
+                        phase_advanced = true;
                         PendingSelectedRustHostSendState::Preflight { preflight, source }
                     }
                     RustHostResidentSendPreflightOutcome::Retry(target) => {
@@ -77239,6 +77243,7 @@ impl ProcessKernel {
                             retirement_incident,
                         } => {
                             let (owned, plan) = recipe.into_parts();
+                            phase_advanced = true;
                             PendingSelectedRustHostSendState::Build {
                                 preflight,
                                 owned,
@@ -77282,12 +77287,15 @@ impl ProcessKernel {
                             owned,
                             plan,
                             retirement_incident,
-                        } => PendingSelectedRustHostSendState::Build {
-                            preflight,
-                            owned,
-                            plan,
-                            retirement_incident,
-                        },
+                        } => {
+                            phase_advanced = true;
+                            PendingSelectedRustHostSendState::Build {
+                                preflight,
+                                owned,
+                                plan,
+                                retirement_incident,
+                            }
+                        }
                         dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
                             PendingSelectedRustHostSendState::Preflight {
                                 preflight,
@@ -77325,6 +77333,7 @@ impl ProcessKernel {
                         return RustHostSelectedSendDrive::SystemLimit;
                     }
                     RustHostSendSourceSettlement::Ready(pending) => {
+                        phase_advanced = true;
                         PendingSelectedRustHostSendState::Prepared(pending)
                     }
                     RustHostSendSourceSettlement::Retry(pending) => {
@@ -77447,12 +77456,18 @@ impl ProcessKernel {
                 }
             }
         };
-        self.restore_rust_host_selected_send(
+        let restored = self.restore_rust_host_selected_send(
             pid,
             directory,
             key,
             PendingSelectedRustHostSend::from_state_for(purpose, next),
-        )
+        );
+        match restored {
+            RustHostSelectedSendDrive::Retry if phase_advanced => {
+                RustHostSelectedSendDrive::PhaseAdvanced
+            }
+            outcome => outcome,
+        }
     }
 
     /// The host FIFO holder is withdrawn here, with no resident or registry loan.
@@ -88407,7 +88422,7 @@ impl ProcessKernel {
     /// and a later scheduler phase closes the host before its retained callback.
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
-        #[cfg(feature = "beam")] port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(DreamPid, ExitReason)>) {
         use crate::host_attachment::{
@@ -88437,7 +88452,23 @@ impl ProcessKernel {
 
         #[cfg(feature = "beam")]
         if let Some((pid, directory, key)) = self.selected_rust_host_send_identity() {
-            match self.drive_rust_host_selected_send(port_table, &pid, directory, key) {
+            // Only finite successful phase changes continue here. Refusals and
+            // detach slices still return to the existing scheduler retry wait.
+            let outcome = loop {
+                match self.drive_rust_host_selected_send(
+                    port_table.as_deref_mut(),
+                    &pid,
+                    directory,
+                    key,
+                ) {
+                    RustHostSelectedSendDrive::PhaseAdvanced => continue,
+                    outcome => break outcome,
+                }
+            };
+            match outcome {
+                RustHostSelectedSendDrive::PhaseAdvanced => {
+                    unreachable!("phase loop consumes advances")
+                }
                 RustHostSelectedSendDrive::SystemLimit => {
                     let selected = self
                         .select_owned_replacement_host_exit(

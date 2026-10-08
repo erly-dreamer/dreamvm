@@ -1998,6 +1998,9 @@ reply-mode deactivation and drops an alias message invalidated before fold,
 while a channel alias consumes its one-shot completion route. The native-only
 runtime has no distribution service, so remote destinations have no delivery
 route in this build shape.
+Hosted semantic sends likewise continue successful preflight, recipe and
+prepared-source transitions on their same original FIFO head. Detach slices,
+allocation refusals and publication waits still nominate a later pass.
 Native-only selected off-VM calls retain their semantic source through the
 same FIFO cutoff. A local destination prepares its resident signal before the
 monitored reply alias is installed; publication then consumes both admissions.
