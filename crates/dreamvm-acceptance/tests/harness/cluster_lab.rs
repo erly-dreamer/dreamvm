@@ -473,8 +473,8 @@ impl ClusterLab {
     /// [`NodeKind::Dream`] spec (the EPMD owner): a `CBeam` node is told NOT to
     /// start its own EPMD (`-start_epmd false`), so the shared one must already
     /// be listening when it boots. The boot waits for the embedded EPMD's TCP
-    /// port before launching each `erl` node and self-skips (returns `None`) if
-    /// it never comes up.
+    /// port before launching each `erl` node and fails with diagnostics if it
+    /// never comes up within the shared boot deadline.
     pub fn boot(specs: &[NodeSpec]) -> Option<Self> {
         // A `CBeam` spec with no preceding `Dream` daemon has no EPMD to
         // register against -- a harness misuse, not an environment gap. Fail

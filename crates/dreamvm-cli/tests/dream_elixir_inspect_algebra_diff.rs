@@ -1,5 +1,5 @@
 //! Differential sweep of `Inspect.Algebra` + `Code.Formatter` on DREAM vs the
-//! pinned OTP 29.0.5 + Elixir 1.20.2.
+//! pinned OTP 29.0.5 + Elixir 1.20.3.
 //!
 //! `Inspect.Algebra` is the document-algebra engine behind every `inspect/2`
 //! line-wrap. `Code.Formatter` is the engine `mix format` uses, driven through
@@ -9,19 +9,17 @@
 //! substrate -- the engine is pure Elixir `.beam`, so any bug is in DREAM
 //! executing it wrong.
 //!
-//! ## What is deliberately NOT asserted
+//! ## Portable map observations
 //!
 //! Map key iteration order. OTP's flatmap stores atom keys by atom-table index
-//! (a per-run, non-portable order); DREAM stores them in stable term-sorted
-//! order. Erlang/Elixir document map iteration order as undefined. Cases that
-//! depend on map key order either sort the pairs first or compare structurally.
+//! (a per-run, non-portable order), as does DREAM's selected flatmap. Cases
+//! that depend on map key order request Elixir's `sort_maps` inspection option
+//! or compare structurally. Complete map contents and formatted bytes remain
+//! part of the differential.
 //! See the io_lib sweep for the same note.
 //!
-//! ## Why `#[ignore]`
-//!
-//! Each run boots the full Elixir runtime on DREAM (~1.5s cold) plus the OTP
-//! reference. Run explicitly with:
-//!   cargo test -p dreamvm-cli --test dream_elixir_inspect_algebra_diff -- --ignored
+//! The workspace differential runs both pinned toolchains and reports exact
+//! wrapping or formatter differences.
 
 mod support;
 
@@ -266,11 +264,12 @@ defmodule InspectBattery do
     # :limit interaction with nesting
     IO.puts("i16a " <> inspect([1, [2, [3, [4, [5]]]]], limit: 3))
 
-    # List of structs at 80 (common pattern; sort by :id to stabilise)
+    # List of maps at 80. Stabilise list order and atom-key map order while
+    # exercising the complete nested map formatting and line wrapping.
     users = Enum.map(1..5, fn i -> %{id: i, name: "User#{i}", active: rem(i, 2) == 0} end)
     sorted_users = Enum.sort_by(users, & &1.id)
     IO.puts("i17-80:")
-    IO.puts(inspect(sorted_users, opts80))
+    IO.puts(inspect(sorted_users, Keyword.put(opts80, :custom_options, sort_maps: true)))
     IO.puts("---")
 
     # Big keyword opts list at 80
