@@ -726,6 +726,11 @@ Owner-exit inbox folding qualifies the exact activation-gated Rust-host
 attachment independently of its body-drive gate. Losing a delivered activation
 claim therefore closes the admitted resident without opening user execution.
 The ordinary live effect and callback paths still require activation release.
+Active BEAM peer reads and reciprocal writes qualify the same retained
+prepared close before treating an indexed terminal peer as absent. Its live
+route may already be withdrawn; the original close authority validates the
+resident generations, membership, and attachment instead. Other inconsistent
+seats remain structural errors.
 One resident close is a two-phase `CloseTransaction`: the lease claims
 `Closing`, the body's fields are destroyed under per-field containment, the
 directory publishes `Dead`, and the `+P` seat is released exactly once. Peer

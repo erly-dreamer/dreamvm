@@ -8107,10 +8107,10 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     fn address_by_pid(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        match self.store.observe(pid) {
-            Err(ResidentSeatError::ForeignPid) => Ok(None),
-            result => result,
-        }
+        // A prepared terminal still occupies its indexed seat after live route
+        // withdrawal. Qualify its original close authority before observing
+        // that peer as absent, just as reciprocal writes do.
+        self.store.writable_address(pid)
     }
 
     fn address_by_key(
@@ -8120,10 +8120,7 @@ impl ActiveBeamResidentScope<'_> {
         let Some(key) = ResidentKey::from_local_key(&self.store.identity_domain, key) else {
             return Ok(None);
         };
-        let Some(slot) = self.store.index.get(&key).copied() else {
-            return Ok(None);
-        };
-        self.store.current_address(slot).map(Some)
+        self.store.writable_address_by_resident_key(key)
     }
 
     fn prevalidate(&self) -> Result<(), ResidentSeatError> {
