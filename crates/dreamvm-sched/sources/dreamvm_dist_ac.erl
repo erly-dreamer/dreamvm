@@ -484,9 +484,15 @@ handle_info({ac_start_application_req, AppName}, S) ->
 %% `HisStarted = []`; our answer carries ours.  Without this exchange a node
 %% joining a running cluster has no way to learn that the app is already up
 %% somewhere and would start a second copy.
-handle_info({dist_ac_new_node, _Vsn, Node, _HisAppls, HisStarted}, S) ->
+handle_info({dist_ac_new_node, _Vsn, Node, _HisAppls, []}, S) ->
     MyStarted = my_started(S),
     {?DIST_AC, Node} ! {dist_ac_new_node, ?VSN, node(), S#state.appls, MyStarted},
+    NKnown = add_known(Node, S#state.known),
+    {noreply, S#state{known = NKnown}};
+handle_info({dist_ac_new_node, _Vsn, Node, _HisAppls, HisStarted}, S) ->
+    %% OTP dist_ac:handle_info/2 answers only the empty introduction.
+    %% Nonempty answers normally reach wait_dacs/3. A delayed answer here
+    %% still contributes its committed starts, without echoing another answer.
     NKnown = add_known(Node, S#state.known),
     {noreply, merge_started(HisStarted, S#state{known = NKnown})};
 
