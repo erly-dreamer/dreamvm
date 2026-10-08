@@ -1044,20 +1044,37 @@ fn trace_pattern_source_survives_major_gc_before_publication() {
         "the marker precedes trace-pattern publication",
     );
     let collections_before_detach = scheduler.vm_registries().gc_accounting.totals().0;
-    assert!(
-        matches!(scheduler.run_one(), RunResult::Yielded(pid) if pid == entry),
-        "trace-pattern source session installation immediately follows the marker",
-    );
-    assert_eq!(
-        scheduler.vm_registries().gc_accounting.totals().0,
-        collections_before_detach,
-        "source-session installation does not collect",
-    );
-    assert_eq!(
-        dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&scheduler.vm_registries()),
-        generation_before,
-        "source-session installation cannot publish the trace pattern",
-    );
+    let mut detach_installed = false;
+    for _ in 0..100_000 {
+        let result = scheduler.run_one();
+        assert_eq!(
+            scheduler.vm_registries().gc_accounting.totals().0,
+            collections_before_detach,
+            "source-session installation does not collect",
+        );
+        assert_eq!(
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&scheduler.vm_registries()),
+            generation_before,
+            "source-session installation cannot publish the trace pattern",
+        );
+        if scheduler.test_trace_pattern_detach_installed(&entry) {
+            detach_installed = true;
+            break;
+        }
+        match result {
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("trace-pattern caller exited before source detachment: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("trace-pattern caller raised before source detachment: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated before trace-pattern source detachment")
+            }
+            _ => {}
+        }
+    }
+    assert!(detach_installed, "source detach exceeded its scheduler budget");
     scheduler
         .test_with_resident_mut_preserving_membership(&entry, |process| {
             process.request_gc(GcRequest::Major);

@@ -85909,6 +85909,21 @@ impl ProcessKernel {
         self.residents.take_wake_observation()
     }
 
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_trace_pattern_detach_installed(&self, pid: &DreamPid) -> bool {
+        self.with_beam_task(pid, |task| {
+            let Some(crate::task::PendingResidentMaterialization::TracePatternSource(request)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return false;
+            };
+            task.interp
+                .selected_trace_pattern_detach_installed(request)
+                .expect("the retained source request remains qualified")
+        })
+        .unwrap_or(false)
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn with_beam_task<R>(
         &self,

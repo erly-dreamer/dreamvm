@@ -4762,6 +4762,13 @@ impl Scheduler {
         self.kernel.test_deliver_owned_message(target, payload)
     }
 
+    /// Observe the exact retained trace-pattern request's source detach.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_trace_pattern_detach_installed(&self, pid: &DreamPid) -> bool {
+        self.kernel.test_trace_pattern_detach_installed(pid)
+    }
+
     /// Project selected process-exit trace messages without exporting terms.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
