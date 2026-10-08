@@ -425,8 +425,9 @@ signal shutdown closes external admission before hooks and resident drain,
 but explicitly seals the term domain only after accepted cleanup and the
 final distribution worker drain. A deadline still bounds application cleanup.
 Selected init-stop and immediate or forced halt retain their existing shared
-halt seals. Their later dynamic-worker quiescence needs a sealed teardown
-consumer; this signal-order correction does not change those halt semantics.
+halt seals. Their final observable halt uses the node's terminal worker drain,
+which retires original sources and completes retained receipts through the
+existing control and fence consumers without further process dispatch.
 The CLI still supplies the surrounding scheduler batches, reconnect cadence, and
 process shutdown policy. Immediately before polling, the node step sizes a
 quiet-peer read from runnable work, pollable traps, and the nearest scheduler

@@ -12187,14 +12187,42 @@ fn finish_on_demand_dist(
         }
     }
 
-    match handle.block_on(distribution.runtime.drain_quiesced_worker_ops(scheduler)) {
-        Ok(_) => workers.finish_quiescence_terminal(),
-        Err(error) => fail_closed_on_demand_dist(
-            distribution,
-            handle,
-            format!("final distribution worker drain failed: {error}"),
-        ),
+    loop {
+        if let Err(error) =
+            handle.block_on(distribution.runtime.drain_quiesced_worker_ops(scheduler))
+        {
+            fail_closed_on_demand_dist(
+                distribution,
+                handle,
+                format!("final distribution worker drain failed: {error}"),
+            );
+        }
+        let final_halt = matches!(
+            scheduler.arc_environment().halt_cell.get(),
+            Some((_, dreamvm_sched::HaltKind::Immediate))
+        );
+        let pending = match distribution.runtime.quiesced_worker_ops_pending(scheduler) {
+            Ok(pending) => pending,
+            Err(error) => fail_closed_on_demand_dist(
+                distribution,
+                handle,
+                format!("final distribution worker ownership failed: {error}"),
+            ),
+        };
+        if !final_halt || !pending {
+            break;
+        }
+        // Final halt withholds process dispatch while the original control
+        // and fence consumers release receipt pressure on this same FIFO.
+        match scheduler.run_one() {
+            RunResult::ProcessCapacityWait(wait) => scheduler.park_for_process_capacity(wait),
+            RunResult::ResidentActionWait(_)
+            | RunResult::ProfileDeliveryWait
+            | RunResult::TraceLifecycleWait => scheduler.park_for_io_public(10),
+            _ => std::thread::yield_now(),
+        }
     }
+    workers.finish_quiescence_terminal();
     handle.block_on(distribution.runtime.finish_shutdown());
 }
 

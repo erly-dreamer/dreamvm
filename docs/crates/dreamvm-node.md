@@ -23,6 +23,15 @@ reports the original unroutable result. Cancelled or replaced callers cannot
 consume an old operation receipt. The same terminal receipt remains retained
 until queue admission succeeds.
 
+Final observable halt keeps the existing scheduler control and fence consumers
+running while withholding process dispatch. Distribution teardown consumes the
+original worker FIFO and selected heads without dialing, encoding, or new term
+admission. An installed send retains its admitted receipt; an unpublished source
+retires before its source-free receipt. Original receipt admission refusal keeps
+the same head and untouched suffix until the existing control consumer makes
+progress. Final worker acknowledgements precede this drain, and peer identity
+and EPMD retire only after it completes.
+
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-node` coordinates Erlang distribution for one DREAM VM. It owns the

@@ -946,6 +946,67 @@ impl SelectedDistSendHead {
         true
     }
 
+    fn new_terminal(send: DetachedOwnedDistSend) -> Self {
+        let DetachedOwnedDistSend {
+            target,
+            from,
+            original_connection_id,
+            payload,
+            off_vm_call_ref,
+            native_fiber_receipt,
+        } = send;
+        let (message, token) = payload.into_owned_parts();
+        // Terminal teardown does not publish a token event. Keep even a stale
+        // token's original label until explicit independent source retirement.
+        let token = token.map(|token| {
+            let (label, flags, serial, sender, last_count) = token.into_wire_parts(from.clone());
+            SelectedSeqTokenParts {
+                label,
+                flags,
+                serial,
+                sender,
+                last_count,
+            }
+        });
+        Self {
+            token_generation: None,
+            from,
+            original_connection_id,
+            target,
+            off_vm_call_ref,
+            native_fiber_receipt,
+            stage: Some(SelectedDistSendStage::Initial { message, token }),
+        }
+    }
+
+    fn retire_terminal(mut self, node: &mut DreamNode, scheduler: &mut Scheduler) -> Option<Self> {
+        let admitted = match self.stage.as_ref() {
+            Some(SelectedDistSendStage::Installed { .. }) => {
+                self.stage = None;
+                true
+            }
+            Some(SelectedDistSendStage::TerminalReceipt { admitted }) => *admitted,
+            _ => {
+                self.retire_uninstalled();
+                self.original_connection_id.is_some()
+            }
+        };
+        if let Some(alias) = self.off_vm_call_ref.take() {
+            scheduler
+                .dist_outbox()
+                .complete_channel_alias_server_down_owned(
+                    &alias,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
+                );
+        }
+        if self.publish_native_fiber_receipt(node, scheduler, admitted) {
+            None
+        } else {
+            self.stage = Some(SelectedDistSendStage::TerminalReceipt { admitted });
+            Some(self)
+        }
+    }
+
     fn retire_uninstalled(&mut self) {
         let Some(stage) = self.stage.take() else {
             return;
@@ -2057,6 +2118,136 @@ pub(crate) enum WorkerDistOp {
     NoprocReplies(Vec<NoprocReply>),
 }
 
+/// Retire a terminal worker batch without encoding, dialing or admitting terms.
+/// Sends move into the same original ingress so refused receipts retain its suffix.
+pub(crate) fn retire_terminal_worker_op(node: &mut DreamNode, op: WorkerDistOp) {
+    match op {
+        WorkerDistOp::Sends(batch) => {
+            assert!(!node.selected_dist_outbound_pending());
+            node.selected_dist_send_ingress = Some(batch.into_iter());
+        }
+        WorkerDistOp::SpawnRequests(batch) => {
+            for request in batch {
+                retire_selected_dist_spawn_request(request);
+            }
+        }
+        WorkerDistOp::Exits(batch) => {
+            for entry in batch {
+                retire_terminal_exit(entry.reason, entry.trace_token);
+            }
+        }
+        WorkerDistOp::LinkExits(batch) => retire_terminal_link_exits(batch),
+        WorkerDistOp::SpawnLinks(batch) => {
+            for entry in batch {
+                if let DetachedDistSpawnLinkOutcome::Exit(reason) = entry.outcome {
+                    retire_selected_owned(reason);
+                }
+            }
+        }
+        WorkerDistOp::Links(batch) => drop(batch),
+        WorkerDistOp::Monitors(batch) => drop(batch),
+        WorkerDistOp::Demonitors(batch) => drop(batch),
+        WorkerDistOp::GroupLeaders(batch) => drop(batch),
+        WorkerDistOp::SpawnReplies(batch) => drop(batch),
+        WorkerDistOp::SpawnMonitors(batch) => drop(batch),
+        WorkerDistOp::RelationshipNoprocs(batch) => drop(batch),
+        WorkerDistOp::Unlinks(batch) => drop(batch),
+        WorkerDistOp::NoprocReplies(batch) => drop(batch),
+    }
+}
+
+/// Retire the primary's original outbox after the worker FIFO prefix.
+pub(crate) fn retire_terminal_primary_outbox(
+    node: &mut DreamNode,
+    scheduler: &mut Scheduler,
+) -> bool {
+    if !node.retire_selected_dist_terminal(scheduler) {
+        return false;
+    }
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::Links(scheduler.dist_outbox().take_links()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::Monitors(scheduler.dist_outbox().take_monitors()),
+    );
+    let sends = scheduler.dist_outbox().take_sends();
+    if !sends.is_empty() {
+        node.selected_dist_send_ingress = Some(detach_owned_dist_sends(sends).into_iter());
+        if !node.retire_selected_dist_terminal(scheduler) {
+            return false;
+        }
+    }
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::Demonitors(scheduler.dist_outbox().take_demonitors()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::GroupLeaders(scheduler.dist_outbox().take_group_leaders()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::SpawnRequests(scheduler.dist_outbox().take_spawn_requests()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::SpawnReplies(scheduler.dist_outbox().take_spawn_replies()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::Exits(scheduler.dist_outbox().take_exits()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::SpawnLinks(detach_dist_spawn_links(
+            scheduler.dist_outbox().take_spawn_links(),
+        )),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::SpawnMonitors(scheduler.dist_outbox().take_spawn_monitors()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::RelationshipNoprocs(scheduler.dist_outbox().take_relationship_noprocs()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::LinkExits(scheduler.dist_outbox().take_link_exits()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::Unlinks(scheduler.dist_outbox().take_unlinks()),
+    );
+    retire_terminal_worker_op(
+        node,
+        WorkerDistOp::NoprocReplies(scheduler.take_pending_dist_replies()),
+    );
+    true
+}
+
+fn retire_terminal_source<T>(source: T) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).is_err() {
+        tracing::error!(target: "dreamvm_distribution::terminal", "contained terminal distribution source retirement incident");
+    }
+}
+
+fn retire_terminal_exit(reason: OwnedTerm, token: Option<dreamvm_process::OwnedSeqTraceToken>) {
+    retire_selected_owned(reason);
+    if let Some(token) = token {
+        let (label, _, _, _, _) = token.into_receive_event_parts();
+        retire_selected_owned(label);
+    }
+}
+
+pub(crate) fn retire_terminal_link_exits(batch: PendingDistLinkExitDrain) {
+    for entry in batch {
+        retire_terminal_exit(entry.reason, entry.trace_token);
+    }
+}
+
 pub(crate) fn detach_dist_spawn_links(
     pending: Vec<PendingDistSpawnLink>,
 ) -> Vec<DetachedDistSpawnLink> {
@@ -2684,6 +2875,43 @@ impl DreamNode {
                 .selected_dist_spawn_reply_ingress
                 .as_ref()
                 .is_some_and(|pending| !pending.is_empty())
+    }
+
+    /// Finish the original outbound sources under the final halt capability.
+    /// A refused original native receipt retains the same source-free FIFO head.
+    pub(crate) fn retire_selected_dist_terminal(&mut self, scheduler: &mut Scheduler) -> bool {
+        assert!(matches!(
+            scheduler.arc_environment().halt_cell.get(),
+            Some((_, dreamvm_sched::HaltKind::Immediate))
+        ));
+        if self.selected_dist_send_head.is_none()
+            && let Some(ingress) = self.selected_dist_send_ingress.as_mut()
+            && let Some(send) = ingress.next()
+        {
+            self.selected_dist_send_head = Some(SelectedDistSendHead::new_terminal(send));
+        }
+        if let Some(head) = self.selected_dist_send_head.take() {
+            self.selected_dist_send_head = head.retire_terminal(self, scheduler);
+            if self.selected_dist_send_head.is_some() {
+                return false;
+            }
+        }
+        if self
+            .selected_dist_send_ingress
+            .as_ref()
+            .is_some_and(|ingress| !ingress.as_slice().is_empty())
+        {
+            return false;
+        }
+        self.selected_dist_send_ingress = None;
+        // These original sources carry no live caller receipt after final halt.
+        retire_terminal_source(self.selected_dist_group_leader_head.take());
+        retire_terminal_source(self.selected_dist_group_leader_ingress.take());
+        retire_terminal_source(self.selected_dist_spawn_head.take());
+        retire_terminal_source(self.selected_dist_spawn_ingress.take());
+        retire_terminal_source(self.selected_dist_spawn_reply_head.take());
+        retire_terminal_source(self.selected_dist_spawn_reply_ingress.take());
+        true
     }
 
     #[must_use]
@@ -4087,6 +4315,83 @@ mod selected_tests {
         assert_eq!(accepted.load(Ordering::Relaxed), 1);
         node.drive_selected_dist_send_once(&mut scheduler);
         assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        // Retain a genuinely installed frame, then seal through the original
+        // halt authority. Terminal retirement must not treat it as unpublished
+        // or resume its native continuation after the final halt.
+        let terminal_count = Arc::new(AtomicUsize::new(0));
+        let terminal_sender = |scheduler: &mut Scheduler| {
+            let terminal_observed = terminal_count.clone();
+            let terminal_target =
+                DreamPid::external(erly_symbols::Pid::new(peer.as_atom().clone(), 10, 0, 1));
+            let terminal_fiber = FiberFuture::from_body(
+                FiberBuild {
+                    label: "selected-dist-terminal".to_owned(),
+                    stack_bytes: DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                move |fiber| {
+                    fiber.send(terminal_target, vec![23u64; 256]).unwrap();
+                    terminal_observed.fetch_add(1, Ordering::Relaxed);
+                    selected_normal_completion()
+                },
+            )
+            .unwrap();
+            spawn_fiber(scheduler, terminal_fiber);
+        };
+        terminal_sender(&mut scheduler);
+        let terminal_batch = take_original_send(&mut scheduler);
+        terminal_sender(&mut scheduler);
+        for _ in 0..200 {
+            if !scheduler.pending_dist_sends().is_empty() {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        assert_eq!(
+            scheduler.pending_dist_sends().len(),
+            1,
+            "the primary retains its original unpublished source"
+        );
+        node.flush_dist_send_batch(terminal_batch).await;
+        for _ in 0..200 {
+            node.drive_selected_dist_send_once(&mut scheduler);
+            if matches!(
+                node.selected_dist_send_head
+                    .as_ref()
+                    .and_then(|head| head.stage.as_ref()),
+                Some(SelectedDistSendStage::Installed { .. })
+            ) {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                node.selected_dist_send_head
+                    .as_ref()
+                    .and_then(|head| head.stage.as_ref()),
+                Some(SelectedDistSendStage::Installed { .. })
+            ),
+            "the real frame must be admitted before terminal retirement"
+        );
+        assert_eq!(terminal_count.load(Ordering::Relaxed), 0);
+        assert!(scheduler.request_global_halt(0, dreamvm_sched::HaltKind::Immediate));
+        assert!(node.retire_selected_dist_terminal(&mut scheduler));
+        assert!(retire_terminal_primary_outbox(&mut node, &mut scheduler));
+        assert!(scheduler.pending_dist_sends().is_empty());
+        assert!(!node.selected_dist_outbound_pending());
+        for _ in 0..10 {
+            let _ = scheduler.run_one();
+        }
+        assert_eq!(
+            terminal_count.load(Ordering::Relaxed),
+            0,
+            "final halt cannot execute the accepted sender continuation"
+        );
+        assert!(
+            node.retire_selected_dist_terminal(&mut scheduler),
+            "terminal retirement is once-only"
+        );
         drop((first_socket, replacement_socket));
     }
 

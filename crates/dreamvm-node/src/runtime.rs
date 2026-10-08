@@ -414,6 +414,16 @@ impl DistributionRuntime {
             return Err(DistributionWorkerDrainError::ForeignPrimary);
         }
         let coordinator = binding.coordinator.clone();
+        if matches!(
+            primary.arc_environment().halt_cell.get(),
+            Some((_, dreamvm_sched::HaltKind::Immediate))
+        ) {
+            return Ok(self.retire_terminal_dynamic_worker_ops(
+                primary,
+                &coordinator,
+                WORKER_DIST_OPS_PER_DRIVE,
+            ));
+        }
         crate::driver::drain_beam_connect_requests(&mut self.node, primary).await;
         if coordinator.queued_count() == 0 {
             return Ok(0);
@@ -448,6 +458,32 @@ impl DistributionRuntime {
         Ok(self
             .flush_dynamic_worker_ops(primary, &coordinator, usize::MAX)
             .await)
+    }
+
+    /// Whether final worker teardown still retains its original FIFO or head.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless `primary` is this runtime's exact bound primary.
+    #[doc(hidden)]
+    pub fn quiesced_worker_ops_pending(
+        &self,
+        primary: &Scheduler,
+    ) -> Result<bool, DistributionWorkerDrainError> {
+        let binding = self
+            .dynamic_workers
+            .as_ref()
+            .ok_or(DistributionWorkerDrainError::UnboundRuntime)?;
+        if binding.primary_scheduler != primary.scheduler_id()
+            || !binding
+                .vm_scope
+                .same_vm(&primary.dynamic_distribution_vm_scope())
+        {
+            return Err(DistributionWorkerDrainError::ForeignPrimary);
+        }
+        Ok(binding.coordinator.queued_count() != 0
+            || self.node.selected_dist_outbound_pending()
+            || self.pending_link_exits.is_some())
     }
 
     #[cfg(test)]
@@ -582,6 +618,14 @@ impl SchedulerRuntimeService for DistributionRuntime {
 
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
         runtime.block_on(async {
+            if matches!(
+                scheduler.arc_environment().halt_cell.get(),
+                Some((_, dreamvm_sched::HaltKind::Immediate))
+            ) {
+                self.flush_worker_ops(scheduler, WORKER_DIST_OPS_PER_DRIVE)
+                    .await;
+                return;
+            }
             trace_listener_event(self.service_listener().await);
             crate::driver::quarantine_dist_spawn_cleanup_overflows(&mut self.node, scheduler);
             let peer_queries = self.drive_control(scheduler).await;
@@ -618,7 +662,32 @@ impl SchedulerRuntimeService for DistributionRuntime {
             // Worker services have finished before the primary service reaches
             // this point. Flush their final detached batches while the peer
             // pool and registered node identity are still alive.
-            distribution.flush_worker_ops(scheduler, usize::MAX).await;
+            loop {
+                let drained = distribution.flush_worker_ops(scheduler, usize::MAX).await;
+                let final_halt = matches!(
+                    scheduler.arc_environment().halt_cell.get(),
+                    Some((_, dreamvm_sched::HaltKind::Immediate))
+                );
+                if !final_halt
+                    || (drained == 0
+                        && !distribution.node.selected_dist_outbound_pending()
+                        && distribution.pending_link_exits.is_none())
+                {
+                    break;
+                }
+                // The final halt leaves original control/fence consumers live.
+                match scheduler.run_one() {
+                    dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait)
+                    }
+                    dreamvm_sched::RunResult::ResidentActionWait(_)
+                    | dreamvm_sched::RunResult::ProfileDeliveryWait
+                    | dreamvm_sched::RunResult::TraceLifecycleWait => {
+                        scheduler.park_for_io_public(10)
+                    }
+                    _ => std::thread::yield_now(),
+                }
+            }
             distribution.finish_shutdown().await;
         });
     }
@@ -634,6 +703,32 @@ impl DistributionRuntime {
     async fn flush_worker_ops(&mut self, scheduler: &mut Scheduler, limit: usize) -> usize {
         if limit == 0 {
             return 0;
+        }
+        if matches!(
+            scheduler.arc_environment().halt_cell.get(),
+            Some((_, dreamvm_sched::HaltKind::Immediate))
+        ) {
+            if !self.node.retire_selected_dist_terminal(scheduler) {
+                return 0;
+            }
+            if let Some(batch) = self.pending_link_exits.take() {
+                crate::driver::retire_terminal_link_exits(batch);
+            }
+            let mut drained = 0;
+            while drained < limit {
+                let Ok(op) = self.worker_ops_rx.try_recv() else {
+                    break;
+                };
+                drained += 1;
+                crate::driver::retire_terminal_worker_op(&mut self.node, op);
+                if !self.node.retire_selected_dist_terminal(scheduler) {
+                    return drained;
+                }
+            }
+            if drained < limit {
+                crate::driver::retire_terminal_primary_outbox(&mut self.node, scheduler);
+            }
+            return drained;
         }
 
         if self.node.selected_dist_outbound_pending() {
@@ -744,6 +839,12 @@ impl DistributionRuntime {
         coordinator: &DistributionWorkerCoordinatorLease,
         limit: usize,
     ) -> usize {
+        if matches!(
+            scheduler.arc_environment().halt_cell.get(),
+            Some((_, dreamvm_sched::HaltKind::Immediate))
+        ) {
+            return self.retire_terminal_dynamic_worker_ops(scheduler, coordinator, limit);
+        }
         if self.node.selected_dist_outbound_pending() {
             return 0;
         }
@@ -820,6 +921,35 @@ impl DistributionRuntime {
                     crate::driver::flush_dist_noproc_replies(&mut self.node, batch, &inbox).await;
                 }
             }
+        }
+        drained
+    }
+
+    fn retire_terminal_dynamic_worker_ops(
+        &mut self,
+        scheduler: &mut Scheduler,
+        coordinator: &DistributionWorkerCoordinatorLease,
+        limit: usize,
+    ) -> usize {
+        if !self.node.retire_selected_dist_terminal(scheduler) {
+            return 0;
+        }
+        if let Some(batch) = self.pending_link_exits.take() {
+            crate::driver::retire_terminal_link_exits(batch);
+        }
+        let mut drained = 0;
+        for _ in 0..limit {
+            let Ok(op) = coordinator.try_recv() else {
+                break;
+            };
+            drained += 1;
+            crate::driver::retire_terminal_worker_op(&mut self.node, op);
+            if !self.node.retire_selected_dist_terminal(scheduler) {
+                return drained;
+            }
+        }
+        if coordinator.queued_count() == 0 {
+            crate::driver::retire_terminal_primary_outbox(&mut self.node, scheduler);
         }
         drained
     }
