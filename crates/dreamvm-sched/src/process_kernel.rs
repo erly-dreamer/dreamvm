@@ -87835,6 +87835,7 @@ impl ProcessKernel {
         self.state.message_observation()
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn selected_dist_fiber_receipt_matches(
         &self,
         pid: &DreamPid,
