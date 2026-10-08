@@ -52,7 +52,19 @@ fn scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
                 },
             )],
         })
-        .expect("initialize genuine inet defaults before passive TCP admission");
+        .unwrap_or_else(|error| match error {
+            dreamvm_sched::BootExecError::ApplyFailed {
+                module,
+                function,
+                arity,
+                reason,
+            } => {
+                let original = dreamvm_etf::owned_to_etf(reason)
+                    .expect("project original inet_db boot exception");
+                panic!("inet_db startup {module}:{function}/{arity} failed: {original:?}");
+            }
+            other => panic!("inet_db startup failed: {other}"),
+        });
     let module = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact TCP fixture");
