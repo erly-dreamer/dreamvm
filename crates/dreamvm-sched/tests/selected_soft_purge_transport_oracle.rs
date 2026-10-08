@@ -388,9 +388,54 @@ fn sibling_soft_purge_refuses_once_then_succeeds_with_exact_cpc_accounting() {
         .expect("CPC is observational and leaves its target alive");
     assert_eq!(
         post_service,
-        (ProcessStatus::Waiting, false, false, 0, true, 0, 2),
-        "the internal CPC is rootless, runs once, and charges the exact current-PC scan"
+        (ProcessStatus::Runnable, false, false, 0, true, 0, 2),
+        "CPC completion preserves the original arrival Run nomination and exact scan charge"
     );
+    assert!(scenario.old_generation_is_present());
+
+    // The CPC owner service ends before the arrival's ordinary Run nomination.
+    // The same saved receive continuation must execute and park again. Its
+    // bytecode reductions are distinct from the exact CPC charge above.
+    let reparks = (0..DRIVE_BUDGET).any(|_| {
+        if scenario.schedulers[HOLDER_HOME]
+            .test_with_resident(&scenario.holder, |process| process.status.clone())
+            == Some(ProcessStatus::Waiting)
+        {
+            return true;
+        }
+        match scenario.schedulers[HOLDER_HOME].run_one() {
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while the original old-frame receive reparks")
+            }
+            _ => {}
+        }
+        false
+    });
+    assert!(
+        reparks,
+        "the original old-frame holder must repark within its existing budget"
+    );
+    let post_repark = scenario.schedulers[HOLDER_HOME]
+        .test_with_resident(&scenario.holder, |process| {
+            (
+                process.status.clone(),
+                process.has_pending_internal_system_code_checks(),
+                process.has_pending_system_code_checks(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId),
+                process.pending_introspect_is_empty(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::ResidentIntrospectSource),
+            )
+        })
+        .expect("the same old-frame holder survives its original receive continuation");
+    assert_eq!(
+        post_repark,
+        (ProcessStatus::Waiting, false, false, 0, true, 0)
+    );
+    assert!(scenario.old_generation_is_present());
 
     let (reason, first_value) = scenario.drive_until_terminal(&first);
     assert!(matches!(reason, SchedulerExitReason::Normal));
