@@ -353,8 +353,6 @@ fn bif_system_info_selected<'call>(
             | "modified_timing_level"
             | "multi_scheduling_blockers"
             | "normal_multi_scheduling_blockers"
-            | "os_monotonic_time_source"
-            | "os_system_time_source"
             | "port_tasks"
             | "reader_groups_map"
             | "schedulers_active"

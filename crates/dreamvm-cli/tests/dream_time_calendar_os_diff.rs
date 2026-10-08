@@ -101,34 +101,62 @@ fn dream_bin() -> PathBuf {
 /// Run `cmd` with a timeout; return (stdout, stderr) or an error.
 fn run(mut cmd: Command, timeout: Duration) -> Result<(String, String), String> {
     use std::io::Read;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn failed: {e}"))?;
-
+    #[cfg(unix)]
+    let group = rustix::process::Pid::from_raw(child.id() as i32)
+        .expect("spawned child has a positive pid");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let failure = loop {
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            return Err("timeout".to_string());
+            break Some(format!("timeout after {timeout:?}"));
         }
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break None,
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(format!("wait error: {e}")),
+            Err(e) => break Some(format!("wait error: {e}")),
         }
+    };
+    // Descendants must close inherited pipes before the reader joins, even
+    // when the original launcher has already exited.
+    #[cfg(unix)]
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    if failure.is_some() {
+        let _ = child.kill();
     }
-
-    let mut stdout_str = String::new();
-    let mut stderr_str = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout_str);
+    let _ = child.wait();
+    let stdout = stdout
+        .join()
+        .map_err(|_| "stdout reader panicked")?
+        .map_err(|e| format!("stdout read failed: {e}"))?;
+    let stderr = stderr
+        .join()
+        .map_err(|_| "stderr reader panicked")?
+        .map_err(|e| format!("stderr read failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    match failure {
+        Some(error) => Err(format!("{error}\nstdout:\n{stdout}\nstderr:\n{stderr}")),
+        None => Ok((stdout, stderr)),
     }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr_str);
-    }
-    Ok((stdout_str, stderr_str))
 }
 
 /// Parse `KEY=VALUE` lines from `output`. Returns a map.
