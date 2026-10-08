@@ -986,6 +986,9 @@ impl BifTable {
                     ))
                 || (entry.module == "prim_buffer" && entry.function == "skip" && entry.arity == 2)
                 || (entry.module == "prim_buffer" && entry.function == "unlock" && entry.arity == 1)
+                || (entry.module == "prim_socket"
+                    && entry.function == "nif_setopt"
+                    && entry.arity == 5)
                 || (entry.module == "erts_internal"
                     && entry.function == "atomics_new"
                     && entry.arity == 2)

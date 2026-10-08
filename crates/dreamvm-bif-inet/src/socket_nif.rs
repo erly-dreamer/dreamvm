@@ -81,6 +81,8 @@ mod socket_options_selected;
 mod socket_recvfrom_selected;
 #[path = "socket_sendfile_selected.rs"]
 mod socket_sendfile_selected;
+#[path = "socket_setopt_host_selected.rs"]
+mod socket_setopt_host_selected;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalBoundedMapField, NativeBuild,
@@ -6422,6 +6424,13 @@ fn selected_named_int_payload(
                 .or_else(|| ip_tos_code(IP_TOS_DSCP_CODES, atom.as_str()).map(|value| value << 2)),
             ("ip", "mtu_discover") => ip_tos_code(IP_MTU_DISCOVER_MODES, atom.as_str()),
             ("ipv6", "mtu_discover") => ip_tos_code(IPV6_MTU_DISCOVER_MODES, atom.as_str()),
+            ("ipv6", "addrform") => match atom.as_str() {
+                "inet" => Some(libc::AF_INET),
+                "inet6" => Some(libc::AF_INET6),
+                "local" => Some(libc::AF_UNIX),
+                "unspec" => Some(libc::AF_UNSPEC),
+                _ => None,
+            },
             ("ipv6", "multicast_hops" | "unicast_hops") if atom.as_str() == "default" => Some(-1),
             _ => None,
         });
@@ -6445,7 +6454,7 @@ fn selected_named_int_payload(
 fn selected_structured_set<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
-    slot: &Slot,
+    slot: Arc<Slot>,
     level: i32,
     number: i32,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -6456,6 +6465,7 @@ fn selected_structured_set<'call>(
         kind,
         ("socket", "linger")
             | ("ip" | "ipv6", "mtu_discover")
+            | ("ipv6", "addrform")
             | ("ip", "tos")
             | ("ip", "multicast_if")
             | ("ip", "msfilter")
@@ -6481,16 +6491,11 @@ fn selected_structured_set<'call>(
     }
     let result = args.with_term_ref(
         3,
-        |value| -> Result<Option<io::Result<()>>, ExceptionSpec> {
+        |value| -> Result<Option<socket_setopt_host_selected::HostSetOption>, ExceptionSpec> {
             #[cfg(target_os = "linux")]
             if kind == ("ip", "msfilter") {
-                return Ok(selected_ipv4_filter(value)?.map(|filter| {
-                    let payload = match &filter {
-                        SelectedIpv4Filter::Null => None,
-                        SelectedIpv4Filter::Payload(payload) => Some(payload.as_slice()),
-                    };
-                    crate::raw_sockopt::write_ipv4_filter_ordinal(slot.primary_fd, payload)
-                }));
+                return Ok(selected_ipv4_filter(value)?
+                    .map(socket_setopt_host_selected::HostSetOption::Ipv4Filter));
             }
             #[cfg(target_os = "linux")]
             if matches!(
@@ -6507,60 +6512,45 @@ fn selected_structured_set<'call>(
             ) {
                 let source = !matches!(kind.1, "add_membership" | "drop_membership");
                 return Ok(selected_ipv4_membership(value, source)?.map(|request| {
-                    crate::raw_sockopt::write_ipv4_membership_ordinal(
-                        slot.primary_fd,
-                        number,
-                        request.multiaddr,
-                        request.interface,
-                        request.sourceaddr,
-                    )
+                    socket_setopt_host_selected::HostSetOption::Ipv4Membership { number, request }
                 }));
             }
             #[cfg(target_os = "linux")]
             if matches!(kind, ("ipv6", "add_membership" | "drop_membership")) {
                 return Ok(selected_ipv6_membership(value)?.map(|payload| {
-                    crate::raw_sockopt::raw_setsockopt_ordinal(
-                        slot.primary_fd,
+                    socket_setopt_host_selected::HostSetOption::Ipv6Membership {
                         level,
                         number,
-                        &payload,
-                    )
+                        payload,
+                    }
                 }));
             }
             if kind == ("socket", "linger") {
                 Ok(selected_linger_payload(value)?.map(|(onoff, seconds)| {
-                    crate::raw_sockopt::write_linger_ordinal(slot.primary_fd, onoff, seconds)
+                    socket_setopt_host_selected::HostSetOption::Linger { onoff, seconds }
                 }))
             } else if kind == ("ip", "multicast_if") {
                 Ok(selected_ipv4_option_address(value)?.map(|address| {
-                    crate::raw_sockopt::raw_setsockopt_ordinal(
-                        slot.primary_fd,
+                    socket_setopt_host_selected::HostSetOption::Ipv4Address {
                         level,
                         number,
-                        &address,
-                    )
+                        address,
+                    }
                 }))
             } else {
                 Ok(selected_named_int_payload(value, kind)?.map(|value| {
-                    crate::raw_sockopt::raw_setsockopt_ordinal(
-                        slot.primary_fd,
+                    socket_setopt_host_selected::HostSetOption::Integer {
                         level,
                         number,
-                        &value.to_ne_bytes(),
-                    )
+                        value,
+                    }
                 }))
             }
         },
     );
     drop(state);
     match result {
-        Ok(Ok(Some(Ok(())))) => {
-            call.return_atom(args, Atom::known("ok"))
-                .unwrap_or_else(|failure| {
-                    selected_socket_raise(call, selected_socket_install_failure(failure))
-                })
-        }
-        Ok(Ok(Some(Err(error)))) => selected_open_result(call, args, "error", io_reason(&error)),
+        Ok(Ok(Some(operation))) => socket_setopt_host_selected::start(slot, operation),
         Ok(Ok(None)) => selected_open_result(call, args, "invalid", "value"),
         Ok(Err(exception)) => selected_socket_raise(call, exception),
         Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
@@ -6664,7 +6654,7 @@ fn selected_native_binary(value: TermRef<'_>) -> Result<Option<Vec<u8>>, Excepti
 fn selected_native_set<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
-    slot: &Slot,
+    slot: Arc<Slot>,
     level: i32,
     number: i32,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -6681,17 +6671,15 @@ fn selected_native_set<'call>(
         }
         Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
     };
-    let result =
-        crate::raw_sockopt::raw_setsockopt_ordinal(slot.primary_fd, level, number, &payload);
     drop(state);
-    match result {
-        Ok(()) => call
-            .return_atom(args, Atom::known("ok"))
-            .unwrap_or_else(|failure| {
-                selected_socket_raise(call, selected_socket_install_failure(failure))
-            }),
-        Err(error) => selected_open_result(call, args, "error", io_reason(&error)),
-    }
+    socket_setopt_host_selected::start(
+        slot,
+        socket_setopt_host_selected::HostSetOption::Raw {
+            level,
+            number,
+            payload,
+        },
+    )
 }
 
 enum SelectedNativeRead {
@@ -6834,7 +6822,7 @@ pub fn bif_ps_nif_getopt_5_selected<'call>(
 fn selected_plain_set<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
-    slot: &Slot,
+    slot: Arc<Slot>,
     level: i32,
     number: i32,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -6858,17 +6846,15 @@ fn selected_plain_set<'call>(
         }
         Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
     };
-    let result =
-        crate::raw_sockopt::raw_setsockopt_ordinal(slot.primary_fd, level, number, &payload);
     drop(state);
-    match result {
-        Ok(()) => call
-            .return_atom(args, Atom::known("ok"))
-            .unwrap_or_else(|failure| {
-                selected_socket_raise(call, selected_socket_install_failure(failure))
-            }),
-        Err(error) => selected_open_result(call, args, "error", io_reason(&error)),
-    }
+    socket_setopt_host_selected::start(
+        slot,
+        socket_setopt_host_selected::HostSetOption::Raw {
+            level,
+            number,
+            payload,
+        },
+    )
 }
 
 /// The OTP wrapper passes the descriptor-local `rcvbuf` option as level

@@ -1150,6 +1150,13 @@ and reading `mtu` on an unconnected socket reports `enotconn`, each matching
 OTP on the same kernel. `mtu_discover` uses OTP's `want` / `dont` / `do` /
 `probe` names, and `addrform` is write-only, as it is under OTP.
 
+Native and structured `nif_setopt/5` values are parsed into source-free host
+payloads before a yielding setter is admitted. The setter invokes the kernel
+once under the live descriptor lock and retains its exact `ok` or errno reply
+across destination allocation and root-inventory retries. OTP-local scalar,
+controller, and registry options stage their result before changing the
+descriptor; arbitrary metadata retains its separate rooted continuation.
+
 `sendv`, `sendmmsg`, and the stream halves of `sendmsg` / `recvmsg` complete
 the send and receive surface. `sendv` gathers an `erlang:iovec()` into one
 send and reports the unsent tail as an I/O vector; `sendmmsg` sends whole

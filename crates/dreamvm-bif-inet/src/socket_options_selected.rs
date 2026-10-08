@@ -58,9 +58,9 @@ pub(super) fn set<'call>(
     match level {
         SelectedOptionLevel::Native(level) => {
             return if native == 0 {
-                selected_plain_set(call, args, &slot, level, option)
+                selected_plain_set(call, args, Arc::clone(&slot), level, option)
             } else {
-                selected_native_set(call, args, &slot, level, option)
+                selected_native_set(call, args, Arc::clone(&slot), level, option)
             };
         }
         SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),

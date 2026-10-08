@@ -392,6 +392,11 @@ owning-term callbacks are absent from the selected registration inventory.
 The selected dispatcher classifies these atomic BIFs as once-only. It also
 names `ok` as the prepared fixed atom for put, add, and successful compare
 exchange, so a destination retry cannot repeat an atomic mutation.
+The dispatcher also classifies `prim_socket:nif_setopt/5` as once-only.
+Descriptor-local setters stage their rootless result before mutation; host
+setters use the inet crate's admitted continuation to retain the exact
+syscall outcome through destination retry. There is no fixed success atom
+for this fallible operation.
 Text and ETF encoding save only a weak same-VM recovery association. Final
 payload retirement removes it; decoding thereafter yields an ordinary
 reference that atomics operations reject. No resource-pointer fallback
