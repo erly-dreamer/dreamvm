@@ -578,6 +578,12 @@ initialized bytes, rejects invalid grammar and active list cycles, and keeps
 shared list tails valid. Scratch and output reservations are fallible; no
 map-size selector or nested owning carrier is introduced.
 
+The selected socket message I/O-vector projection reads at most the host
+element limit under one borrowed root. It accepts a flat proper prefix of
+whole-byte binaries, counts empty binary cells, and checks the immediate tail
+shape at the limit. The result contains initialized bytes and a tail marker,
+without exporting a term word or a second owner.
+
 The lexical referenced-size projection reports complete bytes for inline
 bitstrings and the retained allocation charge for leased windows, including
 subbinaries and active writable binaries. It does not lend the backing.

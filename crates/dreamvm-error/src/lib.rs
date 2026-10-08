@@ -3117,6 +3117,43 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Project one retained socket message's optional address.
+    fn socket_message_address(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>,
+        YieldingResumeFailure,
+    > {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project at most `max_cells` binary I/O-vector list cells.
+    fn socket_message_iov_prefix(
+        &mut self,
+        root: YieldingRootId,
+        max_cells: usize,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketIovPrefix>,
+        YieldingResumeFailure,
+    > {
+        let _ = (root, max_cells);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one retained socket message's optional control list.
+    fn socket_message_controls(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>,
+        YieldingResumeFailure,
+    > {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Project one canonical reference, MagicRef, port, or PID identity.
     fn etf_identity(
         &mut self,
@@ -3844,6 +3881,58 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<dreamvm_term::LexicalTermClass, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.etf_term_class(root)
+    }
+
+    /// Project one retained socket message's optional address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
+    pub fn socket_message_address(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>,
+        YieldingResumeFailure,
+    > {
+        self.require_active()?;
+        self.destination.socket_message_address(root)
+    }
+
+    /// Project a bounded binary I/O-vector prefix from one retained message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
+    pub fn socket_message_iov_prefix(
+        &mut self,
+        root: YieldingRootId,
+        max_cells: usize,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketIovPrefix>,
+        YieldingResumeFailure,
+    > {
+        self.require_active()?;
+        self.destination.socket_message_iov_prefix(root, max_cells)
+    }
+
+    /// Project one retained socket message's optional control list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
+    pub fn socket_message_controls(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>,
+        YieldingResumeFailure,
+    > {
+        self.require_active()?;
+        self.destination.socket_message_controls(root)
     }
 
     /// Read an ETF source identity when its class carries one.

@@ -49359,6 +49359,73 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Project one retained socket message address under its exact root ID.
+    #[doc(hidden)]
+    pub fn resident_yielding_socket_message_address(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.socket_message_address())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Project a bounded I/O-vector prefix from one retained socket message.
+    #[doc(hidden)]
+    pub fn resident_yielding_socket_message_iov_prefix(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        max_cells: usize,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketIovPrefix>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.socket_message_iov_prefix(max_cells))
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Project one retained socket message control list under its root ID.
+    #[doc(hidden)]
+    pub fn resident_yielding_socket_message_controls(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.socket_message_controls())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     /// Project canonical ETF identity without exposing its resident slot.
     #[doc(hidden)]
     pub fn resident_yielding_etf_identity(

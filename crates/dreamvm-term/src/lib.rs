@@ -92,6 +92,7 @@ pub use execution_word::{
     FragmentStorageWordError, FragmentVmDomain, FragmentVmOwner, LexicalBoundedMapField,
     LexicalFconvF64, LexicalFunctionArityArgument, LexicalSocketAddress, LexicalSocketControlData,
     LexicalSocketControlMessage, LexicalSocketControlValue, LexicalSocketField,
+    LexicalSocketIovPrefix,
     LexicalSocketScalar, LexicalTermClass, LocalFragmentBuilding, LocalFragmentManifest,
     MAX_DEFERRED_MAGIC_REFERENCE_SAVES, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,

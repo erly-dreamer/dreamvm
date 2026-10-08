@@ -3055,6 +3055,20 @@ pub enum LexicalSocketField<Value> {
     Value(Value),
 }
 
+/// The binary I/O-vector prefix inspected by one socket message syscall.
+///
+/// `has_tail` records a proper list beyond the host I/O-vector limit. OTP's
+/// NIF does not inspect that tail during the current `sendmmsg` call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LexicalSocketIovPrefix {
+    /// Nonempty whole-byte binary chunks in source order.
+    pub chunks: Vec<Vec<u8>>,
+    /// Exact byte length represented by the inspected prefix.
+    pub byte_len: usize,
+    /// Whether another list cell follows the inspected prefix.
+    pub has_tail: bool,
+}
+
 /// Initialized sockaddr facts selected from a socket message's address map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LexicalSocketAddress {
@@ -3197,6 +3211,86 @@ pub(super) fn lexical_socket_address<Source: ExactMapKeySemanticSource>(
         native_data,
         local_path,
     }))
+}
+
+/// Inspect only the I/O-vector cells the host can consume in this syscall.
+///
+/// `enif_inspect_iovec` accepts a flat list of whole-byte binaries. At its
+/// element limit it checks that the immediate tail is another list or nil,
+/// without walking the rest of that list. Empty binaries count as cells but
+/// need no host `iovec` entry.
+pub(super) fn lexical_socket_iov_prefix<Source: ExactMapKeySemanticSource>(
+    source: &Source,
+    max_cells: usize,
+) -> Result<LexicalSocketField<LexicalSocketIovPrefix>, PersistentMapRejection> {
+    let SemanticValue::Object(message) = source.root_value()? else {
+        return Ok(LexicalSocketField::Invalid);
+    };
+    if !matches!(source.object_header(message)?, SemanticObjectHeader::Map { .. }) {
+        return Ok(LexicalSocketField::Invalid);
+    }
+    let Some(mut list) = socket_map_field(source, message, "iov")? else {
+        return Ok(LexicalSocketField::Absent);
+    };
+    let mut result = LexicalSocketIovPrefix {
+        chunks: Vec::new(),
+        byte_len: 0,
+        has_tail: false,
+    };
+    let mut inspected = 0;
+    let mut active = HashSet::new();
+    loop {
+        let cell = match list {
+            SemanticValue::Scalar(SemanticScalar::Nil) => {
+                return Ok(LexicalSocketField::Value(result));
+            }
+            SemanticValue::Object(cell)
+                if matches!(source.object_header(cell)?, SemanticObjectHeader::Cons) =>
+            {
+                cell
+            }
+            _ => return Ok(LexicalSocketField::Invalid),
+        };
+        if inspected == max_cells {
+            result.has_tail = true;
+            return Ok(LexicalSocketField::Value(result));
+        }
+        active
+            .try_reserve(1)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "socket message iov traversal",
+            })?;
+        if !active.insert(cell) {
+            return Ok(LexicalSocketField::Invalid);
+        }
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) =
+            source.object_field_value(cell, 0)?
+        else {
+            return Ok(LexicalSocketField::Invalid);
+        };
+        if binary.bit_len() % 8 != 0 {
+            return Ok(LexicalSocketField::Invalid);
+        }
+        let (bytes, _) = copy_semantic_binary(binary)?;
+        result.byte_len = result
+            .byte_len
+            .checked_add(bytes.len())
+            .filter(|length| *length <= isize::MAX as usize)
+            .ok_or(PersistentMapRejection::Storage {
+                stage: "socket message iov length",
+            })?;
+        if !bytes.is_empty() {
+            result
+                .chunks
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "socket message iov chunks",
+                })?;
+            result.chunks.push(bytes);
+        }
+        inspected += 1;
+        list = source.object_field_value(cell, 1)?;
+    }
 }
 
 pub(super) fn lexical_socket_controls<Source: ExactMapKeySemanticSource>(

@@ -111,6 +111,7 @@ use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot, Portab
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlMessage, LexicalSocketField,
+    LexicalSocketIovPrefix,
     MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor, OwnedSemanticPairProgress,
     PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
     PersistentMapObservation, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
@@ -126,7 +127,8 @@ use super::super::persistent_map_store::{
     lexical_bounded_persistent_root, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
     lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
     lexical_project_iodata, lexical_project_persistent_iodata, lexical_socket_address,
-    lexical_socket_controls, lexical_visit_persistent_list, lexical_visit_projected_list,
+    lexical_socket_controls, lexical_socket_iov_prefix, lexical_visit_persistent_list,
+    lexical_visit_projected_list,
     scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
     semantic_equal_prepared_operation, semantic_hash_prepared_operation, socket_persistent_field,
     socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
@@ -12424,6 +12426,27 @@ impl RegionSetTermRef<'_> {
                 .map_err(map_live_semantic_rejection)?,
         };
         lexical_socket_controls(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project the bounded binary I/O-vector prefix of one socket message.
+    ///
+    /// The original message remains under this RegionSet borrow. The result
+    /// carries initialized bytes only, and distinguishes a missing `iov`
+    /// field from invalid list or binary grammar.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner joins or failure
+    /// to reserve bounded output storage.
+    pub fn socket_message_iov_prefix(
+        &self,
+        max_cells: usize,
+    ) -> Result<LexicalSocketField<LexicalSocketIovPrefix>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource {
+            live: LiveRegionSemanticSource::new(self.owner, self.word)
+                .map_err(map_live_semantic_rejection)?,
+        };
+        lexical_socket_iov_prefix(&source, max_cells).map_err(map_live_semantic_rejection)
     }
 
     /// Project at most `pair_limit` map pairs into source-free scalar roles.

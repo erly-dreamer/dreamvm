@@ -17025,6 +17025,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration);
             }
         };
+        #[cfg(feature = "test-observability")]
+        if std::env::var_os("DREAM_CUSTOM_TRACER_PHASES").is_some() {
+            let phase = match &pending.custom {
+                None => "none",
+                Some(crate::task::PendingResidentCustomCallTrace::Recipe { .. }) => "recipe",
+                Some(crate::task::PendingResidentCustomCallTrace::Event(_)) => "event",
+                Some(crate::task::PendingResidentCustomCallTrace::MetaEmission(_)) => {
+                    "meta_emission"
+                }
+                Some(crate::task::PendingResidentCustomCallTrace::CallbackInFlight) => {
+                    "callback_in_flight"
+                }
+                Some(crate::task::PendingResidentCustomCallTrace::Completed) => "completed",
+            };
+            eprintln!(
+                "CUSTOM_TRACER_PHASE boundary=publish pid={:?} ip={} meta={} custom={} saved_provider={:?} current_provider={}",
+                task.pid,
+                task.interp.ip,
+                pending.request.is_meta_probe(),
+                phase,
+                pending.provider_generation,
+                current_provider_generation
+            );
+        }
         if pending.request.is_meta_probe() && pending.custom.is_none() {
             let destination = match task
                 .interp
@@ -54208,6 +54232,43 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_etf_term_class(self.heap_scope, root)
     }
 
+    fn socket_message_address(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.task
+            .interp
+            .resident_yielding_socket_message_address(self.heap_scope, root)
+    }
+
+    fn socket_message_iov_prefix(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+        max_cells: usize,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketIovPrefix>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.task
+            .interp
+            .resident_yielding_socket_message_iov_prefix(self.heap_scope, root, max_cells)
+    }
+
+    fn socket_message_controls(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        self.task
+            .interp
+            .resident_yielding_socket_message_controls(self.heap_scope, root)
+    }
+
     fn etf_identity(
         &mut self,
         root: dreamvm_error::YieldingRootId,
@@ -67591,6 +67652,22 @@ impl ProcessKernel {
                 )
             ) {
                 return;
+            }
+            #[cfg(feature = "test-observability")]
+            if std::env::var_os("DREAM_CUSTOM_TRACER_PHASES").is_some() {
+                let (meta, phase, provider) = match task.pending_resident_materialization.as_ref() {
+                    Some(crate::task::PendingResidentMaterialization::CallTrace(pending)) => {
+                        (pending.request.is_meta_probe(), "call_trace", pending.provider_generation)
+                    }
+                    Some(crate::task::PendingResidentMaterialization::ExceptionFrom(_)) => {
+                        (false, "exception_from", None)
+                    }
+                    _ => unreachable!("the original callback holder is qualified above"),
+                };
+                eprintln!(
+                    "CUSTOM_TRACER_PHASE boundary=restore pid={:?} ip={} meta={} holder={} saved_provider={:?} complete={} work={}",
+                    task.pid, task.interp.ip, meta, phase, provider, complete, work
+                );
             }
             // Slot accounting has already closed before this callback loan.
             // Account physical callback work independently of the saturated
