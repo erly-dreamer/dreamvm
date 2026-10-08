@@ -8819,8 +8819,24 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         );
         let mut failure_work_charged = 0_usize;
         let progress = (|| {
-            let left_source = RootedLiveRegionSemanticSource::new(
+            // Both sides lend the same original parent in this immutable slice.
+            // Preserve root qualification before opening its source; resumed
+            // slices repeat this qualification rather than retaining a snapshot.
+            roots
+                .word(parent_role)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+                .map_err(map_map_update_plan_rejection)?;
+            let source = LiveB5Source::open_region_set_detach(owner)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                .map_err(map_map_update_plan_rejection)?;
+            let wire_identity = source
+                .marker()
+                .current_vm_wire_identity()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                .map_err(map_map_update_plan_rejection)?;
+            let left_source = RootedLiveRegionSemanticSource::from_open_source(
                 owner,
+                (&source, &wire_identity),
                 roots,
                 parent_role,
                 &self.resident_identities,
@@ -8828,8 +8844,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 &self.hybrid_schedule_indices,
             )
             .map_err(map_map_update_plan_rejection)?;
-            let right_source = RootedLiveRegionSemanticSource::new(
+            let right_source = RootedLiveRegionSemanticSource::from_open_source(
                 owner,
+                (&source, &wire_identity),
                 roots,
                 parent_role,
                 &self.resident_identities,
