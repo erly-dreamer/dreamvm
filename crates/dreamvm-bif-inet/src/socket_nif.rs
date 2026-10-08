@@ -9294,6 +9294,39 @@ fn selected_ioctl_sockaddr(
     Some(raw)
 }
 
+// The loaded OTP encoder forwards its structured error as the flags argument.
+// Return that exact argument instead of decoding it as a map, which crashes
+// pinned OTP. Other malformed private arguments keep their existing rejection.
+fn selected_ioctl_encoded_flag_error(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
+    fn tagged(value: TermRef<'_>, tags: &[&str]) -> Result<bool, RegionSetTermProjectionRejection> {
+        if value.tuple_arity()? != Some(2) {
+            return Ok(false);
+        }
+        let Some(tag) = value.with_tuple_element(0, |field| field.as_atom())? else {
+            return Ok(false);
+        };
+        if !tag?.is_some_and(|tag| tag.as_str() == tags[0]) {
+            return Ok(false);
+        }
+        if tags.len() == 1 {
+            return Ok(true);
+        }
+        value
+            .with_tuple_element(1, |field| tagged(field, &tags[1..]))?
+            .unwrap_or(Ok(false))
+    }
+    match args.with_term_ref(3, |value| {
+        tagged(value, &["error", "invalid", "ioctl_flag"])
+    }) {
+        Ok(Ok(error)) => Ok(error),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
 fn selected_ioctl_flag_changes(args: BifArgs<'_>) -> Result<Vec<(i32, bool)>, ExceptionSpec> {
     let RegionSetBoundedMapProjection::Pairs(mut pairs) = selected_ioctl_map(args)? else {
         return Err(ExceptionSpec::Badarg);
@@ -9469,6 +9502,15 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
     };
 
     if name == "sifflags" {
+        match selected_ioctl_encoded_flag_error(args) {
+            Ok(true) => {
+                return call.return_argument(args, 3).unwrap_or_else(|failure| {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                });
+            }
+            Ok(false) => {}
+            Err(exception) => return selected_socket_raise(call, exception),
+        }
         // Pinned OTP reads current flags before it inspects the flag map.
         // The slot lock spans both syscalls and the lexical owner borrow.
         let result = selected_ioctl_fd(

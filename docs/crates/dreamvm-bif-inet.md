@@ -1158,7 +1158,9 @@ call behind it; `sifnetmask` and `sifhwaddr` are absent because OTP's own NIF
 never registers them either. A `sifflags` map naming an unknown flag, or giving
 one a non-boolean value, returns `{error, {invalid, {ioctl_flag, _}}}`. That is
 the error OTP's `enc_ioctl_flags` builds and then forwards to the NIF as if it
-were a flag map, which segfaults OTP 29.0.5; DREAM returns it instead.
+were a flag map, which segfaults OTP 29.0.5; DREAM returns that exact encoded
+argument from the selected NIF without calling the flag-setting syscall.
+Other malformed private arguments keep their ordinary rejection.
 
 Host errors carry their own POSIX name. The errno-to-atom mapping is the full
 platform table rather than a curated subset, matching `erl_errno_id`, so
