@@ -127,6 +127,7 @@ impl std::fmt::Display for ClockUpdateRejection {
 impl std::error::Error for ClockUpdateRejection {}
 /// One VM's paired clock and correction anchor. Sibling schedulers share it;
 /// independent VMs construct separate owners.
+#[derive(Debug)]
 pub struct VmClock {
     identity: std::sync::Arc<()>,
     mode: TimeWarpMode,
@@ -137,6 +138,9 @@ pub struct VmClock {
 impl VmClock {
     /// Qualify Linux's frequency-adjusted CLOCK_MONOTONIC and CLOCK_REALTIME.
     /// Other platforms require their own corrected-host-clock qualification.
+    ///
+    /// # Errors
+    /// Returns a typed host, range, or qualification rejection without publication.
     pub fn new(mode: TimeWarpMode) -> Result<Self, ClockError> {
         Self::from_sample(mode, host_sample()?, host_resolution()?)
     }
@@ -183,6 +187,9 @@ impl VmClock {
         self.mode
     }
     /// The currently published offset state, without finalizing it.
+    ///
+    /// # Panics
+    /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn offset_state(&self) -> TimeOffsetState {
         match self.mode {
             TimeWarpMode::No => TimeOffsetState::Final,
@@ -202,6 +209,12 @@ impl VmClock {
         }
     }
     /// Extrapolate the committed correction anchor without consuming updates.
+    ///
+    /// # Errors
+    /// Returns a typed host, range, or qualification rejection without publication.
+    ///
+    /// # Panics
+    /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn observe(&self) -> Result<ClockObservation, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
         observation(*state, host_sample()?.monotonic)
@@ -212,11 +225,23 @@ impl VmClock {
         observation(*state, host)
     }
     /// Prepare a due correction update; observation remains on the old anchor.
+    ///
+    /// # Errors
+    /// Returns a typed host, range, or qualification rejection without publication.
+    ///
+    /// # Panics
+    /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn prepare_update(&self) -> Result<Option<ClockUpdate>, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
         self.prepare_from(*state, host_sample()?, false)
     }
     /// Prepare single-mode finalization and its exact prior state.
+    ///
+    /// # Errors
+    /// Returns a typed host, range, or qualification rejection without publication.
+    ///
+    /// # Panics
+    /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn prepare_finalize(&self) -> Result<ClockUpdate, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
         self.prepare_from(*state, host_sample()?, true)?
@@ -357,6 +382,12 @@ impl VmClock {
     }
     /// Publish after the original monitor cohort has been admitted. A stale
     /// proposal cannot overwrite another scheduler's committed correction.
+    ///
+    /// # Errors
+    /// Returns a typed host, range, or qualification rejection without publication.
+    ///
+    /// # Panics
+    /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn commit(&self, update: ClockUpdate) -> Result<(), ClockUpdateRejection> {
         self.commit_with_host(update, || Ok(host_sample()?.monotonic))
     }

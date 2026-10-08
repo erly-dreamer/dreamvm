@@ -95,8 +95,12 @@ resolution-derived thresholds, short correction checks and microsecond offset
 publication. Preliminary single mode retains an unpublished shadow offset;
 finalization publishes one admitted change and returns its prior state.
 
-This is an inactive prerequisite. Existing production clock readers and the
-virtual-clock test authority remain unchanged until the VM registry,
+`VirtualClock::for_vm_clock` binds the existing virtual override to this same
+owner. Its first freeze seeds the owner's committed monotonic observation;
+the original override and test capability retain their existing identity.
+
+This is an inactive prerequisite. Existing production clock readers remain
+unchanged until the VM registry,
 scheduler scope, BIF readers, mode configuration and time-offset monitor
 producer/terminal consumers switch together. Non-Linux host qualification is
 explicitly unfinished and returns `UnsupportedPlatform`; it must be completed

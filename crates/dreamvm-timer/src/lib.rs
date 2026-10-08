@@ -860,6 +860,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 /// read happens at slot boundaries where VM state is coherent.
 #[derive(Debug)]
 pub struct VirtualClock {
+    real_clock: Option<Arc<VmClock>>,
     enabled: AtomicBool,
     mono_ns: AtomicI64,
     /// Timeout-compression mode. When set (and the clock enabled), an idle
@@ -881,9 +882,20 @@ impl VirtualClock {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            real_clock: None,
             enabled: AtomicBool::new(false),
             mono_ns: AtomicI64::new(0),
             compression: AtomicBool::new(false),
+        }
+    }
+
+    /// Bind this existing override to its VM's original paired clock.
+    /// Freeze and implicit advance then seed from that same monotonic owner.
+    #[must_use]
+    pub fn for_vm_clock(clock: Arc<VmClock>) -> Self {
+        Self {
+            real_clock: Some(clock),
+            ..Self::new()
         }
     }
 
@@ -903,10 +915,21 @@ impl VirtualClock {
     /// Freeze time at the current real monotonic instant. Subsequent reads
     /// return this value until [`advance`](Self::advance) moves it or
     /// [`unfreeze`](Self::unfreeze) restores real time.
+    ///
+    /// # Panics
+    /// Panics if its qualified VM clock becomes unreadable.
     pub fn freeze(&self) {
         // Read the real epoch (never the virtual value) so freezing pins the
         // clock to wall-time-now regardless of prior state.
-        let now = elapsed_ns_i64(mono_epoch().elapsed());
+        let now = match &self.real_clock {
+            Some(clock) => {
+                clock
+                    .observe()
+                    .expect("qualified VM clock remains readable")
+                    .monotonic_ns
+            }
+            None => elapsed_ns_i64(mono_epoch().elapsed()),
+        };
         self.mono_ns.store(now, Ordering::Release);
         self.enabled.store(true, Ordering::Release);
     }
