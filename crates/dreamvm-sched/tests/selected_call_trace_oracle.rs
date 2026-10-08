@@ -18,7 +18,7 @@ use dreamvm_bif_traits::{
     TermScope, TermScopeBackend,
 };
 use dreamvm_ir::{DreamModule, Instruction, lower};
-use dreamvm_process::{GcRequest, ProcessBifContext, ProcessTable, ResidentOps, SpawnOpts};
+use dreamvm_process::{ProcessBifContext, ProcessTable, ResidentOps, SpawnOpts};
 #[cfg(feature = "test-observability")]
 use dreamvm_sched::SchedulerSet;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
@@ -1080,29 +1080,52 @@ fn trace_pattern_source_survives_major_gc_before_publication() {
         detach_installed,
         "source detach exceeded its scheduler budget"
     );
-    scheduler
-        .test_with_resident_mut_preserving_membership(&entry, |process| {
-            process.request_gc(GcRequest::Major);
-        })
-        .expect("trace-pattern caller remains resident across source detachment");
+    // Post the original system-GC request to the retained owner's Service
+    // prefix. A raw process flag alone does not wake its parked detach turn.
+    assert!(scheduler.test_request_major_gc(&entry, &entry, 97_001));
     let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
-    let first_after_request = scheduler.run_one();
-    assert_eq!(
-        scheduler.vm_registries().gc_accounting.totals().0,
-        collections_before + 1,
-        "the requested major collection completes before detach resumes",
+    let mut collected = false;
+    for _ in 0..100_000 {
+        let turn = scheduler.run_one();
+        assert_eq!(
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(
+                &scheduler.vm_registries()
+            ),
+            generation_before,
+            "the requested major collection precedes trace-pattern publication",
+        );
+        assert!(
+            scheduler.test_trace_pattern_detach_installed(&entry),
+            "the original detach source remains installed through the requested major GC",
+        );
+        let collections_after = scheduler.vm_registries().gc_accounting.totals().0;
+        if collections_after != collections_before {
+            assert_eq!(
+                collections_after,
+                collections_before + 1,
+                "one requested major collection completes before detach resumes",
+            );
+            collected = true;
+            break;
+        }
+        match turn {
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("trace-pattern source caller exited before requested GC: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("trace-pattern source caller raised before requested GC: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated before trace-pattern source GC")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        collected,
+        "requested major collection exceeded its scheduler budget",
     );
-    let mut result = match first_after_request {
-        RunResult::Yielded(pid) | RunResult::Waiting(pid) if pid == entry => None,
-        RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => Some(value),
-        RunResult::Exited(pid, reason, _) if pid == entry => {
-            panic!("trace-pattern source caller exited abnormally: {reason:?}")
-        }
-        RunResult::Exception(pid, error) if pid == entry => {
-            panic!("trace-pattern source caller raised after GC: {error:?}")
-        }
-        other => panic!("unexpected result after trace-pattern source GC: {other:?}"),
-    };
+    let mut result = None;
 
     for _ in 0..100_000 {
         if result.is_some() {
