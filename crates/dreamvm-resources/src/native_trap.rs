@@ -135,6 +135,17 @@ impl TrapProducer {
     }
 }
 
+impl Drop for TrapProducer {
+    fn drop(&mut self) {
+        if let Self::Tokio(handle) = self {
+            // Dropping a JoinHandle otherwise detaches the operation. The
+            // original trap owner must cancel its pending async source.
+            // Started blocking jobs retain their cooperative cancellation law.
+            handle.abort();
+        }
+    }
+}
+
 /// Failure to admit a cancellable blocking job.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -771,6 +782,40 @@ mod resume_tests {
             trap_future_resume_host(async { 42_u32 }, || 7_u32, |_| return_ok(), return_ok)
                 .expect("off-slot host operation");
         assert!(matches!(admitted, SelectedTrapAdmission::Immediate(42)));
+    }
+
+    #[tokio::test]
+    async fn dropping_async_host_trap_retires_its_pending_source() {
+        let (started, started_wait) = tokio::sync::oneshot::channel();
+        let (source, source_wait) = tokio::sync::oneshot::channel::<()>();
+        async_bif::set_current_pid(test_pid());
+        let admitted = trap_future_resume_host(
+            async move {
+                // Receiver observes destruction of this original future-owned source.
+                let _source = source;
+                started.send(()).expect("observe original async admission");
+                std::future::pending::<u32>().await
+            },
+            || 0,
+            |_| panic!("cancelled source cannot build a reply"),
+            || panic!("retired trap cannot build a dead reply"),
+        )
+        .expect("original async trap admission");
+        async_bif::clear_current_pid();
+        let SelectedTrapAdmission::Trap(trap) = admitted else {
+            panic!("attributed caller owns the original trap");
+        };
+        tokio::time::timeout(Duration::from_secs(2), started_wait)
+            .await
+            .expect("original host operation starts")
+            .expect("start signal");
+        drop(trap);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), source_wait)
+                .await
+                .expect("cancelled async source retires")
+                .is_err()
+        );
     }
 
     async fn await_completion(mut completion: dreamvm_error::TrapFuture) -> TrapCompletion {

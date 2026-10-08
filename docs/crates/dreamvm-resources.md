@@ -1060,3 +1060,10 @@ updates its current owner, then adds the new endpoint and removes only the
 previous owner endpoint. Failed admission or provider mutation leaves the graph
 unchanged. Native resource grants retain their existing path without a port
 credit.
+
+The original native-trap producer owns its Tokio task until completion or
+trap retirement. Dropping that producer aborts pending asynchronous work
+rather than detaching it, so operation-owned accept membership and other
+host sources retire on the runtime. Started blocking operations retain their
+existing cooperative cancellation token and result-slot protocol. No
+process-local term or scheduler loan enters the worker.
