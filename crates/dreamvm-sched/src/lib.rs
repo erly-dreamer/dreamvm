@@ -26,7 +26,7 @@
 //! use dreamvm_bif_erlang::BifTable;
 //! use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
 //!
-//! let primary = Scheduler::new(AtomTable::default(), BifTable::default());
+//! let primary = Scheduler::new(AtomTable::default(), BifTable::default())?;
 //! let set = SchedulerSet::build(primary, 4);
 //! let mut schedulers = set.into_schedulers();
 //! // Move each scheduler onto its own OS thread and drive it there.
@@ -144,6 +144,8 @@ mod selected_tracer_event_document;
 mod spawn_child;
 #[cfg(feature = "beam")]
 #[doc(hidden)]
+pub use dreamvm_timer::{ClockError, TimeWarpMode, VmClock};
+
 pub use compiled_native_child::{
     SelectedNativeChildFactories, SelectedNativeChildFactoryRefusal,
     SelectedNativeChildFactoryRefusalKind, SelectedNativeChildFailure,

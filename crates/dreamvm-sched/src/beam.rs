@@ -1865,7 +1865,14 @@ impl Scheduler {
     /// The scheduler owns one VM identity domain. Distribution activation
     /// installs the node's wire alias separately; it does not replace the
     /// scheduler's resident identity authority.
-    pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
+    pub fn new(
+        atom_table: AtomTable,
+        bif_table: BifTable,
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             Arc::new(atom_table),
             bif_table,
@@ -1882,7 +1889,7 @@ impl Scheduler {
         atom_table: AtomTable,
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             Arc::new(atom_table),
             bif_table,
@@ -1900,7 +1907,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             Arc::new(atom_table),
             bif_table,
@@ -1920,7 +1927,7 @@ impl Scheduler {
         atom_table: AtomTable,
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             Arc::new(atom_table),
             bif_table,
@@ -1939,7 +1946,7 @@ impl Scheduler {
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         native_code_service: dreamvm_native_code::NativeCodeServiceOwner,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             Arc::new(atom_table),
             bif_table,
@@ -1957,7 +1964,7 @@ impl Scheduler {
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             atom_table,
             bif_table,
@@ -1977,7 +1984,7 @@ impl Scheduler {
         logging_backend: Arc<dreamvm_logging::Backend>,
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         runtime_limits: SchedulerRuntimeLimits,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             atom_table,
             bif_table,
@@ -1995,7 +2002,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             atom_table,
             bif_table,
@@ -2016,7 +2023,7 @@ impl Scheduler {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         runtime_limits: SchedulerRuntimeLimits,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             atom_table,
             bif_table,
@@ -2029,11 +2036,54 @@ impl Scheduler {
 
     fn build(
         atom_table: Arc<AtomTable>,
+        bif_table: BifTable,
+        logging_backend: Option<Arc<dreamvm_logging::Backend>>,
+        environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        runtime_limits: SchedulerRuntimeLimits,
+    ) -> Result<Self, dreamvm_timer::ClockError> {
+        let clock = Arc::new(dreamvm_timer::VmClock::new(
+            dreamvm_timer::TimeWarpMode::Multi,
+        )?);
+        Ok(Self::build_with_clock(
+            atom_table,
+            bif_table,
+            logging_backend,
+            environment,
+            native_code_service,
+            runtime_limits,
+            clock,
+        ))
+    }
+
+    /// Construct a scheduler with an already qualified boot-policy clock.
+    #[doc(hidden)]
+    pub fn with_environment_clock_and_native_code_service(
+        atom_table: AtomTable,
+        bif_table: BifTable,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        clock: Arc<dreamvm_timer::VmClock>,
+    ) -> Self {
+        Self::build_with_clock(
+            Arc::new(atom_table),
+            bif_table,
+            None,
+            Some(environment),
+            native_code_service,
+            SchedulerRuntimeLimits::default(),
+            clock,
+        )
+    }
+
+    fn build_with_clock(
+        atom_table: Arc<AtomTable>,
         mut bif_table: BifTable,
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         runtime_limits: SchedulerRuntimeLimits,
+        clock: Arc<dreamvm_timer::VmClock>,
     ) -> Self {
         // Host filesystem probes belong to VM setup, before any BEAM process
         // can occupy this scheduler. `system_info/1` reads the cached snapshot.
@@ -2075,11 +2125,14 @@ impl Scheduler {
         state.set_dist_spawn_cleanup_limit(distributed_spawn_cleanup_limit);
         let environment = environment
             .unwrap_or_else(|| Arc::new(dreamvm_resources::env_store::EnvStore::from_host()));
-        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults_environment_and_identity(
-            spawn_defaults,
-            environment,
-            state.identity_domain().clone(),
-        ));
+        let vm_registries = Arc::new(
+            VmRegistries::with_spawn_defaults_environment_identity_and_clock(
+                spawn_defaults,
+                environment,
+                state.identity_domain().clone(),
+                clock,
+            ),
+        );
         let module_registry = crate::module_registry::ModuleRegistry::new(
             state.identity_domain().clone(),
             Arc::clone(&vm_registries),
@@ -4461,17 +4514,22 @@ impl Scheduler {
     /// a distribution socket read, by the same deadline the scheduler's own
     /// idle park observes.
     ///
-    /// The calculation reads this scheduler's VM-local virtual clock when the
-    /// test capability has enabled it. It therefore remains correct when the
-    /// caller is between scheduler slots and the clock is not installed in the
-    /// current thread-local timer context.
+    /// The calculation reads this scheduler's original VM clock, including its
+    /// enabled virtual test clock. It remains correct between scheduler slots,
+    /// when another VM or no VM is installed in the thread-local context.
     pub fn time_until_next_timer(&mut self) -> Option<Duration> {
         let deadline = self.kernel.next_scheduler_deadline()?;
         let virtual_clock = &self.env.vm_registries.virtual_clock;
         let now = if virtual_clock.is_enabled() {
             u64::try_from(virtual_clock.mono_ns().max(0) / 1_000_000).unwrap_or(u64::MAX)
         } else {
-            dreamvm_timer::now_ms()
+            let observation = self
+                .env
+                .vm_registries
+                .clock
+                .observe()
+                .expect("an established VM retains its qualified clock");
+            u64::try_from(observation.monotonic_ns.max(0) / 1_000_000).unwrap_or(u64::MAX)
         };
         Some(Duration::from_millis(deadline.saturating_sub(now)))
     }

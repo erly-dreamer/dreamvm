@@ -3218,47 +3218,13 @@ fn selected_fun_latin1_upper(ch: char) -> bool {
 // erlang:monotonic_time/1 + the time epoch backing it
 // ---------------------------------------------------------------------------
 
-/// VM time epoch: the reference point that anchors monotonic time and the
-/// monotonic-to-system time offset, captured once on first use (VM start).
-///
-/// The monotonic anchor is shared with the timer wheel through
-/// [`dreamvm_timer::now_ns`] and is backed by [`std::time::Instant`].
-/// `offset_ns` captures the difference between the real wall and monotonic
-/// clocks on first use. It remains fixed, while production system-time
-/// getters independently read the OS wall clock. The production implementation
-/// therefore does not preserve OTP's coupled-clock identity after a wall-clock
-/// adjustment and does not implement its time-correction protocol.
-/// Test virtual clocks use the shared monotonic value plus this fixed offset.
-struct TimeEpoch {
-    offset_ns: i64,
-}
-
-fn time_epoch() -> &'static TimeEpoch {
-    static EPOCH: OnceLock<TimeEpoch> = OnceLock::new();
-    EPOCH.get_or_init(|| {
-        // Capture the wall clock and the *shared* monotonic clock at the same
-        // point, so the offset is `system_time - monotonic` at this instant.
-        // The monotonic anchor lives in `dreamvm-timer` (`now_ns`), shared with
-        // the timer wheel's `now_ms`, so `erlang:monotonic_time` and an
-        // `{abs, true}` timer deadline read one epoch (OTP's single
-        // `erts_get_monotonic_time` source). Order is immaterial: any skew
-        // between the two reads is sub-microsecond and folds into the fixed
-        // offset, exactly as OTP's boot capture does.
-        // Capture from the REAL clocks so the offset is a stable wall-vs-monotonic
-        // anchor even if a test VM has already frozen time: the virtual-aware
-        // wall reader reports `virtual monotonic + this offset`, so this offset
-        // must never itself be virtual.
-        let mono_ns = dreamvm_timer::real_now_ns();
-        let offset_ns = real_os_system_time_ns() - mono_ns;
-        TimeEpoch { offset_ns }
-    })
-}
-
-/// The fixed `system_time - monotonic` offset in nanoseconds (OTP's
-/// single-time-warp offset). Shared with the wall-clock BIFs in
-/// `time_calendar` so a virtual clock's system time stays coherent.
-pub(crate) fn time_offset_ns() -> i64 {
-    time_epoch().offset_ns
+/// Observe the current VM's original paired clock. Missing scheduler scope or
+/// a rejected host observation is a runtime invariant failure, never a second
+/// global epoch or a fabricated clock value.
+pub(crate) fn vm_clock_observation() -> Result<dreamvm_timer::ClockObservation, ExceptionSpec> {
+    dreamvm_timer::current_vm_clock_observation()
+        .map_err(|_| ExceptionSpec::RustPanic)?
+        .ok_or(ExceptionSpec::RustPanic)
 }
 
 /// Current monotonic time in nanoseconds: nanoseconds elapsed since the VM
@@ -3286,6 +3252,35 @@ fn selected_clock_integer<'call>(
         Err(rejection) => call
             .raise(crate::arith::selected_install_exception(rejection))
             .expect("a rejected clock result leaves the exception terminal available"),
+    }
+}
+
+fn selected_clock_sample<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    ticks: Result<i64, ExceptionSpec>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match ticks {
+        Ok(ticks) => selected_clock_integer(call, args, ticks),
+        Err(exception) => call
+            .raise(exception)
+            .expect("a rejected clock observation leaves the exception terminal available"),
+    }
+}
+
+fn selected_clock_seed<'call>(
+    call: &mut NativeCall<'call>,
+    ticks: Result<i64, ExceptionSpec>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match ticks {
+        Ok(native_ticks) => {
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
+                native_ticks,
+            }))
+        }
+        Err(exception) => call
+            .raise(exception)
+            .expect("a rejected clock observation leaves the exception terminal available"),
     }
 }
 
@@ -3574,8 +3569,7 @@ impl YieldingBifContinuation for ClockContinuation {
 /// `system_time` must return real OS time (OTP: `erts_os_system_time()`); a
 /// BIF body in ordinary crate code may call `std::time::SystemTime` (the
 /// no-wall-clock rule applies to workflow scripts, not VM crate code).
-/// The real OS wall clock in nanoseconds. Used both for the fixed time offset
-/// and as the production path of [`os_system_time_ns`].
+/// The real OS wall clock in nanoseconds, used by [`os_system_time_ns`].
 fn real_os_system_time_ns() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -3590,26 +3584,31 @@ fn real_os_system_time_ns() -> i64 {
 /// wall clock; on a production VM it is exactly `real_os_system_time_ns()`.
 fn os_system_time_ns() -> i64 {
     if dreamvm_timer::virtual_clock_enabled() {
-        return dreamvm_timer::now_ns().saturating_add(time_offset_ns());
+        return vm_clock_observation()
+            .expect("an enabled VM override has its original paired clock")
+            .system_ns;
     }
     real_os_system_time_ns()
 }
 
-/// `erlang:system_time/0` -- OS system time in native units (nanoseconds).
+/// `erlang:system_time/0` returns the VM's paired system time in nanoseconds.
 ///
 /// OTP source: `erl_time_sup.c` `system_time_0` -- returns `mtime + offset` in
-/// native units. DREAM reports OS wall-clock nanoseconds directly (native unit
-/// == nanosecond), which is the value `system_time/0` denotes.
+/// native units from the same corrected monotonic owner and published offset.
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 0, cost = 1)]
 pub fn bif_system_time_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_integer(call, args, os_system_time_ns())
+    selected_clock_sample(
+        call,
+        args,
+        vm_clock_observation().map(|clock| clock.system_ns),
+    )
 }
 
-/// `erlang:system_time/1` -- OS system time in the given unit.
+/// `erlang:system_time/1` converts one paired VM system-time observation.
 ///
 /// Uses OTP's exact positive frequency and floor conversion, including
 /// bignum frequencies and results. Invalid units raise `badarg`.
@@ -3618,12 +3617,10 @@ pub fn bif_system_time_0_selected<'call>(
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 1, cost = 1)]
 pub fn bif_system_time_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
+    call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
-        native_ticks: os_system_time_ns(),
-    }))
+    selected_clock_seed(call, vm_clock_observation().map(|clock| clock.system_ns))
 }
 
 /// `os:system_time/0` -- OS wall-clock time in native units (nanoseconds).
@@ -3959,17 +3956,9 @@ pub fn bif_os_perf_counter_0_selected<'call>(
     selected_clock_integer(call, args, monotonic_time_ns())
 }
 
-/// `erlang:time_offset/0` -- offset between monotonic and system time, native units.
-///
-/// Returns the fixed offset captured on first use, in native units
-/// (nanoseconds). Production system-time getters independently read the OS
-/// wall clock, so this value does not maintain OTP's identity
-/// `system_time == monotonic_time + time_offset` after a wall-clock adjustment.
-/// Virtual test clocks do maintain that identity using this fixed offset.
-///
-/// Offset adjustment and clock-service change notifications are not
-/// implemented. The reported time-warp configuration does not establish
-/// that those behaviors are available.
+/// `erlang:time_offset/0` returns the VM's currently published system-to-
+/// monotonic offset in nanoseconds. It shares its owner with timer deadlines
+/// and `erlang:system_time`, including the existing virtual test override.
 ///
 /// OTP source: `erl_time_sup.c` `time_offset_0` / `get_time_offset`.
 
@@ -3978,7 +3967,11 @@ pub fn bif_time_offset_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_integer(call, args, time_epoch().offset_ns)
+    selected_clock_sample(
+        call,
+        args,
+        vm_clock_observation().map(|clock| clock.offset_ns),
+    )
 }
 
 /// `erlang:time_offset/1` -- time offset in the given unit.
@@ -3991,12 +3984,10 @@ pub fn bif_time_offset_0_selected<'call>(
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 1, cost = 1)]
 pub fn bif_time_offset_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
+    call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
-        native_ticks: time_epoch().offset_ns,
-    }))
+    selected_clock_seed(call, vm_clock_observation().map(|clock| clock.offset_ns))
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]

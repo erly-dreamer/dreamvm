@@ -244,6 +244,10 @@ pub enum VmError {
     #[error("module activation error: {0}")]
     ModuleActivation(#[from] dreamvm_sched::PortableModuleBatchActivationError),
 
+    /// Host clock qualification failed before scheduler construction.
+    #[error("clock initialization error: {0}")]
+    ClockInitialization(#[from] dreamvm_bif_erlang::vm_registries::ClockError),
+
     /// Exact direct-process admission rejected the validated entry.
     #[error("direct scheduler admission error: {0}")]
     DirectSpawn(#[from] dreamvm_sched::DirectSpawnError),
@@ -264,6 +268,7 @@ enum EntryThreadError {
     Scheduler(String),
     Atom(dreamvm_atom_table::AtomTableError),
     Activation(dreamvm_sched::PortableModuleBatchActivationError),
+    Clock(dreamvm_bif_erlang::vm_registries::ClockError),
     Spawn(dreamvm_sched::DirectSpawnError),
 }
 
@@ -297,6 +302,7 @@ impl EntryThreadError {
             VmError::AtomTableError(error) => Self::Atom(error),
             VmError::ModuleActivation(error) => Self::Activation(error),
             VmError::DirectSpawn(error) => Self::Spawn(error),
+            VmError::ClockInitialization(error) => Self::Clock(error),
         }
     }
 
@@ -321,6 +327,7 @@ impl EntryThreadError {
             Self::Atom(error) => VmError::AtomTableError(error),
             Self::Activation(error) => VmError::ModuleActivation(error),
             Self::Spawn(error) => VmError::DirectSpawn(error),
+            Self::Clock(error) => VmError::ClockInitialization(error),
         }
     }
 }
@@ -486,32 +493,28 @@ impl SchedulerSeed {
             dreamvm_sched::Scheduler,
             dreamvm_sched::ModuleDispatchSnapshot,
         ),
-        dreamvm_sched::PortableModuleBatchActivationError,
+        VmError,
     > {
         self.try_build_persistent_scheduler_with(None)
     }
 
     /// Build a persistent scheduler with an explicitly owned BEAM environment.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the seed's portable module batch cannot be activated. The
-    /// public [`SchedulerSeed`] surface cannot add portable module input, so
-    /// rejection indicates an internal scheduler-construction invariant
-    /// violation.
+    /// Returns host clock qualification or portable module activation failure
+    /// before publishing the scheduler to its runtime owner.
     #[must_use]
     pub fn build_persistent_scheduler_with_environment(
         &self,
         environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
-    ) -> dreamvm_sched::Scheduler {
-        let (scheduler, _dispatch) = self
-            .try_build_persistent_scheduler_with(Some(environment))
-            .expect("a public SchedulerSeed carries no portable module input");
+    ) -> Result<dreamvm_sched::Scheduler, VmError> {
+        let (scheduler, _dispatch) = self.try_build_persistent_scheduler_with(Some(environment))?;
         // The joined activation transaction already published this snapshot
         // into the scheduler's module registry. Long-lived schedulers resolve
         // through that registry rather than retaining a second construction
         // snapshot.
-        scheduler
+        Ok(scheduler)
     }
 
     fn try_build_persistent_scheduler_with(
@@ -522,7 +525,7 @@ impl SchedulerSeed {
             dreamvm_sched::Scheduler,
             dreamvm_sched::ModuleDispatchSnapshot,
         ),
-        dreamvm_sched::PortableModuleBatchActivationError,
+        VmError,
     > {
         // ADR 0036: the construction-time capability set gates which
         // capability-tagged `#[bif]`s enter this VM's table. Empty on production,
@@ -568,7 +571,7 @@ impl SchedulerSeed {
                     self.runtime_limits,
                 )
             }
-        };
+        }?;
         sched
             .vm_registries()
             .set_debugger_enabled(self.debugger_enabled);

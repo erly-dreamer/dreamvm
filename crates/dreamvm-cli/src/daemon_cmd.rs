@@ -4179,15 +4179,23 @@ async fn run_node(
             .ok()?;
         Some(dreamvm_jit_cranelift::native_code_service_factory().build(plan))
     });
-    let mut scheduler = match native_code_service {
-        Some(service) => Scheduler::with_environment_and_native_code_service(
-            atom_table,
-            bif_table,
-            environment,
-            service,
-        ),
-        None => Scheduler::with_environment(atom_table, bif_table, environment),
+    let clock_flags = collect_vm_args_flags(&args, effective_vm_args)?;
+    let clock_mode = match clock_flags.time_warp_mode.map(|mode| mode.as_atom_name()) {
+        Some("no_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::No,
+        Some("single_time_warp") => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Single,
+        _ => dreamvm_bif_erlang::vm_registries::TimeWarpMode::Multi,
     };
+    let clock = Arc::new(
+        dreamvm_bif_erlang::vm_registries::VmClock::new(clock_mode)
+            .map_err(|error| DaemonError::load(error.to_string()))?,
+    );
+    let mut scheduler = Scheduler::with_environment_clock_and_native_code_service(
+        atom_table,
+        bif_table,
+        environment,
+        native_code_service,
+        clock,
+    );
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
         scheduler
@@ -8738,19 +8746,8 @@ fn configure_vm_flags(
         None => {}
     }
 
-    // +C no_time_warp|single_time_warp|multi_time_warp: install the node's
-    // time-warp mode so `erlang:system_info(time_warp_mode)` reports it and the
-    // coupled `time_offset` / `tolerant_timeofday` reads follow (derived in
-    // dreamvm-interp). Absent (None) leaves the OTP 29 default in place
-    // (multi_time_warp). OTP source: `erl_init.c::early_init` parses `+C` into
-    // the time-offset mode; there is no runtime `system_flag` counterpart.
-    if let Some(mode) = vm_flags.time_warp_mode {
-        // The name is already validated by parse_vm_flags (a bad `+C` value went
-        // to the unknown list), so the setter always accepts it here.
-        let name = mode.as_atom_name();
-        dreamvm_process::set_time_warp_mode(name);
-        tracing::info!(time_warp_mode = name, "+C: time-warp mode set");
-    }
+    // +C is consumed by the original clock constructor before scheduler
+    // construction. Runtime flag application does not mutate clock policy.
 
     // standard_io / standard_error default encoding: OTP 29 defaults the device
     // to `unicode` when the host's *installed* LC_CTYPE locale has a UTF-8

@@ -1,5 +1,9 @@
 # dreamvm
 
+Persistent scheduler construction propagates host clock qualification through
+`VmError::ClockInitialization`, before runtime publication. The environment
+builder returns a result rather than assuming host clock support.
+
 
 Layer: 7
 

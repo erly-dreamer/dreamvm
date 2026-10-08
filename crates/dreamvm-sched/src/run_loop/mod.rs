@@ -2413,6 +2413,7 @@ fn plan_running_gc_roots(
 struct VmGlobalGuard {
     vm: Option<Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>>,
     clock: Option<Arc<dreamvm_timer::VirtualClock>>,
+    vm_clock: Option<Arc<dreamvm_timer::VmClock>>,
     socket: Option<Arc<socket_delivery::SocketDeliveryRegistry>>,
     resource: Option<resource_registry::ResourceOwnerContextSnapshot>,
     inbox: Option<Arc<native_message_inbox::NativeMessageInbox>>,
@@ -2480,6 +2481,7 @@ impl VmGlobalGuard {
         Self {
             vm: dreamvm_bif_erlang::vm_registries::snapshot_current_vm(),
             clock: dreamvm_timer::snapshot_virtual_clock(),
+            vm_clock: dreamvm_timer::snapshot_vm_clock(),
             socket: socket_delivery::current_registry(),
             resource: Some(resource_registry::snapshot_current_context()),
             inbox: native_message_inbox::current_inbox(),
@@ -2498,6 +2500,7 @@ impl VmGlobalGuard {
 impl Drop for VmGlobalGuard {
     fn drop(&mut self) {
         dreamvm_bif_erlang::vm_registries::restore_current_vm(self.vm.take());
+        dreamvm_timer::restore_vm_clock(self.vm_clock.take());
         match self.clock.take() {
             Some(clock) => dreamvm_timer::set_virtual_clock(clock),
             None => dreamvm_timer::clear_virtual_clock(),
@@ -3932,6 +3935,7 @@ impl Scheduler {
     fn install_vm_globals(&self) -> VmGlobalGuard {
         let guard = VmGlobalGuard::snapshot();
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+        dreamvm_timer::set_vm_clock(Arc::clone(&self.env.vm_registries.clock));
         // Pillar-3 virtual clock: only a test-capability VM installs one, so a
         // production VM's `dreamvm_timer::now_ns()` keeps its unchanged real-clock
         // path (the thread-local stays absent).

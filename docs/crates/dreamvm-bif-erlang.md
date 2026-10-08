@@ -1,5 +1,10 @@
 # dreamvm-bif-erlang
 
+VM registry construction is fallible and owns one mandatory paired clock.
+The original virtual test clock is bound to that same owner; it does not seed
+from an independent process epoch. No optional active clock or startup
+fallback remains in registry composition.
+
 Selected session destruction retires each original pattern, tracer and
 process or Port association independently after releasing the registry guard.
 An explicit destroy preadmits original registry source storage before staging
@@ -338,7 +343,10 @@ providers return the nanosecond frequency of DREAM's native clock through
 lexical scalar terminals. They replace the owning-term callbacks while
 preserving the values used by OTP's `erlang.erl` time conversions.
 Selected zero-argument `erlang` and `os` clock getters install exact signed
-clock values in the caller's destination. Unit-converting `/1` getters retain
+clock values in the caller's destination. `erlang:system_time` and
+`time_offset` observe the original paired VM clock, including the same virtual
+override used by timer deadlines. The process-global initial offset is removed.
+`os:system_time` continues to sample the host wall clock in production. Unit-converting `/1` getters retain
 one native tick sample and the unit root through a bounded yielding
 conversion. They admit positive arbitrary-size frequencies, floor signed
 results exactly, and install the result before retiring the source.

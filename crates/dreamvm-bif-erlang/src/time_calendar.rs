@@ -115,7 +115,10 @@ pub fn calendar_to_posix(y: i64, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64
 /// production VM it reads the OS wall clock unchanged.
 pub fn os_system_time_us() -> i64 {
     if dreamvm_timer::virtual_clock_enabled() {
-        return dreamvm_timer::now_ns().saturating_add(crate::stdlib::time_offset_ns()) / 1_000;
+        return crate::stdlib::vm_clock_observation()
+            .expect("an enabled VM override has its original paired clock")
+            .system_ns
+            / 1_000;
     }
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()

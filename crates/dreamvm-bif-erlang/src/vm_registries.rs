@@ -31,6 +31,8 @@
 //! and the `Scheduler` owns one `Arc` of each alongside the `Arc<VmRegistries>`
 //! here, installing all three into thread-locals at slot start.
 
+pub use dreamvm_timer::{ClockError, TimeWarpMode, VmClock};
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -424,6 +426,8 @@ pub struct CookieStore {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// The sole paired clock shared by this VM and all sibling schedulers.
+    pub clock: Arc<dreamvm_timer::VmClock>,
     /// Per-VM source for `erlang:unique_integer/{0,1}`.
     pub(crate) unique_integer_counter: AtomicU64,
     /// Canonical VM identity domain for references minted by selected BIFs.
@@ -1121,7 +1125,7 @@ impl VmRegistries {
     }
 
     /// Create an empty per-VM registry set.
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, dreamvm_timer::ClockError> {
         Self::with_spawn_defaults(Arc::new(SpawnDefaultsStore::new()))
     }
 
@@ -1289,7 +1293,9 @@ impl VmRegistries {
     }
 
     /// Create registries around an explicitly owned spawn-default store.
-    pub fn with_spawn_defaults(spawn_defaults: Arc<SpawnDefaultsStore>) -> Self {
+    pub fn with_spawn_defaults(
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::with_spawn_defaults_and_environment(
             spawn_defaults,
             Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
@@ -1300,7 +1306,7 @@ impl VmRegistries {
     pub fn with_spawn_defaults_and_environment(
         spawn_defaults: Arc<SpawnDefaultsStore>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-    ) -> Self {
+    ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::with_spawn_defaults_environment_and_identity(
             spawn_defaults,
             environment,
@@ -1319,6 +1325,25 @@ impl VmRegistries {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         identity_domain: dreamvm_term::VmIdentityDomain,
+    ) -> Result<Self, dreamvm_timer::ClockError> {
+        let clock = Arc::new(dreamvm_timer::VmClock::new(
+            dreamvm_timer::TimeWarpMode::Multi,
+        )?);
+        Ok(Self::with_spawn_defaults_environment_identity_and_clock(
+            spawn_defaults,
+            environment,
+            identity_domain,
+            clock,
+        ))
+    }
+
+    /// Construct registries using an already qualified original VM clock.
+    #[doc(hidden)]
+    pub fn with_spawn_defaults_environment_identity_and_clock(
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+        identity_domain: dreamvm_term::VmIdentityDomain,
+        clock: Arc<dreamvm_timer::VmClock>,
     ) -> Self {
         let atomics_magic_references =
             crate::erts_internal::AtomicsMagicReferenceDomain::new(identity_domain.clone());
@@ -1344,7 +1369,10 @@ impl VmRegistries {
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),
             debugger_enabled: AtomicBool::new(false),
-            virtual_clock: std::sync::Arc::new(dreamvm_timer::VirtualClock::new()),
+            virtual_clock: Arc::new(dreamvm_timer::VirtualClock::for_vm_clock(Arc::clone(
+                &clock,
+            ))),
+            clock,
             virtual_clock_capable: std::sync::atomic::AtomicBool::new(false),
             test_capabilities: RwLock::new(Vec::new()),
             live_node: RwLock::new(None),
@@ -1461,12 +1489,6 @@ mod selected_profile_order_tests {
         vm.commit_selected_system_profile_delivery(first);
         assert!(vm.selected_system_profile_may_deliver(last));
         vm.commit_selected_system_profile_delivery(last);
-    }
-}
-
-impl Default for VmRegistries {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
