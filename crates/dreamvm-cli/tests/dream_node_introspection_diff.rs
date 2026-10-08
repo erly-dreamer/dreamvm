@@ -83,7 +83,10 @@ const PROBE_BODY: &str = r#"
     Pr("nodes2_repeated_types",
        nodes(lists:duplicate(130, this), #{connection_id => true, node_type => true})
        =:= nodes(this, #{connection_id => true, node_type => true})),
-    Pr("nodes2_info", nodes(this, #{connection_id => true, node_type => true})),
+    %% Flatmap atom-key order uses node-local atom indices (erl_utils.h).
+    %% Compare every metadata entry while still requiring a map per node.
+    Pr("nodes2_info", [{N, lists:sort(maps:to_list(Info))} ||
+                      {N, Info} <- nodes(this, #{connection_id => true, node_type => true})]),
     Pr("nodes2_empty", nodes(this, #{})),
     Pr("nodes_badarg", S(fun() -> nodes(bogus) end)),
     Pr("nodes_listbadarg", S(fun() -> nodes([visible, bogus]) end)),
