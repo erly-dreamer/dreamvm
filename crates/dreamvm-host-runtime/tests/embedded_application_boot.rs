@@ -455,7 +455,10 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
     // and controller work. Expiry guarantees no minimum callback progress;
     // any completed lines must still be an exact prefix of the ordered work.
     assert!(
-        matches!(observed.as_str(), "" | "hook\n" | "hook\nblocking_started\n"),
+        matches!(
+            observed.as_str(),
+            "" | "hook\n" | "hook\nblocking_started\n"
+        ),
         "timed-out shutdown preserves completed callback order: {observed:?}"
     );
 }
