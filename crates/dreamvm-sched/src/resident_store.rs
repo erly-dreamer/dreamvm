@@ -9629,7 +9629,7 @@ mod tests {
     #[test]
     fn overlapping_prepared_actions_coalesce_at_publication() {
         let mut fixture = Fixture::new();
-        let (pid, address) = fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
         let first = fixture
             .store
             .prepare_pending_pid(&pid, PendingResidentKind::Action)
