@@ -29555,6 +29555,12 @@ impl RegionSetOwner {
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_fragment_relocation_rejection)?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
+            // This scratch is the original unpublished output cohort. Defer
+            // scratch refusal until source qualification has established that
+            // every origin survives, preserving the original miss precedence.
+            let mut outputs = Vec::new();
+            let output_scratch_ready =
+                outputs.try_reserve_exact(count).is_ok() && has_exact_capacity(&outputs, count);
             for index in 0..count {
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
@@ -29569,13 +29575,14 @@ impl RegionSetOwner {
                     ));
                 }
                 let mut lookup_failure = None;
+                let mut reused_word = None;
                 let mut lookup_work = 0_usize;
                 let mut qualification_work = 0_usize;
                 let reused = selection.qualify_reused_roots(lease, |qualification, vm, fragment, root| {
                     match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root, |work| {
                         lookup_work = lookup_work.saturating_add(work);
                     }) {
-                        Ok(word) => Ok(word.is_some()),
+                        Ok(word) => { reused_word = word; Ok(word.is_some()) },
                         Err(failure) => { lookup_failure = Some(failure); Err(super::super::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
                     }
                 }, |work| qualification_work = qualification_work.saturating_add(work));
@@ -29587,68 +29594,38 @@ impl RegionSetOwner {
                 if !reused.map_err(|_| FragmentHeapCopyRejection::InvalidRoot)? {
                     return Ok(None);
                 }
+                if output_scratch_ready {
+                    let word = selection
+                        .with_reused_output(
+                            |inline| match inline {
+                                ActivatedModuleLiteralInline::Small(value) => self
+                                    .small_word(*value)
+                                    .map_err(|_| FragmentHeapCopyRejection::Destination),
+                                ActivatedModuleLiteralInline::Atom(atom) => self
+                                    .atom_word(atom)
+                                    .map_err(|_| FragmentHeapCopyRejection::Destination),
+                                ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
+                            },
+                            |_, _, _, _| {
+                                // The same immutable selection just qualified this
+                                // exact source root and its current destination word.
+                                reused_word.ok_or(FragmentHeapCopyRejection::InvalidReference)
+                            },
+                        )
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)??;
+                    // The source loan and destination binding remain immutable
+                    // until final publication validation; retain this qualified
+                    // word instead of repeating its qualification and lookup.
+                    outputs.push(word);
+                }
             }
             copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
             faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
             faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch)?;
-            let mut outputs = Vec::new();
-            outputs
-                .try_reserve_exact(count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            if !has_exact_capacity(&outputs, count) {
+            if !output_scratch_ready {
                 return Err(FragmentHeapCopyRejection::Allocation);
             }
             for index in 0..count {
-                // Charge selection work separately from actual visited origins.
-                charge(128);
-                let selection =
-                    select(index).map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
-                if !selection.matches_reuse_vm(lease) {
-                    return Err(FragmentHeapCopyRejection::Admission(
-                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
-                    ));
-                }
-                let mut failure = None;
-                let mut reused_word = None;
-                let mut lookup_work = 0_usize;
-                let mut qualification_work = 0_usize;
-                let qualified = selection.qualify_reused_roots(lease, |qualification, vm, fragment, root| {
-                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root, |work| {
-                        lookup_work = lookup_work.saturating_add(work);
-                    }) {
-                        Ok(word) => {
-                            reused_word = word;
-                            Ok(word.is_some())
-                        },
-                        Err(error) => { failure = Some(error); Err(super::super::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
-                    }
-                }, |work| qualification_work = qualification_work.saturating_add(work));
-                charge(lookup_work.saturating_add(qualification_work));
-                if let Some(failure) = failure {
-                    return Err(failure);
-                }
-                if !qualified.map_err(|_| FragmentHeapCopyRejection::InvalidRoot)? {
-                    return Ok(None);
-                }
-                let word = selection
-                    .with_reused_output(
-                        |inline| match inline {
-                            ActivatedModuleLiteralInline::Small(value) => self
-                                .small_word(*value)
-                                .map_err(|_| FragmentHeapCopyRejection::Destination),
-                            ActivatedModuleLiteralInline::Atom(atom) => self
-                                .atom_word(atom)
-                                .map_err(|_| FragmentHeapCopyRejection::Destination),
-                            ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
-                        },
-                        |_, _, _, _| {
-                            // The same immutable selection just qualified this
-                            // exact source root and its current destination word.
-                            reused_word.ok_or(FragmentHeapCopyRejection::InvalidReference)
-                        },
-                    )
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)??;
-                outputs.push(word);
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(index + 1))?;
             }
             let outputs = finish_exact_box(outputs, count)
@@ -29870,7 +29847,7 @@ impl RegionSetOwner {
                     &copy_faults,
                     &source,
                     &lease.vm_identity_domain(),
-                    Some((&sources[..index], &plans)),
+                    (!plans.is_empty()).then_some((&sources[..index], &plans)),
                     first_resident_miss
                         .filter(|(source_index, _)| *source_index == index)
                         .map(|(_, root)| root),
