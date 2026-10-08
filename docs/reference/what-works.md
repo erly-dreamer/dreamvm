@@ -116,8 +116,9 @@ ok = gen_tcp:close(Listener).
 ```
 
 Connected TCP sockets report `connected` and `open`; UDP sockets report
-`open`. The current backend does not report transient accepting, connecting,
-or driver busy states.
+`open`. Pending accepts report accepting state, including the retained
+multiple-accept cohort. The current backend does not report transient
+connecting or driver busy states.
 
 Setting `line_delimiter` changes line framing, while querying it with
 `inet:getopts(Socket, [line_delimiter])` returns `{error, einval}`, as in OTP.

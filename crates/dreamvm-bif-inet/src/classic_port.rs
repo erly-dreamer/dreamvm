@@ -589,13 +589,7 @@ impl ClassicPortResource {
     pub(crate) fn control_descriptor_status(&self) -> Option<u32> {
         match &self.resource {
             ClassicResource::Listener(resource) => resource
-                .with_value(|state| {
-                    if state.clone_inner().kind().is_some() {
-                        1 | 8
-                    } else {
-                        0
-                    }
-                })
+                .with_value(|state| state.clone_inner().descriptor_status())
                 .ok(),
             ClassicResource::Connected(resource) => resource
                 .with_value(|state| {

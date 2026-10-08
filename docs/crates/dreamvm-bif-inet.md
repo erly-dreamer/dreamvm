@@ -1850,10 +1850,19 @@ connected TCP or UDP allocation and its durable close state. The raw reply
 uses the pinned four-byte descriptor grammar and existing admitted control
 activity/result carrier. INET_F_ACTIVE denotes connection establishment,
 independent of active delivery credit. No placeholder linked driver supplies
-classic metadata. This current query covers completed descriptor births;
-transient accepting/connecting and driver busy state remain unrepresented by
-the existing classic backend and require their original operation joins.
+classic metadata. This query covers completed descriptor births and pending
+accepts through the original listener membership described below.
+Transient connecting and driver busy state remain unrepresented by the
+existing classic backend and require their original operation joins.
 
 Canonical classic GETOPTS rejects `line_delimiter` with `einval`, as pinned
 OTP `inet_fill_opts` does. Its accepted SETOPTS value still controls the
 original line framing source; setter support does not imply query support.
+
+GETSTATUS accepting state belongs to the original shared listener descriptor.
+An accept which first polls pending admits an RAII membership; concurrent
+accepts retain multi-accept mode until the cohort empties, as inet_drv's
+ACCEPT and tcp_inet_input paths do. Completion, timeout and cancellation
+withdraw that same membership. Close still empties the original descriptor
+and wakes its waiters; closed status takes precedence over retained accepts.
+Driver BUSY remains outside this join.

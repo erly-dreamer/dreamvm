@@ -609,16 +609,92 @@ fn unsupported_for_sctp() -> std::io::Error {
 /// the same signal for the connected-socket read path and for the same reason.
 pub(crate) struct ListenerShared {
     /// The live descriptor; `None` once the listener has been closed.
-    kind: std::sync::Mutex<Option<ListenerKind>>,
+    state: std::sync::Mutex<ListenerDescriptorState>,
     /// Wakes every accept parked on this listener when it is closed.
     closed: tokio::sync::Notify,
+}
+
+struct ListenerDescriptorState {
+    kind: Option<ListenerKind>,
+    pending_accepts: usize,
+    multi_accepting: bool,
+}
+
+struct ListenerAcceptMembership<'a> {
+    cell: &'a ListenerShared,
+    admitted: bool,
+}
+
+impl ListenerAcceptMembership<'_> {
+    fn admit(&mut self) {
+        if self.admitted {
+            return;
+        }
+        let mut state = self
+            .cell
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.kind.is_none() {
+            return;
+        }
+        state.pending_accepts = state
+            .pending_accepts
+            .checked_add(1)
+            .expect("pending accepts are bounded by admitted operations");
+        if state.pending_accepts > 1 {
+            state.multi_accepting = true;
+        }
+        self.admitted = true;
+    }
+}
+
+impl Drop for ListenerAcceptMembership<'_> {
+    fn drop(&mut self) {
+        if !self.admitted {
+            return;
+        }
+        let mut state = self
+            .cell
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending_accepts -= 1;
+        if state.pending_accepts == 0 {
+            state.multi_accepting = false;
+        }
+    }
 }
 
 impl ListenerShared {
     /// Clone the live descriptor out from under the mutex, or `None` if the
     /// listener has been closed. Never held across an `.await`.
     pub(crate) fn kind(&self) -> Option<ListenerKind> {
-        self.kind.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kind
+            .clone()
+    }
+}
+
+impl ListenerShared {
+    pub(crate) fn descriptor_status(&self) -> u32 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.kind.is_none() {
+            return 0;
+        }
+        1 | 8
+            | if state.pending_accepts == 0 {
+                0
+            } else if state.multi_accepting {
+                32 | 256
+            } else {
+                32
+            }
     }
 }
 
@@ -745,7 +821,11 @@ impl ListenerState {
         Self {
             port_activity: None,
             inner: Arc::new(ListenerShared {
-                kind: std::sync::Mutex::new(Some(listener)),
+                state: std::sync::Mutex::new(ListenerDescriptorState {
+                    kind: Some(listener),
+                    pending_accepts: 0,
+                    multi_accepting: false,
+                }),
                 closed: tokio::sync::Notify::new(),
             }),
             local_addr,
@@ -882,13 +962,37 @@ pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std:
     let Some(kind) = cell.kind() else {
         return Err(listener_closed_error());
     };
+    let mut membership = ListenerAcceptMembership {
+        cell,
+        admitted: false,
+    };
+    let already_accepting = cell
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pending_accepts
+        != 0;
+    if already_accepting {
+        membership.admit();
+    }
+    let operation = async {
+        match &kind {
+            ListenerKind::Tcp(l) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
+            ListenerKind::Unix(l) => l.accept().await.map(|(s, _)| AcceptedStream::Unix(s)),
+        }
+    };
+    tokio::pin!(operation);
+    // Like inet_drv ACCEPT, an immediately completed first accept never
+    // installs pending membership. Multi-accept mode persists until empty.
+    let accepted = std::future::poll_fn(|cx| {
+        let result = std::future::Future::poll(operation.as_mut(), cx);
+        if result.is_pending() {
+            membership.admit();
+        }
+        result
+    });
     tokio::select! {
-        accepted = async {
-            match &kind {
-                ListenerKind::Tcp(l) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
-                ListenerKind::Unix(l) => l.accept().await.map(|(s, _)| AcceptedStream::Unix(s)),
-            }
-        } => accepted,
+        accepted = accepted => accepted,
         () = &mut closed => Err(listener_closed_error()),
     }
 }
@@ -902,7 +1006,12 @@ pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std:
 ///
 /// OTP: `gen_tcp:close/1`.
 pub fn listener_close(cell: &ListenerCell) {
-    let _ = cell.kind.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _ = cell
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .kind
+        .take();
     cell.closed.notify_waiters();
 }
 
