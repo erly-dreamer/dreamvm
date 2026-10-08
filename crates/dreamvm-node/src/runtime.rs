@@ -1008,11 +1008,6 @@ fn publish_worker_ops(
         }
     }
 
-    let exits = scheduler.dist_outbox().take_exits();
-    if !exits.is_empty() {
-        publish!(WorkerDistOp::Exits(exits));
-    }
-
     let spawn_requests = scheduler.dist_outbox().take_spawn_requests();
     if !spawn_requests.is_empty() {
         publish!(WorkerDistOp::SpawnRequests(spawn_requests));
@@ -1021,6 +1016,13 @@ fn publish_worker_ops(
     let spawn_replies = scheduler.dist_outbox().take_spawn_replies();
     if !spawn_replies.is_empty() {
         publish!(WorkerDistOp::SpawnReplies(spawn_replies));
+    }
+
+    // The existing worker FIFO returns after staging SpawnReplies and does
+    // not consume later exits while that original reply remains pending.
+    let exits = scheduler.dist_outbox().take_exits();
+    if !exits.is_empty() {
+        publish!(WorkerDistOp::Exits(exits));
     }
 
     let spawn_links = scheduler.dist_outbox().take_spawn_links();

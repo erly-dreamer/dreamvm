@@ -2258,16 +2258,20 @@ impl DreamNode {
         if admit_later_outbound {
             flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
             flush_pending_dist_demonitors(self, scheduler).await;
-            flush_pending_dist_exits(self, scheduler).await;
-            flush_pending_dist_spawn_requests(self, scheduler).await;
+            // Reply admission installs the connection's incoming monitor/link
+            // before an already completed child can emit its reverse terminal.
             flush_pending_dist_spawn_req_replies(self, scheduler).await;
-            flush_pending_dist_spawn_links(self, scheduler).await;
-            flush_pending_dist_spawn_monitors(self, scheduler).await;
-            flush_pending_dist_name_monitor_binds(self, scheduler);
-            flush_pending_dist_relationship_noprocs(self, scheduler).await;
-            flush_pending_dist_link_exits(self, scheduler).await;
-            flush_pending_dist_unlinks(self, scheduler).await;
-            flush_pending_dist_noproc_replies(self, scheduler).await;
+            if !self.selected_dist_outbound_pending() {
+                flush_pending_dist_exits(self, scheduler).await;
+                flush_pending_dist_spawn_requests(self, scheduler).await;
+                flush_pending_dist_spawn_links(self, scheduler).await;
+                flush_pending_dist_spawn_monitors(self, scheduler).await;
+                flush_pending_dist_name_monitor_binds(self, scheduler);
+                flush_pending_dist_relationship_noprocs(self, scheduler).await;
+                flush_pending_dist_link_exits(self, scheduler).await;
+                flush_pending_dist_unlinks(self, scheduler).await;
+                flush_pending_dist_noproc_replies(self, scheduler).await;
+            }
         }
 
         self.drain_busy_dist_suspends(&inbox);

@@ -11,7 +11,8 @@
 //! 2. The selected daemon drive sends `DOP_SPAWN_REPLY`. The initiator observes
 //!    flag bit 1
 //!    (`ERTS_DIST_SPAWN_FLAG_MONITOR`) set and bit 0 (link) clear.
-//! 3. The scheduler-owned child exits through `terminate_process`; the
+//! 3. The scheduler-owned child exits through `terminate_process` before
+//!    the queued reply is driven; the
 //!    initiator observes a `DOP_MONITOR_P_EXIT` for the spawn ref. The selected
 //!    reply commit must have installed the connection monitor record.
 //!
@@ -133,34 +134,6 @@ async fn await_spawn_reply_flags(conn: &mut DistConnection, request_ref: &ErlRef
     panic!("initiator never received a SPAWN_REPLY for the request ref");
 }
 
-/// Poll the initiator until a `MonitorPExit` for `ref_` arrives. Returns true
-/// if seen within the budget.
-///
-/// The `from` carried on the wire is the dying child's pid resolved to the
-/// node's registered (node, creation) at encode time (C4c), so we correlate on
-/// the monitor ref -- the stable key OTP also keys the monitor on -- and assert
-/// only that `from` is a pid, not a specific (node, creation).
-async fn saw_monitor_p_exit(conn: &mut DistConnection, ref_: &ErlRef) -> bool {
-    for _ in 0..50 {
-        if let Ok(events) = conn.poll_with_timeout(Duration::from_millis(20)).await {
-            for event in events {
-                if let DistEvent::Message(msg) = event
-                    && let DistMessage::PayloadMonitorPExit { from, ref_: r, .. } = *msg
-                    && &r == ref_
-                {
-                    assert!(
-                        matches!(from, MonitorTarget::Pid(_)),
-                        "MONITOR_P_EXIT from must be a pid; got {from:?}"
-                    );
-                    return true;
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    false
-}
-
 fn spawn_ref(peer_node: &str, id: &[u32]) -> ErlRef {
     ErlRef::new(
         erly_symbols::Atom::from_utf8(peer_node.as_bytes()).expect("valid node atom"),
@@ -240,32 +213,62 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
         false,
         true,
     );
-    drive_selected_reply(&mut node, &mut scheduler).await;
-
-    let (link_flag, monitor_flag) = await_spawn_reply_flags(&mut initiator, &request_ref).await;
-    assert!(
-        monitor_flag,
-        "monitor-option reply must set ERTS_DIST_SPAWN_FLAG_MONITOR (bit 1)"
-    );
-    assert!(
-        !link_flag,
-        "monitor-only reply must leave the link bit clear"
-    );
-
-    // The child exits: the connection's `dist_monitors` entry must drive
-    // a DOP_MONITOR_P_EXIT to the remote watcher (the requester).
+    // Select the original child terminal while its successful spawn reply is
+    // still queued. Reverse DOWN must wait for the retained reply admission.
     scheduler.terminate_process(&child, ExitReason::Normal);
     drive_selected_reply(&mut node, &mut scheduler).await;
-    assert!(
-        !scheduler.test_contains_resident(&child),
-        "the original child exit must complete before observing its remote DOWN"
-    );
 
-    assert!(
-        saw_monitor_p_exit(&mut initiator, &request_ref).await,
-        "child exit must fire DOP_MONITOR_P_EXIT to the remote watcher \
-         (proves selected reply commit recorded the monitor in dist_monitors)"
+    // A single transport read can contain both frames. Inspect its original
+    // event FIFO together rather than discarding the suffix after the reply.
+    let mut flags = None;
+    let mut saw_down = false;
+    for _ in 0..50 {
+        if let Ok(events) = initiator.poll_with_timeout(Duration::from_millis(20)).await {
+            for event in events {
+                let DistEvent::Message(message) = event else {
+                    continue;
+                };
+                match *message {
+                    DistMessage::SpawnReply {
+                        request_id,
+                        flags: reply_flags,
+                        ..
+                    } if request_id == request_ref => {
+                        assert!(flags.is_none(), "original reply publishes once");
+                        flags = Some((reply_flags.link_setup, reply_flags.monitor_setup));
+                    }
+                    DistMessage::PayloadMonitorPExit {
+                        from,
+                        ref_: reference,
+                        ..
+                    } if reference == request_ref => {
+                        assert!(
+                            flags.is_some(),
+                            "spawn reply precedes original reverse DOWN"
+                        );
+                        assert!(matches!(from, MonitorTarget::Pid(_)));
+                        assert!(!saw_down, "original reverse DOWN publishes once");
+                        saw_down = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if flags.is_some() && saw_down {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        flags,
+        Some((false, true)),
+        "original monitor-only reply flags"
     );
+    assert!(
+        saw_down,
+        "the completed child retains its original remote DOWN"
+    );
+    assert!(!scheduler.test_contains_resident(&child));
 
     let _ = initiator.close().await;
 }

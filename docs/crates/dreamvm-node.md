@@ -830,3 +830,12 @@ the physical PortTable: controller ports()/port_info and +Q participation
 require an actual driver lifecycle join, not a fabricated classic-driver row.
 OTP dist.c accepts Port or PID controllers; Port-backed controllers are real
 driver Ports. This numeric identity cut does not claim that resource parity.
+
+Successful spawn replies retain their original ingress until frame admission
+has installed the connection monitor/link. The default driver leaves later
+explicit Exit2 and natural reverse monitor/link terminal sources in the
+original scheduler outbox while that reply is pending, including backpressure
+and allocation retry. Busy notifications, transport flushing, inbound polling
+and peer teardown continue. Worker collection publishes replies before explicit
+exits; the existing worker FIFO stops at staged replies and preserves later
+terminal sources until the same admission settles or the peer is lost.
