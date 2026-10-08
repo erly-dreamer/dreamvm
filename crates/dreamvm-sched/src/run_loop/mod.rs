@@ -73,8 +73,8 @@ const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
 #[cfg(feature = "test-observability")]
 pub(crate) mod direct_yield_observation {
-    use std::cell::RefCell;
     use dreamvm_term::Pid;
+    use std::cell::RefCell;
 
     thread_local! {
         static ACTIVE: RefCell<Option<(Pid, usize)>> = const { RefCell::new(None) };
@@ -82,7 +82,9 @@ pub(crate) mod direct_yield_observation {
 
     pub(crate) fn record(pid: &Pid) {
         ACTIVE.with_borrow_mut(|active| {
-            if let Some((target, count)) = active && target == pid {
+            if let Some((target, count)) = active
+                && target == pid
+            {
                 *count += 1;
             }
         });
@@ -210,11 +212,21 @@ impl SlotReductionAccounting {
         self.open = true;
     }
 
+    fn current_spent(&self, fcalls: i32) -> u64 {
+        if self.open {
+            (LatencyPolicy::SLOT_BUDGET as i64 - fcalls as i64).max(0) as u64
+        } else {
+            0
+        }
+    }
+
     fn take_spent(&mut self, fcalls: i32) -> Option<u64> {
-        if !std::mem::replace(&mut self.open, false) {
+        if !self.open {
             return None;
         }
-        Some((LatencyPolicy::SLOT_BUDGET as i64 - fcalls as i64).max(0) as u64)
+        let spent = self.current_spent(fcalls);
+        self.open = false;
+        Some(spent)
     }
 }
 
@@ -5287,7 +5299,14 @@ impl Scheduler {
                         let resume_target = active_kernel
                             .process()
                             .pending_selected_introspect_requires_resume();
-                        match active_kernel.complete_running_selected_introspect(task, &mut heap_scope, Some(&slot.io.port_table))
+                        let current_slot_spent =
+                            reduction_accounting.current_spent(task.interp.fcalls);
+                        match active_kernel.complete_running_selected_introspect(
+                                task,
+                                &mut heap_scope,
+                                Some(&slot.io.port_table),
+                                current_slot_spent,
+                            )
                     {
                         Ok(Some(completion)) => {
                             selected_introspect_retirement
@@ -7766,8 +7785,15 @@ impl Scheduler {
                                     .expect(
                                         "accepted introspection retains its pre-service holder",
                                     );
+                                let current_slot_spent =
+                                    reduction_accounting.current_spent(task.interp.fcalls);
                                 match active_kernel
-                            .complete_running_selected_introspect(task, &mut heap_scope, Some(&slot.io.port_table))
+                            .complete_running_selected_introspect(
+                                task,
+                                &mut heap_scope,
+                                Some(&slot.io.port_table),
+                                current_slot_spent,
+                            )
                         {
                             Ok(Some(completion)) => {
                                 selected_introspect_retirement

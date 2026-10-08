@@ -33833,6 +33833,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: Option<&dreamvm_port::PortTable>,
+        current_slot_spent: u64,
     ) -> Result<Option<SelectedIntrospectCompletion>, SelectedIntrospectTargetBuildFailure> {
         let Some((items, observed_status)) = self
             .process()
@@ -33874,6 +33875,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut process_snapshot = self
             .process()
             .selected_process_info_snapshot_at(heap_scope.observation(), &observed_status);
+        // OTP adds the running slice to the stored tally for process_info.
+        // The scheduler still folds that same receipt once at slot completion.
+        process_snapshot.reductions = process_snapshot
+            .reductions
+            .saturating_add(current_slot_spent);
         append_selected_introspect_port_links(&mut process_snapshot, &parsed, port_table)?;
         let mut pins = std::mem::take(&mut parsed.pins);
         let mut execution_snapshot = task

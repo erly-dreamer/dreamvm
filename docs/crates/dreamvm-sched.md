@@ -1,5 +1,10 @@
 # dreamvm-sched
 
+Running process-info reductions include the current open scheduler slice in
+the snapshot, matching OTP's stored tally plus current reductions. Closed
+service accounting contributes zero; observation does not fold or reset the
+receipt. The original slot completion still commits its signed overshoot once.
+
 Selected direct kill retains original signal arrival order. Earlier link,
 monitor and retained callback effects settle before fatal selection, while any
 pending direct kill prevents bytecode or trap resumption. The scheduler may
