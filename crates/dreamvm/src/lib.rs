@@ -1103,6 +1103,11 @@ impl Vm {
     ///
     /// This is hidden because it is runtime plumbing rather than the embedding
     /// API. Applications use `dreamvm-native::Vm::start`.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification or portable module activation failure
+    /// before publishing the scheduler to its runtime owner.
     #[doc(hidden)]
     pub fn build_persistent_scheduler(&self) -> Result<dreamvm_sched::Scheduler, VmError> {
         let (scheduler, _) = self.seed.try_build_persistent_scheduler()?;

@@ -109,6 +109,10 @@ pub fn calendar_to_posix(y: i64, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64
 /// time_offset` (matching `erlang:system_time`), so `os:timestamp`,
 /// `erlang:timestamp`, and `erlang:now` all follow frozen/advanced time; on a
 /// production VM it reads the OS wall clock unchanged.
+///
+/// # Panics
+///
+/// Panics if an enabled VM override cannot observe its original paired clock.
 pub fn os_system_time_us() -> i64 {
     if dreamvm_timer::virtual_clock_enabled() {
         return crate::stdlib::vm_clock_observation()

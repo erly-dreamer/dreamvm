@@ -1127,6 +1127,10 @@ impl VmRegistries {
     }
 
     /// Create an empty per-VM registry set.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the registries.
     pub fn new() -> Result<Self, dreamvm_timer::ClockError> {
         Self::with_spawn_defaults(Arc::new(SpawnDefaultsStore::new()))
     }
@@ -1295,6 +1299,10 @@ impl VmRegistries {
     }
 
     /// Create registries around an explicitly owned spawn-default store.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the registries.
     pub fn with_spawn_defaults(
         spawn_defaults: Arc<SpawnDefaultsStore>,
     ) -> Result<Self, dreamvm_timer::ClockError> {
@@ -1305,6 +1313,10 @@ impl VmRegistries {
     }
 
     /// Create registries with an explicitly supplied VM environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the registries.
     pub fn with_spawn_defaults_and_environment(
         spawn_defaults: Arc<SpawnDefaultsStore>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
@@ -1322,6 +1334,10 @@ impl VmRegistries {
     /// reject wrappers from independent VM instances. Standalone tests may use
     /// [`Self::with_spawn_defaults_and_environment`], which creates a fresh
     /// private domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the registries.
     #[doc(hidden)]
     pub fn with_spawn_defaults_environment_and_identity(
         spawn_defaults: Arc<SpawnDefaultsStore>,

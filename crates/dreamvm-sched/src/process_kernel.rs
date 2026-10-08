@@ -50852,7 +50852,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self.commit_running_selected_process_monitor(
                         reference,
                         setup,
-                        clock_cohort.as_deref_mut(),
+                        clock_cohort,
                     )?;
                 }
                 PreparedSelectedProcessBifRelationship::Demonitor {

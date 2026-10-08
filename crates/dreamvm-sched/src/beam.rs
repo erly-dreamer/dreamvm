@@ -1884,6 +1884,10 @@ impl Scheduler {
     }
 
     /// Construct a scheduler using a backend already owned by its VM facade.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_logging_backend(
         atom_table: AtomTable,
@@ -1901,6 +1905,10 @@ impl Scheduler {
     }
 
     /// Construct a scheduler with VM-owned logging and environment state.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_logging_backend_and_environment(
         atom_table: AtomTable,
@@ -1922,6 +1930,10 @@ impl Scheduler {
     ///
     /// Tests and embedding layers use this to provide an empty or curated
     /// environment. The ordinary constructors snapshot the host environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_environment(
         atom_table: AtomTable,
@@ -1940,6 +1952,10 @@ impl Scheduler {
 
     /// Construct a scheduler with curated environment and the sole opaque
     /// native-code service owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_environment_and_native_code_service(
         atom_table: AtomTable,
@@ -1959,6 +1975,10 @@ impl Scheduler {
 
     /// Construct a scheduler around an atom table already owned by a low-level
     /// VM facade.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_shared_atom_table_and_logging_backend(
         atom_table: Arc<AtomTable>,
@@ -1977,6 +1997,10 @@ impl Scheduler {
 
     /// Construct a scheduler with shared atom and logging state plus an
     /// optional opaque native-code service owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_shared_atom_table_logging_and_native_code_service(
         atom_table: Arc<AtomTable>,
@@ -1996,6 +2020,10 @@ impl Scheduler {
     }
 
     /// Construct a scheduler with shared atom, logging, and environment state.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_shared_atom_table_logging_and_environment(
         atom_table: Arc<AtomTable>,
@@ -2015,6 +2043,10 @@ impl Scheduler {
 
     /// Construct a scheduler with shared atom, logging, environment, and an
     /// optional opaque native-code service owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
     #[doc(hidden)]
     pub fn with_shared_atom_table_logging_environment_and_native_code_service(
         atom_table: Arc<AtomTable>,
