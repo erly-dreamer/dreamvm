@@ -182,6 +182,8 @@ nix = { version = "0.31", default-features = false, features = [
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [features]
+# Private direct CPU qualification of dense accounting slot admission.
+allocation-origin-candidate = []
 # Ordinary execution uses the selected safe process heap and interpreter.
 # Generated native entry stays closed until its separate authority cutover.
 # The shipped executable embeds OTP, Elixir, and the assembly source bundle,
