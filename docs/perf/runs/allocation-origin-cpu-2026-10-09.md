@@ -234,3 +234,25 @@ installation feature and keep ordinary observation and memory-query activation
 closed. Do not infer an isolated tuple speed gain from earlier executables
 containing other source differences. Further changes need actual remaining
 caller attribution, rather than another index layout or a larger packet.
+
+## Combined publication allocation reductions
+
+The next frozen source additionally reserves import descriptor maps only when
+their families occur and retains data-construction argument prefixes by count.
+Existing descriptor-family rollback laws and real-BEAM construction oracles
+pass. The same matched release protocol and selected provider apply; every
+execution returns `1562`. Raw evidence remains outside Git.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User task-clock | 2852.54 ms | 3186.32 ms | 11.70% |
+| User cycles | 14,365,706,482 | 16,053,662,315 | 11.75% |
+| User instructions | 31,595,711,213 | 34,816,948,421 | 10.20% |
+
+Every measured pair exceeds the unchanged five percent CPU gate. Delete the
+private installation feature and keep memory activation closed. Stop this
+series of small caller and index changes: it establishes no qualified provider
+installation. Completing activation needs a source-backed architectural
+reduction of allocation observation work or a fresh governing observer design,
+alongside complete asynchronous context coverage. Neither smaller instruction
+counts nor certification alone closes the CPU blocker.
