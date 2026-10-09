@@ -105,3 +105,22 @@ to index admission and removal, 5.0% to origin capture and 2.1% to counter
 release. Origin capture and release remain visible as separate leaf symbols
 in this executable. This supports exposing the compact leaf bodies to the
 consumer optimizer, not blanket index inlining or omission of accounting.
+
+## Compact callback visibility
+
+The compact origin-capture and checked-counter leaves expose their bodies to
+the executable optimizer without forcing index inlining. A new frozen matched
+release comparison uses the same settings and ring input, with an initial warm
+pair followed by interleaved measured pairs. All results remain `1562`.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User CPU time | 2987.82 ms | 3340.99 ms | 11.82% |
+| User cycles | 15,040,609,997 | 16,826,707,312 | 11.88% |
+| User instructions | 32,114,685,770 | 35,698,857,447 | 11.16% |
+
+Measured baseline CPU spans 2962.21 to 2989.59 ms; observer CPU spans 3325.19 to
+3341.18 ms. Every pair exceeds the gate. Stop this attempt and remove its
+private installation feature. The compact visibility change does not qualify
+whole-provider CPU overhead. Keep ordinary observation and memory-query
+activation closed; do not expand the packet or relax correctness deadlines.
