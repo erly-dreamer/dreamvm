@@ -1072,6 +1072,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    // Retain the inline, move-only terminal error across diagnostic admission.
+    #[allow(clippy::result_large_err)]
     fn start_selected_match_spec_diagnostic_print(&mut self) -> Result<(), InterpError> {
         if self.yielding_bif.is_some() {
             return Err(InterpError::SelectedMatchSpecSourceFailed(
@@ -1485,6 +1487,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+    // Semantic service carries the exact move-only scheduler handoff inline.
+    #[allow(clippy::result_large_err)]
     fn advance_selected_match_spec_semantic(&mut self) -> Result<(), InterpError> {
         let holder = self
             .process
@@ -1588,6 +1592,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    // Terminal refusal must retain its original inline owner without allocation.
+    #[allow(clippy::result_large_err)]
     fn finish_selected_match_spec_terminal(
         &mut self,
         site: DispatchSite,
@@ -1849,6 +1855,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    // Dispatch transports the same move-only terminal and retry owner inline.
+    #[allow(clippy::result_large_err)]
     pub(super) fn try_intercept_selected_match_spec_test(
         &mut self,
         site: DispatchSite,
