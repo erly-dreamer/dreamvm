@@ -230,6 +230,6 @@ pub use vm_identity::{
     LocalTextRefKind, NodeIdentityCollision, NodeIdentityReservation, PreparedVmNodeEntry,
     TermDomainOwnerClaimRejection, VmActiveIdentityError, VmIdentityDomain, VmIdentityError,
     VmIdentityIncarnationToken, VmIdentityLifecycleError, VmIdentityRuntimeOwner,
-    VmNodeConnectedEntrySnapshot, VmNodeConnectionLease, VmNodeEntrySnapshot, VmNodePendingConnect,
-    VmNodeVisibility, VmWireIdentity,
+    VmNodeConnectedEntrySnapshot, VmNodeConnectionEpoch, VmNodeConnectionLease,
+    VmNodeEntrySnapshot, VmNodePendingConnect, VmNodeVisibility, VmWireIdentity,
 };

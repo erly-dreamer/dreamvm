@@ -354,6 +354,37 @@ pub struct VmNodeConnectionLease {
     metadata: VmNodeConnectedEntrySnapshot,
 }
 
+/// Exact VM-owned connection incarnation, without retaining its controller.
+///
+/// Equality qualifies the original directory, reusable slot, nonwrapping entry generation and
+/// connection serial. This token grants no transport or term authority.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct VmNodeConnectionEpoch {
+    directory: Arc<VmNodeEntryDirectory>,
+    slot: usize,
+    generation: u64,
+    serial: u64,
+}
+impl PartialEq for VmNodeConnectionEpoch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.directory, &other.directory)
+            && self.slot == other.slot
+            && self.generation == other.generation
+            && self.serial == other.serial
+    }
+}
+impl Eq for VmNodeConnectionEpoch {}
+impl std::fmt::Debug for VmNodeConnectionEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmNodeConnectionEpoch")
+            .field("slot", &self.slot)
+            .field("generation", &self.generation)
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
+    }
+}
+
 static NODE_ENTRY_CLOCK_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 const OTP_NODE_CONNECTION_ID_MASK: u32 = 0x00ff_ffff;
 
@@ -726,6 +757,17 @@ impl Drop for VmNodePendingConnect {
 }
 
 impl VmNodeConnectionLease {
+    /// Retain this exact incarnation's identity without its controller lease.
+    #[must_use]
+    pub fn epoch(&self) -> VmNodeConnectionEpoch {
+        VmNodeConnectionEpoch {
+            directory: Arc::clone(&self.directory),
+            slot: self.slot,
+            generation: self.generation,
+            serial: self.serial,
+        }
+    }
+
     /// This exact connection's copied metadata, including its stable identifier.
     #[must_use]
     pub fn metadata(&self) -> VmNodeConnectedEntrySnapshot {
@@ -1989,6 +2031,22 @@ impl VmIdentityDomain {
             .get(node)
             .and_then(|slot| state.slots[*slot].entry.as_ref())
             .and_then(|entry| entry.connected)
+    }
+
+    /// Capture the current exact connected incarnation under its directory lock.
+    #[doc(hidden)]
+    pub fn connected_node_epoch(&self, node: &Atom) -> Option<VmNodeConnectionEpoch> {
+        let state = self.0.node_entries.state.lock().unwrap();
+        let slot = *state.names.get(node)?;
+        let record = &state.slots[slot];
+        let entry = record.entry.as_ref()?;
+        entry.connected?;
+        Some(VmNodeConnectionEpoch {
+            directory: Arc::clone(&self.0.node_entries),
+            slot,
+            generation: record.generation,
+            serial: entry.connection_serial,
+        })
     }
 
     /// Whether one name has a published pending connection reference.
@@ -3675,6 +3733,19 @@ mod tests {
             .publish_connection(53, VmNodeVisibility::Visible)
             .unwrap();
         assert_eq!(first.metadata().connection_id, 0);
+        let first_epoch = first.epoch();
+        let foreign = VmIdentityDomain::new()
+            .prepare_node_entry(node.clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(53, VmNodeVisibility::Visible)
+            .unwrap();
+        let foreign_epoch = foreign.epoch();
+        assert_eq!(first_epoch.slot, foreign_epoch.slot);
+        assert_eq!(first_epoch.generation, foreign_epoch.generation);
+        assert_eq!(first_epoch.serial, foreign_epoch.serial);
+        assert_ne!(first_epoch, foreign_epoch);
+        drop(foreign);
         let replacement = vm
             .prepare_node_entry(node.clone())
             .unwrap()
@@ -3682,6 +3753,8 @@ mod tests {
             .publish_connection(59, VmNodeVisibility::Hidden)
             .unwrap();
         assert_eq!(replacement.metadata().connection_id, 1);
+        assert_ne!(first_epoch, replacement.epoch());
+        assert_eq!(vm.connected_node_epoch(&node), Some(replacement.epoch()));
         assert_eq!(replacement.metadata().creation, 59);
         assert_eq!(vm.connected_node_entry(&node), Some(replacement.metadata()));
         let mut visited = Vec::new();
@@ -3695,6 +3768,8 @@ mod tests {
         drop(first);
         assert_eq!(vm.connected_node_entry(&node), Some(replacement.metadata()));
         drop(replacement);
+        assert_eq!(vm.connected_node_epoch(&node), None);
+        assert_eq!(first_epoch, first_epoch.clone());
         let idle = vm.snapshot_node_entries(|_| {}).unwrap();
         assert_eq!(idle.len(), 1);
         assert_eq!(idle[0].node, node);

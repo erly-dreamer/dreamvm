@@ -996,3 +996,8 @@ spaces once, and excludes borrowed literal owners, external manifest backing
 and unpublished transaction candidates. It is neither allocator usable size
 nor a VM-wide memory total. The scalar follows the existing owner-qualified
 observation boundary without adding an allocation owner.
+
+Exact node connection epochs retain the original directory identity and qualify
+the reusable entry slot, nonwrapping entry generation and connection serial.
+They retain no active controller and grant no transport or root authority.
+The wrapping OTP-facing connection identifier is not an epoch.
