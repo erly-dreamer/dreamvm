@@ -686,7 +686,11 @@ impl ClassicTcpBirthPlan {
                         {
                             Ok(io) => io,
                             Err(_) => {
-                                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
+                                // inet_drv tcp_inet_timeout reports its operation
+                                // deadline as timeout, independently of host errno.
+                                return ClassicTcpBirthReady(ClassicTcpBirthResult::Error(
+                                    atom_timeout(),
+                                ));
                             }
                         }
                     }

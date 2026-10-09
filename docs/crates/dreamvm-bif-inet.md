@@ -4,7 +4,9 @@ The classic async accept callback borrows the original typed listener, TCP
 route and VM delivery/monitor routes. It captures the original caller and host
 runtime explicitly at Port Home admission, so no derived resource lookup or
 executing BIF TLS supplies listener authority. Timeout and completion retain
-the existing classic accept plan and dormant socket activation.
+the existing classic accept plan and dormant socket activation. An accept
+operation deadline reports timeout, as inet_drv tcp_inet_timeout does; an
+actual host ETIMEDOUT remains an independent errno result.
 
 
 Canonical classic weak publication borrows the already reserved empty slot.
@@ -12,6 +14,13 @@ Its original registry lock and VM qualification precede the lifecycle loan;
 commit only moves the staged weak locator into that slot. Cancellation uses
 the original captured domain for exact row removal after sealing, while live
 lookup and publication still require current local identity admission.
+
+Canonical classic GETOPTS at Port Home borrows the same installed typed
+listener, connected socket or datagram allocation. Named, raw and packet-info
+options read that owner directly; they do not depend on executing-provider TLS
+or a derived ResourceRef registry lookup. Resource-facing selected calls retain
+their original current-route and VM qualification. The pinned inet_fill_opts
+option encoding, omissions and error precedence remain unchanged.
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
