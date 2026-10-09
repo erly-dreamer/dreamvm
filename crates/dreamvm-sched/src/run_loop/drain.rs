@@ -2306,6 +2306,16 @@ impl Scheduler {
                 eprintln!("R5_RPC inbox_head {diagnostic} retry={}", outcome.is_err());
             }
             if let Err(event) = outcome {
+                if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+                    static REFUSALS: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        eprintln!(
+                            "R5_RPC inbox_refusal kind={:?}",
+                            std::mem::discriminant(&event)
+                        );
+                    }
+                }
                 self.io.dist_inbox_rx.restore_front(event);
             }
         }
