@@ -5,6 +5,11 @@ installation misses its CPU gate and is deleted. Runtime context joins remain
 in place; the selected library provider has no global installation.
 See the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
 
+A renewed direct default-off `allocation-origin-candidate` installation wraps
+the same selected backend to qualify the corrected address hashing. It does
+not certify context coverage or enable memory queries. Remove it after this
+bounded CPU decision, preserving the existing activation gate.
+
 Layer: 9
 
 `dreamvm-cli` is DREAM's process-level composition crate. It provides the
