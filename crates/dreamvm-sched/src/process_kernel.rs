@@ -41580,6 +41580,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::AuxWorkThreads => unreachable!("auxiliary count settles through its exact VM"),
             Query::BuildType | Query::EmulatorType => dreamvm_interp::compiled_emulator_type(),
             Query::EmulatorFlavor => "emu",
+            // OTP erl_bif_info.c reports compiled support, independent of
+            // how many schedulers are currently online.
+            Query::SmpSupport => "true",
             Query::DebugCompiled => {
                 if dreamvm_interp::compiled_emulator_type() == "debug" {
                     "true"

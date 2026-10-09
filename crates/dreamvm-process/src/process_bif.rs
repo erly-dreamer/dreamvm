@@ -550,6 +550,8 @@ pub enum SelectedSystemInfoQuery {
     EmulatorFlavor,
     /// Whether invariant assertion instrumentation is compiled in.
     DebugCompiled,
+    /// Whether the runtime supports concurrent scheduler execution.
+    SmpSupport,
     /// Whether an ERTS-compatible lock-order checker is compiled in.
     LockChecking,
     /// Whether lock-acquisition counting instrumentation is compiled in.

@@ -119,8 +119,9 @@ The owning-Term callback is absent. OTP `bif.c::processes_0` delegates to the
 node-wide process table under the same contract.
 
 The selected `system_info/1` producer admits the static build-capability keys
-`build_type`, `emu_type`, `emu_flavor`, `debug_compiled`, `lock_checking`, and
-`lock_counting`. Lock checking and counting report false because neither
+`build_type`, `emu_type`, `emu_flavor`, `debug_compiled`, `smp_support`,
+`lock_checking`, and `lock_counting`. SMP support reports true even with one
+online scheduler, matching OTP's compiled-capability query. Lock checking and counting report false because neither
 instrumentation capability is compiled into this runtime.
 A closed rootless query effect reaches the running interpreter owner, which
 prepares and installs the exact atom result in the caller before advancing.

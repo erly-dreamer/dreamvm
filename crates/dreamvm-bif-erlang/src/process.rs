@@ -305,6 +305,7 @@ fn bif_system_info_selected<'call>(
             "emu_type" => Query::EmulatorType,
             "emu_flavor" => Query::EmulatorFlavor,
             "debug_compiled" => Query::DebugCompiled,
+            "smp_support" => Query::SmpSupport,
             "lock_checking" => Query::LockChecking,
             "lock_counting" => Query::LockCounting,
             "allocated_areas" => Query::Vm(Vm::AllocatedAreas),
@@ -359,7 +360,6 @@ fn bif_system_info_selected<'call>(
             | "schedulers_state"
             | "schedulers_total"
             | "scheduling_statistics"
-            | "smp_support"
             | "snifs"
             | "start_time"
             | "taints"
