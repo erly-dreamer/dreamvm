@@ -959,6 +959,11 @@ fn drive_until_exit(
     const MSCHEDULER_POLL_INTERVAL_MS: u64 = 10;
     let mut mscheduler_wait_ms_total: u64 = 0;
     let mut retry_sleep_ms_total: u64 = 0;
+    // Temporary startup diagnosis uses the existing owned snapshot renderer.
+    // It neither retains execution roots nor changes the boot wait budget.
+    let frontier_enabled = std::env::var_os("DREAM_BOOT_FRONTIER").is_some();
+    let frontier_started = std::time::Instant::now();
+    let mut frontier_observations = 0_u32;
 
     // This drive loop may already run inside an async runtime, so it cannot use
     // the scheduler's `block_on`-based I/O park. Register an `unpark` callback
@@ -976,6 +981,18 @@ fn drive_until_exit(
                 hook(scheduler.scheduler_mut());
             }
             let result = scheduler.run_one();
+            if frontier_enabled
+                && frontier_observations < 3
+                && frontier_started.elapsed()
+                    >= std::time::Duration::from_secs(u64::from(frontier_observations + 1) * 5)
+            {
+                frontier_observations += 1;
+                eprintln!(
+                    "BOOT_FRONTIER target={target:?} elapsed={:?} result={result:?}\n{}",
+                    frontier_started.elapsed(),
+                    Scheduler::render_process_snapshot(scheduler.scheduler_mut())
+                );
+            }
             if matches!(
                 result,
                 RunResult::ResidentActionWait(_)
