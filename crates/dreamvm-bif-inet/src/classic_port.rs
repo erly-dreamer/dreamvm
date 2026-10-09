@@ -8,7 +8,7 @@ use dreamvm_term::{Pid, ResourceRef};
 /// Typed strong owner for a canonical classic port's existing socket resource.
 /// No socket state is copied and no provider registry is consulted.
 #[doc(hidden)]
-enum ClassicResource {
+pub(crate) enum ClassicResource {
     /// Existing TCP listener allocation.
     Listener(Resource<ListenerState>),
     /// Existing connected TCP allocation.
@@ -699,6 +699,12 @@ impl ClassicPortResource {
                 })
                 .ok(),
         }
+    }
+
+    // Only canonical Home consumers may borrow this already qualified owner.
+    // Resource-facing calls retain their original route and TLS qualification.
+    pub(crate) fn original_resource(&self) -> &ClassicResource {
+        &self.resource
     }
 
     /// Borrow a source handle to the same allocation, without copying state.

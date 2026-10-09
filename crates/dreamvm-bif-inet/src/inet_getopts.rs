@@ -294,61 +294,68 @@ impl Snapshot {
             datagram: self.datagram,
         }
     }
+    fn from_socket(socket: &crate::resource::SocketState) -> Self {
+        let inner = socket.clone_inner();
+        let mut soft = socket.soft_opts();
+        soft.send_timeout_ms = socket.send_timeout_ms();
+        soft.send_timeout_close = socket.send_timeout_close_word();
+        soft.exit_on_close = inner
+            .exit_on_close
+            .load(std::sync::atomic::Ordering::Acquire);
+        let active = socket
+            .delivery_id()
+            .and_then(dreamvm_resources::socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive);
+        Self {
+            active,
+            kernel: crate::resource::read_kernel_opts(&*inner.socket_fd),
+            soft,
+            datagram: false,
+        }
+    }
+    fn from_listener(listener: &crate::resource::ListenerState) -> Option<Self> {
+        Some(Self {
+            active: listener.listen_active(),
+            kernel: listener.kernel_opts()?,
+            soft: listener.soft_opts(),
+            datagram: false,
+        })
+    }
+    fn from_datagram(socket: &crate::udp::UdpSocketState) -> Self {
+        let inner = socket.clone_inner();
+        let mut soft = socket.soft_opts();
+        soft.binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Acquire);
+        let active = socket
+            .delivery_id()
+            .and_then(dreamvm_resources::socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive);
+        Self {
+            active,
+            kernel: crate::resource::read_kernel_opts(&*inner.sock_handle),
+            soft,
+            datagram: true,
+        }
+    }
     fn read(resource: &dreamvm_term::ResourceRef) -> Option<Self> {
         if let Some(socket) = crate::tcp::lookup_socket(resource) {
-            return socket
-                .with_value(|socket| {
-                    let inner = socket.clone_inner();
-                    let mut soft = socket.soft_opts();
-                    soft.send_timeout_ms = socket.send_timeout_ms();
-                    soft.send_timeout_close = socket.send_timeout_close_word();
-                    soft.exit_on_close = inner
-                        .exit_on_close
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    let active = socket
-                        .delivery_id()
-                        .and_then(dreamvm_resources::socket_delivery::active_mode)
-                        .unwrap_or(ActiveMode::Passive);
-                    Self {
-                        active,
-                        kernel: crate::resource::read_kernel_opts(&*inner.socket_fd),
-                        soft,
-                        datagram: false,
-                    }
-                })
-                .ok();
+            return socket.with_value(Self::from_socket).ok();
         }
         if let Some(listener) = crate::tcp::lookup_listener(resource) {
-            return listener
-                .with_value(|listener| {
-                    Some(Self {
-                        active: listener.listen_active(),
-                        kernel: listener.kernel_opts()?,
-                        soft: listener.soft_opts(),
-                        datagram: false,
-                    })
-                })
-                .ok()
-                .flatten();
+            return listener.with_value(Self::from_listener).ok().flatten();
         }
-        let socket = crate::udp::lookup_udp(resource)?;
-        socket
-            .with_value(|socket| {
-                let inner = socket.clone_inner();
-                let mut soft = socket.soft_opts();
-                soft.binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Acquire);
-                let active = socket
-                    .delivery_id()
-                    .and_then(dreamvm_resources::socket_delivery::active_mode)
-                    .unwrap_or(ActiveMode::Passive);
-                Self {
-                    active,
-                    kernel: crate::resource::read_kernel_opts(&*inner.sock_handle),
-                    soft,
-                    datagram: true,
-                }
-            })
+        crate::udp::lookup_udp(resource)?
+            .with_value(Self::from_datagram)
             .ok()
+    }
+    fn read_classic(resource: &crate::classic_port::ClassicPortResource) -> Option<Self> {
+        use crate::classic_port::ClassicResource;
+        match resource.original_resource() {
+            ClassicResource::Connected(socket) => socket.with_value(Self::from_socket).ok(),
+            ClassicResource::Listener(listener) => {
+                listener.with_value(Self::from_listener).ok().flatten()
+            }
+            ClassicResource::Datagram(socket) => socket.with_value(Self::from_datagram).ok(),
+        }
     }
 }
 
@@ -822,6 +829,49 @@ fn read_raw(
     }
 }
 
+fn read_classic_raw(
+    resource: &crate::classic_port::ClassicPortResource,
+    level: i32,
+    name: i32,
+    bytes: Vec<u8>,
+) -> Result<Option<Option<Vec<u8>>>, YieldingResumeFailure> {
+    use crate::classic_port::ClassicResource;
+    let result = match resource.original_resource() {
+        ClassicResource::Connected(socket) => socket
+            .with_value(|socket| {
+                crate::raw_sockopt::raw_getsockopt_buffer(
+                    &*socket.clone_inner().socket_fd,
+                    level,
+                    name,
+                    bytes,
+                )
+            })
+            .ok(),
+        ClassicResource::Listener(listener) => listener
+            .with_value(|listener| listener.raw_getopt_buffer(level, name, bytes))
+            .ok()
+            .flatten(),
+        ClassicResource::Datagram(socket) => socket
+            .with_value(|socket| {
+                crate::raw_sockopt::raw_getsockopt_buffer(
+                    &*socket.clone_inner().sock_handle,
+                    level,
+                    name,
+                    bytes,
+                )
+            })
+            .ok(),
+    };
+    match result {
+        Some(Ok(bytes)) => Ok(Some(Some(bytes))),
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+            Err(YieldingResumeFailure::Build)
+        }
+        Some(Err(_)) => Ok(Some(None)),
+        None => Ok(None),
+    }
+}
+
 fn sctp_shape(name: &str) -> Option<(usize, Option<usize>)> {
     Some(match name {
         "sctp_nodelay"
@@ -1049,13 +1099,13 @@ fn selected_getopts<'call>(
 // The control bytes are the pinned inet_drv protocol, not a term carrier.
 // Keep the same typed socket snapshot used by selected inet:getopts.
 pub(crate) fn classic_control_getopts(
-    resource: &dreamvm_term::ResourceRef,
+    resource: &crate::classic_port::ClassicPortResource,
     request: &[u8],
     active: ActiveMode,
 ) -> Result<Vec<u8>, crate::classic_control::ClassicControlFailure> {
     use crate::classic_control::ClassicControlFailure as Error;
     const LIMIT: usize = 64 * 1024;
-    let mut snapshot = Snapshot::read(resource).ok_or(Error::Driver("einval"))?;
+    let mut snapshot = Snapshot::read_classic(resource).ok_or(Error::Driver("einval"))?;
     snapshot.active = active;
     let mut reply = Vec::new();
     reply.try_reserve_exact(LIMIT).map_err(|_| Error::Storage)?;
@@ -1092,7 +1142,7 @@ pub(crate) fn classic_control_getopts(
             } else {
                 bytes.resize(size, 0);
             }
-            match read_raw(resource, level, name, bytes).map_err(|_| Error::Storage)? {
+            match read_classic_raw(resource, level, name, bytes).map_err(|_| Error::Storage)? {
                 Some(Some(bytes)) => {
                     reply.push(id);
                     reply.extend_from_slice(&level.to_be_bytes());
@@ -1119,7 +1169,7 @@ pub(crate) fn classic_control_getopts(
             bytes.try_reserve_exact(4).map_err(|_| Error::Storage)?;
             bytes.resize(4, 0);
             if let Some(Some(bytes)) =
-                read_raw(resource, libc::SOL_SOCKET, libc::SO_OOBINLINE, bytes)
+                read_classic_raw(resource, libc::SOL_SOCKET, libc::SO_OOBINLINE, bytes)
                     .map_err(|_| Error::Storage)?
             {
                 let bytes: [u8; 4] = bytes
@@ -1139,7 +1189,7 @@ pub(crate) fn classic_control_getopts(
                 .map_err(|_| Error::Storage)?;
             bytes.resize(libc::IFNAMSIZ, 0);
             if let Some(Some(mut bytes)) =
-                read_raw(resource, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, bytes)
+                read_classic_raw(resource, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, bytes)
                     .map_err(|_| Error::Storage)?
             {
                 if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
@@ -1353,19 +1403,21 @@ fn control_word(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn classic_pktoptions(
-    resource: &dreamvm_term::ResourceRef,
+    resource: &crate::classic_port::ClassicPortResource,
 ) -> Result<Option<Vec<u8>>, crate::classic_control::ClassicControlFailure> {
     use crate::classic_control::ClassicControlFailure as Error;
+    use crate::classic_port::ClassicResource;
     use crate::resource::Endpoint;
-    let endpoint = if let Some(socket) = crate::tcp::lookup_socket(resource) {
-        socket
+    let endpoint = match resource.original_resource() {
+        ClassicResource::Connected(socket) => socket
             .with_value(|state| state.clone_inner().local_addr.clone())
             .ok()
-            .flatten()
-    } else if let Some(listener) = crate::tcp::lookup_listener(resource) {
-        listener.with_value(|state| state.local_addr()).ok()
-    } else {
-        crate::udp::try_udp_local_addr(resource)
+            .flatten(),
+        ClassicResource::Listener(listener) => listener.with_value(|state| state.local_addr()).ok(),
+        ClassicResource::Datagram(socket) => socket
+            .with_value(|state| state.clone_inner().observed_local_endpoint())
+            .ok()
+            .flatten(),
     }
     .ok_or(Error::Driver("einval"))?;
     let (level, name) = match endpoint {
@@ -1382,7 +1434,8 @@ fn classic_pktoptions(
         .try_reserve_exact(capacity)
         .map_err(|_| Error::Storage)?;
     bytes.resize(capacity, 0);
-    let Some(Some(bytes)) = read_raw(resource, level, name, bytes).map_err(|_| Error::Storage)?
+    let Some(Some(bytes)) =
+        read_classic_raw(resource, level, name, bytes).map_err(|_| Error::Storage)?
     else {
         return Ok(None);
     };

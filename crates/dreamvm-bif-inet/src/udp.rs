@@ -303,7 +303,7 @@ impl UdpInner {
     /// Observe the descriptor's local endpoint without crossing an in-flight
     /// reconnect. The short synchronous lock linearizes an idle `getsockname`
     /// before reconnect begins, or returns the last publication while it runs.
-    fn observed_local_endpoint(&self) -> Option<Endpoint> {
+    pub(crate) fn observed_local_endpoint(&self) -> Option<Endpoint> {
         let mut state = self
             .reconnect
             .state

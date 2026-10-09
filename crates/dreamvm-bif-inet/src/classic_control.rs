@@ -27,7 +27,7 @@ impl PreparedClassicControlQuery {
 }
 
 pub(crate) fn query(
-    resource: &ResourceRef,
+    resource: &crate::classic_port::ClassicPortResource,
     operation: u32,
     data: &[u8],
     active: dreamvm_resources::socket_delivery::ActiveMode,
@@ -36,9 +36,9 @@ pub(crate) fn query(
     let command = operation.checked_sub(0x03f1_a300);
     let reply = match command {
         Some(8) => crate::inet_getopts::classic_control_getopts(resource, data, active),
-        Some(11) => stats(resource, data),
+        Some(11) => stats(&resource.as_resource_ref(), data),
         Some(12) => hostname(data),
-        Some(4 | 5) => name(resource, command == Some(4)),
+        Some(4 | 5) => name(&resource.as_resource_ref(), command == Some(4)),
         _ => return Ok(None),
     };
     match reply {
@@ -193,13 +193,7 @@ impl crate::classic_port::ClassicPortResource {
             let activity = self.activity_source().ok_or(())?.reserve()?;
             return Ok(Some(PreparedClassicControlQuery { reply, activity }));
         }
-        let resource = self.as_resource_ref();
-        let reply = match query(
-            &resource,
-            operation,
-            data,
-            self.control_active_mode().ok_or(())?,
-        ) {
+        let reply = match query(self, operation, data, self.control_active_mode().ok_or(())?) {
             Ok(Some(reply)) => reply,
             Ok(None) => return Ok(None),
             Err(_) => return Err(()),
