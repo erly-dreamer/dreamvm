@@ -1,10 +1,12 @@
 # `dreamvm-cli`
 
-Ordinary allocator installation remains unwrapped. The private origin
-installation attempts miss the CPU gate and are deleted. Runtime context joins
-and the corrected safe address hash remain in place; the selected library
-provider has no global installation. Memory query activation stays closed.
-See the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
+Ordinary allocator installation remains unwrapped. The private direct
+`allocation-origin-candidate` feature wraps the selected executable backend
+with the sole qualified origin provider and probes that exact global instance.
+It certifies no VM coverage or memory query. Complete canonical Fragment
+payload and manifest custody now joins the retained graph controls for the
+bounded CPU comparison. Earlier installation attempts miss the activation gate;
+see the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
 
 The ordinary `run` path creates its original allocation account before facade
 construction and supplies it to every seeded scheduler. Loading, runtime drive,
