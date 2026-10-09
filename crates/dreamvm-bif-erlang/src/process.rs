@@ -230,14 +230,13 @@ fn bif_system_info_selected<'call>(
                 // OTP erl_time_sup.c returns the admissible external interval,
                 // not a clock sample or the VM's wall-clock startup timestamp.
                 // Reuse the same bounds accepted by the selected timer parser.
-                let (negative, milliseconds) = if key.as_str() == "start_time" {
-                    (true, TIMER_MONOTONIC_START_MS.unsigned_abs())
+                let nanoseconds = if key.as_str() == "start_time" {
+                    TIMER_MONOTONIC_START_MS * 1_000_000
                 } else {
-                    (false, TIMER_MONOTONIC_END_MS)
+                    (TIMER_MONOTONIC_END_MS as i64) * 1_000_000
                 };
                 return match call.return_built(args, &[], move |builder| {
-                    let value =
-                        builder.integer_from_magnitude(negative, &[milliseconds * 1_000_000])?;
+                    let value = builder.signed_integer(nanoseconds)?;
                     builder.select(value)
                 }) {
                     Ok(outcome) => outcome,
