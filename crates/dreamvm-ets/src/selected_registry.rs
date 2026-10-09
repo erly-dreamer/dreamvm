@@ -387,6 +387,7 @@ enum ResidentEtsBinaryInfoObjects {
 enum ResidentEtsRawKeySource {
     Hash(dreamvm_term::ResidentEtsHashKeyCursor),
     Ordered(crate::ResidentEtsOrderedSnapshotCursor),
+    Neighbor(crate::selected_ordered_store::ResidentEtsOrderedNeighborCursor),
 }
 
 /// One immutable, work-bounded traversal of table keys in backend order.
@@ -527,6 +528,28 @@ impl ResidentEtsRawLookupCursor {
 }
 
 impl ResidentEtsRawKeyCursor {
+    /// Whether the retained ordered search has selected its physical neighbor.
+    #[must_use]
+    pub fn ordered_neighbor_ready(&self) -> bool {
+        matches!(&self.source, ResidentEtsRawKeySource::Neighbor(cursor) if cursor.ready())
+    }
+
+    /// Whether the next ordered search step needs an upper semantic comparison.
+    #[must_use]
+    pub fn ordered_neighbor_needs_comparison(&self) -> bool {
+        match &self.source {
+            ResidentEtsRawKeySource::Neighbor(cursor) => cursor.needs_comparison(),
+            _ => true,
+        }
+    }
+
+    /// Advance one retained ordered search or physical subtree edge.
+    pub fn advance_ordered_neighbor(&mut self, order: std::cmp::Ordering) {
+        if let ResidentEtsRawKeySource::Neighbor(cursor) = &mut self.source {
+            cursor.advance(order);
+        }
+    }
+
     /// Freeze the current canonical key and its objects from one cursor version.
     ///
     /// # Errors
@@ -544,6 +567,15 @@ impl ResidentEtsRawKeyCursor {
                     }
                     _ => ResidentEtsRawKeyRejection::Projection,
                 }),
+            ResidentEtsRawKeySource::Neighbor(cursor) => {
+                let key = cursor
+                    .candidate()
+                    .ok_or(ResidentEtsRawKeyRejection::Projection)?;
+                let objects = cursor
+                    .current_objects()
+                    .ok_or(ResidentEtsRawKeyRejection::Projection)?;
+                Ok((key, ResidentEtsRawLookupCursor::Ordered(objects)))
+            }
             ResidentEtsRawKeySource::Ordered(cursor) => {
                 let objects = cursor
                     .current_objects()
@@ -592,6 +624,9 @@ impl ResidentEtsRawKeyCursor {
                 _ => ResidentEtsRawKeyRejection::Projection,
             });
         }
+        if let ResidentEtsRawKeySource::Neighbor(cursor) = &self.source {
+            return Ok(cursor.candidate().map(|key| (key, true)));
+        }
         let path = OwnedTermRolePath::root()
             .tuple_field(self.keypos - 1)
             .map_err(|_| ResidentEtsRawKeyRejection::Allocation)?;
@@ -600,6 +635,9 @@ impl ResidentEtsRawKeyCursor {
             None => match &mut self.source {
                 ResidentEtsRawKeySource::Hash(_) => {
                     unreachable!("hash key seats were handled above")
+                }
+                ResidentEtsRawKeySource::Neighbor(_) => {
+                    unreachable!("neighbor seats handled above")
                 }
                 ResidentEtsRawKeySource::Ordered(rows) => rows.next().map_err(|reason| {
                     if reason == crate::ResidentEtsOrderedRejection::Allocation {
@@ -2367,6 +2405,25 @@ impl ResidentEtsTable {
             keypos: self.options.keypos,
             pending: None,
         })
+    }
+
+    /// Freeze the exact ordered search topology for next or previous lookup.
+    /// Hash tables retain their existing backend traversal.
+    ///
+    /// # Errors
+    /// Returns the unchanged hash traversal admission refusal.
+    pub fn begin_raw_neighbor(
+        &self,
+        reverse: bool,
+    ) -> Result<ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection> {
+        match &self.storage {
+            ResidentEtsTableStorage::Ordered(table) => Ok(ResidentEtsRawKeyCursor {
+                source: ResidentEtsRawKeySource::Neighbor(table.snapshot().neighbor(reverse)),
+                keypos: self.options.keypos,
+                pending: None,
+            }),
+            ResidentEtsTableStorage::Hash(_) => self.begin_raw_keys(reverse),
+        }
     }
 
     /// Selected callback-free storage for a hash-backed table.

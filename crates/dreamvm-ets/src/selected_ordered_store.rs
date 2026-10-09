@@ -351,6 +351,97 @@ pub struct ResidentEtsOrderedObjectCursor {
     next: usize,
 }
 
+// Retain the original tree search, rather than filtering an in-order scan.
+// OTP find_next/find_prev search using the current comparator, then navigate
+// the retained physical subtree. Identity changes cannot re-sort that tree.
+pub(crate) struct ResidentEtsOrderedNeighborCursor {
+    current: Link,
+    ancestor: Link,
+    reverse: bool,
+    phase: ResidentEtsOrderedNeighborPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResidentEtsOrderedNeighborPhase {
+    Search,
+    Extreme,
+    Ready,
+}
+
+impl ResidentEtsOrderedNeighborCursor {
+    pub(crate) fn candidate(&self) -> Option<OwnedTerm> {
+        self.current.as_ref().map(|node| node.key.clone())
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.phase == ResidentEtsOrderedNeighborPhase::Ready
+    }
+
+    pub(crate) fn needs_comparison(&self) -> bool {
+        self.phase == ResidentEtsOrderedNeighborPhase::Search
+    }
+
+    pub(crate) fn current_objects(&self) -> Option<ResidentEtsOrderedObjectCursor> {
+        self.current
+            .as_ref()
+            .map(|node| ResidentEtsOrderedObjectCursor {
+                objects: Arc::clone(&node.objects),
+                next: 0,
+            })
+    }
+
+    pub(crate) fn advance(&mut self, order: Ordering) {
+        let Some(node) = self.current.take() else {
+            return;
+        };
+        if self.phase == ResidentEtsOrderedNeighborPhase::Extreme {
+            let next = if self.reverse {
+                &node.right
+            } else {
+                &node.left
+            };
+            if let Some(next) = next {
+                self.current = Some(Arc::clone(next));
+            } else {
+                self.current = Some(node);
+                self.phase = ResidentEtsOrderedNeighborPhase::Ready;
+            }
+            return;
+        }
+        assert!(self.phase == ResidentEtsOrderedNeighborPhase::Search);
+        if order == Ordering::Equal {
+            let subtree = if self.reverse {
+                &node.left
+            } else {
+                &node.right
+            };
+            if let Some(subtree) = subtree {
+                self.current = Some(Arc::clone(subtree));
+                self.phase = ResidentEtsOrderedNeighborPhase::Extreme;
+            } else {
+                self.current = self.ancestor.take();
+                self.phase = ResidentEtsOrderedNeighborPhase::Ready;
+            }
+            return;
+        }
+        let next = if order == Ordering::Less {
+            &node.left
+        } else {
+            &node.right
+        };
+        self.current = next.clone();
+        if (self.reverse && order == Ordering::Greater)
+            || (!self.reverse && order == Ordering::Less)
+        {
+            self.ancestor = Some(node);
+        }
+        if self.current.is_none() {
+            self.current = self.ancestor.take();
+            self.phase = ResidentEtsOrderedNeighborPhase::Ready;
+        }
+    }
+}
+
 /// One version-bound traversal of every object in an ordered table.
 #[must_use = "an ordered ETS traversal retains its exact immutable version"]
 pub struct ResidentEtsOrderedSnapshotCursor {
@@ -515,6 +606,15 @@ impl ResidentEtsOrderedStoreVersion {
         self.object_count
     }
 
+    pub(crate) fn neighbor(&self, reverse: bool) -> ResidentEtsOrderedNeighborCursor {
+        ResidentEtsOrderedNeighborCursor {
+            current: self.root.clone(),
+            ancestor: None,
+            reverse,
+            phase: ResidentEtsOrderedNeighborPhase::Search,
+        }
+    }
+
     /// Begin one arithmetic-comparison route.
     #[must_use]
     pub fn query(&self) -> ResidentEtsOrderedQueryStep {
@@ -631,6 +731,10 @@ pub struct ResidentEtsOrderedTableSnapshot {
 }
 
 impl ResidentEtsOrderedTableSnapshot {
+    pub(crate) fn neighbor(&self, reverse: bool) -> ResidentEtsOrderedNeighborCursor {
+        self.version.neighbor(reverse)
+    }
+
     /// Retain an unpublished successor from this exact table generation.
     /// Successive preparations preserve the original generation for one atomic
     /// list publication; no intermediate version becomes visible.
@@ -1310,29 +1414,29 @@ fn remove_selected_node(node: &Arc<ResidentEtsOrderedNode>) -> Link {
         (None, right) => right.clone(),
         (left, None) => left.clone(),
         (Some(left), Some(right)) => {
-            let (new_right, successor) = remove_min(Arc::clone(right));
+            let (new_left, predecessor) = remove_max(Arc::clone(left));
             Some(balance(ResidentEtsOrderedNode::new(
-                successor.key.clone(),
-                Arc::clone(&successor.objects),
-                Some(Arc::clone(left)),
-                new_right,
+                predecessor.key.clone(),
+                Arc::clone(&predecessor.objects),
+                new_left,
+                Some(Arc::clone(right)),
             )))
         }
     }
 }
 
-fn remove_min(node: Arc<ResidentEtsOrderedNode>) -> (Link, Arc<ResidentEtsOrderedNode>) {
-    let Some(left) = node.left.as_ref() else {
-        return (node.right.clone(), node);
+fn remove_max(node: Arc<ResidentEtsOrderedNode>) -> (Link, Arc<ResidentEtsOrderedNode>) {
+    let Some(right) = node.right.as_ref() else {
+        return (node.left.clone(), node);
     };
-    let (new_left, minimum) = remove_min(Arc::clone(left));
+    let (new_right, maximum) = remove_max(Arc::clone(right));
     let rebuilt = ResidentEtsOrderedNode::new(
         node.key.clone(),
         Arc::clone(&node.objects),
-        new_left,
-        node.right.clone(),
+        node.left.clone(),
+        new_right,
     );
-    (Some(balance(rebuilt)), minimum)
+    (Some(balance(rebuilt)), maximum)
 }
 
 fn height(link: &Link) -> u16 {
