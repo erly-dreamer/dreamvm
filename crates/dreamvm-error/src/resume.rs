@@ -74,6 +74,10 @@ where
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the boxed recipe retains Fragment custody without a second allocation"
+)]
 enum OwnedCompletionRecipe {
     ReturnDetached(DetachedTerm),
     Return(OwnedTerm),

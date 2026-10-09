@@ -1764,6 +1764,10 @@ pub struct ResidentTraceInfoSnapshot {
 /// snapshot. `TraceInfo` retains canonical identities, scalars, and existing
 /// semantic source owners until the requester builds its result.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the exact Fragment result without allocating on ingress or refusal"
+)]
 pub enum ResidentIntrospectResult {
     /// The target disappeared before serving the ordered request.
     Undefined,
