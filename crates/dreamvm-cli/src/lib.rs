@@ -2548,7 +2548,14 @@ fn cmd_run(
     };
 
     // 5. Load and run.
-    let mut vm = dreamvm::Vm::new();
+    let memory_accounting = dreamvm_alloc::VmAccounting::new();
+    let _run_accounting = memory_accounting
+        .context(dreamvm_alloc::AllocationCategory::System)
+        .enter();
+    let mut vm = dreamvm::Vm::with_atom_limit_and_accounting(
+        dreamvm::AtomLimit::default(),
+        memory_accounting,
+    );
     if let Some(input) = native_text_plan_input {
         vm.configure_native_code_service(
             input,
