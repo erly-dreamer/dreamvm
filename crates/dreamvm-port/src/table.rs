@@ -234,51 +234,24 @@ impl std::task::Wake for ClassicAsyncAcceptWake {
 }
 
 impl PendingClassicAsyncAccept {
-    /// Bind the already admitted child seat and unpolled original host plan.
-    /// Call outside table and resident loans; constructing the future performs
-    /// no accept. A rejected binding returns both original sources unchanged.
-    ///
-    /// # Errors
-    /// Returns the original admission and plan when the caller no longer has
-    /// an exact live generation in this VM.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal returns the original move-only accept custody without allocation"
-    )]
-    pub fn bind(
+    // Qualification and caller generation precede source withdrawal. A later
+    // Closing transition cancels this same accepted operation in the Home drive.
+    fn bind(
         listener: DreamPort,
         reference: u16,
         directory: Arc<dreamvm_process::PidDirectory>,
+        generation: dreamvm_process::DirectoryGeneration,
         admission: PreparedClassicPortAdmission,
         plan: dreamvm_bif_inet::ClassicBirthPlan,
         notify: Arc<Notify>,
         lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
-    ) -> Result<
-        Self,
-        (
-            PreparedClassicPortAdmission,
-            dreamvm_bif_inet::ClassicBirthPlan,
-        ),
-    > {
-        if !directory.belongs_to_vm(plan.context().deliveries().identity_domain())
-            || !Arc::ptr_eq(plan.context().deliveries(), &admission.deliveries)
-            || plan.context().owner() != Some(&admission.owner)
-            || listener
-                .local_parts(plan.context().deliveries().identity_domain())
-                .is_none()
-        {
-            return Err((admission, plan));
-        }
+    ) -> Self {
         let caller = admission.owner.clone();
-        let Some(generation) = directory.directory_generation(&caller) else {
-            return Err((admission, plan));
-        };
         let route = plan.registry().clone();
         let runtime = plan.context().runtime_handle().clone();
         let future =
             Box::pin(plan.start(admission.port.clone(), admission.activity_source.clone()));
-        Ok(Self {
+        Self {
             listener,
             reference,
             caller,
@@ -294,7 +267,7 @@ impl PendingClassicAsyncAccept {
                 nominated: std::sync::atomic::AtomicBool::new(true),
                 notify,
             }),
-        })
+        }
     }
 
     /// Observe the original caller generation without local residency guesses.
@@ -3057,12 +3030,61 @@ pub struct SelectedPortRetirement {
 
 // Only displaced driver owners enter this existing cold retirement carrier.
 // The original OS close remains a callback in SelectedClosedPort; a natural
+// Failed ACCEPT preparation retains its original sources in the existing
+// selected retirement carrier. No future, lifecycle credit or admission drops
+// while the Port table is borrowed.
+#[derive(Default)]
+struct ClassicAcceptPreparation {
+    plan: Option<dreamvm_bif_inet::ClassicBirthPlan>,
+    lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    slot: Option<PreparedClassicAsyncAcceptSlot>,
+    admission: Option<PreparedClassicPortAdmission>,
+    operation: Option<PendingClassicAsyncAccept>,
+    directory: Option<Arc<dreamvm_process::PidDirectory>>,
+    handle: Option<tokio::runtime::Handle>,
+}
+impl ClassicAcceptPreparation {
+    fn retire(self) -> std::thread::Result<()> {
+        let Self {
+            plan,
+            lifecycle,
+            slot,
+            admission,
+            operation,
+            directory,
+            handle,
+        } = self;
+        let mut first = None;
+        if let Some(operation) = operation {
+            PortTable::retain_first_incident(&mut first, operation.retire());
+        }
+        if let Some(admission) = admission {
+            PortTable::retain_first_incident(&mut first, admission.retire());
+        }
+        macro_rules! retire {
+            ($source:expr) => {
+                PortTable::retain_first_incident(
+                    &mut first,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop($source))),
+                );
+            };
+        }
+        retire!(plan);
+        retire!(lifecycle);
+        retire!(slot);
+        retire!(directory);
+        retire!(handle);
+        first.map_or(Ok(()), Err)
+    }
+}
+
 // OS EOF retains the already terminated driver here without closing it again.
 // Keep the actual owner inline: withdrawal must not allocate a replacement
 // box after canonical membership has already been removed.
 #[allow(clippy::large_enum_variant)]
 enum SelectedPortDriverRetirement {
     ClassicAccepts(ClassicListenerAccepts),
+    ClassicAcceptPreparation(ClassicAcceptPreparation),
     Os(Port),
     Ram(RamFilePort),
     Inet(InetDriverPort),
@@ -3075,6 +3097,7 @@ enum SelectedPortDriverRetirement {
 impl SelectedPortDriverRetirement {
     fn retire(self) -> std::thread::Result<()> {
         match self {
+            Self::ClassicAcceptPreparation(source) => source.retire(),
             Self::ClassicAccepts(accepts) => {
                 let mut first = None;
                 for operation in accepts.operations {
@@ -3108,6 +3131,20 @@ impl SelectedPortDriverRetirement {
 }
 
 impl SelectedPortRetirement {
+    fn classic_accept_preparation(source: ClassicAcceptPreparation) -> Self {
+        Self {
+            driver_retirement: Some(SelectedPortDriverRetirement::ClassicAcceptPreparation(
+                source,
+            )),
+            closing_name_route: None,
+            port_data: None,
+            classic_resource: None,
+            close_incident: None,
+            observer_incident: None,
+            observer_activity: None,
+        }
+    }
+
     pub(crate) fn write_sources(
         refused: Option<crate::port::SelectedPortWriteStart>,
         activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
@@ -5358,116 +5395,143 @@ impl PortTable {
         data: &[u8],
         directory: Arc<dreamvm_process::PidDirectory>,
         handle: tokio::runtime::Handle,
-    ) -> Result<Option<Vec<u8>>, crate::ResidentPortControlError> {
+    ) -> (
+        Result<Option<Vec<u8>>, crate::ResidentPortControlError>,
+        SelectedPortRetirement,
+    ) {
         use crate::ResidentPortControlError as Error;
-        let key = self
-            .require_local_port(listener)
-            .map_err(|_| Error::Badarg)?;
-        let Some(ClassicPortSeat::Live { port, resource, .. }) = self.classic_ports.get(&key)
-        else {
-            return Ok(None);
+        let mut sources = ClassicAcceptPreparation {
+            directory: Some(directory),
+            handle: Some(handle),
+            ..Default::default()
         };
-        if port != listener {
-            return Err(Error::Badarg);
-        }
-        if data.len() != 4 {
-            return Err(Error::Badarg);
-        }
-        let mut reply = Vec::new();
-        reply.try_reserve_exact(3).map_err(|_| Error::SystemLimit)?;
-        let raw_timeout = u32::from_be_bytes(data.try_into().expect("validated timeout bytes"));
-        let timeout = (raw_timeout != u32::MAX).then_some(u64::from(raw_timeout));
-        let (plan, monitors) = match resource.prepare_async_accept(caller, timeout, handle) {
-            Ok(prepared) => prepared,
-            Err(dreamvm_bif_inet::ClassicBirthFailure::Error(reason)) => {
-                let name = reason.as_str();
-                reply
-                    .try_reserve(name.len().saturating_add(1))
-                    .map_err(|_| Error::SystemLimit)?;
-                reply.push(0);
-                reply.extend_from_slice(name.as_bytes());
-                return Ok(Some(reply));
+        let outcome = (|| {
+            let key = self
+                .require_local_port(listener)
+                .map_err(|_| Error::Badarg)?;
+            let Some(ClassicPortSeat::Live { port, resource, .. }) = self.classic_ports.get(&key)
+            else {
+                return Ok(None);
+            };
+            if port != listener || data.len() != 4 {
+                return Err(Error::Badarg);
             }
-            Err(_) => return Err(Error::Badarg),
-        };
-        let lifecycle = directory
-            .try_admit_lifecycle()
-            .map_err(|error| match error {
-                dreamvm_process::PidReserveError::Lifecycle(
-                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
-                ) => Error::SystemLimit,
-                _ => Error::Badarg,
-            })?;
-        let slot = self
-            .reserve_classic_async_accept_slot(listener)
-            .map_err(|error| match error {
-                PortIdentityError::Storage => Error::SystemLimit,
-                _ => Error::Badarg,
-            })?
-            .ok_or(Error::Badarg)?;
-        let mut admission = self
-            .prepare_classic_port_admission(
-                caller.clone(),
-                monitors,
-                Arc::clone(plan.context().deliveries()),
-            )
-            .map_err(|error| match error {
-                crate::ResidentPortOpenError::SystemLimit => Error::SystemLimit,
-                _ => Error::Badarg,
-            })?;
-        let weak = match plan.registry() {
-            dreamvm_bif_inet::ClassicBirthRegistry::Tcp(route) => {
-                route.prepare_classic_locator(admission.port().clone(), admission.identity_domain())
-            }
-            _ => unreachable!("original listener TCP route"),
-        };
-        if weak.is_err() {
-            self.rollback_classic_port_admission(&mut admission)
-                .expect("original child rollback");
-            let _ = admission.retire();
-            return Err(Error::SystemLimit);
-        }
-        let route = plan.registry().clone();
-        let reference = slot.reference;
-        let operation = match PendingClassicAsyncAccept::bind(
-            listener.clone(),
-            reference,
-            directory,
-            admission,
-            plan,
-            Arc::clone(&self.data_notify),
-            lifecycle,
-        ) {
-            Ok(operation) => operation,
-            Err((original, plan)) => {
-                admission = original;
-                if let dreamvm_bif_inet::ClassicBirthRegistry::Tcp(route) = &route {
-                    let empty =
-                        route.remove_classic_locator(admission.port(), admission.identity_domain());
-                    assert!(empty.is_none(), "unpublished locator has no Live source");
+            let mut reply = Vec::new();
+            reply.try_reserve_exact(3).map_err(|_| Error::SystemLimit)?;
+            let raw_timeout = u32::from_be_bytes(data.try_into().expect("validated timeout bytes"));
+            let timeout = (raw_timeout != u32::MAX).then_some(u64::from(raw_timeout));
+            let (plan, monitors) = match resource.prepare_async_accept(
+                caller,
+                timeout,
+                sources.handle.as_ref().expect("original runtime").clone(),
+            ) {
+                Ok(prepared) => prepared,
+                Err(dreamvm_bif_inet::ClassicBirthFailure::Error(reason)) => {
+                    let name = reason.as_str();
+                    reply
+                        .try_reserve(name.len().saturating_add(1))
+                        .map_err(|_| Error::SystemLimit)?;
+                    reply.push(0);
+                    reply.extend_from_slice(name.as_bytes());
+                    return Ok(Some(reply));
                 }
-                self.rollback_classic_port_admission(&mut admission)
-                    .expect("same original child admission");
-                // Binding refusal precedes host polling and retains independent sources.
-                let _ = admission.retire();
-                drop(plan);
+                Err(_) => return Err(Error::Badarg),
+            };
+            sources.plan = Some(plan);
+            let plan = sources.plan.as_ref().expect("original accept plan");
+            let directory = sources.directory.as_ref().expect("original directory");
+            if !directory.belongs_to_vm(plan.context().deliveries().identity_domain())
+                || plan.context().owner() != Some(caller)
+                || listener
+                    .local_parts(plan.context().deliveries().identity_domain())
+                    .is_none()
+            {
                 return Err(Error::Badarg);
             }
-        };
-        match self.install_classic_async_accept(slot, operation) {
-            Ok(()) => {}
-            Err((slot, mut operation)) => {
-                operation
-                    .rollback(self)
-                    .expect("same original child admission");
-                let _ = operation.retire();
-                drop(slot);
-                return Err(Error::Badarg);
+            let generation = directory
+                .directory_generation(caller)
+                .ok_or(Error::Badarg)?;
+            sources.lifecycle = directory
+                .try_admit_lifecycle()
+                .map_err(|error| match error {
+                    dreamvm_process::PidReserveError::Lifecycle(
+                        dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                    ) => Error::SystemLimit,
+                    _ => Error::Badarg,
+                })?;
+            sources.slot = Some(
+                self.reserve_classic_async_accept_slot(listener)
+                    .map_err(|error| match error {
+                        PortIdentityError::Storage => Error::SystemLimit,
+                        _ => Error::Badarg,
+                    })?
+                    .ok_or(Error::Badarg)?,
+            );
+            sources.admission = Some(
+                self.prepare_classic_port_admission(
+                    caller.clone(),
+                    monitors,
+                    Arc::clone(
+                        sources
+                            .plan
+                            .as_ref()
+                            .expect("original plan")
+                            .context()
+                            .deliveries(),
+                    ),
+                )
+                .map_err(|error| match error {
+                    crate::ResidentPortOpenError::SystemLimit => Error::SystemLimit,
+                    _ => Error::Badarg,
+                })?,
+            );
+            let plan = sources.plan.as_ref().expect("original plan");
+            let admission = sources.admission.as_ref().expect("original child");
+            let weak = match plan.registry() {
+                dreamvm_bif_inet::ClassicBirthRegistry::Tcp(route) => route
+                    .prepare_classic_locator(admission.port().clone(), admission.identity_domain()),
+                _ => unreachable!("original listener TCP route"),
+            };
+            if weak.is_err() {
+                self.rollback_classic_port_admission(
+                    sources.admission.as_mut().expect("original child"),
+                )
+                .expect("original child rollback");
+                return Err(Error::SystemLimit);
             }
-        }
-        reply.push(1);
-        reply.extend_from_slice(&reference.to_be_bytes());
-        Ok(Some(reply))
+            let reference = sources.slot.as_ref().expect("original slot").reference;
+            let operation = PendingClassicAsyncAccept::bind(
+                listener.clone(),
+                reference,
+                sources.directory.take().expect("original directory"),
+                generation,
+                sources.admission.take().expect("original child"),
+                sources.plan.take().expect("original plan"),
+                Arc::clone(&self.data_notify),
+                sources.lifecycle.take(),
+            );
+            match self.install_classic_async_accept(
+                sources.slot.take().expect("original slot"),
+                operation,
+            ) {
+                Ok(()) => {}
+                Err((slot, mut operation)) => {
+                    operation
+                        .rollback(self)
+                        .expect("same original child admission");
+                    sources.slot = Some(slot);
+                    sources.operation = Some(operation);
+                    return Err(Error::Badarg);
+                }
+            }
+            reply.push(1);
+            reply.extend_from_slice(&reference.to_be_bytes());
+            Ok(Some(reply))
+        })();
+        (
+            outcome,
+            SelectedPortRetirement::classic_accept_preparation(sources),
+        )
     }
 
     /// Reserve operation storage before the child admission or host accept.

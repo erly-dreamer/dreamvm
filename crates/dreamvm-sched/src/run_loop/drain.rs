@@ -5195,18 +5195,29 @@ impl Scheduler {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
             };
-            let prepared = self.io.port_table.prepare_classic_async_accept(
+            let (prepared, retirement) = self.io.port_table.prepare_classic_async_accept(
                 port,
                 caller,
                 &data,
                 self.kernel.state().pid_directory_handle(),
                 handle,
             );
+            // The table borrow has ended before original preparation sources retire.
+            let incident = retirement.retire().err();
             match prepared {
-                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
-                Ok(None) => {}
-                Err(Error::SystemLimit) => return Err(data),
-                Err(error) => return Ok((terminal(Err(error), false), None)),
+                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), incident)),
+                Ok(None) => {
+                    if let Some(incident) = incident {
+                        return Ok((ResultSource::IncidentOnly, Some(incident)));
+                    }
+                }
+                Err(Error::SystemLimit) => {
+                    if let Some(incident) = incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(data);
+                }
+                Err(error) => return Ok((terminal(Err(error), false), incident)),
             }
         }
         if operation == 0x03f1_a318 {
