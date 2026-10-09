@@ -283,7 +283,12 @@ checks the canonical recipient route, returns the original source on route
 or channel refusal, and emits no native sender trace. Transferring an already
 prepared ETF recipe allocates nothing; channel enqueue retains the existing
 channel allocation contract. Physical receiver teardown still disconnects
-this lane.
+this lane. Original `SelectedPortHome` requests also remain admissible while
+cooperative shutdown drains: the scheduler qualifies the full Port and call
+before enqueue, and the request retains its generation-bound resident
+completion or original owner-exit receipt. This permits Heart's original Port
+shutdown command after application shutdown closes external admission. It does
+not admit new off-VM requests or bypass final scheduler execution suppression.
 An awaiting dispatch takes its capacity wait before it deposits anything, so a
 caller that gives up mid-wait (a timeout, a cancelled task) leaves no
 completion sender in the eval registry. The reservation it acquires completes

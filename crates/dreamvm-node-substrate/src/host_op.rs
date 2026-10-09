@@ -1127,7 +1127,14 @@ impl HostOpSender {
         // An admitted resident keeps its exact PID/generation capability while
         // cooperative shutdown drains. Its effects still pass the scheduler's
         // generation checks; new off-VM operations remain behind the fence.
-        let resident_effect = matches!(&op, HostOp::Resident { .. });
+        let resident_effect = match &op {
+            HostOp::Resident { .. } => true,
+            // This original Home request carries the admitted resident caller's
+            // generation-bound completion or an original owner-exit receipt.
+            #[cfg(feature = "beam")]
+            HostOp::SelectedPortHome(_) => true,
+            _ => false,
+        };
         if let Some(gate) = &self.ingress_gate
             && !resident_effect
         {
