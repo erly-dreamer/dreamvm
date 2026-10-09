@@ -26,6 +26,7 @@ c-pcre2 = ["dreamvm-bif-erlang/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
@@ -60,7 +61,6 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # Shared OTP root, executable, and application discovery for integration tests.
 # This leaf avoids a cycle through the full dreamvm-test facade.

@@ -338,6 +338,45 @@ impl From<dreamvm_interp::InterpError> for VmError {
     }
 }
 
+// Own the original value through teardown, including automatic field drop.
+struct Accounted<T> {
+    value: Option<T>,
+    context: dreamvm_alloc::AccountingContext,
+}
+
+impl<T> Accounted<T> {
+    fn new(value: T, context: dreamvm_alloc::AccountingContext) -> Self {
+        Self {
+            value: Some(value),
+            context,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Accounted<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value
+            .as_ref()
+            .expect("accounted value remains until drop")
+    }
+}
+
+impl<T> std::ops::DerefMut for Accounted<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value
+            .as_mut()
+            .expect("accounted value remains until drop")
+    }
+}
+
+impl<T> Drop for Accounted<T> {
+    fn drop(&mut self) {
+        let _scope = self.context.enter();
+        drop(self.value.take());
+    }
+}
+
 /// Runtime-free state used to assemble a persistent scheduler.
 ///
 /// This is the image side of the low-level VM: atom admission, loaded modules,
@@ -347,16 +386,17 @@ impl From<dreamvm_interp::InterpError> for VmError {
 /// private runtime.
 #[doc(hidden)]
 pub struct SchedulerSeed {
-    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
-    modules: ModuleStore,
-    code_path: dreamvm_code_server::CodePath,
-    logging_backend: std::sync::Arc<dreamvm_logging::Backend>,
+    accounting: dreamvm_alloc::VmAccounting,
+    atom_table: Accounted<std::sync::Arc<dreamvm_atom_table::AtomTable>>,
+    modules: Accounted<ModuleStore>,
+    code_path: Accounted<dreamvm_code_server::CodePath>,
+    logging_backend: Accounted<std::sync::Arc<dreamvm_logging::Backend>>,
     /// Construction-time test capabilities, empty on every production VM. Each
     /// tag both admits its `#[bif(capability = tag)]` verbs into the BIF table
     /// and installs the matching scheduler-owned effect (for example, `clock`
     /// installs the virtual clock). Decided here, at construction, never
     /// inferred from live VM state.
-    test_capabilities: Vec<&'static str>,
+    test_capabilities: Accounted<Vec<&'static str>>,
     /// Whether schedulers built from this seed enable the `dream_extensions`
     /// capability. `false` by default, so the VM matches the pinned OTP for
     /// pure-BEAM code. Distinct from [`Self::test_capabilities`]: that carries
@@ -368,10 +408,12 @@ pub struct SchedulerSeed {
     debugger_enabled: bool,
     /// Exact pre-scheduler native-text facts and generated expectation.
     /// Absent for generic and low-level VM construction.
-    native_code_service: Option<(
-        dreamvm_native_code::VmNativeTextPlanInput,
-        dreamvm_native_code::NativeCodeServiceFactory,
-    )>,
+    native_code_service: Accounted<
+        Option<(
+            dreamvm_native_code::VmNativeTextPlanInput,
+            dreamvm_native_code::NativeCodeServiceFactory,
+        )>,
+    >,
     /// Exact process and retained-work policies installed before the first
     /// scheduler process is published.
     runtime_limits: dreamvm_sched::SchedulerRuntimeLimits,
@@ -381,16 +423,42 @@ impl SchedulerSeed {
     /// Build an empty scheduler image with a checked per-VM atom limit.
     #[must_use]
     pub fn with_atom_limit(atom_limit: AtomLimit) -> Self {
+        Self::with_atom_limit_and_accounting(atom_limit, dreamvm_alloc::VmAccounting::new())
+    }
+
+    /// Build scheduler inputs under the supplied allocation owner.
+    ///
+    /// Every scheduler built from this seed retains this same account. Existing
+    /// imported allocations keep their original attribution. This constructor
+    /// neither installs an allocator observer nor certifies memory coverage.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_atom_limit_and_accounting(
+        atom_limit: AtomLimit,
+        accounting: dreamvm_alloc::VmAccounting,
+    ) -> Self {
+        let context = accounting.context(dreamvm_alloc::AllocationCategory::System);
+        let _scope = context.enter();
         Self {
-            atom_table: std::sync::Arc::new(dreamvm_atom_table::AtomTable::with_limit(atom_limit)),
-            modules: ModuleStore::new(),
-            code_path: dreamvm_code_server::CodePath::default(),
-            logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
-            test_capabilities: Vec::new(),
+            atom_table: Accounted::new(
+                std::sync::Arc::new(dreamvm_atom_table::AtomTable::with_limit(atom_limit)),
+                context.clone(),
+            ),
+            modules: Accounted::new(
+                ModuleStore::new(),
+                accounting.context(dreamvm_alloc::AllocationCategory::Code),
+            ),
+            code_path: Accounted::new(dreamvm_code_server::CodePath::default(), context.clone()),
+            logging_backend: Accounted::new(
+                std::sync::Arc::new(dreamvm_logging::Backend::default()),
+                context.clone(),
+            ),
+            test_capabilities: Accounted::new(Vec::new(), context.clone()),
             dream_extensions: false,
             debugger_enabled: false,
-            native_code_service: None,
+            native_code_service: Accounted::new(None, context),
             runtime_limits: dreamvm_sched::SchedulerRuntimeLimits::default(),
+            accounting,
         }
     }
 
@@ -419,7 +487,11 @@ impl SchedulerSeed {
 
     /// Replace the code sources copied into schedulers built from this seed.
     pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
-        self.code_path = path;
+        let _scope = self
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
+        *self.code_path = path;
     }
 
     /// Grant a construction-time test capability to schedulers built from this
@@ -427,6 +499,10 @@ impl SchedulerSeed {
     /// The `clock` tag admits the `dreamvm_test` clock verbs and installs the
     /// virtual-clock effect.
     pub fn enable_test_capability(&mut self, tag: &'static str) {
+        let _scope = self
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         if !self.test_capabilities.contains(&tag) {
             self.test_capabilities.push(tag);
         }
@@ -453,7 +529,11 @@ impl SchedulerSeed {
         input: dreamvm_native_code::VmNativeTextPlanInput,
         factory: dreamvm_native_code::NativeCodeServiceFactory,
     ) {
-        self.native_code_service = Some((input, factory));
+        let _scope = self
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
+        *self.native_code_service = Some((input, factory));
     }
 
     /// The full construction-time capability set that builds this seed's BIF
@@ -469,6 +549,10 @@ impl SchedulerSeed {
     }
 
     fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
+        let _scope = self
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         self.logging_backend.configure(capacity, threshold);
     }
 
@@ -526,6 +610,10 @@ impl SchedulerSeed {
         ),
         VmError,
     > {
+        let _scope = self
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         // ADR 0036: the construction-time capability set gates which
         // capability-tagged `#[bif]`s enter this VM's table. Empty on production,
         // so the table is byte-identical to the default there. ADR 0037 adds the
@@ -550,27 +638,15 @@ impl SchedulerSeed {
                     .ok()?;
                 Some(factory.build(plan))
             });
-        let mut sched = match environment {
-            Some(environment) => {
-                dreamvm_sched::Scheduler::with_shared_atom_table_logging_environment_and_native_code_service(
-                    std::sync::Arc::clone(&self.atom_table),
-                    bif_table,
-                    std::sync::Arc::clone(&self.logging_backend),
-                    environment,
-                    native_code_service,
-                    self.runtime_limits,
-                )
-            }
-            None => {
-                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_native_code_service(
-                    std::sync::Arc::clone(&self.atom_table),
-                    bif_table,
-                    std::sync::Arc::clone(&self.logging_backend),
-                    native_code_service,
-                    self.runtime_limits,
-                )
-            }
-        }?;
+        let mut sched = dreamvm_sched::Scheduler::with_shared_state_and_accounting(
+            std::sync::Arc::clone(&self.atom_table),
+            bif_table,
+            std::sync::Arc::clone(&self.logging_backend),
+            environment,
+            native_code_service,
+            self.runtime_limits,
+            self.accounting.clone(),
+        )?;
         sched
             .vm_registries()
             .set_debugger_enabled(self.debugger_enabled);
@@ -620,14 +696,14 @@ impl SchedulerSeed {
 /// [`Vm::run_scheduled`] for code that uses process messaging. Reuse the same
 /// handle when calls should share its loaded module set.
 pub struct Vm {
-    seed: SchedulerSeed,
-    bif_table: dreamvm_bif_erlang::BifTable,
+    seed: Accounted<SchedulerSeed>,
+    bif_table: Accounted<dreamvm_bif_erlang::BifTable>,
     /// Current-thread Tokio runtime kept alive for the VM's lifetime.
     ///
     /// The execution methods drive this runtime on a scoped host thread and
     /// enter its handle on the dedicated BEAM execution thread. Scheduler work
     /// stays outside Tokio worker tasks while asynchronous host work progresses.
-    runtime: tokio::runtime::Runtime,
+    runtime: Accounted<tokio::runtime::Runtime>,
 }
 
 impl Vm {
@@ -660,14 +736,37 @@ impl Vm {
     /// composes with a host runtime and preserves startup failures as values.
     #[must_use]
     pub fn with_atom_limit(atom_limit: AtomLimit) -> Self {
+        Self::with_atom_limit_and_accounting(atom_limit, dreamvm_alloc::VmAccounting::new())
+    }
+
+    /// Construct a VM using the supplied allocation owner for its lifetime.
+    ///
+    /// Loading and every seeded scheduler retain this account. Imported values
+    /// retain their original allocation ownership. This does not install an
+    /// allocator observer or certify complete memory accounting.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Tokio cannot allocate the private runtime.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_atom_limit_and_accounting(
+        atom_limit: AtomLimit,
+        accounting: dreamvm_alloc::VmAccounting,
+    ) -> Self {
+        let context = accounting.context(dreamvm_alloc::AllocationCategory::System);
+        let _scope = context.enter();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("failed to build tokio runtime for DREAM VM");
         Self {
-            seed: SchedulerSeed::with_atom_limit(atom_limit),
-            bif_table: build_bif_table(),
-            runtime,
+            seed: Accounted::new(
+                SchedulerSeed::with_atom_limit_and_accounting(atom_limit, accounting),
+                context.clone(),
+            ),
+            bif_table: Accounted::new(build_bif_table(), context.clone()),
+            runtime: Accounted::new(runtime, context),
         }
     }
 
@@ -710,6 +809,11 @@ impl Vm {
     #[doc(hidden)]
     #[must_use]
     pub fn recent_log_events(&self) -> Vec<LogEvent> {
+        let _scope = self
+            .seed
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         self.seed.logging_backend.recent_events()
     }
 
@@ -765,6 +869,11 @@ impl Vm {
     ///   unknown BIF, malformed operand).
     ///
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
+        let _scope = self
+            .seed
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::Code)
+            .enter();
         let module_repr = dreamvm_loader::load_beam(path)?;
         let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
         // Intern the module name to get the AtomIndex key. The name comes from
@@ -790,6 +899,11 @@ impl Vm {
     /// - [`VmError::IrError`]: IR lowering failure (unsupported opcode,
     ///   unknown BIF, malformed operand).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), VmError> {
+        let _scope = self
+            .seed
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::Code)
+            .enter();
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
         let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
         let name_idx = self.seed.atom_table.intern(module_repr.name.as_str())?;
@@ -955,6 +1069,11 @@ impl Vm {
         ) -> Result<dreamvm_sched::EntryPoint, VmError>
         + Send,
     ) -> Result<VmRunValue, VmError> {
+        let context = self
+            .seed
+            .accounting
+            .context(dreamvm_alloc::AllocationCategory::System);
+        let _scope = context.enter();
         std::thread::scope(|scope| {
             // Entering a current-thread handle does not poll spawned host work
             // or drive its reactor. Keep that same runtime active while the
@@ -963,6 +1082,11 @@ impl Vm {
             let runtime_driver = std::thread::Builder::new()
                 .name("dreamvm-entry-runtime".to_owned())
                 .spawn_scoped(scope, move || {
+                    let _scope = self
+                        .seed
+                        .accounting
+                        .context(dreamvm_alloc::AllocationCategory::System)
+                        .enter();
                     self.runtime.block_on(async {
                         let _ = runtime_stop.await;
                     });
@@ -974,6 +1098,11 @@ impl Vm {
                 .name("dreamvm-entry".to_owned())
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
                 .spawn_scoped(scope, move || {
+                    let _scope = self
+                        .seed
+                        .accounting
+                        .context(dreamvm_alloc::AllocationCategory::System)
+                        .enter();
                     let _runtime = self.runtime.handle().enter();
                     self.execute_entry_on_beam_thread(
                         module,

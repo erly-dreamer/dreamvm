@@ -722,6 +722,15 @@ query topology for every home, including a one-scheduler set, before execution.
 Selected system information therefore qualifies the real local query owner
 without a fabricated scheduler-ID fallback.
 
+The doc-hidden `Scheduler::with_shared_state_and_accounting` constructor
+accepts the original account alongside facade-owned shared atoms, logging,
+optional environment, native-code service, and checked runtime limits. It
+qualifies the host clock and constructs the existing scheduler owners under
+that account. It neither reattributes imported backing nor installs an
+allocator observer or certifies memory coverage. This is the seed assembly
+consumer; every scheduler from one supplied-account seed retains that account
+while preserving its existing independent activation and term-domain identity.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler

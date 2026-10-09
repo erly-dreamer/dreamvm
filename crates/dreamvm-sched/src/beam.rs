@@ -2072,6 +2072,41 @@ impl Scheduler {
         )
     }
 
+    /// Construct a scheduler from shared inputs and their original account.
+    ///
+    /// Imported backing retains its allocation origin. This constructor does
+    /// not install an allocator observer or certify memory coverage.
+    ///
+    /// # Errors
+    ///
+    /// Returns host clock qualification failure before publishing the scheduler.
+    #[doc(hidden)]
+    pub fn with_shared_state_and_accounting(
+        atom_table: Arc<AtomTable>,
+        bif_table: BifTable,
+        logging_backend: Arc<dreamvm_logging::Backend>,
+        environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        runtime_limits: SchedulerRuntimeLimits,
+        accounting: dreamvm_alloc::VmAccounting,
+    ) -> Result<Self, dreamvm_timer::ClockError> {
+        let _scope = accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
+        let clock = Arc::new(dreamvm_timer::VmClock::new(
+            dreamvm_timer::TimeWarpMode::Multi,
+        )?);
+        Ok(Self::build_with_clock(
+            atom_table,
+            bif_table,
+            Some(logging_backend),
+            environment,
+            native_code_service,
+            runtime_limits,
+            (clock, accounting),
+        ))
+    }
+
     fn build(
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,

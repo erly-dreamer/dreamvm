@@ -85,6 +85,22 @@ its logging state, and clone its code path and optional environment. Each
 scheduler consumes the seed's checked policies into its process-layer owners
 before it publishes the runtime helper.
 
+The seed retains one original allocation account through every scheduler it
+builds. The doc-hidden `Vm::with_atom_limit_and_accounting` and matching seed
+constructor accept a composition owner's account before constructing atoms,
+logging state, BIF tables, or the private runtime. Default constructors create
+fresh uncertified accounts. Neither path installs an allocator observer or
+certifies complete accounting coverage. Existing imported values retain their
+physical allocation origins. Portable module loading enters the original Code
+context; construction and the scoped runtime and BEAM worker threads enter
+System, with process slices retaining their scheduler-owned category scopes.
+Private owned-value wrappers destroy the actual seed inputs and runtime under
+these original contexts, including cancellation and unwinding; their scope
+does not end before automatic field destruction. Repeated synchronous calls
+and persistent scheduler assembly retain the same supplied account without
+replacing the independent activated module or term-domain identities.
+
+
 The nondefault `test-observability` feature is a dev-composition forward to
 the scheduler observer. It lets interpreter tests that use this crate as their
 dev-only VM facade select one coherent scheduler/interpreter cfg boundary. It
