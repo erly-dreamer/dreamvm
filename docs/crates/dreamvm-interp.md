@@ -489,6 +489,14 @@ keys; ordered sets choose the first greater key even when the anchor is absent.
 the bounded binary-info result builder. An absent key yields an empty cursor
 without scanning unrelated table objects.
 
+Ordered navigation and select/fold cursors borrow the original table's static
+physical path through the same selected holder. Ordinary ordered read queries
+qualify the cached top key before root search; mutation queries invalidate the
+seat instead. Capacity refusal retains the original request and candidate,
+and comparison yield retains the path and whole immutable tree. Completed or
+cancelled holders release the seat through their existing postlease source
+retirement, without lending process words to the table publication.
+
 `ssl:filter_cipher_suites/2` follows the loaded OTP wrapper through ordinary
 bytecode dispatch. The interpreter carries no SSL higher-order BIF table or
 SSL-specific apply-fun continuation.

@@ -71,6 +71,16 @@ The cursor retains the entire original root through postlease retirement.
 Two-child deletion replaces the node with its left-subtree maximum, matching
 OTP's `delsub` topology and existing safe AVL rotation decisions.
 
+The original ordered publication also owns its retained physical traversal
+path, matching OTP's static `get_any_stack` seat. First/last, next/previous,
+slot and select/fold traversals borrow that seat only at the exact generation
+and root; concurrent calls use uncached paths. Ordinary reads first compare
+its retained top key and otherwise search the root without replacing the
+path. Mutation search invalidates the original seat, including an in-flight
+borrower, before changing topology. The original holder restores only a still
+valid path; stale coordinates and their retained whole-tree source retire
+after the resident lease. No second table or comparator-sorted index exists.
+
 `rename/2` changes the one current name in table metadata. The registry
 publishes a named-table index change under its existing directory locks,
 revalidating the exact table, original named locator, and caller write access.

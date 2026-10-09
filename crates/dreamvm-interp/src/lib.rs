@@ -24534,14 +24534,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let remaining = snapshot.object_count();
                     ResidentEtsFoldCursor {
                         source: ResidentEtsFoldSource::Ordered(
-                            snapshot.begin_objects(reverse).map_err(|rejection| {
-                                if rejection == dreamvm_ets::ResidentEtsOrderedRejection::Allocation
-                                {
-                                    ResidentEtsFailure::Allocation
-                                } else {
-                                    ResidentEtsFailure::Table
-                                }
-                            })?,
+                            snapshot
+                                .begin_navigation_objects(reverse)
+                                .map_err(|rejection| {
+                                    if rejection
+                                        == dreamvm_ets::ResidentEtsOrderedRejection::Allocation
+                                    {
+                                        ResidentEtsFailure::Allocation
+                                    } else {
+                                        ResidentEtsFailure::Table
+                                    }
+                                })?,
                         ),
                         remaining,
                     }
@@ -27908,7 +27911,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.stage = if let Some(ordered) = table.ordered() {
                     ResidentEtsStage::OrderedCandidates {
                         table: Arc::clone(&table),
-                        step: ordered.snapshot().query(),
+                        step: ordered.snapshot().mutation_query(),
                     }
                 } else {
                     ResidentEtsStage::Hash { table }
@@ -28088,7 +28091,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .ordered()
                 .expect("ordered table kind is stable")
                 .snapshot()
-                .query();
+                .mutation_query();
             ResidentEtsStage::OrderedCandidates {
                 table: stale_table,
                 step,
@@ -28165,7 +28168,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .ordered()
                     .expect("ordered table kind is stable")
                     .snapshot()
-                    .query();
+                    .mutation_query();
                 ResidentEtsStage::OrderedCandidates {
                     table: stale_table,
                     step,
@@ -28315,7 +28318,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 if let Some(ordered) = table.ordered() {
                     ResidentEtsStage::OrderedCandidates {
                         table: Arc::clone(&table),
-                        step: ordered.snapshot().query(),
+                        step: ordered.snapshot().mutation_query(),
                     }
                 } else {
                     ResidentEtsStage::Hash { table }
@@ -70219,11 +70222,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .expect("an ETS holder was admitted")
                             .stage = ResidentEtsStage::ProjectInsertKey { table };
                     } else if table.ordered().is_some() {
-                        let step = table
+                        let snapshot = table
                             .ordered()
                             .expect("ordered table kind is stable")
-                            .snapshot()
-                            .query();
+                            .snapshot();
+                        let step = if matches!(
+                            operation,
+                            ResidentEtsOperation::Lookup
+                                | ResidentEtsOperation::LookupElement
+                                | ResidentEtsOperation::LookupElementDefault
+                                | ResidentEtsOperation::Member
+                                | ResidentEtsOperation::LookupBinaryInfo
+                        ) {
+                            match snapshot.read_query() {
+                                Ok(step) => step,
+                                Err(dreamvm_ets::ResidentEtsOrderedRejection::Allocation) => {
+                                    self.process.fcalls = 0;
+                                    return Some(Err(InterpError::Yielded {
+                                        resume_ip: self.process.ip,
+                                    }));
+                                }
+                                Err(_) => {
+                                    return Some(Err(InterpError::EtsSettlementFailed(
+                                        ResidentEtsFailure::Table,
+                                    )));
+                                }
+                            }
+                        } else {
+                            snapshot.mutation_query()
+                        };
                         self.process
                             .resident_ets
                             .as_mut()

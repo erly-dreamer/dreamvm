@@ -6,7 +6,7 @@
 //! VM-wide table.
 
 use std::cmp::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use dreamvm_term::{OwnedTerm, VmIdentityDomain};
 
@@ -79,6 +79,8 @@ struct ResidentEtsOrderedFrame {
 /// One immutable ordered-set search route.
 #[must_use = "an ordered ETS route must advance, prepare, or retire"]
 pub struct ResidentEtsOrderedQueryRoute {
+    cached_path: Option<ResidentEtsOrderedTraversal>,
+    check_cached: bool,
     vm: VmIdentityDomain,
     key_count: usize,
     object_count: usize,
@@ -105,6 +107,49 @@ impl ResidentEtsOrderedQueryRoute {
         mut self,
         query_to_candidate: Ordering,
     ) -> Result<ResidentEtsOrderedQueryStep, ResidentEtsOrderedRouteFailure> {
+        if self.check_cached {
+            let cached = self
+                .cached_path
+                .as_ref()
+                .expect("cached check retains its read seat");
+            if query_to_candidate != Ordering::Equal {
+                self.current = cached.root.clone();
+                self.check_cached = false;
+                return Ok(ResidentEtsOrderedQueryStep::Next(self));
+            }
+            if self
+                .path
+                .try_reserve(cached.nodes.len().saturating_sub(1))
+                .is_err()
+            {
+                return Err(ResidentEtsOrderedRouteFailure {
+                    route: self,
+                    rejection: ResidentEtsOrderedRejection::Allocation,
+                });
+            }
+            for pair in cached.nodes.windows(2) {
+                let branch = if pair[0]
+                    .left
+                    .as_ref()
+                    .is_some_and(|child| Arc::ptr_eq(child, &pair[1]))
+                {
+                    ResidentEtsOrderedBranch::Left
+                } else {
+                    assert!(
+                        pair[0]
+                            .right
+                            .as_ref()
+                            .is_some_and(|child| Arc::ptr_eq(child, &pair[1]))
+                    );
+                    ResidentEtsOrderedBranch::Right
+                };
+                self.path.push(ResidentEtsOrderedFrame {
+                    node: Arc::clone(&pair[0]),
+                    branch,
+                });
+            }
+            self.check_cached = false;
+        }
         let Some(node) = self.current.take() else {
             return Err(ResidentEtsOrderedRouteFailure {
                 route: self,
@@ -114,6 +159,7 @@ impl ResidentEtsOrderedQueryRoute {
         if query_to_candidate == Ordering::Equal {
             return Ok(ResidentEtsOrderedQueryStep::Selected(
                 ResidentEtsOrderedSelectedRoute {
+                    _cached_path: self.cached_path,
                     vm: self.vm,
                     key_count: self.key_count,
                     object_count: self.object_count,
@@ -139,6 +185,7 @@ impl ResidentEtsOrderedQueryRoute {
         if self.current.is_none() {
             Ok(ResidentEtsOrderedQueryStep::Missing(
                 ResidentEtsOrderedMissingRoute {
+                    _cached_path: self.cached_path,
                     vm: self.vm,
                     key_count: self.key_count,
                     object_count: self.object_count,
@@ -178,6 +225,7 @@ impl ResidentEtsOrderedRouteFailure {
 /// One upper-proven missing ordered key position.
 #[must_use = "a missing ordered route must prepare or retire"]
 pub struct ResidentEtsOrderedMissingRoute {
+    _cached_path: Option<ResidentEtsOrderedTraversal>,
     vm: VmIdentityDomain,
     key_count: usize,
     object_count: usize,
@@ -247,6 +295,7 @@ impl ResidentEtsOrderedMissingRoute {
 /// One upper-proven arithmetic-equivalent ordered key.
 #[must_use = "a selected ordered route must read, prepare, or retire"]
 pub struct ResidentEtsOrderedSelectedRoute {
+    _cached_path: Option<ResidentEtsOrderedTraversal>,
     vm: VmIdentityDomain,
     key_count: usize,
     object_count: usize,
@@ -351,49 +400,197 @@ pub struct ResidentEtsOrderedObjectCursor {
     next: usize,
 }
 
-// Retain the original tree search, rather than filtering an in-order scan.
-// OTP find_next/find_prev search using the current comparator, then navigate
-// the retained physical subtree. Identity changes cannot re-sort that tree.
+// The original publication owns one retained physical traversal path. A
+// concurrent borrower uses an uncached path, as OTP get_any_stack does.
+enum ResidentEtsOrderedTraversalSeat {
+    Available(Vec<Arc<ResidentEtsOrderedNode>>),
+    Borrowed,
+    InvalidatedBorrowed,
+}
+
+struct ResidentEtsOrderedTraversal {
+    root: Link,
+    nodes: Vec<Arc<ResidentEtsOrderedNode>>,
+    seat: Option<(Weak<RwLock<ResidentEtsOrderedPublication>>, u64)>,
+}
+
+impl ResidentEtsOrderedTraversal {
+    fn new(root: Link) -> Result<Self, ResidentEtsOrderedRejection> {
+        let mut nodes = Vec::new();
+        nodes
+            .try_reserve_exact(usize::from(height(&root)))
+            .map_err(|_| ResidentEtsOrderedRejection::Allocation)?;
+        Ok(Self {
+            root,
+            nodes,
+            seat: None,
+        })
+    }
+
+    fn reset_root(&mut self) {
+        self.nodes.clear();
+        if let Some(root) = &self.root {
+            self.nodes.push(Arc::clone(root));
+        }
+    }
+
+    fn descend_extreme(&mut self, reverse: bool) {
+        while let Some(node) = self.nodes.last() {
+            let next = if reverse { &node.right } else { &node.left };
+            let Some(next) = next else { break };
+            assert!(
+                self.nodes.len() < self.nodes.capacity(),
+                "qualified AVL path fits reserved height"
+            );
+            self.nodes.push(Arc::clone(next));
+        }
+    }
+
+    fn advance_physical(&mut self, reverse: bool) {
+        let Some(node) = self.nodes.last() else {
+            return;
+        };
+        let next = if reverse { &node.left } else { &node.right };
+        if let Some(next) = next {
+            assert!(
+                self.nodes.len() < self.nodes.capacity(),
+                "qualified AVL child fits reserved height"
+            );
+            self.nodes.push(Arc::clone(next));
+            self.descend_extreme(reverse);
+            return;
+        }
+        let mut child = self.nodes.pop().expect("checked traversal node");
+        while let Some(parent) = self.nodes.last() {
+            let preceding = if reverse { &parent.right } else { &parent.left };
+            if preceding
+                .as_ref()
+                .is_some_and(|node| Arc::ptr_eq(node, &child))
+            {
+                return;
+            }
+            child = self.nodes.pop().expect("checked traversal parent");
+        }
+    }
+}
+
+impl Drop for ResidentEtsOrderedTraversal {
+    fn drop(&mut self) {
+        let Some((publication, generation)) = self.seat.take() else {
+            return;
+        };
+        let Some(publication) = publication.upgrade() else {
+            return;
+        };
+        let mut publication = publication
+            .write()
+            .expect("selected ETS traversal publication poisoned");
+        assert!(matches!(
+            publication.traversal,
+            ResidentEtsOrderedTraversalSeat::Borrowed
+                | ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
+        ));
+        // A mutation keeps this unique seat borrowed but invalidates its old
+        // generation. Stale coordinates retire with this original cursor.
+        publication.traversal = ResidentEtsOrderedTraversalSeat::Available(
+            if publication.generation == generation
+                && matches!(
+                    publication.traversal,
+                    ResidentEtsOrderedTraversalSeat::Borrowed
+                )
+            {
+                std::mem::take(&mut self.nodes)
+            } else {
+                Vec::new()
+            },
+        );
+        drop(publication);
+    }
+}
+
 pub(crate) struct ResidentEtsOrderedNeighborCursor {
-    // Hold every original subtree until the existing postlease cursor retirement.
-    _root: Link,
-    current: Link,
-    ancestor: Link,
+    traversal: ResidentEtsOrderedTraversal,
     reverse: bool,
     phase: ResidentEtsOrderedNeighborPhase,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResidentEtsOrderedNeighborPhase {
+    CachedCheck,
     Search,
     Extreme,
+    Ascend,
     Ready,
 }
 
 impl ResidentEtsOrderedNeighborCursor {
     pub(crate) fn candidate(&self) -> Option<OwnedTerm> {
-        self.current.as_ref().map(|node| node.key.clone())
+        self.traversal.nodes.last().map(|node| node.key.clone())
     }
-
     pub(crate) fn ready(&self) -> bool {
         self.phase == ResidentEtsOrderedNeighborPhase::Ready
     }
-
     pub(crate) fn needs_comparison(&self) -> bool {
-        self.phase == ResidentEtsOrderedNeighborPhase::Search
+        matches!(
+            self.phase,
+            ResidentEtsOrderedNeighborPhase::CachedCheck | ResidentEtsOrderedNeighborPhase::Search
+        )
     }
-
     pub(crate) fn current_objects(&self) -> Option<ResidentEtsOrderedObjectCursor> {
-        self.current
-            .as_ref()
+        self.traversal
+            .nodes
+            .last()
             .map(|node| ResidentEtsOrderedObjectCursor {
                 objects: Arc::clone(&node.objects),
                 next: 0,
             })
     }
+    fn begin_neighbor(&mut self) {
+        let Some(node) = self.traversal.nodes.last() else {
+            return;
+        };
+        let next = if self.reverse {
+            &node.left
+        } else {
+            &node.right
+        };
+        if let Some(next) = next {
+            assert!(self.traversal.nodes.len() < self.traversal.nodes.capacity());
+            self.traversal.nodes.push(Arc::clone(next));
+            self.phase = ResidentEtsOrderedNeighborPhase::Extreme;
+        } else {
+            self.phase = ResidentEtsOrderedNeighborPhase::Ascend;
+            self.ascend_one();
+        }
+    }
+
+    fn ascend_one(&mut self) {
+        let Some(child) = self.traversal.nodes.pop() else {
+            return;
+        };
+        let Some(parent) = self.traversal.nodes.last() else {
+            self.phase = ResidentEtsOrderedNeighborPhase::Ready;
+            return;
+        };
+        let preceding = if self.reverse {
+            &parent.right
+        } else {
+            &parent.left
+        };
+        if preceding
+            .as_ref()
+            .is_some_and(|node| Arc::ptr_eq(node, &child))
+        {
+            self.phase = ResidentEtsOrderedNeighborPhase::Ready;
+        }
+    }
 
     pub(crate) fn advance(&mut self, order: Ordering) {
-        let Some(node) = self.current.take() else {
+        if self.phase == ResidentEtsOrderedNeighborPhase::Ascend {
+            self.ascend_one();
+            return;
+        }
+        let Some(node) = self.traversal.nodes.last() else {
             return;
         };
         if self.phase == ResidentEtsOrderedNeighborPhase::Extreme {
@@ -403,27 +600,20 @@ impl ResidentEtsOrderedNeighborCursor {
                 &node.left
             };
             if let Some(next) = next {
-                self.current = Some(Arc::clone(next));
+                assert!(self.traversal.nodes.len() < self.traversal.nodes.capacity());
+                self.traversal.nodes.push(Arc::clone(next));
             } else {
-                self.current = Some(node);
                 self.phase = ResidentEtsOrderedNeighborPhase::Ready;
             }
             return;
         }
-        assert!(self.phase == ResidentEtsOrderedNeighborPhase::Search);
+        if self.phase == ResidentEtsOrderedNeighborPhase::CachedCheck && order != Ordering::Equal {
+            self.traversal.reset_root();
+            self.phase = ResidentEtsOrderedNeighborPhase::Search;
+            return;
+        }
         if order == Ordering::Equal {
-            let subtree = if self.reverse {
-                &node.left
-            } else {
-                &node.right
-            };
-            if let Some(subtree) = subtree {
-                self.current = Some(Arc::clone(subtree));
-                self.phase = ResidentEtsOrderedNeighborPhase::Extreme;
-            } else {
-                self.current = self.ancestor.take();
-                self.phase = ResidentEtsOrderedNeighborPhase::Ready;
-            }
+            self.begin_neighbor();
             return;
         }
         let next = if order == Ordering::Less {
@@ -431,14 +621,14 @@ impl ResidentEtsOrderedNeighborCursor {
         } else {
             &node.right
         };
-        self.current = next.clone();
-        if (self.reverse && order == Ordering::Greater)
-            || (!self.reverse && order == Ordering::Less)
+        if let Some(next) = next {
+            assert!(self.traversal.nodes.len() < self.traversal.nodes.capacity());
+            self.traversal.nodes.push(Arc::clone(next));
+        } else if (self.reverse && order == Ordering::Less)
+            || (!self.reverse && order == Ordering::Greater)
         {
-            self.ancestor = Some(node);
-        }
-        if self.current.is_none() {
-            self.current = self.ancestor.take();
+            self.begin_neighbor();
+        } else {
             self.phase = ResidentEtsOrderedNeighborPhase::Ready;
         }
     }
@@ -447,7 +637,7 @@ impl ResidentEtsOrderedNeighborCursor {
 /// One version-bound traversal of every object in an ordered table.
 #[must_use = "an ordered ETS traversal retains its exact immutable version"]
 pub struct ResidentEtsOrderedSnapshotCursor {
-    stack: Vec<Arc<ResidentEtsOrderedNode>>,
+    traversal: ResidentEtsOrderedTraversal,
     objects: Option<Arc<[OwnedTerm]>>,
     object_position: usize,
     reverse: bool,
@@ -455,36 +645,16 @@ pub struct ResidentEtsOrderedSnapshotCursor {
 
 impl ResidentEtsOrderedSnapshotCursor {
     fn new(root: &Link, reverse: bool) -> Result<Self, ResidentEtsOrderedRejection> {
-        let capacity = usize::from(height(root));
-        let mut stack = Vec::new();
-        stack
-            .try_reserve_exact(capacity)
-            .map_err(|_| ResidentEtsOrderedRejection::Allocation)?;
-        let mut cursor = Self {
-            stack,
+        let mut traversal = ResidentEtsOrderedTraversal::new(root.clone())?;
+        traversal.reset_root();
+        traversal.descend_extreme(reverse);
+        Ok(Self {
+            traversal,
             objects: None,
             object_position: 0,
             reverse,
-        };
-        cursor.descend(root.clone())?;
-        Ok(cursor)
+        })
     }
-
-    fn descend(&mut self, mut link: Link) -> Result<(), ResidentEtsOrderedRejection> {
-        while let Some(node) = link {
-            if self.stack.len() >= self.stack.capacity() {
-                return Err(ResidentEtsOrderedRejection::Invariant);
-            }
-            link = if self.reverse {
-                node.right.clone()
-            } else {
-                node.left.clone()
-            };
-            self.stack.push(node);
-        }
-        Ok(())
-    }
-
     /// Retain the exact object vector of the most recently returned key.
     #[must_use]
     pub fn current_objects(&self) -> Option<ResidentEtsOrderedObjectCursor> {
@@ -495,12 +665,10 @@ impl ResidentEtsOrderedSnapshotCursor {
                 next: 0,
             })
     }
-
     /// Clone at most one independently owned object and advance.
     ///
     /// # Errors
-    /// Rejects an inconsistent retained AVL traversal or object-position overflow.
-    // This fallible cursor retains its state for retry instead of yielding errors.
+    /// Rejects object-position overflow without advancing its source.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsOrderedRejection> {
         loop {
@@ -524,17 +692,11 @@ impl ResidentEtsOrderedSnapshotCursor {
                     return Ok(Some(object));
                 }
                 self.objects = None;
+                self.traversal.advance_physical(self.reverse);
             }
-
-            let Some(node) = self.stack.pop() else {
+            let Some(node) = self.traversal.nodes.last() else {
                 return Ok(None);
             };
-            let following = if self.reverse {
-                node.left.clone()
-            } else {
-                node.right.clone()
-            };
-            self.descend(following)?;
             self.object_position = if self.reverse { node.objects.len() } else { 0 };
             self.objects = Some(Arc::clone(&node.objects));
         }
@@ -608,20 +770,12 @@ impl ResidentEtsOrderedStoreVersion {
         self.object_count
     }
 
-    pub(crate) fn neighbor(&self, reverse: bool) -> ResidentEtsOrderedNeighborCursor {
-        ResidentEtsOrderedNeighborCursor {
-            _root: self.root.clone(),
-            current: self.root.clone(),
-            ancestor: None,
-            reverse,
-            phase: ResidentEtsOrderedNeighborPhase::Search,
-        }
-    }
-
     /// Begin one arithmetic-comparison route.
     #[must_use]
     pub fn query(&self) -> ResidentEtsOrderedQueryStep {
         let route = ResidentEtsOrderedQueryRoute {
+            cached_path: None,
+            check_cached: false,
             vm: self.vm.clone(),
             key_count: self.key_count,
             object_count: self.object_count,
@@ -631,6 +785,7 @@ impl ResidentEtsOrderedStoreVersion {
         match route.current {
             Some(_) => ResidentEtsOrderedQueryStep::Next(route),
             None => ResidentEtsOrderedQueryStep::Missing(ResidentEtsOrderedMissingRoute {
+                _cached_path: route.cached_path,
                 vm: route.vm,
                 key_count: route.key_count,
                 object_count: route.object_count,
@@ -723,19 +878,196 @@ impl ResidentEtsOrderedPrepareFailure {
 struct ResidentEtsOrderedPublication {
     generation: u64,
     version: ResidentEtsOrderedStoreVersion,
+    traversal: ResidentEtsOrderedTraversalSeat,
 }
 
 /// One immutable generation-qualified ordered table snapshot.
 #[must_use = "an ordered ETS snapshot retains its exact publication"]
 pub struct ResidentEtsOrderedTableSnapshot {
+    publication: Option<Weak<RwLock<ResidentEtsOrderedPublication>>>,
     table: TableId,
     generation: u64,
     version: ResidentEtsOrderedStoreVersion,
 }
 
 impl ResidentEtsOrderedTableSnapshot {
-    pub(crate) fn neighbor(&self, reverse: bool) -> ResidentEtsOrderedNeighborCursor {
-        self.version.neighbor(reverse)
+    fn traversal(
+        &self,
+        reuse: bool,
+    ) -> Result<ResidentEtsOrderedTraversal, ResidentEtsOrderedRejection> {
+        let mut traversal = ResidentEtsOrderedTraversal::new(self.version.root.clone())?;
+        if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
+            let mut current = publication
+                .write()
+                .expect("selected ETS traversal publication poisoned");
+            if current.generation == self.generation
+                && match (&current.version.root, &self.version.root) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && let ResidentEtsOrderedTraversalSeat::Available(nodes) = &mut current.traversal
+            {
+                if nodes.capacity() >= traversal.nodes.capacity() {
+                    std::mem::swap(nodes, &mut traversal.nodes);
+                }
+                current.traversal = ResidentEtsOrderedTraversalSeat::Borrowed;
+                traversal.seat = Some((Arc::downgrade(&publication), self.generation));
+            }
+        }
+        if !reuse {
+            traversal.nodes.clear();
+        }
+        Ok(traversal)
+    }
+
+    pub(crate) fn neighbor(
+        &self,
+        reverse: bool,
+    ) -> Result<ResidentEtsOrderedNeighborCursor, ResidentEtsOrderedRejection> {
+        let mut traversal = self.traversal(true)?;
+        let phase = if traversal.nodes.is_empty() {
+            traversal.reset_root();
+            ResidentEtsOrderedNeighborPhase::Search
+        } else {
+            ResidentEtsOrderedNeighborPhase::CachedCheck
+        };
+        Ok(ResidentEtsOrderedNeighborCursor {
+            traversal,
+            reverse,
+            phase,
+        })
+    }
+
+    /// Begin traversal using the original table's available static path seat.
+    ///
+    /// # Errors
+    /// Refuses path capacity before borrowing or changing the original seat.
+    pub fn begin_navigation_objects(
+        &self,
+        reverse: bool,
+    ) -> Result<ResidentEtsOrderedSnapshotCursor, ResidentEtsOrderedRejection> {
+        let mut traversal = self.traversal(false)?;
+        traversal.reset_root();
+        traversal.descend_extreme(reverse);
+        Ok(ResidentEtsOrderedSnapshotCursor {
+            traversal,
+            objects: None,
+            object_position: 0,
+            reverse,
+        })
+    }
+
+    fn invalidate_traversal(&self) {
+        let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let mut publication = publication
+            .write()
+            .expect("selected ETS traversal publication poisoned");
+        if publication.generation != self.generation
+            || !match (&publication.version.root, &self.version.root) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return;
+        }
+        match &mut publication.traversal {
+            ResidentEtsOrderedTraversalSeat::Available(path) => path.clear(),
+            ResidentEtsOrderedTraversalSeat::Borrowed => {
+                publication.traversal = ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
+            }
+            ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
+        }
+        // The live version still owns every node, so clearing shared path
+        // coordinates cannot run a table-term finalizer under this lock.
+    }
+
+    /// Begin a cached-top-qualified ordinary ordered read.
+    ///
+    /// # Errors
+    /// Refuses path capacity before borrowing the original static seat.
+    pub fn read_query(
+        &self,
+    ) -> Result<ResidentEtsOrderedTableQueryStep, ResidentEtsOrderedRejection> {
+        let traversal = self.traversal(true)?;
+        let check_cached = !traversal.nodes.is_empty();
+        let current = if check_cached {
+            traversal.nodes.last().cloned()
+        } else {
+            traversal.root.clone()
+        };
+        let route = ResidentEtsOrderedQueryRoute {
+            cached_path: Some(traversal),
+            check_cached,
+            vm: self.version.vm.clone(),
+            key_count: self.version.key_count,
+            object_count: self.version.object_count,
+            current,
+            path: Vec::new(),
+        };
+        let step = if route.current.is_some() {
+            ResidentEtsOrderedQueryStep::Next(route)
+        } else {
+            ResidentEtsOrderedQueryStep::Missing(ResidentEtsOrderedMissingRoute {
+                _cached_path: route.cached_path,
+                vm: route.vm,
+                key_count: route.key_count,
+                object_count: route.object_count,
+                path: route.path,
+            })
+        };
+        Ok(match step {
+            ResidentEtsOrderedQueryStep::Next(route) => ResidentEtsOrderedTableQueryStep::Next {
+                table: self.table,
+                generation: self.generation,
+                route,
+            },
+            ResidentEtsOrderedQueryStep::Missing(route) => {
+                ResidentEtsOrderedTableQueryStep::Missing {
+                    table: self.table,
+                    generation: self.generation,
+                    route,
+                }
+            }
+            ResidentEtsOrderedQueryStep::Selected(_) => {
+                unreachable!("a read begins before comparison")
+            }
+        })
+    }
+
+    /// Begin a mutation search after invalidating the original static path.
+    #[must_use]
+    pub fn mutation_query(&self) -> ResidentEtsOrderedTableQueryStep {
+        self.invalidate_traversal();
+        self.query()
+    }
+
+    /// Clear an available traversal seat for a terminal slot coordinate.
+    ///
+    /// # Panics
+    /// Panics if the original table publication lock is poisoned.
+    pub fn end_navigation(&self) {
+        let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let mut publication = publication
+            .write()
+            .expect("selected ETS traversal publication poisoned");
+        if publication.generation == self.generation
+            && match (&publication.version.root, &self.version.root) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && let ResidentEtsOrderedTraversalSeat::Available(path) = &mut publication.traversal
+        {
+            path.clear();
+        }
+        // A concurrent borrower retains its own static path, just as an OTP
+        // dynamic stack cannot clear another call's busy static stack.
     }
 
     /// Retain an unpublished successor from this exact table generation.
@@ -1058,7 +1390,7 @@ impl ResidentEtsOrderedTablePrepareFailure {
 /// One selected ordered-set publication owner.
 pub struct ResidentEtsOrderedTable {
     table: TableId,
-    publication: RwLock<ResidentEtsOrderedPublication>,
+    publication: Arc<RwLock<ResidentEtsOrderedPublication>>,
 }
 
 impl ResidentEtsOrderedTable {
@@ -1089,6 +1421,13 @@ impl ResidentEtsOrderedTable {
         let replacement = replacement
             .take()
             .expect("an uncommitted clear retains its empty version");
+        match &mut publication.traversal {
+            ResidentEtsOrderedTraversalSeat::Available(path) => path.clear(),
+            ResidentEtsOrderedTraversalSeat::Borrowed => {
+                publication.traversal = ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
+            }
+            ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
+        }
         let retired = core::mem::replace(&mut publication.version, replacement);
         publication.generation = generation;
         drop(publication);
@@ -1099,10 +1438,11 @@ impl ResidentEtsOrderedTable {
     pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
         Self {
             table,
-            publication: RwLock::new(ResidentEtsOrderedPublication {
+            publication: Arc::new(RwLock::new(ResidentEtsOrderedPublication {
                 generation: 0,
                 version: ResidentEtsOrderedStoreVersion::new(vm),
-            }),
+                traversal: ResidentEtsOrderedTraversalSeat::Available(Vec::new()),
+            })),
         }
     }
 
@@ -1116,6 +1456,7 @@ impl ResidentEtsOrderedTable {
             .read()
             .expect("selected ordered ETS publication poisoned");
         ResidentEtsOrderedTableSnapshot {
+            publication: Some(Arc::downgrade(&self.publication)),
             table: self.table,
             generation: publication.generation,
             version: publication.version.clone(),
@@ -1130,6 +1471,7 @@ impl ResidentEtsOrderedTable {
     pub fn try_snapshot(&self) -> Option<ResidentEtsOrderedTableSnapshot> {
         let publication = self.publication.try_read().ok()?;
         Some(ResidentEtsOrderedTableSnapshot {
+            publication: Some(Arc::downgrade(&self.publication)),
             table: self.table,
             generation: publication.generation,
             version: publication.version.clone(),
@@ -1196,6 +1538,13 @@ impl ResidentEtsOrderedTable {
             });
         };
         let kind = mutation.prepared.kind;
+        match &mut publication.traversal {
+            ResidentEtsOrderedTraversalSeat::Available(path) => path.clear(),
+            ResidentEtsOrderedTraversalSeat::Borrowed => {
+                publication.traversal = ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
+            }
+            ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
+        }
         let retired = core::mem::replace(&mut publication.version, mutation.prepared.version);
         publication.generation = generation;
         drop(publication);
@@ -1613,6 +1962,7 @@ mod tests {
         let two = insert(&one, &[Ordering::Less], 1, 10);
         let three = insert(&two, &[Ordering::Greater], 3, 30);
         let snapshot = ResidentEtsOrderedTableSnapshot {
+            publication: None,
             table: TableId(7),
             generation: 0,
             version: three,
@@ -1638,6 +1988,7 @@ mod tests {
         let one = insert(&zero, &[], 1, 5);
         let two = insert(&one, &[Ordering::Greater], 2, 15);
         let snapshot = ResidentEtsOrderedTableSnapshot {
+            publication: None,
             table: TableId(8),
             generation: 0,
             version: two,
@@ -1657,6 +2008,7 @@ mod tests {
         let two = insert(&one, &[Ordering::Less], 1, 10);
         let three = insert(&two, &[Ordering::Greater], 3, 30);
         let snapshot = ResidentEtsOrderedTableSnapshot {
+            publication: None,
             table: TableId(9),
             generation: 0,
             version: three,

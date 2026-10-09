@@ -2347,9 +2347,10 @@ impl ResidentEtsTable {
                     return Err(ResidentEtsRawKeyRejection::Projection);
                 }
                 if slot == count {
+                    source.end_navigation();
                     return Ok(None);
                 }
-                let cursor = source.begin_objects(false).map_err(|reason| {
+                let cursor = source.begin_navigation_objects(false).map_err(|reason| {
                     if reason == crate::ResidentEtsOrderedRejection::Allocation {
                         ResidentEtsRawKeyRejection::Allocation
                     } else {
@@ -2391,13 +2392,16 @@ impl ResidentEtsTable {
                 })?)
             }
             ResidentEtsTableStorage::Ordered(table) => ResidentEtsRawKeySource::Ordered(
-                table.snapshot().begin_objects(reverse).map_err(|reason| {
-                    if reason == crate::ResidentEtsOrderedRejection::Allocation {
-                        ResidentEtsRawKeyRejection::Allocation
-                    } else {
-                        ResidentEtsRawKeyRejection::Projection
-                    }
-                })?,
+                table
+                    .snapshot()
+                    .begin_navigation_objects(reverse)
+                    .map_err(|reason| {
+                        if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                            ResidentEtsRawKeyRejection::Allocation
+                        } else {
+                            ResidentEtsRawKeyRejection::Projection
+                        }
+                    })?,
             ),
         };
         Ok(ResidentEtsRawKeyCursor {
@@ -2418,7 +2422,15 @@ impl ResidentEtsTable {
     ) -> Result<ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection> {
         match &self.storage {
             ResidentEtsTableStorage::Ordered(table) => Ok(ResidentEtsRawKeyCursor {
-                source: ResidentEtsRawKeySource::Neighbor(table.snapshot().neighbor(reverse)),
+                source: ResidentEtsRawKeySource::Neighbor(
+                    table.snapshot().neighbor(reverse).map_err(|reason| {
+                        if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                            ResidentEtsRawKeyRejection::Allocation
+                        } else {
+                            ResidentEtsRawKeyRejection::Projection
+                        }
+                    })?,
+                ),
                 keypos: self.options.keypos,
                 pending: None,
             }),

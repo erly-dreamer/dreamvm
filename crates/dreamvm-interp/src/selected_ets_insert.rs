@@ -138,7 +138,7 @@ fn route(holder: &mut ResidentEtsHolder) -> Result<(), ResidentEtsFailure> {
         },
         Snapshot::Ordered(snapshot) => ResidentEtsStage::OrderedCandidates {
             table: Arc::clone(&batch.table),
-            step: snapshot.query(),
+            step: snapshot.mutation_query(),
         },
     };
     Ok(())
