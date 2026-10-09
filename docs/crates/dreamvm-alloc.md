@@ -16,6 +16,20 @@ The library exposes one provider without a qualification selector. Global
 application installation and the complete memory-query cut remain open; no
 partial accounting makes a memory query supported.
 
+The flat address-index qualification replaces the metadata map with one safe
+System-allocated vector of complete address keys, original account handles and
+requested extents. Checked power-of-two growth and half-load admission retain
+a vacant seat; bounded linear probing and circular backshift removal preserve
+lookup reachability. Original account lifetime, generic backend support and
+pre-backend origin capture remain unchanged.
+
+Replacement metadata is fully admitted before entry movement or byte charging.
+Refusal preserves all original entries. Rehash moves handles without cloning or
+retiring them. Final removal returns the exact original entry for off-guard
+withdrawal and retirement. Independent hash bits select the existing shard and
+bucket. No pointer is reconstructed, no global observer is installed and no
+memory query is activated. ADR 0052 requires deletion after CPU rejection.
+
 The provider returns the exact original allocator pointer and layout. A safe
 sharded index retains a dynamic atomic account through an `Arc` handle, keyed
 only by allocation address. Neither keys nor metadata reconstruct a pointer.

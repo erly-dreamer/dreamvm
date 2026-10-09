@@ -149,6 +149,40 @@ an always-running observer whose counters have no complete query consumer.
 Until that cut is ready, keep the current explicit unsupported result and the
 existing selected C1 heap, execution-word, and root authority.
 
+## Bounded flat address-index qualification
+
+The rejected account-group substitutions do not close the CPU gate. Existing
+provider profiles attribute substantial work to index admission and removal.
+Qualify one safe container substitution with the original per-entry account
+lifetime: a private flat System-allocated vector stores complete address keys,
+original account handles and requested extents. Use checked power-of-two growth,
+half-load admission, bounded linear probing and circular backshift removal.
+This replaces the address map; it introduces no grouped account, origin slot,
+borrowed TLS contract, backend restriction or second provider.
+
+Use the existing address mixer once per operation, with independent shard and
+bucket bits. Complete-key equality resolves collisions. Initialize replacement
+metadata before moving any original entry or charging a candidate. Growth
+refusal leaves every original entry intact. Rehash moves handles without
+cloning or retiring them. Checked charge precedes infallible publication.
+Remove the exact entry and return its original handle for off-guard counter
+withdrawal and account retirement. Metadata uses System directly and cannot
+invoke a runtime callback. No object pointer is reconstructed or dereferenced.
+
+The half-load rule is private qualification metadata policy, not a heap-growth
+or VM allocator change. Check all capacity and layout arithmetic; introduce
+no arbitrary numerical cap or silently untracked allocation. Prove collision,
+wraparound deletion, growth and unchanged account custody with one focused
+metadata law, alongside existing actual-provider refusal, resize, sharing,
+cross-thread and TLS evidence. This grants no new unsafe permission.
+
+Commit source before the same bounded direct CLI CPU qualification, retaining
+the original runtime scopes and backend. The five percent gate, correctness
+deadlines and stop condition remain unchanged. A rejected result deletes the
+flat table and private installation feature, restoring the qualified address
+map. Retain concise results and source history; no wider census or test packet
+is opened. Ordinary observation and memory-query activation remain closed.
+
 ## Rejected header mechanism
 
 The first qualification kernel prepends an origin header. Strict-provenance
