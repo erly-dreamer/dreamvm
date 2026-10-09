@@ -3847,7 +3847,7 @@ impl ProcessTermScope<'_> {
             Some(
                 self.heap
                     .region_set
-                    .start_fragment_root_batch_detach(lease, &compound_roots)
+                    .start_fragment_root_batch_detach(lease, compound_roots)
                     .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?,
             )
         };

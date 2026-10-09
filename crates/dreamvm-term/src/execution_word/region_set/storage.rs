@@ -32247,22 +32247,22 @@ impl RegionSetOwner {
         })
     }
 
-    /// Copy one complete same-owner root cohort into a unique VM-local Fragment.
+    /// Start detaching one complete same-owner root cohort into a VM-local Fragment.
     ///
-    /// This is a read-only source operation. It retains no source owner,
-    /// address, root, or RegionSet allocation in the returned Fragment.
-    /// Structural and lifecycle publication complete before success returns;
-    /// every rejection leaves the source owner and roots unchanged.
+    /// The session retains the caller's original root vector. Lease and root
+    /// qualification precede traversal or session publication. This read-only
+    /// source operation leaves the resident values and source owner unchanged;
+    /// rejection drops only the supplied coordinate storage.
     ///
     /// # Errors
     ///
     /// Returns the first term-domain, root, storage, allocation, structural,
-    /// or Fragment lifecycle rejection before a detached owner is published.
+    /// or Fragment lifecycle rejection before a detach session is published.
     #[doc(hidden)]
     pub fn start_fragment_root_batch_detach(
         &self,
         lease: &SchedulerTermLease,
-        roots: &[ExecutionWord],
+        roots: Vec<ExecutionWord>,
     ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
         if roots.is_empty() {
             return Err(RegionSetFragmentDetachRejection::ZeroRoots);
@@ -32277,16 +32277,11 @@ impl RegionSetOwner {
             self.shallow_validate_root_word(&identity, root)
                 .map_err(|rejection| RegionSetFragmentDetachRejection::Root { index, rejection })?;
         }
-        let mut retained_roots = Vec::new();
-        retained_roots
-            .try_reserve_exact(roots.len())
-            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-        retained_roots.extend_from_slice(roots);
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
         let traversal = trace_region_set_detach_cohort(
             &source,
-            roots,
+            &roots,
             RegionSetFragmentDetachFaultSelector::default(),
         )?;
         let hybrid = prepare_detach_hybrid_materializer(&traversal)?;
@@ -32304,7 +32299,7 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
         Ok(RegionSetFragmentDetachSession {
             identity,
-            roots: retained_roots,
+            roots,
             traversal,
             hybrid,
             cancellation_maps,
@@ -95121,7 +95116,7 @@ mod tests {
         synchronous_receiver.close();
 
         let mut session = owner
-            .start_fragment_root_batch_detach(&domain.lease, &[root])
+            .start_fragment_root_batch_detach(&domain.lease, vec![root])
             .unwrap();
         finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
         let detached = owner
@@ -95226,7 +95221,7 @@ mod tests {
         .unwrap();
         let root = external_word(3);
         let mut session = owner
-            .start_fragment_root_batch_detach(&domain.lease, &[root])
+            .start_fragment_root_batch_detach(&domain.lease, vec![root])
             .unwrap();
         let mut refused_capacity = false;
         let mut collected_need = false;
@@ -95441,7 +95436,7 @@ mod tests {
         )
         .unwrap();
         let mut session = owner
-            .start_fragment_root_batch_detach(&domain.lease, &[external_word(3)])
+            .start_fragment_root_batch_detach(&domain.lease, vec![external_word(3)])
             .unwrap();
         let mut partial_value = false;
         for _ in 0..16_384 {
@@ -95540,7 +95535,7 @@ mod tests {
             .unwrap();
         let before = owner_projection_state(&owner);
         assert!(matches!(
-            owner.start_fragment_root_batch_detach(&domain.lease, &[root]),
+            owner.start_fragment_root_batch_detach(&domain.lease, vec![root]),
             Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
         ));
         assert_eq!(owner_projection_state(&owner), before);
@@ -95588,17 +95583,17 @@ mod tests {
             },
         )
         .unwrap();
-        let roots = [external_word(4), external_word(3)];
+        let roots = vec![external_word(4), external_word(3)];
+        let root_count = roots.len();
         let mut session = owner
-            .start_fragment_root_batch_detach(&domain.lease, &roots)
+            .start_fragment_root_batch_detach(&domain.lease, roots)
             .unwrap();
         assert_eq!(session.traversal.hybrid_nodes.len(), 2);
         assert_eq!(session.hybrid.order.len(), 2);
         finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
         assert_eq!(session.hybrid.replacements.len(), 2);
         assert_eq!(
-            session.hybrid.detached_roots.len(),
-            1,
+            session.hybrid.detached_root_count, 1,
             "the repeated nested Hybrid key/value is detached once and cloned by owner"
         );
         let detached = owner
@@ -95610,7 +95605,7 @@ mod tests {
                 &domain.lease,
                 Box::new([]),
                 detached.fragment,
-                roots.len(),
+                root_count,
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
