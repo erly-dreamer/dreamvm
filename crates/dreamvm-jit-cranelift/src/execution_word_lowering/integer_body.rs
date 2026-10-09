@@ -1,0 +1,1089 @@
+//! Actual fused small-integer bodies using execution-word banks and spills.
+//!
+//! All addresses here are Cranelift values supplied to an unpublished draft,
+//! not Rust runtime pointer APIs. No persistent ABI or native product is
+//! selected. Invocation still requires independently verified physical banks,
+//! complete parent roots, exact code bindings and the production RunLease.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::{I32, I64};
+use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_interp::{CostModel, StandardCost};
+use dreamvm_ir::{
+    ControlFlowEdgeKind, DreamModule, ExecutionAction, FrameState, FunctionIr, Instruction,
+    InstructionReachability, InstructionSite, InstructionSource, Label, Operand, Register,
+};
+use dreamvm_native_statepoint::{
+    StatepointInterruptRule, StatepointLocation, StatepointLocationMutability,
+    StatepointReductionRule, StatepointValue, StatepointValueLocation,
+    StatepointValueRepresentation, StaticResumePoint,
+};
+use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT};
+
+use super::{InitializedWords, RecursiveCallPublicationError, initialized_function_words};
+
+const CONTINUATION_RECORD_BYTES: i64 = 16;
+const MAX_CONTINUATION_RECORDS: i64 = 1 << 20;
+const METADATA_REDUCTIONS: i32 = 0;
+const METADATA_INTERRUPT: i32 = 8;
+const METADATA_SOURCE: i32 = 16;
+const METADATA_PARENT_COUNT: i32 = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum IntegerBodyExit {
+    Return = 0,
+    Yield = 1,
+    Interrupt = 2,
+    Deopt = 3,
+    Refused = 4,
+}
+
+/// Facts from actual stores and actual generated reload arms at one body exit.
+/// This is deliberately not a static or runtime statepoint certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntegerBodyPublication {
+    pub(crate) source: InstructionSource,
+    pub(crate) resume: StaticResumePoint,
+    pub(crate) values: Vec<StatepointValueLocation>,
+    pub(crate) reload: Vec<Register>,
+    pub(crate) reduction: StatepointReductionRule,
+    pub(crate) interrupt: Option<StatepointInterruptRule>,
+}
+
+/// One actual continuation push and its exact semantic call-return action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntegerBodyParent {
+    pub(crate) action: ExecutionAction,
+    pub(crate) saved_y: Register,
+    pub(crate) record_words: u32,
+}
+
+pub(crate) struct IntegerBodyDraft {
+    pub(crate) context: Context,
+    pub(crate) publications: Vec<IntegerBodyPublication>,
+    pub(crate) parents: Vec<IntegerBodyParent>,
+    pub(crate) running_x_words: u32,
+    pub(crate) current_y_words: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    source: InstructionSource,
+    initialized: InitializedWords,
+    y_words: u16,
+}
+
+struct Variables {
+    x: [Variable; 2],
+    y: Variable,
+    reductions: Variable,
+    parent_count: Variable,
+}
+
+#[derive(Clone, Copy)]
+struct Inputs {
+    x: Value,
+    y: Value,
+    parents: Value,
+    capacity: Value,
+    metadata: Value,
+    observed: Value,
+    interrupt: Value,
+}
+
+/// Lower the full selected SCC body, including recursion pushes and returns.
+///
+/// Private draft parameters are X bank, current Y spill, parent records,
+/// parent-record capacity, scalar output metadata, remaining reductions,
+/// observed interrupt epoch, aligned AtomicU64 interrupt address, resume
+/// selector and existing parent count. Selector zero means fresh entry;
+/// each generated resume arm uses its exact source offset plus one. It is a
+/// compiler-local encoding, not a serialized native ABI or a lifetime key.
+pub(crate) fn lower_integer_body(
+    module: &DreamModule,
+    head: &FunctionIr,
+    members: &[Label],
+    instructions: &[Instruction],
+    source_ips: &[usize],
+    bif_table: &BifTable,
+    call_conv: CallConv,
+) -> Result<IntegerBodyDraft, RecursiveCallPublicationError> {
+    if instructions.len() != source_ips.len()
+        || instructions.is_empty()
+        || !(1..=2).contains(&head.arity)
+    {
+        return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+    }
+    let mut sites = BTreeMap::new();
+    let mut parent_actions = BTreeMap::new();
+    for member in members {
+        let function = module
+            .functions
+            .iter()
+            .find(|function| function.entry == *member)
+            .ok_or(RecursiveCallPublicationError::NonmemberCall)?;
+        if !(1..=2).contains(&function.arity) {
+            return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+        }
+        let facts = module
+            .analyze_function(function)
+            .map_err(|_| RecursiveCallPublicationError::Semantic)?;
+        let initialization = initialized_function_words(module, function, &facts)?;
+        let execution = facts.compiler_execution_ir();
+        for (local, node) in execution.instructions().iter().enumerate() {
+            let Some(initialized) = initialization.states[local] else {
+                continue;
+            };
+            let InstructionReachability::Reachable(state) = &node.reachability else {
+                return Err(RecursiveCallPublicationError::Semantic);
+            };
+            if node
+                .term_uses()
+                .iter()
+                .any(|register| !initialized.contains(*register))
+            {
+                return Err(RecursiveCallPublicationError::UninitializedWord);
+            }
+            let y_words = match state.frame {
+                FrameState::NoFrame => 0,
+                FrameState::Open { slots: 1 } => 1,
+                _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
+            };
+            if state.active_handler.is_some() {
+                return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+            }
+            sites.insert(
+                node.source.offset.index(),
+                Site {
+                    source: node.source,
+                    initialized,
+                    y_words,
+                },
+            );
+            for action in node.actions() {
+                if matches!(action.kind, ControlFlowEdgeKind::CallReturn { .. }) {
+                    parent_actions.insert(node.source.offset.index(), action.clone());
+                }
+            }
+        }
+    }
+    let mut publication_sources = BTreeSet::new();
+    let mut local_by_ip = BTreeMap::new();
+    let mut label_ips = BTreeMap::new();
+    for (local, (instruction, &ip)) in instructions.iter().zip(source_ips).enumerate() {
+        local_by_ip.insert(ip, local);
+        if let Instruction::Label { n } = instruction {
+            label_ips.insert(Label(*n), ip);
+        }
+        if !sites.contains_key(&ip) {
+            continue;
+        }
+        validate_instruction(instruction, bif_table)?;
+        if matches!(
+            instruction,
+            Instruction::Call { .. }
+                | Instruction::CallOnly { .. }
+                | Instruction::Return
+                | Instruction::GcBif2 { .. }
+                | Instruction::Bif2 { .. }
+                | Instruction::IsEqExact { .. }
+                | Instruction::IsGe { .. }
+                | Instruction::IsLt { .. }
+                | Instruction::SelectVal { .. }
+        ) {
+            publication_sources.insert(ip);
+        }
+    }
+    // Internal backward branches can form an uncharged loop. The initial
+    // integer product admits recursion only through the charged call/return
+    // boundaries; a broader body requires independent bounded-step accounting.
+    for (instruction, &ip) in instructions.iter().zip(source_ips) {
+        if !sites.contains_key(&ip) {
+            continue;
+        }
+        let reject = |label: &Label| {
+            label_ips
+                .get(label)
+                .is_some_and(|target| sites.contains_key(target) && *target <= ip)
+        };
+        let backwards = match instruction {
+            Instruction::Jump { label } => reject(label),
+            Instruction::IsInteger { fail, .. }
+            | Instruction::IsEqExact { fail, .. }
+            | Instruction::IsGe { fail, .. }
+            | Instruction::IsLt { fail, .. } => reject(fail),
+            Instruction::SelectVal { fail, cases, .. } => {
+                reject(fail) || cases.iter().any(|(_, label)| reject(label))
+            }
+            _ => false,
+        };
+        if backwards {
+            return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+        }
+    }
+    let entry_ip = *module
+        .label_offsets
+        .get(&head.entry)
+        .ok_or(RecursiveCallPublicationError::Semantic)?;
+    let mut context = Context::new();
+    context.func.signature.call_conv = call_conv;
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 10]);
+    context.func.signature.returns.push(AbiParam::new(I32));
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let mut pending_exits = Vec::new();
+    let entry = builder.create_block();
+    let fresh = builder.create_block();
+    let resume_dispatch = builder.create_block();
+    let refused = builder.create_block();
+    let return_dispatch = builder.create_block();
+    builder.append_block_param(return_dispatch, I64);
+    let blocks: BTreeMap<_, _> = sites
+        .keys()
+        .filter(|ip| local_by_ip.contains_key(ip))
+        .map(|&ip| (ip, builder.create_block()))
+        .collect();
+    let reload_blocks: BTreeMap<_, _> = publication_sources
+        .iter()
+        .map(|&ip| (ip, builder.create_block()))
+        .collect();
+    let variables = Variables {
+        x: [builder.declare_var(I64), builder.declare_var(I64)],
+        y: builder.declare_var(I64),
+        reductions: builder.declare_var(I64),
+        parent_count: builder.declare_var(I64),
+    };
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let p = builder.block_params(entry);
+    let [
+        x,
+        y,
+        parents,
+        capacity,
+        metadata,
+        reductions,
+        observed,
+        interrupt,
+        selector,
+        parent_count,
+    ] = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]];
+    let inputs = Inputs {
+        x,
+        y,
+        parents,
+        capacity,
+        metadata,
+        observed,
+        interrupt,
+    };
+    builder.def_var(variables.reductions, reductions);
+    builder.def_var(variables.parent_count, parent_count);
+    let zero = builder.ins().iconst(I64, 0);
+    for variable in variables.x {
+        builder.def_var(variable, zero);
+    }
+    builder.def_var(variables.y, zero);
+    let capacity_valid = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThanOrEqual,
+        capacity,
+        MAX_CONTINUATION_RECORDS,
+    );
+    let count_valid = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, parent_count, capacity);
+    let valid = builder.ins().band(capacity_valid, count_valid);
+    let entry_dispatch = builder.create_block();
+    builder.ins().brif(valid, entry_dispatch, &[], refused, &[]);
+    builder.switch_to_block(entry_dispatch);
+    let is_fresh = builder.ins().icmp_imm(IntCC::Equal, selector, 0);
+    builder
+        .ins()
+        .brif(is_fresh, fresh, &[], resume_dispatch, &[]);
+
+    builder.switch_to_block(fresh);
+    let no_parents = builder.ins().icmp_imm(IntCC::Equal, parent_count, 0);
+    let fresh_load = builder.create_block();
+    builder
+        .ins()
+        .brif(no_parents, fresh_load, &[], refused, &[]);
+    builder.switch_to_block(fresh_load);
+    for index in 0..head.arity {
+        load_small(
+            &mut builder,
+            &variables,
+            Register::X(index as u16),
+            inputs,
+            refused,
+        )?;
+    }
+    builder.ins().jump(
+        *blocks
+            .get(&entry_ip)
+            .ok_or(RecursiveCallPublicationError::Semantic)?,
+        &[],
+    );
+
+    builder.switch_to_block(resume_dispatch);
+    for (&ip, &block) in &reload_blocks {
+        let next = builder.create_block();
+        let matches = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, selector, selector_for(ip)?);
+        builder.ins().brif(matches, block, &[], next, &[]);
+        builder.switch_to_block(next);
+    }
+    builder.ins().jump(refused, &[]);
+    let mut publications = Vec::new();
+    publications
+        .try_reserve_exact(publication_sources.len())
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    for (&ip, &block) in &reload_blocks {
+        builder.switch_to_block(block);
+        let site = sites[&ip];
+        let values = published_values(site);
+        let mut reload = Vec::new();
+        reload
+            .try_reserve_exact(values.len())
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
+        for value in &values {
+            let StatepointValue::TermRegister(register) = value.value else {
+                unreachable!()
+            };
+            load_small(&mut builder, &variables, register, inputs, refused)?;
+            reload.push(register);
+        }
+        builder.ins().jump(blocks[&ip], &[]);
+        publications.push(IntegerBodyPublication {
+            source: site.source,
+            resume: StaticResumePoint::Site(InstructionSite::instruction(site.source)),
+            values,
+            reload,
+            reduction: match StandardCost::cost(&instructions[local_by_ip[&ip]]) {
+                0 => StatepointReductionRule::NoAdditionalCharge,
+                cost => StatepointReductionRule::ExactBefore(cost),
+            },
+            interrupt: matches!(
+                instructions[local_by_ip[&ip]],
+                Instruction::Call { .. } | Instruction::CallOnly { .. } | Instruction::Return
+            )
+            .then_some(StatepointInterruptRule::PollBefore),
+        });
+    }
+    let mut parent_facts = Vec::new();
+    parent_facts
+        .try_reserve_exact(parent_actions.len())
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    for (&ip, &block) in &blocks {
+        builder.switch_to_block(block);
+        let local = local_by_ip[&ip];
+        let instruction = &instructions[local];
+        let site = sites[&ip];
+        let next_ip = ip
+            .checked_add(1)
+            .ok_or(RecursiveCallPublicationError::Offset)?;
+        let next = blocks.get(&next_ip).copied();
+        match instruction {
+            Instruction::Label { .. }
+            | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
+            | Instruction::IsInteger { .. }
+            | Instruction::TestHeap { .. } => {
+                jump_next(&mut builder, next)?;
+            }
+            Instruction::Allocate { .. } | Instruction::AllocateHeap { .. } => {
+                let zero = builder.ins().iconst(I64, 0);
+                builder.def_var(variables.y, zero);
+                jump_next(&mut builder, next)?;
+            }
+            Instruction::Deallocate { .. } => jump_next(&mut builder, next)?,
+            Instruction::Move { src, dst } => {
+                let value = operand(&mut builder, &variables, src)?;
+                builder.def_var(register_variable(&variables, *dst)?, value);
+                jump_next(&mut builder, next)?;
+            }
+            Instruction::IsEqExact { fail, a, b }
+            | Instruction::IsGe { fail, a, b }
+            | Instruction::IsLt { fail, a, b } => {
+                let a = operand(&mut builder, &variables, a)?;
+                let b = operand(&mut builder, &variables, b)?;
+                let condition = match instruction {
+                    Instruction::IsEqExact { .. } => IntCC::Equal,
+                    Instruction::IsGe { .. } => IntCC::SignedGreaterThanOrEqual,
+                    _ => IntCC::SignedLessThan,
+                };
+                let succeeds = builder.ins().icmp(condition, a, b);
+                let failure = target_or_deopt(
+                    &mut builder,
+                    *fail,
+                    &label_ips,
+                    &blocks,
+                    site,
+                    &mut pending_exits,
+                )?;
+                builder.ins().brif(
+                    succeeds,
+                    next.ok_or(RecursiveCallPublicationError::Semantic)?,
+                    &[],
+                    failure,
+                    &[],
+                );
+            }
+            Instruction::SelectVal { src, fail, cases } => {
+                let value = operand(&mut builder, &variables, src)?;
+                for (case, target) in cases {
+                    let target = target_or_deopt(
+                        &mut builder,
+                        *target,
+                        &label_ips,
+                        &blocks,
+                        site,
+                        &mut pending_exits,
+                    )?;
+                    let next_case = builder.create_block();
+                    let matches = builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        value,
+                        case.as_small()
+                            .ok_or(RecursiveCallPublicationError::UnsupportedIntegerBody)?,
+                    );
+                    builder.ins().brif(matches, target, &[], next_case, &[]);
+                    builder.switch_to_block(next_case);
+                }
+                let failure = target_or_deopt(
+                    &mut builder,
+                    *fail,
+                    &label_ips,
+                    &blocks,
+                    site,
+                    &mut pending_exits,
+                )?;
+                builder.ins().jump(failure, &[]);
+            }
+            Instruction::GcBif2 { bif, a, b, dst, .. }
+            | Instruction::Bif2 { bif, a, b, dst, .. } => {
+                let a = operand(&mut builder, &variables, a)?;
+                let b = operand(&mut builder, &variables, b)?;
+                let value = match crate::compiler::inspection_integer_opcode(bif_table, *bif) {
+                    Some(crate::compiler::InspectionIntegerOpcode::Add) => builder.ins().iadd(a, b),
+                    Some(crate::compiler::InspectionIntegerOpcode::Sub) => builder.ins().isub(a, b),
+                    _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
+                };
+                // Two i61 operands cannot overflow i64 under addition/subtraction;
+                // their mathematical result still must fit the selected i61 tag.
+                let lower =
+                    builder
+                        .ins()
+                        .icmp_imm(IntCC::SignedGreaterThanOrEqual, value, FIXNUM_MIN);
+                let upper = builder
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX);
+                let fits = builder.ins().band(lower, upper);
+                let accepted = builder.create_block();
+                let deopt = exit_block(
+                    &mut builder,
+                    site,
+                    IntegerBodyExit::Deopt,
+                    &mut pending_exits,
+                )?;
+                builder.ins().brif(fits, accepted, &[], deopt, &[]);
+                builder.switch_to_block(accepted);
+                builder.def_var(register_variable(&variables, *dst)?, value);
+                jump_next(&mut builder, next)?;
+            }
+            Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => {
+                charge(&mut builder, &variables, instruction);
+                poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
+                if matches!(instruction, Instruction::Call { .. }) {
+                    if site.y_words != 1 || !site.initialized.contains(Register::Y(0)) {
+                        return Err(RecursiveCallPublicationError::UninitializedWord);
+                    }
+                    let count = builder.use_var(variables.parent_count);
+                    let fits = builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThan, count, inputs.capacity);
+                    let accepted = builder.create_block();
+                    let capacity_exit = exit_block(
+                        &mut builder,
+                        site,
+                        IntegerBodyExit::Deopt,
+                        &mut pending_exits,
+                    )?;
+                    builder.ins().brif(fits, accepted, &[], capacity_exit, &[]);
+                    builder.switch_to_block(accepted);
+                    let address = record_address(&mut builder, inputs.parents, count);
+                    let saved = builder.use_var(variables.y);
+                    let saved = tag_small(&mut builder, saved);
+                    builder.ins().store(MemFlagsData::new(), saved, address, 0);
+                    let action = parent_actions
+                        .get(&ip)
+                        .ok_or(RecursiveCallPublicationError::Semantic)?;
+                    let target = action
+                        .target
+                        .ok_or(RecursiveCallPublicationError::Semantic)?;
+                    if target.offset().index() != next_ip {
+                        return Err(RecursiveCallPublicationError::Semantic);
+                    }
+                    let coordinate = builder.ins().iconst(I64, selector_for(next_ip)?);
+                    builder
+                        .ins()
+                        .store(MemFlagsData::new(), coordinate, address, 8);
+                    let count = builder.ins().iadd_imm(count, 1);
+                    builder.def_var(variables.parent_count, count);
+                    parent_facts.push(IntegerBodyParent {
+                        action: action.clone(),
+                        saved_y: Register::Y(0),
+                        record_words: 2,
+                    });
+                } else if site.y_words != 0 {
+                    return Err(RecursiveCallPublicationError::TailFrame);
+                }
+                if *arity == 1 {
+                    let zero = builder.ins().iconst(I64, 0);
+                    builder.def_var(variables.x[1], zero);
+                }
+                let destination = label_ips
+                    .get(label)
+                    .and_then(|ip| blocks.get(ip))
+                    .copied()
+                    .ok_or(RecursiveCallPublicationError::NonmemberCall)?;
+                builder.ins().jump(destination, &[]);
+            }
+            Instruction::Return => {
+                charge(&mut builder, &variables, instruction);
+                poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
+                let count = builder.use_var(variables.parent_count);
+                let has_parent = builder.ins().icmp_imm(IntCC::NotEqual, count, 0);
+                let restore = builder.create_block();
+                let done = builder.create_block();
+                builder.ins().brif(has_parent, restore, &[], done, &[]);
+                builder.switch_to_block(done);
+                publish(&mut builder, site, &variables, inputs)?;
+                let status = builder.ins().iconst(I32, IntegerBodyExit::Return as i64);
+                builder.ins().return_(&[status]);
+                builder.switch_to_block(restore);
+                let count = builder.ins().iadd_imm(count, -1);
+                builder.def_var(variables.parent_count, count);
+                let address = record_address(&mut builder, inputs.parents, count);
+                let saved = builder.ins().load(I64, MemFlagsData::new(), address, 0);
+                let saved = builder.ins().sshr_imm(saved, i64::from(TAG_SHIFT));
+                builder.def_var(variables.y, saved);
+                let coordinate = builder.ins().load(I64, MemFlagsData::new(), address, 8);
+                let zero = builder.ins().iconst(I64, 0);
+                builder.def_var(variables.x[1], zero);
+                builder.ins().jump(return_dispatch, &[coordinate.into()]);
+            }
+            Instruction::Jump { label } => {
+                let destination = label_ips
+                    .get(label)
+                    .and_then(|ip| blocks.get(ip))
+                    .copied()
+                    .ok_or(RecursiveCallPublicationError::Semantic)?;
+                builder.ins().jump(destination, &[]);
+            }
+            _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
+        }
+    }
+    builder.switch_to_block(return_dispatch);
+    let coordinate = builder.block_params(return_dispatch)[0];
+    for action in parent_actions.values() {
+        let target = action
+            .target
+            .ok_or(RecursiveCallPublicationError::Semantic)?;
+        let target_ip = target.offset().index();
+        let next = builder.create_block();
+        let matches = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, coordinate, selector_for(target_ip)?);
+        builder.ins().brif(
+            matches,
+            *blocks
+                .get(&target_ip)
+                .ok_or(RecursiveCallPublicationError::Semantic)?,
+            &[],
+            next,
+            &[],
+        );
+        builder.switch_to_block(next);
+    }
+    builder.ins().jump(refused, &[]);
+    builder.switch_to_block(refused);
+    // Refusal does not overwrite input words. Its scalar receipt cannot stand
+    // in for reconstruction of an activation or a runtime lifetime authority.
+    let remaining = builder.use_var(variables.reductions);
+    let count = builder.use_var(variables.parent_count);
+    let source = builder.ins().iconst(I64, selector_for(entry_ip)?);
+    for (value, offset) in [
+        (remaining, METADATA_REDUCTIONS),
+        (inputs.observed, METADATA_INTERRUPT),
+        (source, METADATA_SOURCE),
+        (count, METADATA_PARENT_COUNT),
+    ] {
+        builder
+            .ins()
+            .store(MemFlagsData::new(), value, inputs.metadata, offset);
+    }
+    let status = builder.ins().iconst(I32, IntegerBodyExit::Refused as i64);
+    builder.ins().return_(&[status]);
+    for (block, site, exit) in pending_exits {
+        builder.switch_to_block(block);
+        publish(&mut builder, site, &variables, inputs)?;
+        let status = builder.ins().iconst(I32, exit as i64);
+        builder.ins().return_(&[status]);
+    }
+    builder.seal_all_blocks();
+    builder.finalize();
+    Ok(IntegerBodyDraft {
+        context,
+        publications,
+        parents: parent_facts,
+        running_x_words: 2,
+        current_y_words: 1,
+    })
+}
+
+fn selector_for(ip: usize) -> Result<i64, RecursiveCallPublicationError> {
+    ip.checked_add(1)
+        .and_then(|selector| i64::try_from(selector).ok())
+        .ok_or(RecursiveCallPublicationError::Offset)
+}
+
+fn validate_instruction(
+    instruction: &Instruction,
+    bif_table: &BifTable,
+) -> Result<(), RecursiveCallPublicationError> {
+    let supported = match instruction {
+        Instruction::Label { .. }
+        | Instruction::Line { .. }
+        | Instruction::DebugLine { .. }
+        | Instruction::Return
+        | Instruction::Jump { .. }
+        | Instruction::TestHeap { .. } => true,
+        Instruction::Move { src, dst } => valid_operand(src) && valid_register(*dst),
+        Instruction::Allocate { stack_need, .. } | Instruction::AllocateHeap { stack_need, .. } => {
+            *stack_need <= 1
+        }
+        Instruction::Deallocate { n } => *n <= 1,
+        Instruction::Call { arity, .. } | Instruction::CallOnly { arity, .. } => {
+            (1..=2).contains(arity)
+        }
+        Instruction::IsInteger { src, .. } => valid_operand(src),
+        Instruction::IsEqExact { a, b, .. }
+        | Instruction::IsGe { a, b, .. }
+        | Instruction::IsLt { a, b, .. } => valid_operand(a) && valid_operand(b),
+        Instruction::GcBif2 { bif, a, b, dst, .. } | Instruction::Bif2 { bif, a, b, dst, .. } => {
+            valid_operand(a)
+                && valid_operand(b)
+                && valid_register(*dst)
+                && matches!(
+                    crate::compiler::inspection_integer_opcode(bif_table, *bif),
+                    Some(
+                        crate::compiler::InspectionIntegerOpcode::Add
+                            | crate::compiler::InspectionIntegerOpcode::Sub
+                    )
+                )
+        }
+        Instruction::SelectVal { src, cases, .. } => {
+            valid_operand(src)
+                && cases.iter().all(|(value, _)| {
+                    value
+                        .as_small()
+                        .is_some_and(|value| (FIXNUM_MIN..=FIXNUM_MAX).contains(&value))
+                })
+        }
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(RecursiveCallPublicationError::UnsupportedIntegerBody)
+    }
+}
+
+fn valid_register(register: Register) -> bool {
+    matches!(register, Register::X(0 | 1) | Register::Y(0))
+}
+fn valid_operand(operand: &Operand) -> bool {
+    match operand {
+        Operand::Register(register) => valid_register(*register),
+        Operand::Literal(value) => value
+            .as_small()
+            .is_some_and(|value| (FIXNUM_MIN..=FIXNUM_MAX).contains(&value)),
+    }
+}
+
+fn register_variable(
+    variables: &Variables,
+    register: Register,
+) -> Result<Variable, RecursiveCallPublicationError> {
+    match register {
+        Register::X(0) => Ok(variables.x[0]),
+        Register::X(1) => Ok(variables.x[1]),
+        Register::Y(0) => Ok(variables.y),
+        _ => Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
+    }
+}
+
+fn operand(
+    builder: &mut FunctionBuilder<'_>,
+    variables: &Variables,
+    operand: &Operand,
+) -> Result<Value, RecursiveCallPublicationError> {
+    Ok(match operand {
+        Operand::Register(register) => builder.use_var(register_variable(variables, *register)?),
+        Operand::Literal(value) => builder.ins().iconst(
+            I64,
+            value
+                .as_small()
+                .ok_or(RecursiveCallPublicationError::UnsupportedIntegerBody)?,
+        ),
+    })
+}
+
+fn tag_small(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
+    let shifted = builder.ins().ishl_imm(value, i64::from(TAG_SHIFT));
+    builder.ins().bor_imm(shifted, SMALL_TAG as i64)
+}
+
+fn load_small(
+    builder: &mut FunctionBuilder<'_>,
+    variables: &Variables,
+    register: Register,
+    inputs: Inputs,
+    refused: Block,
+) -> Result<(), RecursiveCallPublicationError> {
+    let (base, offset) = match register {
+        Register::X(index @ 0..=1) => (inputs.x, i32::from(index) * 8),
+        Register::Y(0) => (inputs.y, 0),
+        _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
+    };
+    let word = builder.ins().load(I64, MemFlagsData::new(), base, offset);
+    let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+    let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+    let accepted = builder.create_block();
+    builder.ins().brif(small, accepted, &[], refused, &[]);
+    builder.switch_to_block(accepted);
+    let value = builder.ins().sshr_imm(word, i64::from(TAG_SHIFT));
+    builder.def_var(register_variable(variables, register)?, value);
+    Ok(())
+}
+
+fn published_values(site: Site) -> Vec<StatepointValueLocation> {
+    [Register::X(0), Register::X(1), Register::Y(0)]
+        .into_iter()
+        .filter(|register| {
+            site.initialized.contains(*register)
+                && (!matches!(register, Register::Y(_)) || site.y_words != 0)
+        })
+        .map(|register| StatepointValueLocation {
+            value: StatepointValue::TermRegister(register),
+            location: match register {
+                Register::X(index) => StatepointLocation::RunningXBank { index },
+                Register::Y(_) => StatepointLocation::ActivationWordSpill {
+                    word: 0,
+                    representation: StatepointValueRepresentation::TermWord,
+                    mutability: StatepointLocationMutability::Writable,
+                },
+            },
+        })
+        .collect()
+}
+
+fn publish(
+    builder: &mut FunctionBuilder<'_>,
+    site: Site,
+    variables: &Variables,
+    inputs: Inputs,
+) -> Result<(), RecursiveCallPublicationError> {
+    for value in published_values(site) {
+        let StatepointValue::TermRegister(register) = value.value else {
+            unreachable!()
+        };
+        let scalar = builder.use_var(register_variable(variables, register)?);
+        let word = tag_small(builder, scalar);
+        let (base, offset) = match register {
+            Register::X(index) => (inputs.x, i32::from(index) * 8),
+            Register::Y(_) => (inputs.y, 0),
+        };
+        builder.ins().store(MemFlagsData::new(), word, base, offset);
+    }
+    // Dead X cells become canonical nil; an uninitialized active Y cell stays
+    // explicitly NonValue and is absent from the emitted term inventory.
+    for index in 0..2 {
+        if !site.initialized.contains(Register::X(index)) {
+            let nil = builder.ins().iconst(I64, NIL_WORD as i64);
+            builder
+                .ins()
+                .store(MemFlagsData::new(), nil, inputs.x, i32::from(index) * 8);
+        }
+    }
+    if site.y_words != 0 && !site.initialized.contains(Register::Y(0)) {
+        let proof = dreamvm_term::execution_word_proof();
+        let non_value = builder
+            .ins()
+            .iconst(I64, proof.execution_bits(proof.non_value()) as i64);
+        builder
+            .ins()
+            .store(MemFlagsData::new(), non_value, inputs.y, 0);
+    }
+    let remaining = builder.use_var(variables.reductions);
+    let count = builder.use_var(variables.parent_count);
+    let source = builder
+        .ins()
+        .iconst(I64, selector_for(site.source.offset.index())?);
+    for (value, offset) in [
+        (remaining, METADATA_REDUCTIONS),
+        (inputs.observed, METADATA_INTERRUPT),
+        (source, METADATA_SOURCE),
+        (count, METADATA_PARENT_COUNT),
+    ] {
+        builder
+            .ins()
+            .store(MemFlagsData::new(), value, inputs.metadata, offset);
+    }
+    Ok(())
+}
+
+fn exit_block(
+    builder: &mut FunctionBuilder<'_>,
+    site: Site,
+    exit: IntegerBodyExit,
+    pending: &mut Vec<(Block, Site, IntegerBodyExit)>,
+) -> Result<Block, RecursiveCallPublicationError> {
+    pending
+        .try_reserve(1)
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    let stopped = builder.create_block();
+    pending.push((stopped, site, exit));
+    Ok(stopped)
+}
+
+fn target_or_deopt(
+    builder: &mut FunctionBuilder<'_>,
+    label: Label,
+    labels: &BTreeMap<Label, usize>,
+    blocks: &BTreeMap<usize, Block>,
+    site: Site,
+    pending: &mut Vec<(Block, Site, IntegerBodyExit)>,
+) -> Result<Block, RecursiveCallPublicationError> {
+    if let Some(block) = labels.get(&label).and_then(|ip| blocks.get(ip)) {
+        return Ok(*block);
+    }
+    exit_block(builder, site, IntegerBodyExit::Deopt, pending)
+}
+
+fn poll(
+    builder: &mut FunctionBuilder<'_>,
+    site: Site,
+    variables: &Variables,
+    inputs: Inputs,
+    pending: &mut Vec<(Block, Site, IntegerBodyExit)>,
+) -> Result<(), RecursiveCallPublicationError> {
+    let remaining = builder.use_var(variables.reductions);
+    let exhausted = builder
+        .ins()
+        .icmp_imm(IntCC::SignedLessThanOrEqual, remaining, 0);
+    let current = builder
+        .ins()
+        .atomic_load(I64, MemFlagsData::new(), inputs.interrupt);
+    let interrupted = builder
+        .ins()
+        .icmp(IntCC::NotEqual, current, inputs.observed);
+    let after_interrupt = builder.create_block();
+    let interrupt_exit = exit_block(builder, site, IntegerBodyExit::Interrupt, pending)?;
+    builder
+        .ins()
+        .brif(interrupted, interrupt_exit, &[], after_interrupt, &[]);
+    builder.switch_to_block(after_interrupt);
+    let accepted = builder.create_block();
+    let yield_exit = exit_block(builder, site, IntegerBodyExit::Yield, pending)?;
+    builder
+        .ins()
+        .brif(exhausted, yield_exit, &[], accepted, &[]);
+    builder.switch_to_block(accepted);
+    Ok(())
+}
+
+fn charge(builder: &mut FunctionBuilder<'_>, variables: &Variables, instruction: &Instruction) {
+    let cost = StandardCost::cost(instruction);
+    if cost != 0 {
+        let remaining = builder.use_var(variables.reductions);
+        let remaining = builder.ins().iadd_imm(remaining, -i64::from(cost));
+        builder.def_var(variables.reductions, remaining);
+    }
+}
+
+fn record_address(builder: &mut FunctionBuilder<'_>, base: Value, count: Value) -> Value {
+    let offset = builder.ins().imul_imm(count, CONTINUATION_RECORD_BYTES);
+    builder.ins().iadd(base, offset)
+}
+
+fn jump_next(
+    builder: &mut FunctionBuilder<'_>,
+    next: Option<Block>,
+) -> Result<(), RecursiveCallPublicationError> {
+    builder
+        .ins()
+        .jump(next.ok_or(RecursiveCallPublicationError::Semantic)?, &[]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::ir::Opcode;
+    use cranelift_codegen::settings;
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    use dreamvm_ir::lower;
+    use dreamvm_loader::parse_beam;
+
+    fn draft(fixture: &str, head: &str) -> IntegerBodyDraft {
+        let bif_table = BifTable::new();
+        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("committed real BEAM fixture");
+        let module = lower(&representation, &bif_table).expect("real fixture lowers");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == head)
+            })
+            .expect("canonical selected function");
+        crate::compiler::lower_execution_word_integer_body(
+            &module,
+            function,
+            &bif_table,
+            CallConv::SystemV,
+        )
+        .expect("actual selected integer SCC body lowers")
+    }
+
+    #[test]
+    fn real_fib_body_emits_parents_polls_publication_and_reload() {
+        let draft = draft("fib", "fib");
+        let flags = settings::Flags::new(settings::builder());
+        cranelift_codegen::verify_function(&draft.context.func, &flags)
+            .expect("actual body CLIF independently verifies");
+        assert!(!draft.parents.is_empty());
+        assert!(draft.parents.iter().all(|parent| {
+            matches!(parent.action.kind, ControlFlowEdgeKind::CallReturn { .. })
+                && parent.action.target.is_some()
+                && parent.record_words == 2
+                && parent.saved_y == Register::Y(0)
+        }));
+        assert!(!draft.publications.is_empty());
+        for publication in &draft.publications {
+            assert_eq!(
+                publication.resume,
+                StaticResumePoint::Site(InstructionSite::instruction(publication.source))
+            );
+            assert!(matches!(
+                publication.reduction,
+                StatepointReductionRule::NoAdditionalCharge
+                    | StatepointReductionRule::ExactBefore(_)
+            ));
+            let published: Vec<_> = publication
+                .values
+                .iter()
+                .map(|value| {
+                    let StatepointValue::TermRegister(register) = value.value else {
+                        panic!("body only stores register terms");
+                    };
+                    register
+                })
+                .collect();
+            assert_eq!(publication.reload, published);
+        }
+        let opcodes: Vec<_> = draft
+            .context
+            .func
+            .layout
+            .blocks()
+            .flat_map(|block| draft.context.func.layout.block_insts(block))
+            .map(|instruction| draft.context.func.dfg.insts[instruction].opcode())
+            .collect();
+        assert!(opcodes.contains(&Opcode::AtomicLoad));
+        assert!(opcodes.contains(&Opcode::Iadd));
+        assert!(opcodes.contains(&Opcode::Isub));
+        assert!(!opcodes.contains(&Opcode::Call));
+        assert_eq!(draft.running_x_words, 2);
+        assert_eq!(draft.current_y_words, 1);
+    }
+
+    #[test]
+    fn actual_fib_function_body_emits_machine_object() {
+        let isa = cranelift_native::builder()
+            .expect("supported host ISA")
+            .finish(settings::Flags::new(settings::builder()))
+            .expect("host ISA");
+        let call_conv = isa.default_call_conv();
+        let mut draft = draft("fib", "fib");
+        draft.context.func.signature.call_conv = call_conv;
+        let backend = ObjectBuilder::new(isa, "word_integer_fib", default_libcall_names())
+            .expect("object backend");
+        let mut object = ObjectModule::new(backend);
+        let function = object
+            .declare_function(
+                "word_integer_fib",
+                Linkage::Export,
+                &draft.context.func.signature,
+            )
+            .expect("actual body declaration");
+        object
+            .define_function(function, &mut draft.context)
+            .expect("actual body machine lowering");
+        let bytes = object.finish().emit().expect("actual body object emission");
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn real_tail_body_has_no_native_parent_pushes() {
+        let draft = draft("jit_tailchain", "ping");
+        let flags = settings::Flags::new(settings::builder());
+        cranelift_codegen::verify_function(&draft.context.func, &flags)
+            .expect("tail body verifies");
+        assert!(draft.parents.is_empty());
+        assert!(
+            draft
+                .publications
+                .iter()
+                .any(|site| site.interrupt == Some(StatepointInterruptRule::PollBefore))
+        );
+        assert!(draft.publications.iter().all(|site| {
+            site.values
+                .iter()
+                .all(|value| !matches!(value.value, StatepointValue::TermRegister(Register::Y(_))))
+        }));
+    }
+
+    #[test]
+    fn word_encoding_uses_the_selected_execution_word_foundation() {
+        let proof = dreamvm_term::execution_word_proof();
+        for value in [FIXNUM_MIN, -1, 0, 1, FIXNUM_MAX] {
+            let word = proof.small(value).expect("selected immediate");
+            assert_eq!(
+                proof.execution_bits(word),
+                ((value as u64) << TAG_SHIFT) | SMALL_TAG
+            );
+            assert_eq!(
+                proof.classify(word).expect("selected classification"),
+                dreamvm_term::DecodedExecutionWord::Small(value)
+            );
+        }
+        assert_eq!(SMALL_TAG, dreamvm_term::ExecutionPrimaryTag::Small.bits());
+    }
+}

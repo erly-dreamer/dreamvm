@@ -23,6 +23,9 @@ use dreamvm_ir::{
     InstructionOffset, InstructionReachability, Label, Operand, Register, XRegisterClobber,
 };
 
+mod integer_body;
+pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};
+
 // Initial publication support is bounded independently of the later native
 // admission policy. These limits keep this exact dataflow proof small.
 const REGISTER_LIMIT: usize = 128;
@@ -92,6 +95,8 @@ pub(crate) enum RecursiveCallPublicationError {
     UninitializedWord,
     #[error("execution-word publication initialization proof exceeds its bound")]
     ProofLimit,
+    #[error("execution-word body requires the initial fused small-integer shape")]
+    UnsupportedIntegerBody,
 }
 
 /// Sealed by the actual must-initialized pass, never by a frame-size observation.
@@ -364,6 +369,19 @@ fn initialized_call_words(
     function: &FunctionIr,
     facts: &FunctionFacts,
 ) -> Result<Vec<InitializedCallWords>, RecursiveCallPublicationError> {
+    Ok(initialized_function_words(module, function, facts)?.calls)
+}
+
+struct FunctionInitialization {
+    states: Vec<Option<InitializedWords>>,
+    calls: Vec<InitializedCallWords>,
+}
+
+fn initialized_function_words(
+    module: &DreamModule,
+    function: &FunctionIr,
+    facts: &FunctionFacts,
+) -> Result<FunctionInitialization, RecursiveCallPublicationError> {
     let range = facts.instruction_range();
     let start = range.start.index();
     let count = facts.instructions().len();
@@ -501,8 +519,8 @@ fn initialized_call_words(
     proofs
         .try_reserve_exact(count)
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
-    for (local, initialized) in states.into_iter().enumerate() {
-        let Some(initialized) = initialized else {
+    for (local, initialized) in states.iter().enumerate() {
+        let Some(initialized) = *initialized else {
             continue;
         };
         let source = InstructionOffset::new(start + local);
@@ -535,7 +553,10 @@ fn initialized_call_words(
             y_words,
         });
     }
-    Ok(proofs)
+    Ok(FunctionInitialization {
+        states,
+        calls: proofs,
+    })
 }
 
 fn byte_offset(word: u32) -> Result<i32, RecursiveCallPublicationError> {

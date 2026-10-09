@@ -5081,7 +5081,7 @@ impl State {
 
 /// Artifact lowering classification only; this carries no runtime evaluator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InspectionIntegerOpcode {
+pub(crate) enum InspectionIntegerOpcode {
     Add,
     Sub,
     Mul,
@@ -5100,7 +5100,7 @@ enum InspectionIntegerOpcode {
     Bxor,
 }
 
-fn inspection_integer_opcode(
+pub(crate) fn inspection_integer_opcode(
     table: &BifTable,
     bif: dreamvm_term::BifRef,
 ) -> Option<InspectionIntegerOpcode> {
@@ -12453,6 +12453,47 @@ pub(crate) fn lower_execution_word_recursion_publications(
     }
     let entries: Vec<_> = members.iter().map(|member| member.func_ir.entry).collect();
     lower_member_call_publications(module, &entries, call_conv)
+}
+
+/// Emit the actual initial integer recursion body through the shared fused
+/// selection and source-coordinate recipes. This remains an unpublished
+/// compiler draft until its full statepoint and runtime authorities join.
+#[allow(dead_code)]
+pub(crate) fn lower_execution_word_integer_body(
+    module: &DreamModule,
+    head: &FunctionIr,
+    bif_table: &BifTable,
+    call_conv: CallConv,
+) -> Result<
+    crate::execution_word_lowering::IntegerBodyDraft,
+    crate::execution_word_lowering::RecursiveCallPublicationError,
+> {
+    use crate::execution_word_lowering::{RecursiveCallPublicationError, lower_integer_body};
+    let members = recursion_scc(module, head, bif_table)
+        .ok_or(RecursiveCallPublicationError::NotRecursion)?;
+    let selected = members
+        .iter()
+        .position(|member| member.func_ir.entry == head.entry)
+        .ok_or(RecursiveCallPublicationError::NotRecursion)?;
+    let (instructions, sources, _) = if fused_non_tail_scc_admitted(module, &members)
+        && fused_non_tail_typed_hot_admitted(module, &members, bif_table)
+    {
+        fused_non_tail_entry_body_inputs(module, &members, selected)
+    } else if fused_tail_cycle_admitted(module, &members) {
+        fused_tail_body_inputs(module, &members, selected)
+    } else {
+        return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+    };
+    let entries: Vec<_> = members.iter().map(|member| member.func_ir.entry).collect();
+    lower_integer_body(
+        module,
+        head,
+        &entries,
+        &instructions,
+        &sources,
+        bif_table,
+        call_conv,
+    )
 }
 
 fn recursion_scc(

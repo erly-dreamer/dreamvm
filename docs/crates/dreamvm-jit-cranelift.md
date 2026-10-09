@@ -38,17 +38,21 @@ product and its resident runtime material projection remain typed blockers.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
-The execution-word compiler draft now emits cold publication operations for
-the existing fused recursion selection. A bounded must-initialized pass uses
-the semantic CFG's exact outcome transfers, rejects unproved argument or Y
-term roles, and excludes allocation's NonValue definitions. Actual Cranelift
-stores copy the proven current argument prefix and Y frame into explicit
-word slots, followed by reduction, interrupt and source coordinates. A passing
-call poll performs no copies. Real fib and tail-chain fixtures exercise this
-draft through CLIF verification and object emission. It has no persistent
-product, statepoint certificate, runtime root provider, binding or invocation
-surface. Per-site reconstruction and reload evidence, complete parent spills,
-and the independent runtime verifier remain necessary before product selection.
+The execution-word compiler draft emits complete fused small-integer recursion
+bodies and cold publication operations for the existing recursion selection.
+A bounded must-initialized pass uses exact semantic CFG outcome transfers,
+rejects unproved argument or Y term roles, and excludes allocation's NonValue
+definitions. Generated bodies keep unboxed integers in SSA, guard canonical
+small-integer bounds, charge call and return reductions before polling, and
+publish tagged current words only on exits. Non-tail calls store the saved Y
+word and exact semantic call-return coordinate in bounded parent records.
+Generated reload arms consume the same current words described by per-site
+emitter facts. Internal backward branches without a recursive poll refuse.
+Real fib and tail-chain fixtures exercise CLIF verification and object emission.
+The draft has no persistent product, statepoint certificate, runtime root
+provider, binding or invocation surface. Independent validation of current and
+parent storage, typed resume integration, exact code bindings and the production
+RunLease remain necessary before product selection.
 
 Pointer-free object lowering describes the historical owning-term ABI through
 private scalar layout records. Literal and select materials are external ETF
