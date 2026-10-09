@@ -131,10 +131,17 @@ fn supplied_account_covers_facade_construction_calls_and_code_retirement() {
             .expect("every seeded scheduler retains the qualified original account");
         assert_eq!(selected_value::into_etf(actual), expected);
     }
+    let before_drop = account
+        .snapshot()
+        .expect("qualified accounting before teardown");
     drop(vm);
-    assert_eq!(
-        account.snapshot().expect("retained accounting owner").code,
-        0,
-        "the facade's code owners retire after its last seeded call"
+    let after_drop = account.snapshot().expect("retained accounting owner");
+    // Process-static parsed boot fixtures and immortal atom backing retain
+    // their original producer's charge. Facade-owned code must still retire.
+    assert!(
+        after_drop.code < before_drop.code,
+        "facade code retires without discarding shared origins: before={}, after={}",
+        before_drop.code,
+        after_drop.code
     );
 }
