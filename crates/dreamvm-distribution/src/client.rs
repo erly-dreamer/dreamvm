@@ -1197,6 +1197,27 @@ impl PeerConnection {
                 }
             })
             .map_err(|_| DistError::InboundStorageCapacity)?;
+        if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+            static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            match message.as_ref() {
+                DistMessage::SpawnReply { to, request_id, .. }
+                    if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 =>
+                {
+                    eprintln!(
+                        "R5_RPC inbox_admission spawn_reply target={to:?} request={request_id:?} pushed={pushed}"
+                    );
+                }
+                DistMessage::MonitorPExit { to, ref_, .. }
+                | DistMessage::PayloadMonitorPExit { to, ref_, .. }
+                    if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 =>
+                {
+                    eprintln!(
+                        "R5_RPC inbox_admission down target={to:?} request={ref_:?} pushed={pushed}"
+                    );
+                }
+                _ => {}
+            }
+        }
         if pushed {
             match message.as_ref() {
                 DistMessage::SpawnRequest {

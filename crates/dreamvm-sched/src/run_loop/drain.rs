@@ -2281,10 +2281,33 @@ impl Scheduler {
     /// The inbox uses a short critical section to swap out the pending batch.
     /// Event handling happens after the lock has been released.
     pub(super) fn drain_dist_inbox(&mut self) {
-        if let Some(event) = self.io.dist_inbox_rx.take_front()
-            && let Err(event) = self.apply_selected_dist_event(event)
-        {
-            self.io.dist_inbox_rx.restore_front(event);
+        if let Some(event) = self.io.dist_inbox_rx.take_front() {
+            let diagnostic = if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+                static EVENTS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                match &event {
+                    DistEvent::SpawnReply { to, request_id, .. }
+                        if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 =>
+                    {
+                        Some(format!("spawn_reply target={to:?} request={request_id:?}"))
+                    }
+                    DistEvent::MonitorPExit {
+                        recipient, ref_, ..
+                    } if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 => {
+                        Some(format!("down target={recipient:?} request={ref_:?}"))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let outcome = self.apply_selected_dist_event(event);
+            if let Some(diagnostic) = diagnostic {
+                eprintln!("R5_RPC inbox_head {diagnostic} retry={}", outcome.is_err());
+            }
+            if let Err(event) = outcome {
+                self.io.dist_inbox_rx.restore_front(event);
+            }
         }
     }
 
