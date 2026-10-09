@@ -36,6 +36,7 @@ mod fragment_copy;
 
 pub(in crate::execution_word) use fragment_copy::prepare_activated_module_literal_hamt_cohort;
 
+use allocator_api2::{boxed::Box as ControlBox, vec::Vec as ControlVec};
 use core::any::Any;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
@@ -43,6 +44,7 @@ use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::num::NonZeroU64;
 use core::ptr::NonNull;
+use dreamvm_alloc::{OriginAllocator, capture_allocator};
 use std::alloc::{Layout, alloc, dealloc};
 #[cfg(test)]
 use std::cell::Cell;
@@ -210,6 +212,29 @@ fn finish_exact_box<T>(values: Vec<T>, expected: usize) -> Result<Box<[T]>, Vec<
     }
     // `Vec::into_boxed_slice` only shrinks when capacity exceeds length. This
     // exact-capacity precondition makes the conversion allocation-free.
+    Ok(values.into_boxed_slice())
+}
+
+// Private graph-control storage retains the allocator that created it. Payload
+// and escaping root owners remain on their original ownership routes.
+type BuildVec<T> = ControlVec<T, OriginAllocator>;
+type BuildBox<T> = ControlBox<[T], OriginAllocator>;
+
+fn has_exact_build_capacity<T>(values: &BuildVec<T>, expected: usize) -> bool {
+    #[cfg(test)]
+    if EXACT_BOX_OVERCAPACITY_FAULT.with(|armed| armed.replace(false)) {
+        return false;
+    }
+    size_of::<T>() != 0 && values.len() <= expected && values.capacity() == expected
+}
+
+fn finish_exact_build_box<T>(
+    values: BuildVec<T>,
+    expected: usize,
+) -> Result<BuildBox<T>, BuildVec<T>> {
+    if size_of::<T>() == 0 || values.len() != expected || values.capacity() != expected {
+        return Err(values);
+    }
     Ok(values.into_boxed_slice())
 }
 
@@ -3442,7 +3467,7 @@ enum TermBuildNode {
         module: usize,
         function: usize,
         creator: Option<Pid>,
-        env: Box<[usize]>,
+        env: BuildBox<usize>,
         new_uniq: Option<[u8; 16]>,
         arity: u32,
         fun_label: u32,
@@ -3456,18 +3481,18 @@ enum TermBuildNode {
         tail: usize,
     },
     Tuple {
-        fields: Box<[usize]>,
+        fields: BuildBox<usize>,
     },
     TupleUpdate {
         source: usize,
-        fields: Box<[Option<usize>]>,
+        fields: BuildBox<Option<usize>>,
     },
     NativeRecord {
         module: usize,
         name: usize,
         is_exported: bool,
-        field_names: Box<[usize]>,
-        fields: Box<[usize]>,
+        field_names: BuildBox<usize>,
+        fields: BuildBox<usize>,
     },
     NativeRecordUpdate {
         source: usize,
@@ -3475,11 +3500,11 @@ enum TermBuildNode {
         name: usize,
         is_exported: bool,
         field_count: usize,
-        updates: Box<[(usize, usize)]>,
+        updates: BuildBox<(usize, usize)>,
     },
     FlatMap {
         pair_count: usize,
-        children: Box<[usize]>,
+        children: BuildBox<usize>,
     },
     BigInt {
         sign: ResidentBigIntSign,
@@ -3749,10 +3774,10 @@ pub enum TermBuildPlanPreparationRejection<ResolveError> {
 #[doc(hidden)]
 #[must_use = "a prepared term build must install or retire"]
 struct PreparedTermBuildCohortOutputs {
-    values: Box<[usize]>,
+    values: BuildBox<usize>,
 }
 struct PreparedTermBuildCohortOutputScratch {
-    values: Box<[usize]>,
+    values: BuildBox<usize>,
     words: Option<Box<[ExecutionWord]>>,
 }
 
@@ -3801,12 +3826,12 @@ impl PreparedTermBuildCohortPlan {
 #[must_use = "a prepared term build must install or retire"]
 pub struct PreparedTermBuildPlan {
     cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
-    values: Vec<TermBuildValue>,
-    nodes: Vec<TermBuildNode>,
+    values: BuildVec<TermBuildValue>,
+    nodes: BuildVec<TermBuildNode>,
     root: usize,
     local_root_count: usize,
-    node_placements: Box<[TermBuildNodePlacement]>,
-    direct_starts: Box<[DirectStartShape]>,
+    node_placements: BuildBox<TermBuildNodePlacement>,
+    direct_starts: BuildBox<DirectStartShape>,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -3829,11 +3854,11 @@ struct TermBuildChargeView<'plan> {
 #[must_use = "a resolved term build must install or retire"]
 pub struct PreparedTermBuild {
     cohort_outputs: Option<PreparedTermBuildCohortOutputScratch>,
-    values: Box<[PreparedTermBuildValue]>,
-    nodes: Vec<TermBuildNode>,
+    values: BuildBox<PreparedTermBuildValue>,
+    nodes: BuildVec<TermBuildNode>,
     root: usize,
-    node_placements: Box<[TermBuildNodePlacement]>,
-    direct_starts: Box<[DirectStartShape]>,
+    node_placements: BuildBox<TermBuildNodePlacement>,
+    direct_starts: BuildBox<DirectStartShape>,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -4028,8 +4053,8 @@ impl<ResolveError: core::fmt::Debug> core::fmt::Debug
 pub struct TermBuilder<'build> {
     cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
     local_root_count: usize,
-    values: Vec<TermBuildValue>,
-    nodes: Vec<TermBuildNode>,
+    values: BuildVec<TermBuildValue>,
+    nodes: BuildVec<TermBuildNode>,
     root: Option<usize>,
     _brand: PhantomData<fn(&'build mut ()) -> &'build mut ()>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
@@ -15998,10 +16023,11 @@ fn canonical_map_comparison_bound(pair_count: usize) -> Result<usize, RegionSetT
 
 impl<'build> TermBuilder<'build> {
     fn new(local_root_count: usize) -> Self {
+        let allocator = capture_allocator();
         Self {
             local_root_count,
-            values: Vec::new(),
-            nodes: Vec::new(),
+            values: BuildVec::new_in(allocator.clone()),
+            nodes: BuildVec::new_in(allocator),
             root: None,
             cohort_outputs: None,
             _brand: PhantomData,
@@ -16330,17 +16356,17 @@ impl<'build> TermBuilder<'build> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let module = self.validate_value(module)?;
         let function = self.validate_value(function)?;
-        let mut children = Vec::new();
+        let mut children = BuildVec::new_in(self.values.allocator().clone());
         children
             .try_reserve_exact(env.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&children, env.len()) {
+        if !has_exact_build_capacity(&children, env.len()) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for child in env.iter().copied() {
             children.push(self.validate_value(child)?);
         }
-        let env = finish_exact_box(children, env.len())
+        let env = finish_exact_build_box(children, env.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -17262,11 +17288,11 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         fields: &[BuiltTerm<'build>],
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        let mut values = Vec::new();
+        let mut values = BuildVec::new_in(self.values.allocator().clone());
         values
             .try_reserve_exact(fields.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&values, fields.len()) {
+        if !has_exact_build_capacity(&values, fields.len()) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for field in fields.iter().copied() {
@@ -17277,10 +17303,10 @@ impl<'build> TermBuilder<'build> {
 
     fn tuple_from_prepared_children(
         &mut self,
-        values: Vec<usize>,
+        values: BuildVec<usize>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let field_count = values.len();
-        let values = finish_exact_box(values, field_count)
+        let values = finish_exact_build_box(values, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -17317,11 +17343,11 @@ impl<'build> TermBuilder<'build> {
         ) {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let mut fields = Vec::new();
+        let mut fields = BuildVec::new_in(self.values.allocator().clone());
         fields
             .try_reserve_exact(arity)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&fields, arity) {
+        if !has_exact_build_capacity(&fields, arity) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         fields.resize(arity, None);
@@ -17338,8 +17364,8 @@ impl<'build> TermBuilder<'build> {
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             *field = Some(value);
         }
-        let fields =
-            finish_exact_box(fields, arity).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let fields = finish_exact_build_box(fields, arity)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -17360,16 +17386,16 @@ impl<'build> TermBuilder<'build> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let module = self.validate_value(module)?;
         let name = self.validate_value(name)?;
-        let mut field_names = Vec::new();
-        let mut field_values = Vec::new();
+        let mut field_names = BuildVec::new_in(self.values.allocator().clone());
+        let mut field_values = BuildVec::new_in(self.values.allocator().clone());
         field_names
             .try_reserve_exact(fields.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         field_values
             .try_reserve_exact(fields.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&field_names, fields.len())
-            || !has_exact_capacity(&field_values, fields.len())
+        if !has_exact_build_capacity(&field_names, fields.len())
+            || !has_exact_build_capacity(&field_values, fields.len())
         {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
@@ -17391,16 +17417,16 @@ impl<'build> TermBuilder<'build> {
         module: usize,
         name: usize,
         is_exported: bool,
-        field_names: Vec<usize>,
-        field_values: Vec<usize>,
+        field_names: BuildVec<usize>,
+        field_values: BuildVec<usize>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let field_count = field_names.len();
         if field_values.len() != field_count {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let field_names = finish_exact_box(field_names, field_count)
+        let field_names = finish_exact_build_box(field_names, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let fields = finish_exact_box(field_values, field_count)
+        let fields = finish_exact_build_box(field_values, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -17449,11 +17475,11 @@ impl<'build> TermBuilder<'build> {
         let module = self.validate_value(module)?;
         let name = self.atom(name)?;
         let name = self.validate_value(name)?;
-        let mut staged = Vec::new();
+        let mut staged = BuildVec::new_in(self.values.allocator().clone());
         staged
             .try_reserve_exact(updates.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&staged, updates.len()) {
+        if !has_exact_build_capacity(&staged, updates.len()) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for (field, value) in updates.iter().copied() {
@@ -17469,7 +17495,7 @@ impl<'build> TermBuilder<'build> {
             }
             staged.push((field, value));
         }
-        let updates = finish_exact_box(staged, updates.len())
+        let updates = finish_exact_build_box(staged, updates.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -17504,7 +17530,16 @@ impl<'build> TermBuilder<'build> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let key = self.validate_value(key)?;
         let value = self.validate_value(value)?;
-        let children = Box::new([key, value]);
+        let mut children = BuildVec::new_in(self.values.allocator().clone());
+        children
+            .try_reserve_exact(2)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_build_capacity(&children, 2) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        children.extend([key, value]);
+        let children = finish_exact_build_box(children, 2)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -17539,15 +17574,16 @@ impl<'build> TermBuilder<'build> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.check_canonical_map_budget(pairs, budget)?;
 
-        let mut indices = Vec::new();
-        let mut scratch = Vec::new();
+        let mut indices = BuildVec::new_in(self.values.allocator().clone());
+        let mut scratch = BuildVec::new_in(self.values.allocator().clone());
         indices
             .try_reserve_exact(pairs.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         scratch
             .try_reserve_exact(pairs.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&indices, pairs.len()) || !has_exact_capacity(&scratch, pairs.len())
+        if !has_exact_build_capacity(&indices, pairs.len())
+            || !has_exact_build_capacity(&scratch, pairs.len())
         {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
@@ -17642,11 +17678,11 @@ impl<'build> TermBuilder<'build> {
             .len()
             .checked_mul(2)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let mut children = Vec::new();
+        let mut children = BuildVec::new_in(self.values.allocator().clone());
         children
             .try_reserve_exact(child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&children, child_count) {
+        if !has_exact_build_capacity(&children, child_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for pair in indices {
@@ -17723,13 +17759,13 @@ impl<'build> TermBuilder<'build> {
 
     fn canonical_map_from_prepared_children(
         &mut self,
-        children: Vec<usize>,
+        children: BuildVec<usize>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let child_count = children.len();
         if !child_count.is_multiple_of(2) {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let children = finish_exact_box(children, child_count)
+        let children = finish_exact_build_box(children, child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
 
         self.nodes
@@ -17771,18 +17807,18 @@ impl<'build> TermBuilder<'build> {
             .len()
             .checked_mul(2)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let mut children = Vec::new();
+        let mut children = BuildVec::new_in(self.values.allocator().clone());
         children
             .try_reserve_exact(child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&children, child_count) {
+        if !has_exact_build_capacity(&children, child_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for (key, value) in pairs.iter().copied() {
             children.push(self.validate_value(key)?);
             children.push(self.validate_value(value)?);
         }
-        let children = finish_exact_box(children, child_count)
+        let children = finish_exact_build_box(children, child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -17824,11 +17860,11 @@ impl<'build> TermBuilder<'build> {
             .len()
             .checked_mul(2)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let mut children = Vec::new();
+        let mut children = BuildVec::new_in(self.values.allocator().clone());
         children
             .try_reserve_exact(child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&children, child_count) {
+        if !has_exact_build_capacity(&children, child_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for (key, value) in pairs {
@@ -17841,7 +17877,7 @@ impl<'build> TermBuilder<'build> {
             children.push(key_index);
             children.push(value);
         }
-        let children = finish_exact_box(children, child_count)
+        let children = finish_exact_build_box(children, child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -17867,17 +17903,17 @@ impl<'build> TermBuilder<'build> {
         if values.is_empty() || self.root.is_some() || self.cohort_outputs.is_some() {
             return Err(RegionSetTermBuildRejection::ResultSelection);
         }
-        let mut indices = Vec::new();
+        let mut indices = BuildVec::new_in(self.values.allocator().clone());
         indices
             .try_reserve_exact(values.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&indices, values.len()) {
+        if !has_exact_build_capacity(&indices, values.len()) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for value in values {
             indices.push(self.validate_value(*value)?);
         }
-        let indices = finish_exact_box(indices, values.len())
+        let indices = finish_exact_build_box(indices, values.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.root = Some(indices[0]);
         self.cohort_outputs = Some(PreparedTermBuildCohortOutputs { values: indices });
@@ -17909,18 +17945,18 @@ impl<'build> TermBuilder<'build> {
             .root
             .ok_or(RegionSetTermBuildRejection::ResultSelection)?;
         let node_count = self.nodes.len();
-        let mut marks = Vec::new();
+        let mut marks = BuildVec::new_in(self.values.allocator().clone());
         marks
             .try_reserve_exact(node_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&marks, node_count) {
+        if !has_exact_build_capacity(&marks, node_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         marks.resize(node_count, 0_u8);
-        let mut work = Vec::new();
+        let mut work = BuildVec::new_in(self.values.allocator().clone());
         work.try_reserve_exact(node_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&work, node_count) {
+        if !has_exact_build_capacity(&work, node_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         let result_values = self
@@ -18029,11 +18065,11 @@ impl<'build> TermBuilder<'build> {
             return Err(RegionSetTermBuildRejection::UnreachableNode);
         }
 
-        let mut placements = Vec::new();
+        let mut placements = BuildVec::new_in(self.values.allocator().clone());
         placements
             .try_reserve_exact(node_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&placements, node_count) {
+        if !has_exact_build_capacity(&placements, node_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         let mut direct_words = 0usize;
@@ -18181,13 +18217,13 @@ impl<'build> TermBuilder<'build> {
                 }
             }
         }
-        let node_placements = finish_exact_box(placements, node_count)
+        let node_placements = finish_exact_build_box(placements, node_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let mut starts = Vec::new();
+        let mut starts = BuildVec::new_in(self.values.allocator().clone());
         starts
             .try_reserve_exact(direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&starts, direct_words) {
+        if !has_exact_build_capacity(&starts, direct_words) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         for node in &self.nodes {
@@ -18242,7 +18278,7 @@ impl<'build> TermBuilder<'build> {
             starts.push(first);
             starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
         }
-        let direct_starts = finish_exact_box(starts, direct_words)
+        let direct_starts = finish_exact_build_box(starts, direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(PreparedTermBuildPlan {
             cohort_outputs: self.cohort_outputs,
@@ -18323,17 +18359,17 @@ pub enum SelectedTermBuildStep<'a> {
 #[doc(hidden)]
 pub struct SelectedTermBuildSession {
     builder: TermBuilder<'static>,
-    stack: Vec<BuiltTerm<'static>>,
+    stack: BuildVec<BuiltTerm<'static>>,
     pending: Option<SelectedTermBuildPending>,
     seal: Option<SelectedTermBuildSeal>,
 }
 
 struct SelectedTermBuildSeal {
     root: usize,
-    marks: Vec<u8>,
-    work: Vec<SelectedTermBuildSealTask>,
-    placements: Vec<TermBuildNodePlacement>,
-    starts: Vec<DirectStartShape>,
+    marks: BuildVec<u8>,
+    work: BuildVec<SelectedTermBuildSealTask>,
+    placements: BuildVec<TermBuildNodePlacement>,
+    starts: BuildVec<DirectStartShape>,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -18360,9 +18396,9 @@ impl SelectedTermBuildSeal {
         root: usize,
     ) -> Result<Self, RegionSetTermBuildRejection> {
         let node_count = builder.nodes.len();
-        let mut marks = Vec::new();
-        let mut work = Vec::new();
-        let mut placements = Vec::new();
+        let mut marks = BuildVec::new_in(builder.values.allocator().clone());
+        let mut work = BuildVec::new_in(builder.values.allocator().clone());
+        let mut placements = BuildVec::new_in(builder.values.allocator().clone());
         marks
             .try_reserve_exact(node_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -18371,9 +18407,9 @@ impl SelectedTermBuildSeal {
         placements
             .try_reserve_exact(node_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&marks, node_count)
-            || !has_exact_capacity(&work, node_count)
-            || !has_exact_capacity(&placements, node_count)
+        if !has_exact_build_capacity(&marks, node_count)
+            || !has_exact_build_capacity(&work, node_count)
+            || !has_exact_build_capacity(&placements, node_count)
         {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
@@ -18382,7 +18418,7 @@ impl SelectedTermBuildSeal {
             marks,
             work,
             placements,
-            starts: Vec::new(),
+            starts: BuildVec::new_in(builder.values.allocator().clone()),
             direct_words: 0,
             allocation_words: 0,
             cold_descriptors: 0,
@@ -18497,7 +18533,7 @@ impl SelectedTermBuildSeal {
                         self.starts
                             .try_reserve_exact(self.direct_words)
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        if !has_exact_capacity(&self.starts, self.direct_words) {
+                        if !has_exact_build_capacity(&self.starts, self.direct_words) {
                             return Err(RegionSetTermBuildRejection::Allocation);
                         }
                         self.phase = SelectedTermBuildSealPhase::Starts {
@@ -18548,9 +18584,9 @@ impl SelectedTermBuildSeal {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         let node_count = builder.nodes.len();
-        let node_placements = finish_exact_box(self.placements, node_count)
+        let node_placements = finish_exact_build_box(self.placements, node_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let direct_starts = finish_exact_box(self.starts, self.direct_words)
+        let direct_starts = finish_exact_build_box(self.starts, self.direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(PreparedTermBuildPlan {
             cohort_outputs: builder.cohort_outputs,
@@ -18579,7 +18615,7 @@ enum SelectedTermBuildPending {
     Tuple {
         start: usize,
         next: usize,
-        fields: Vec<usize>,
+        fields: BuildVec<usize>,
     },
     List {
         start: usize,
@@ -18589,7 +18625,7 @@ enum SelectedTermBuildPending {
     Map {
         start: usize,
         next: usize,
-        pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+        pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
     },
     MapCensus(SelectedTermBuildMapCensus),
     MapSort(SelectedTermBuildMapSort),
@@ -18598,18 +18634,18 @@ enum SelectedTermBuildPending {
         next: usize,
         module: usize,
         name: usize,
-        field_names: Vec<usize>,
-        fields: Vec<usize>,
+        field_names: BuildVec<usize>,
+        fields: BuildVec<usize>,
     },
 }
 
 struct SelectedTermBuildMapCensus {
     start: usize,
     budget: CanonicalMapBuildBudget,
-    pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
-    seen_values: Vec<bool>,
-    seen_nodes: Vec<bool>,
-    stack: Vec<SelectedTermBuildCensusTask>,
+    pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+    seen_values: BuildVec<bool>,
+    seen_nodes: BuildVec<bool>,
+    stack: BuildVec<SelectedTermBuildCensusTask>,
     next_root: usize,
     semantic_work: usize,
 }
@@ -18622,16 +18658,16 @@ enum SelectedTermBuildCensusTask {
 impl SelectedTermBuildMapCensus {
     fn new(
         start: usize,
-        pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+        pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
         budget: CanonicalMapBuildBudget,
         builder: &TermBuilder<'static>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
         if builder.values.len().saturating_add(builder.nodes.len()) > budget.maximum_semantic_work {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
-        let mut seen_values = Vec::new();
-        let mut seen_nodes = Vec::new();
-        let mut stack = Vec::new();
+        let mut seen_values = BuildVec::new_in(builder.values.allocator().clone());
+        let mut seen_nodes = BuildVec::new_in(builder.values.allocator().clone());
+        let mut stack = BuildVec::new_in(builder.values.allocator().clone());
         seen_values
             .try_reserve_exact(builder.values.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -18778,9 +18814,9 @@ impl SelectedTermBuildMapCensus {
 struct SelectedTermBuildMapSort {
     start: usize,
     budget: CanonicalMapBuildBudget,
-    pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
-    indices: Vec<usize>,
-    scratch: Vec<usize>,
+    pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+    indices: BuildVec<usize>,
+    scratch: BuildVec<usize>,
     comparisons: usize,
     pair_cursor: OwnedSemanticPairCursor<usize>,
     phase: SelectedTermBuildMapPhase,
@@ -18809,7 +18845,7 @@ enum SelectedTermBuildMapPhase {
     Children {
         next: usize,
         unique: usize,
-        children: Vec<usize>,
+        children: BuildVec<usize>,
     },
     Done,
 }
@@ -18822,11 +18858,11 @@ enum SelectedTermBuildMapComparison {
 impl SelectedTermBuildMapSort {
     fn new(
         start: usize,
-        pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+        pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
         budget: CanonicalMapBuildBudget,
     ) -> Result<Self, RegionSetTermBuildRejection> {
-        let mut indices = Vec::new();
-        let mut scratch = Vec::new();
+        let mut indices = BuildVec::new_in(pairs.allocator().clone());
+        let mut scratch = BuildVec::new_in(pairs.allocator().clone());
         indices
             .try_reserve_exact(pairs.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -19075,11 +19111,11 @@ impl SelectedTermBuildMapSort {
                         let child_count = write
                             .checked_mul(2)
                             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                        let mut children = Vec::new();
+                        let mut children = BuildVec::new_in(builder.values.allocator().clone());
                         children
                             .try_reserve_exact(child_count)
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        if !has_exact_capacity(&children, child_count) {
+                        if !has_exact_build_capacity(&children, child_count) {
                             return Err(RegionSetTermBuildRejection::Allocation);
                         }
                         self.phase = SelectedTermBuildMapPhase::Children {
@@ -19182,9 +19218,11 @@ impl SelectedTermBuildSession {
     /// execution word or builder-branded root handle enters this session.
     #[must_use]
     pub fn with_source_root_count(source_root_count: usize) -> Self {
+        let builder = TermBuilder::new(source_root_count);
+        let stack = BuildVec::new_in(builder.values.allocator().clone());
         Self {
-            builder: TermBuilder::new(source_root_count),
-            stack: Vec::new(),
+            builder,
+            stack,
             pending: None,
             seal: None,
         }
@@ -19415,11 +19453,11 @@ impl SelectedTermBuildSession {
                     .len()
                     .checked_sub(count)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let mut fields = Vec::new();
+                let mut fields = BuildVec::new_in(self.builder.values.allocator().clone());
                 fields
                     .try_reserve_exact(count)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                if !has_exact_capacity(&fields, count) {
+                if !has_exact_build_capacity(&fields, count) {
                     return Err(RegionSetTermBuildRejection::Allocation);
                 }
                 (start, 0, fields)
@@ -19531,7 +19569,7 @@ impl SelectedTermBuildSession {
                     .len()
                     .checked_sub(child_count)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let mut pairs = Vec::new();
+                let mut pairs = BuildVec::new_in(self.builder.values.allocator().clone());
                 pairs
                     .try_reserve_exact(pair_count)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -19598,15 +19636,17 @@ impl SelectedTermBuildSession {
                 let module = self.builder.validate_value(module)?;
                 let name = self.builder.atom(name_atom.clone())?;
                 let name = self.builder.validate_value(name)?;
-                let mut field_names = Vec::new();
-                let mut fields = Vec::new();
+                let mut field_names = BuildVec::new_in(self.builder.values.allocator().clone());
+                let mut fields = BuildVec::new_in(self.builder.values.allocator().clone());
                 field_names
                     .try_reserve_exact(count)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                 fields
                     .try_reserve_exact(count)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                if !has_exact_capacity(&field_names, count) || !has_exact_capacity(&fields, count) {
+                if !has_exact_build_capacity(&field_names, count)
+                    || !has_exact_build_capacity(&fields, count)
+                {
                     return Err(RegionSetTermBuildRejection::Allocation);
                 }
                 (start, 0, module, name, field_names, fields)
@@ -20346,6 +20386,16 @@ impl PreparedTermBuildPlan {
             finish_exact_box(copy, source.len()).map_err(|_| ())
         }
 
+        fn exact_copy_control_box<T: Copy>(source: &BuildBox<T>) -> Result<BuildBox<T>, ()> {
+            let mut copy = BuildVec::new_in(ControlBox::allocator(source).clone());
+            copy.try_reserve_exact(source.len()).map_err(|_| ())?;
+            if !has_exact_build_capacity(&copy, source.len()) {
+                return Err(());
+            }
+            copy.extend_from_slice(source);
+            finish_exact_build_box(copy, source.len()).map_err(|_| ())
+        }
+
         fn exact_copy_bytes(source: &[u8]) -> Result<Vec<u8>, ()> {
             let mut copy = Vec::new();
             copy.try_reserve_exact(source.len()).map_err(|_| ())?;
@@ -20414,7 +20464,7 @@ impl PreparedTermBuildPlan {
                     module: *module,
                     function: *function,
                     creator: creator.clone(),
-                    env: exact_copy_box(env)?,
+                    env: exact_copy_control_box(env)?,
                     new_uniq: *new_uniq,
                     arity: *arity,
                     fun_label: *fun_label,
@@ -20428,11 +20478,11 @@ impl PreparedTermBuildPlan {
                     tail: *tail,
                 }),
                 TermBuildNode::Tuple { fields } => Ok(TermBuildNode::Tuple {
-                    fields: exact_copy_box(fields)?,
+                    fields: exact_copy_control_box(fields)?,
                 }),
                 TermBuildNode::TupleUpdate { source, fields } => Ok(TermBuildNode::TupleUpdate {
                     source: *source,
-                    fields: exact_copy_box(fields)?,
+                    fields: exact_copy_control_box(fields)?,
                 }),
                 TermBuildNode::NativeRecordUpdate {
                     source,
@@ -20447,7 +20497,7 @@ impl PreparedTermBuildPlan {
                     name: *name,
                     is_exported: *is_exported,
                     field_count: *field_count,
-                    updates: exact_copy_box(updates)?,
+                    updates: exact_copy_control_box(updates)?,
                 }),
                 TermBuildNode::NativeRecord {
                     module,
@@ -20459,15 +20509,15 @@ impl PreparedTermBuildPlan {
                     module: *module,
                     name: *name,
                     is_exported: *is_exported,
-                    field_names: exact_copy_box(field_names)?,
-                    fields: exact_copy_box(fields)?,
+                    field_names: exact_copy_control_box(field_names)?,
+                    fields: exact_copy_control_box(fields)?,
                 }),
                 TermBuildNode::FlatMap {
                     pair_count,
                     children,
                 } => Ok(TermBuildNode::FlatMap {
                     pair_count: *pair_count,
-                    children: exact_copy_box(children)?,
+                    children: exact_copy_control_box(children)?,
                 }),
                 TermBuildNode::BigInt { sign, limbs } => Ok(TermBuildNode::BigInt {
                     sign: *sign,
@@ -20510,11 +20560,11 @@ impl PreparedTermBuildPlan {
             }
         }
 
-        let mut values = Vec::new();
+        let mut values = BuildVec::new_in(self.values.allocator().clone());
         values
             .try_reserve_exact(self.values.len())
             .map_err(|_| ())?;
-        if !has_exact_capacity(&values, self.values.len()) {
+        if !has_exact_build_capacity(&values, self.values.len()) {
             return Err(());
         }
         for value in &self.values {
@@ -20527,9 +20577,9 @@ impl PreparedTermBuildPlan {
             });
         }
 
-        let mut nodes = Vec::new();
+        let mut nodes = BuildVec::new_in(self.nodes.allocator().clone());
         nodes.try_reserve_exact(self.nodes.len()).map_err(|_| ())?;
-        if !has_exact_capacity(&nodes, self.nodes.len()) {
+        if !has_exact_build_capacity(&nodes, self.nodes.len()) {
             return Err(());
         }
         for node in &self.nodes {
@@ -20545,8 +20595,8 @@ impl PreparedTermBuildPlan {
             nodes,
             root: self.root,
             local_root_count: self.local_root_count,
-            node_placements: exact_copy_box(&self.node_placements)?,
-            direct_starts: exact_copy_box(&self.direct_starts)?,
+            node_placements: exact_copy_control_box(&self.node_placements)?,
+            direct_starts: exact_copy_control_box(&self.direct_starts)?,
             direct_words: self.direct_words,
             allocation_words: self.allocation_words,
             cold_descriptors: self.cold_descriptors,
@@ -20597,11 +20647,11 @@ impl PreparedTermBuildPlan {
         }
 
         let value_count = self.values.len();
-        let mut values = Vec::new();
+        let mut values = BuildVec::new_in(capture_allocator());
         if values.try_reserve_exact(value_count).is_err() {
             return Err((self, TermBuildPlanPreparationRejection::Allocation));
         }
-        if !has_exact_capacity(&values, value_count) {
+        if !has_exact_build_capacity(&values, value_count) {
             return Err((self, TermBuildPlanPreparationRejection::Allocation));
         }
         let prepared_values = (|| {
@@ -20637,7 +20687,7 @@ impl PreparedTermBuildPlan {
                 };
                 values.push(value);
             }
-            finish_exact_box(values, value_count)
+            finish_exact_build_box(values, value_count)
                 .map_err(|_| TermBuildPlanPreparationRejection::Allocation)
         })();
         let values = match prepared_values {
@@ -24539,9 +24589,9 @@ struct PreparedTermBuildTail<'plan> {
     descriptor: CanonicalDescriptor,
     young_end: usize,
     cold_end: usize,
-    words: Vec<ObjectStorageWord>,
+    words: BuildVec<ObjectStorageWord>,
     starts: &'plan [DirectStartShape],
-    records: Vec<(
+    records: BuildVec<(
         DescriptorRecordPlan,
         Option<PreparedTermBuildTailRecord>,
         ColdDescriptorSlot,
@@ -25843,7 +25893,7 @@ impl RegionSetOwner {
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 let lease_word = ExecutionWord::external(ExternalKind::Boxed, slot, 0)
                     .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                let mut words = Vec::new();
+                let mut words = BuildVec::new_in(capture_allocator());
                 words
                     .try_reserve_exact(7)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -25909,7 +25959,7 @@ impl RegionSetOwner {
                     cold_end: descriptor.cold_len,
                     words,
                     starts: &starts,
-                    records: Vec::new(),
+                    records: BuildVec::new_in(capture_allocator()),
                 };
                 drop(source);
                 self.commit_prepared_term_tail(prepared_tail);
@@ -25933,7 +25983,16 @@ impl RegionSetOwner {
         if nonmoving_only {
             return Ok(Err((existing_roots, tail)));
         }
-        let direct_starts = vec![
+        let allocator = capture_allocator();
+        let mut starts = BuildVec::new_in(allocator.clone());
+        if starts.try_reserve_exact(7).is_err() {
+            return Err(reject(
+                existing_roots,
+                tail,
+                RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Allocation),
+            ));
+        }
+        starts.extend([
             DirectStartShape::Boxed,
             DirectStartShape::Interior,
             DirectStartShape::Interior,
@@ -25941,14 +26000,46 @@ impl RegionSetOwner {
             DirectStartShape::Interior,
             DirectStartShape::Interior,
             DirectStartShape::Interior,
-        ]
-        .into_boxed_slice();
+        ]);
+        let direct_starts = match finish_exact_build_box(starts, 7) {
+            Ok(starts) => starts,
+            Err(_) => {
+                return Err(reject(
+                    existing_roots,
+                    tail,
+                    RegionSetWritableAppendRejection::Build(
+                        RegionSetTermBuildRejection::Allocation,
+                    ),
+                ));
+            }
+        };
+        let mut values = BuildVec::new_in(allocator.clone());
+        if values.try_reserve_exact(1).is_err() {
+            return Err(reject(
+                existing_roots,
+                tail,
+                RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Allocation),
+            ));
+        }
+        values.push(PreparedTermBuildValue::Inline(ExecutionWord::nil()));
+        let values = match finish_exact_build_box(values, 1) {
+            Ok(values) => values,
+            Err(_) => {
+                return Err(reject(
+                    existing_roots,
+                    tail,
+                    RegionSetWritableAppendRejection::Build(
+                        RegionSetTermBuildRejection::Allocation,
+                    ),
+                ));
+            }
+        };
         let plan = PreparedTermBuild {
             cohort_outputs: None,
-            values: vec![PreparedTermBuildValue::Inline(ExecutionWord::nil())].into_boxed_slice(),
-            nodes: Vec::new(),
+            values,
+            nodes: BuildVec::new_in(allocator.clone()),
             root: 0,
-            node_placements: Box::new([]),
+            node_placements: BuildVec::new_in(allocator).into_boxed_slice(),
             direct_starts,
             direct_words: 7,
             allocation_words: 0,
@@ -27054,7 +27145,7 @@ impl RegionSetOwner {
         };
         let mut layout = Layout::from_size_align(record_end, source.allocation.align())
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let mut record_plans = Vec::new();
+        let mut record_plans = BuildVec::new_in(capture_allocator());
         record_plans
             .try_reserve_exact(plan.cold_descriptors)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -27124,11 +27215,11 @@ impl RegionSetOwner {
         // exact VM admission before cloning scalar identity records or moving
         // a magic descriptor into its final resident record.
         retain_term_build_identities(&source, lease, &mut plan.nodes)?;
-        let mut words = Vec::new();
+        let mut words = BuildVec::new_in(capture_allocator());
         words
             .try_reserve_exact(plan.direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let mut records = Vec::new();
+        let mut records = BuildVec::new_in(capture_allocator());
         records
             .try_reserve_exact(plan.cold_descriptors)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -27137,7 +27228,7 @@ impl RegionSetOwner {
             .iter()
             .filter(|node| matches!(node, TermBuildNode::MagicRef { .. }))
             .count();
-        let mut pending_magic = Vec::new();
+        let mut pending_magic = BuildVec::new_in(capture_allocator());
         pending_magic
             .try_reserve_exact(magic_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -27700,7 +27791,7 @@ impl RegionSetOwner {
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let mut resolved = Vec::new();
+        let mut resolved = BuildVec::new_in(capture_allocator());
         resolved
             .try_reserve_exact(fields.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -27750,7 +27841,7 @@ impl RegionSetOwner {
         let base = source.base;
         let direct = source.direct;
         drop(source);
-        let mut initialized = Vec::new();
+        let mut initialized = BuildVec::new_in(capture_allocator());
         initialized
             .try_reserve_exact(words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -27768,7 +27859,7 @@ impl RegionSetOwner {
             cold_end: descriptor.cold_len,
             words: initialized,
             starts: &plan.direct_starts,
-            records: Vec::new(),
+            records: BuildVec::new_in(capture_allocator()),
         });
         Ok(Some(RegionSetTermBuildCommit {
             cohort_outputs: None,
@@ -31319,7 +31410,7 @@ impl RegionSetOwner {
         source: &LiveB5Source<'_>,
         plans: &[FragmentCopyPlan],
         record_count: usize,
-    ) -> Result<Option<Vec<DescriptorRecordPlan>>, FragmentHeapCopyRejection> {
+    ) -> Result<Option<BuildVec<DescriptorRecordPlan>>, FragmentHeapCopyRejection> {
         let descriptor = source.descriptor;
         let occupied_end = if descriptor.cold_len == 0 {
             source.direct.through_cold_slots.size()
@@ -31335,7 +31426,7 @@ impl RegionSetOwner {
         };
         let mut layout = Layout::from_size_align(occupied_end, source.allocation.align())
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-        let mut record_plans = Vec::new();
+        let mut record_plans = BuildVec::new_in(capture_allocator());
         record_plans
             .try_reserve_exact(record_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -31375,7 +31466,7 @@ impl RegionSetOwner {
         record_plans: &[DescriptorRecordPlan],
         copy_faults: &FragmentHeapCopyFaultSelector,
     ) -> Result<
-        Vec<(
+        BuildVec<(
             DescriptorRecordPlan,
             Option<PreparedTermBuildTailRecord>,
             ColdDescriptorSlot,
@@ -31383,7 +31474,7 @@ impl RegionSetOwner {
         FragmentHeapCopyRejection,
     > {
         let record_count = record_plans.len();
-        let mut records = Vec::new();
+        let mut records = BuildVec::new_in(capture_allocator());
         records
             .try_reserve_exact(record_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -31613,7 +31704,7 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
             );
         }
-        let mut words = Vec::new();
+        let mut words = BuildVec::new_in(capture_allocator());
         words
             .try_reserve_exact(plan.direct_words)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -31708,7 +31799,7 @@ impl RegionSetOwner {
             cold_end: descriptor.cold_len,
             words,
             starts: &plan.direct_starts,
-            records: Vec::new(),
+            records: BuildVec::new_in(capture_allocator()),
         };
         drop(source);
         self.commit_prepared_term_tail(tail);
@@ -35526,7 +35617,7 @@ impl RegionSetOwner {
                     0,
                 )
                 .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-                let mut records = Vec::new();
+                let mut records = BuildVec::new_in(capture_allocator());
                 records
                     .try_reserve_exact(1)
                     .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
@@ -35557,7 +35648,7 @@ impl RegionSetOwner {
                         descriptor: source.descriptor,
                         young_end: source.descriptor.young_len,
                         cold_end: new_cold_len,
-                        words: Vec::new(),
+                        words: BuildVec::new_in(capture_allocator()),
                         starts: &[],
                         records,
                     },
@@ -36035,11 +36126,11 @@ impl RegionSetOwner {
                     .root_scan_identity(lease)
                     .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
                 let mut admission = self.root_admission_view();
-                let mut records = Vec::new();
+                let mut records = BuildVec::new_in(capture_allocator());
                 records
                     .try_reserve_exact(plans.len())
                     .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-                if !has_exact_capacity(&records, record_count) {
+                if !has_exact_build_capacity(&records, record_count) {
                     return Err(RegionSetMapUpdatePointRejection::Allocation);
                 }
                 // Resolve and validate every child before constructing the
@@ -36146,7 +36237,7 @@ impl RegionSetOwner {
                         descriptor: source.descriptor,
                         young_end: source.descriptor.young_len,
                         cold_end: new_cold_len,
-                        words: Vec::new(),
+                        words: BuildVec::new_in(capture_allocator()),
                         starts: &[],
                         records,
                     },
@@ -43568,7 +43659,7 @@ impl RegionSetOwner {
         let added_words = next_direct
             .checked_sub(source.descriptor.young_len)
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
-        let mut words = Vec::new();
+        let mut words = BuildVec::new_in(capture_allocator());
         words
             .try_reserve_exact(added_words)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -43778,7 +43869,7 @@ impl RegionSetOwner {
                 cold_end: source.descriptor.cold_len,
                 words,
                 starts: &[],
-                records: Vec::new(),
+                records: BuildVec::new_in(capture_allocator()),
             },
             starts,
             exported_roots,
@@ -44170,7 +44261,7 @@ impl RegionSetOwner {
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 let source_root_counts = finish_exact_box(root_counts, source_count)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                let mut records = Vec::new();
+                let mut records = BuildVec::new_in(capture_allocator());
                 records
                     .try_reserve_exact(1)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -44189,7 +44280,7 @@ impl RegionSetOwner {
                     descriptor: source.descriptor,
                     young_end: source.descriptor.young_len,
                     cold_end: descriptor.cold_len,
-                    words: Vec::new(),
+                    words: BuildVec::new_in(capture_allocator()),
                     starts: &[],
                     records,
                 };

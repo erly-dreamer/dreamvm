@@ -39,7 +39,14 @@ Fragment graph-plan control vectors, boxed slices and lookup maps retain one
 original allocator handle through preparation, descriptor-slot transfer and
 final drop. Exact-capacity boxing allocates nothing. The handle uses the sole
 observed provider when installed; otherwise it preserves original attribution
-through Global. Nested descriptor payloads, semantic map schedules and final
+through Global. Ordinary and incremental term builders retain the same private
+control ownership through sealing, recoverable duplication and destination
+resolution. Duplicated control buffers retain their original allocator;
+new initialized tail words and record staging capture the current qualified
+destination context. All fitting tail constructors use that same storage route
+and the existing sole writer. Imported binary bytes, numeric payloads and
+escaping result-root cohorts keep their original owners and allocation routes.
+Nested descriptor payloads, semantic map schedules and final
 B5/root owners retain their existing allocation routes. This adds no cache,
 value owner, runtime selector or memory-query certification.
 Incremental selected binary construction scopes its final byte reservation to
