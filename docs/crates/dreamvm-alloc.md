@@ -27,10 +27,7 @@ The index uses the same deterministic address-mixing function for shard
 selection and map hashing. Its keys come from the allocator, not user-selected
 protocol input, so cryptographic hashing is unnecessary. Collisions still
 compare the complete address key; mixing grants no pointer provenance.
-Each callback computes its address hash once and passes it to safe raw-entry
-lookup and insertion. Rehash uses the same address hasher. Original fallible
-reservation and checked charge still precede publication, and insertion never
-replaces an existing entry. Final release uses one atomic subtraction after
+Final release uses one atomic subtraction after
 exact entry withdrawal. The returned previous extent detects an internal
 underflow and aborts; no valid release can subtract an uncharged extent.
 Allocation still uses checked admission before publishing a charge.

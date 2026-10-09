@@ -1,6 +1,6 @@
 use crate::origin::{self, Origin};
 use allocator_api2::alloc::System;
-use hashbrown::{HashMap, hash_map::RawEntryMut};
+use hashbrown::HashMap;
 use std::{
     hash::{BuildHasherDefault, Hasher},
     sync::{Mutex, MutexGuard},
@@ -58,8 +58,8 @@ impl Index {
         }
     }
 
-    fn shard(&self, hash: u64) -> MutexGuard<'_, Entries> {
-        let index = (hash as usize) % SHARDS;
+    fn shard(&self, address: usize) -> MutexGuard<'_, Entries> {
+        let index = (mix_address(address) as usize) % SHARDS;
         match self.shards[index].lock() {
             Ok(guard) => guard,
             Err(_) => std::process::abort(),
@@ -70,8 +70,7 @@ impl Index {
     // through the global observer. The Origin is returned on every refusal,
     // then retired by the caller after this original guard has dropped.
     pub(crate) fn admit(&self, address: usize, origin: Origin, bytes: usize) -> Result<(), Origin> {
-        let hash = mix_address(address);
-        let mut entries = self.shard(hash);
+        let mut entries = self.shard(address);
         #[cfg(test)]
         if FAIL_RESERVATION.with(|armed| armed.replace(false)) {
             return Err(origin);
@@ -82,36 +81,20 @@ impl Index {
         if !origin::allocated(Some(&origin), bytes) {
             return Err(origin);
         }
-        match entries
-            .raw_entry_mut()
-            .from_hash(hash, |key| *key == address)
-        {
-            RawEntryMut::Vacant(entry) => {
-                entry.insert_hashed_nocheck(hash, address, Entry { origin, bytes });
-            }
-            RawEntryMut::Occupied(_) => std::process::abort(),
+        if entries.insert(address, Entry { origin, bytes }).is_some() {
+            std::process::abort();
         }
         Ok(())
     }
 
     pub(crate) fn origin(&self, address: usize) -> Option<Origin> {
-        let hash = mix_address(address);
-        self.shard(hash)
-            .raw_entry()
-            .from_hash(hash, |key| *key == address)
-            .map(|(_, entry)| entry.origin.clone())
+        self.shard(address)
+            .get(&address)
+            .map(|entry| entry.origin.clone())
     }
 
     pub(crate) fn remove(&self, address: usize) -> Option<Entry> {
-        let hash = mix_address(address);
-        let mut entries = self.shard(hash);
-        match entries
-            .raw_entry_mut()
-            .from_hash(hash, |key| *key == address)
-        {
-            RawEntryMut::Occupied(entry) => Some(entry.remove_entry().1),
-            RawEntryMut::Vacant(_) => None,
-        }
+        self.shard(address).remove(&address)
     }
 }
 

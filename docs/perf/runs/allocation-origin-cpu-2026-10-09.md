@@ -124,3 +124,23 @@ Measured baseline CPU spans 2962.21 to 2989.59 ms; observer CPU spans 3325.19 to
 private installation feature. The compact visibility change does not qualify
 whole-provider CPU overhead. Keep ordinary observation and memory-query
 activation closed; do not expand the packet or relax correctness deadlines.
+
+## Prehashed lookup and atomic retirement
+
+The next matched release installation combines single-hash raw-entry lookup
+with exact atomic subtraction after entry withdrawal. The same host settings,
+fixture, inputs and warm-pair protocol apply. Every result remains `1562`.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User CPU time | 2958.52 ms | 3334.42 ms | 12.71% |
+| User cycles | 14,903,208,027 | 16,811,922,063 | 12.81% |
+| User instructions | 32,115,360,203 | 35,726,575,918 | 11.24% |
+
+Baseline measured CPU spans 2954.34 to 2981.02 ms; observer CPU spans 3314.14 to
+3337.37 ms. All pairs exceed the gate. Stop the attempt and delete the private
+installation feature. Remove the more complex raw-entry lookup and its feature:
+this qualification provides no measured benefit that warrants retaining it.
+Keep the simpler exact atomic subtraction, with its focused correctness and
+strict-provenance Miri proof, but assert no speed gain. No ordinary installation
+or query activation is authorized by these results.
