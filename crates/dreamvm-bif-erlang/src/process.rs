@@ -226,6 +226,24 @@ fn bif_system_info_selected<'call>(
     }
     let query = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(key))) => match key.as_str() {
+            "start_time" | "end_time" => {
+                // OTP erl_time_sup.c returns the admissible external interval,
+                // not a clock sample or the VM's wall-clock startup timestamp.
+                // Reuse the same bounds accepted by the selected timer parser.
+                let (negative, milliseconds) = if key.as_str() == "start_time" {
+                    (true, TIMER_MONOTONIC_START_MS.unsigned_abs())
+                } else {
+                    (false, TIMER_MONOTONIC_END_MS)
+                };
+                return match call.return_built(args, &[], move |builder| {
+                    let value =
+                        builder.integer_from_magnitude(negative, &[milliseconds * 1_000_000])?;
+                    builder.select(value)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
             "creation" => Query::Vm(Vm::Creation),
             "time_warp_mode" => Query::Vm(Vm::TimeWarpMode),
             "time_correction" => Query::Vm(Vm::TimeCorrection),
@@ -342,7 +360,6 @@ fn bif_system_info_selected<'call>(
             | "eager_check_io"
             | "embedded_3pps"
             | "emu_args"
-            | "end_time"
             | "ethread_info"
             | "ethread_used_tse"
             | "ets_realloc_moves"
@@ -361,7 +378,6 @@ fn bif_system_info_selected<'call>(
             | "schedulers_total"
             | "scheduling_statistics"
             | "snifs"
-            | "start_time"
             | "taints"
             | "thread_progress"
             | "tolerant_timeofday"

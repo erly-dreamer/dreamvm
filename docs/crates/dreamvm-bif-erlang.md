@@ -1163,7 +1163,11 @@ OTP's file layout exactly:
   `{abs, Bool}` is accepted, and the last duplicate wins. Relative delays are
   nonnegative signed 64-bit milliseconds whose deadline fits the advertised
   monotonic interval. Absolute deadlines use the signed bounds exposed by
-  `system_info(start_time/end_time)`; a valid past deadline fires immediately
+  `system_info(start_time/end_time)`. These selected queries return that same
+  admissible interval in native nanoseconds through the canonical integer
+  result builder, including the large positive endpoint. They report supported
+  timer bounds, not the VM's startup wall time. A valid past deadline fires
+  immediately
   on the same canonical monotonic clock, including negative values. Invalid
   options and time retain EEP 54 `badopt` and `time` causes with original call
   arguments. The dynamic `/4` descriptor charges its bounded options prefix;
