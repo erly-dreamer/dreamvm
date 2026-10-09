@@ -28,6 +28,11 @@ selection and map hashing. Its keys come from the allocator, not user-selected
 protocol input, so cryptographic hashing is unnecessary. Collisions still
 compare the complete address key; mixing grants no pointer provenance.
 
+Tracked resize admits a separate replacement before retiring its original
+allocation. Host allocations have no origin entry and delegate resize to the
+inner allocator, preserving Host attribution even inside a VM scope. Backend
+refusal leaves the original pointer and initialized bytes intact.
+
 One private `provider.rs` contains the audited allocation forwarding kernel.
 All other code is safe. Charge the original requested extent once, without a
 prefix header, allocator usable size or carrier slack. Final release uses the
@@ -36,9 +41,10 @@ new charge; pre-admission host backing remains host origin.
 
 Fallible index reservation and checked charge admission precede publication.
 Refusal releases only the unpublished candidate. Remove the exact index entry
-before freeing its object; retire its account outside all index guards. Resize
-prepares a replacement under the original origin and preserves the old pointer,
-bytes and charge on every refusal. There is no arbitrary callback or reset API.
+before freeing its object; retire its account outside all index guards. Tracked
+resize prepares a replacement under the original origin and preserves the old
+pointer, bytes and charge on every refusal. There is no arbitrary callback or
+reset API.
 
 Origin registration and nested scoped entry cannot replace existing VM
 identity. Guards restore the previous scope on return and unwind, are bound to

@@ -101,9 +101,12 @@ preserves existing allocations. Remove an entry before freeing its object so
 address reuse cannot collide with an old charge. Counter retirement, final
 account drops and inner deallocation occur outside index guards.
 
-Resize prepares a separately admitted replacement with the original origin,
-copies only the authorized minimum extent, and then retires the old allocation.
-Every refusal leaves the original pointer, bytes and charge unchanged. Safe
+Tracked resize prepares a separately admitted replacement with the original
+origin, copies only the authorized minimum extent, and then retires the old
+allocation.
+Host allocations have no origin entry; their resize forwards to the original
+backend without capturing an ambient VM origin. Every refusal leaves the
+original pointer, bytes and charge unchanged. Safe
 code owns origin registration, scoped restoration and counter publication.
 Review layout arithmetic, alignment, zeroing, pointer provenance, null and
 overflow propagation, and exactly-once release.

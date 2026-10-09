@@ -4,8 +4,9 @@
 //! metadata retains allocation origin out of band; object addresses are lookup
 //! keys only, never reconstructed pointers. No object prefix is accessed.
 //! Deallocation removes metadata before freeing, then retires the retained
-//! account outside the index guard. Resize admits a distinct replacement before
-//! copying the caller-authorized minimum extent and retiring the original.
+//! account outside the index guard. Tracked resize admits a distinct replacement
+//! before copying the caller-authorized minimum extent and retiring the original.
+//! Untracked Host resize forwards to the inner allocator without new attribution.
 
 use crate::{
     origin::{self, Origin},
@@ -82,6 +83,13 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
             return std::ptr::null_mut();
         };
         let origin = self.index.origin(pointer.addr());
+        if origin.is_none() {
+            // No entry means the original allocation has Host origin. Preserve
+            // it even under a VM scope and let the backend perform its resize.
+            // SAFETY: caller supplies the live inner pointer and original layout;
+            // the new layout retains alignment; the caller requires nonzero size.
+            return unsafe { self.inner.realloc(pointer, old, new_size) };
+        }
         let replacement = unsafe { self.allocate(new, origin, false) };
         if replacement.is_null() {
             return replacement;
@@ -116,6 +124,7 @@ mod tests {
         refuse: AtomicBool,
         allocated: AtomicUsize,
         released: AtomicUsize,
+        resized: AtomicUsize,
     }
     impl Observed {
         fn new() -> Self {
@@ -123,6 +132,7 @@ mod tests {
                 refuse: AtomicBool::new(false),
                 allocated: AtomicUsize::new(0),
                 released: AtomicUsize::new(0),
+                resized: AtomicUsize::new(0),
             }
         }
     }
@@ -145,6 +155,60 @@ mod tests {
                 System.dealloc(pointer, layout);
             }
         }
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            self.resized.fetch_add(1, Ordering::Relaxed);
+            if self.refuse.load(Ordering::Relaxed) {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: forward the caller's unchanged live pointer and layout.
+            let replacement = unsafe { System.realloc(pointer, layout, new_size) };
+            if !replacement.is_null() {
+                self.allocated.fetch_add(new_size, Ordering::Relaxed);
+                self.released.fetch_add(layout.size(), Ordering::Relaxed);
+            }
+            replacement
+        }
+    }
+
+    #[test]
+    fn host_resize_delegates_and_preserves_origin_under_vm_scope() {
+        let allocator = Allocator::from_allocator(Observed::new());
+        let layout = Layout::from_size_align(37, 64).unwrap();
+        let pointer = origin::host_scope(|| unsafe { allocator.alloc(layout) });
+        assert!(!pointer.is_null());
+        // SAFETY: this live allocation contains every initialized byte.
+        unsafe { pointer.write_bytes(0x5a, layout.size()) };
+        let account = OriginAccount::new();
+        allocator.inner.refuse.store(true, Ordering::Relaxed);
+        let refused = account
+            .origin()
+            .with_scope(|| unsafe { allocator.realloc(pointer, layout, 97) });
+        assert!(refused.is_null());
+        assert_eq!(allocator.inner.resized.load(Ordering::Relaxed), 1);
+        assert_eq!(account.snapshot().live_bytes, 0);
+        assert!(
+            unsafe { std::slice::from_raw_parts(pointer, layout.size()) }
+                .iter()
+                .all(|&byte| byte == 0x5a)
+        );
+        allocator.inner.refuse.store(false, Ordering::Relaxed);
+        let replacement = account
+            .origin()
+            .with_scope(|| unsafe { allocator.realloc(pointer, layout, 97) });
+        assert!(!replacement.is_null());
+        assert_eq!(allocator.inner.resized.load(Ordering::Relaxed), 2);
+        assert_eq!(replacement.addr() % layout.align(), 0);
+        assert_eq!(account.snapshot().live_bytes, 0);
+        assert!(
+            unsafe { std::slice::from_raw_parts(replacement, layout.size()) }
+                .iter()
+                .all(|&byte| byte == 0x5a)
+        );
+        unsafe { allocator.dealloc(replacement, Layout::from_size_align(97, 64).unwrap()) };
+        assert_eq!(
+            allocator.inner.allocated.load(Ordering::Relaxed),
+            allocator.inner.released.load(Ordering::Relaxed)
+        );
     }
 
     #[test]
