@@ -79,9 +79,13 @@ its retained top key and otherwise search the root without replacing the
 path. Insert/delete search invalidates the original seat, including an
 in-flight borrower, before changing topology. Update search follows OTP's
 uncached `find_node2` route without clearing the path before validation;
-successful immutable publication invalidates the replaced root. The original
-holder restores only a still valid path; stale coordinates and their retained whole-tree source retire
-after the resident lease. No second table or comparator-sorted index exists.
+successful resizing publication invalidates the replaced root. An existing-row
+update qualified as OTP's in-place immediate or equal-sized self-contained
+numeric copy rebinds the original physical path to the replacement root. A
+borrower keeps its old immutable row until retirement, then rebinds only if no
+intervening insertion, removal or resize invalidated the seat. The original
+holder restores only a still valid path; stale coordinates and their retained
+whole-tree source retire after the resident lease. No second table or comparator-sorted index exists.
 
 `rename/2` changes the one current name in table metadata. The registry
 publishes a named-table index change under its existing directory locks,

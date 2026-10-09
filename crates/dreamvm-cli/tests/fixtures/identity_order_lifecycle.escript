@@ -38,6 +38,9 @@ main(_) ->
         TUpdateE = new_ordered_set(P, E),
         TDeleteP = new_ordered_set(P, E),
         TDeleteE = new_ordered_set(P, E),
+        TCache = new_ordered_set(P, E),
+        TCounterCache = ets:new(identity_counter_cache, [ordered_set]),
+        true = ets:insert(TCounterCache, [{P, 0}, {E, 0}]),
         Mnesia = new_mnesia_tables(P, E),
 
         PreActivation =
@@ -49,6 +52,7 @@ main(_) ->
         {ok, _} = net_kernel:start([anode, shortnames]),
         Ca1 = erlang:system_info(creation),
         Ha1 = erlang:phash2(P),
+        ok = check_ordered_update_cache(TCache, TCounterCache, P, E),
         Active =
             {map_state(M, P, E),
              ordered_set_state(T, P, E),
@@ -416,6 +420,25 @@ ordered_set_state(T, P, E) ->
      project_key(ets:next(T, E), P, E),
      project_key(ets:prev(T, P), P, E),
      project_key(ets:prev(T, E), P, E)}.
+
+%% Mutable identity ordering makes clearing a valid cached physical path
+%% observable. Keep the original transcript unchanged while requiring rejected
+%% updates and successful immediate updates to preserve OTP's static stack.
+check_ordered_update_cache(T, Counter, P, E) ->
+    E = ets:prev(T, P),
+    badarg = try ets:update_element(T, P, {0, invalid}) of
+                 _ -> unexpected_success
+             catch error:badarg -> badarg end,
+    '$end_of_table' = ets:prev(T, E),
+    E = ets:prev(T, P),
+    true = ets:update_element(T, P, {2, internal_updated}),
+    '$end_of_table' = ets:prev(T, E),
+    E = ets:prev(Counter, P),
+    1 = ets:update_counter(Counter, P, 1),
+    '$end_of_table' = ets:prev(Counter, E),
+    true = ets:delete(T),
+    true = ets:delete(Counter),
+    ok.
 
 ordered_set_mutations(TUpdateP, TUpdateE, TDeleteP, TDeleteE, P, E) ->
     UpdateP = ets:update_element(TUpdateP, P, {2, internal_updated}),

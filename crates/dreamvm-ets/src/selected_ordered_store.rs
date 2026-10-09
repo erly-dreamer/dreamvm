@@ -287,6 +287,7 @@ impl ResidentEtsOrderedMissingRoute {
                 key_count: next_keys,
                 object_count: next_objects,
             },
+            preserve_update_path: false,
             kind: ResidentEtsOrderedMutationKind::Put { inserted: true },
         })
     }
@@ -364,6 +365,7 @@ impl ResidentEtsOrderedSelectedRoute {
                 key_count: self.key_count,
                 object_count: next_objects,
             },
+            preserve_update_path: false,
             kind: ResidentEtsOrderedMutationKind::Put { inserted: false },
         })
     }
@@ -388,6 +390,7 @@ impl ResidentEtsOrderedSelectedRoute {
                     .checked_sub(removed_objects)
                     .expect("selected ordered objects contribute to the object count"),
             },
+            preserve_update_path: false,
             kind: ResidentEtsOrderedMutationKind::Remove { removed_objects },
         }
     }
@@ -405,6 +408,7 @@ pub struct ResidentEtsOrderedObjectCursor {
 enum ResidentEtsOrderedTraversalSeat {
     Available(Vec<Arc<ResidentEtsOrderedNode>>),
     Borrowed,
+    PreservedBorrowed,
     InvalidatedBorrowed,
 }
 
@@ -474,6 +478,51 @@ impl ResidentEtsOrderedTraversal {
     }
 }
 
+fn rebind_traversal_path(nodes: &mut [Arc<ResidentEtsOrderedNode>], root: &Link) {
+    if nodes.is_empty() {
+        return;
+    }
+    let mut current = Arc::clone(
+        root.as_ref()
+            .expect("a preserved nonempty path retains its root"),
+    );
+    for index in 0..nodes.len() {
+        let next = nodes.get(index + 1).map(|old_child| {
+            if nodes[index]
+                .left
+                .as_ref()
+                .is_some_and(|child| Arc::ptr_eq(child, old_child))
+            {
+                Arc::clone(
+                    current
+                        .left
+                        .as_ref()
+                        .expect("update preserves the physical left edge"),
+                )
+            } else {
+                assert!(
+                    nodes[index]
+                        .right
+                        .as_ref()
+                        .is_some_and(|child| Arc::ptr_eq(child, old_child))
+                );
+                Arc::clone(
+                    current
+                        .right
+                        .as_ref()
+                        .expect("update preserves the physical right edge"),
+                )
+            }
+        });
+        nodes[index] = current;
+        if let Some(next) = next {
+            current = next;
+        } else {
+            break;
+        }
+    }
+}
+
 impl Drop for ResidentEtsOrderedTraversal {
     fn drop(&mut self) {
         let Some((publication, generation)) = self.seat.take() else {
@@ -488,22 +537,29 @@ impl Drop for ResidentEtsOrderedTraversal {
         assert!(matches!(
             publication.traversal,
             ResidentEtsOrderedTraversalSeat::Borrowed
+                | ResidentEtsOrderedTraversalSeat::PreservedBorrowed
                 | ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
         ));
         // A mutation keeps this unique seat borrowed but invalidates its old
         // generation. Stale coordinates retire with this original cursor.
-        publication.traversal = ResidentEtsOrderedTraversalSeat::Available(
-            if publication.generation == generation
+        let preserved = matches!(
+            publication.traversal,
+            ResidentEtsOrderedTraversalSeat::PreservedBorrowed
+        );
+        let valid = preserved
+            || (publication.generation == generation
                 && matches!(
                     publication.traversal,
                     ResidentEtsOrderedTraversalSeat::Borrowed
-                )
-            {
-                std::mem::take(&mut self.nodes)
-            } else {
-                Vec::new()
-            },
-        );
+                ));
+        if preserved {
+            rebind_traversal_path(&mut self.nodes, &publication.version.root);
+        }
+        publication.traversal = ResidentEtsOrderedTraversalSeat::Available(if valid {
+            std::mem::take(&mut self.nodes)
+        } else {
+            Vec::new()
+        });
         drop(publication);
     }
 }
@@ -815,6 +871,7 @@ pub enum ResidentEtsOrderedMutationKind {
 pub struct ResidentEtsOrderedPreparedVersion {
     version: ResidentEtsOrderedStoreVersion,
     kind: ResidentEtsOrderedMutationKind,
+    preserve_update_path: bool,
 }
 
 impl ResidentEtsOrderedPreparedVersion {
@@ -976,7 +1033,8 @@ impl ResidentEtsOrderedTableSnapshot {
         }
         match &mut publication.traversal {
             ResidentEtsOrderedTraversalSeat::Available(path) => path.clear(),
-            ResidentEtsOrderedTraversalSeat::Borrowed => {
+            ResidentEtsOrderedTraversalSeat::Borrowed
+            | ResidentEtsOrderedTraversalSeat::PreservedBorrowed => {
                 publication.traversal = ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
             }
             ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
@@ -1343,6 +1401,25 @@ pub struct ResidentEtsOrderedTableMutation {
     prepared: ResidentEtsOrderedPreparedVersion,
 }
 
+impl ResidentEtsOrderedTableMutation {
+    /// Qualify an existing-row update that OTP performs without resizing.
+    /// The caller proves every supplied intermediate update has that property;
+    /// ordinary insertion and a default-row insertion never qualify.
+    ///
+    /// # Panics
+    /// Panics if the caller qualifies an insertion or removal as an update.
+    pub fn qualify_update_without_resize(&mut self) {
+        assert!(
+            matches!(
+                self.prepared.kind,
+                ResidentEtsOrderedMutationKind::Put { inserted: false }
+            ),
+            "only an existing-row replacement can preserve the update path"
+        );
+        self.prepared.preserve_update_path = true;
+    }
+}
+
 /// Failed version-qualified preparation retaining exact input owners.
 #[must_use = "a failed ordered preparation retains its table, route, and inputs"]
 pub struct ResidentEtsOrderedTablePrepareFailure {
@@ -1423,7 +1500,8 @@ impl ResidentEtsOrderedTable {
             .expect("an uncommitted clear retains its empty version");
         match &mut publication.traversal {
             ResidentEtsOrderedTraversalSeat::Available(path) => path.clear(),
-            ResidentEtsOrderedTraversalSeat::Borrowed => {
+            ResidentEtsOrderedTraversalSeat::Borrowed
+            | ResidentEtsOrderedTraversalSeat::PreservedBorrowed => {
                 publication.traversal = ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
             }
             ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
@@ -1538,12 +1616,26 @@ impl ResidentEtsOrderedTable {
             });
         };
         let kind = mutation.prepared.kind;
-        match &mut publication.traversal {
-            ResidentEtsOrderedTraversalSeat::Available(path) => path.clear(),
-            ResidentEtsOrderedTraversalSeat::Borrowed => {
-                publication.traversal = ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
+        if mutation.prepared.preserve_update_path {
+            match &mut publication.traversal {
+                ResidentEtsOrderedTraversalSeat::Available(path) => {
+                    rebind_traversal_path(path, &mutation.prepared.version.root);
+                }
+                ResidentEtsOrderedTraversalSeat::Borrowed => {
+                    publication.traversal = ResidentEtsOrderedTraversalSeat::PreservedBorrowed
+                }
+                ResidentEtsOrderedTraversalSeat::PreservedBorrowed
+                | ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
             }
-            ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
+        } else {
+            match &mut publication.traversal {
+                ResidentEtsOrderedTraversalSeat::Available(path) => path.clear(),
+                ResidentEtsOrderedTraversalSeat::Borrowed
+                | ResidentEtsOrderedTraversalSeat::PreservedBorrowed => {
+                    publication.traversal = ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed
+                }
+                ResidentEtsOrderedTraversalSeat::InvalidatedBorrowed => {}
+            }
         }
         let retired = core::mem::replace(&mut publication.version, mutation.prepared.version);
         publication.generation = generation;
@@ -1835,6 +1927,55 @@ mod tests {
             .prepare_insert(small(key), vec![small(object)])
             .unwrap_or_else(|_| panic!("insert prepares"))
             .version
+    }
+
+    #[test]
+    fn qualified_update_rebinds_borrowed_static_path_to_published_row() {
+        let domain = VmIdentityDomain::new();
+        let table = ResidentEtsOrderedTable::new(TableId(12), domain.clone());
+        let zero = ResidentEtsOrderedStoreVersion::new(domain);
+        let one = insert(&zero, &[], 2, 20);
+        let two = insert(&one, &[Ordering::Less], 1, 10);
+        table.publication.write().unwrap().version = two;
+        let mut cursor = table.snapshot().begin_navigation_objects(false).unwrap();
+        assert_eq!(
+            cursor.next().unwrap().unwrap().as_portable_small(),
+            Some(10)
+        );
+        let step = table
+            .snapshot()
+            .query()
+            .advance(Ordering::Less)
+            .unwrap_or_else(|_| panic!("root search reaches left row"));
+        let step = step
+            .advance(Ordering::Equal)
+            .unwrap_or_else(|_| panic!("left row selected"));
+        let mut mutation = step
+            .prepare_put(small(1), vec![small(11)])
+            .unwrap_or_else(|_| panic!("replacement prepares"));
+        mutation.qualify_update_without_resize();
+        let (_, retired) = table
+            .commit_retaining_version(mutation)
+            .unwrap_or_else(|_| panic!("qualified replacement publishes"));
+        // The accepted reader keeps its original objects until retirement.
+        assert_eq!(
+            cursor
+                .current_objects()
+                .unwrap()
+                .next()
+                .unwrap()
+                .as_portable_small(),
+            Some(10)
+        );
+        drop(cursor);
+        let current = table.snapshot().traversal(true).unwrap();
+        assert_eq!(current.nodes.len(), 2);
+        assert_eq!(
+            current.nodes.last().unwrap().objects[0].as_portable_small(),
+            Some(11)
+        );
+        drop(current);
+        drop(retired);
     }
 
     #[test]

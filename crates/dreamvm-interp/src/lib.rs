@@ -4846,8 +4846,17 @@ struct ResidentEtsCounterOperation {
     list: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EtsUpdateStorage {
+    Immediate,
+    SelfContained(usize),
+    RequiresResize,
+}
+
 struct ResidentEtsCounter {
     element: bool,
+    no_resize_element: bool,
+    immediate_element_updates: bool,
     element_list: Option<bool>,
     element_complete: bool,
     element_plan: Option<selected_ets_counter::ElementResultPlan>,
@@ -21317,6 +21326,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 plan: None,
                 next_field: 0,
                 original_integers: Vec::new(),
+                no_resize_element: true,
+                immediate_element_updates: true,
                 keypos: None,
                 default_checked: matches!(
                     operation,
@@ -23619,6 +23630,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             prepared @ (ResidentEtsInsertRoute::HashPrepared { .. }
             | ResidentEtsInsertRoute::OrderedPrepared { .. }) => prepared,
         };
+        let mut next = next;
+        if let ResidentEtsInsertRoute::OrderedPrepared { table, mutation } = &mut next
+            && let Some(counter) = &holder.counter
+            && !counter.missing
+            && if counter.element {
+                if table.compressed() {
+                    counter.immediate_element_updates
+                } else {
+                    counter.no_resize_element
+                }
+            } else {
+                counter
+                    .recipe
+                    .as_ref()
+                    .is_some_and(|recipe| recipe.preserves_update_path(table.compressed()))
+            }
+        {
+            mutation.qualify_update_without_resize();
+        }
         *route_slot = Some(next);
         Ok(())
     }
@@ -27397,6 +27427,54 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .is_none())
     }
 
+    // OTP db_do_update_element retains original row storage only for
+    // immediates or same-word-size self-contained numeric values.
+    fn ets_update_storage(
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        word: ProcessWord,
+    ) -> Result<EtsUpdateStorage, ResidentEtsFailure> {
+        scope
+            .with_term_ref(word, |term| {
+                if term.atom_registry_index().is_some()
+                    || term.is_nil()
+                    || term.as_small().is_some_and(selected_ets_counter::otp_immediate_small)
+                {
+                    return Ok(EtsUpdateStorage::Immediate);
+                }
+                if term.with_pid(|pid| pid.is_internal())? == Some(true)
+                    || term.as_port()?.is_some_and(|port| port.is_internal())
+                {
+                    return Ok(EtsUpdateStorage::Immediate);
+                }
+                match term.integer_sign_magnitude()? {
+                    dreamvm_term::RegionSetIntegerSignMagnitude::Float => {
+                        Ok(EtsUpdateStorage::SelfContained(1 + 64 / usize::BITS as usize))
+                    }
+                    dreamvm_term::RegionSetIntegerSignMagnitude::NotInteger => {
+                        // The selected binary view retains its logical window,
+                        // not OTP caller HEAP_BITS versus SUB_BITS provenance.
+                        // Do not infer in-place copy from byte length alone.
+                        Ok(EtsUpdateStorage::RequiresResize)
+                    }
+                    _ => {
+                        let count = term.copy_integer_limb_window(0, &mut [])?
+                            .expect("qualified integer has magnitude limbs");
+                        let mut top = [0_u64];
+                        term.copy_integer_limb_window(count.saturating_sub(1), &mut top)?;
+                        let bits = count.saturating_sub(1).checked_mul(64)
+                            .and_then(|base| base.checked_add(64 - top[0].leading_zeros() as usize))
+                            .ok_or(dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        Ok(EtsUpdateStorage::SelfContained(1 + bits.div_ceil(usize::BITS as usize)))
+                    }
+                }
+            })
+            .map_err(|_| ResidentEtsFailure::Projection)?
+            .map_err(|failure| match failure {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => ResidentEtsFailure::Allocation,
+                _ => ResidentEtsFailure::Projection,
+            })
+    }
+
     /// Validate one element update per turn and retain arbitrary replacement
     /// values in the complete point-call root inventory before publication.
     fn advance_ets_element(
@@ -27504,6 +27582,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             {
                 return Err(ResidentEtsFailure::Badarg);
             }
+            let old_storage = Self::ets_update_storage(scope, counter.fields[position - 1])?;
+            let new_storage = Self::ets_update_storage(scope, value)?;
+            counter.no_resize_element &=
+                old_storage == new_storage && old_storage != EtsUpdateStorage::RequiresResize;
+            counter.immediate_element_updates &= old_storage == EtsUpdateStorage::Immediate
+                && new_storage == EtsUpdateStorage::Immediate;
             counter.fields[position - 1] = value;
             counter.pending_operation = None;
             if !list {
@@ -27893,6 +27977,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 if let Some(counter) = holder.counter.as_mut() {
                     counter.fields.clear();
                     counter.original_integers.clear();
+                    counter.no_resize_element = true;
+                    counter.immediate_element_updates = true;
                     counter.next_field = 0;
                     counter.recipe = None;
                     counter.plan = None;

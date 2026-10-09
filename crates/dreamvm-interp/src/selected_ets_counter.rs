@@ -40,6 +40,8 @@ pub(super) struct CounterRecipe {
     next: usize,
     list_result: bool,
     arithmetic_remaining: Option<usize>,
+    no_resize: bool,
+    only_immediate_updates: bool,
 }
 
 impl CounterRecipe {
@@ -118,6 +120,8 @@ impl CounterRecipe {
             next: 0,
             list_result: matches!(input, CounterInput::Many(_)),
             arithmetic_remaining: None,
+            no_resize: true,
+            only_immediate_updates: true,
         })
     }
 
@@ -175,11 +179,24 @@ impl CounterRecipe {
                 value = set_value.clone();
             }
         }
+        let old_storage = otp_integer_update_storage(old);
+        let new_storage = otp_integer_update_storage(&value);
+        self.no_resize &= old_storage == new_storage;
+        self.only_immediate_updates &= old_storage.is_none() && new_storage.is_none();
         self.results.push(value.clone());
         self.fields[field] = Some(value);
         self.next += 1;
         self.arithmetic_remaining = None;
         (self.next == self.updates.len(), work)
+    }
+
+    pub(super) fn preserves_update_path(&self, compressed: bool) -> bool {
+        self.next == self.updates.len()
+            && if compressed {
+                self.only_immediate_updates
+            } else {
+                self.no_resize
+            }
     }
 
     /// Retain a postfix builder for `{ReplacementTuple, Answer}`. Original
@@ -206,6 +223,21 @@ impl CounterRecipe {
             next: 0,
             magnitude: None,
         })
+    }
+}
+
+// OTP SMALL_BITS is pointer width minus four tag bits (erl_term.h).
+// This is the OTP semantic representation, not DREAM's wider immediate range.
+pub(super) fn otp_immediate_small(value: i64) -> bool {
+    let limit = 1_i64 << (usize::BITS - 5);
+    (-limit..limit).contains(&value)
+}
+
+fn otp_integer_update_storage(value: &BigInt) -> Option<u64> {
+    if i64::try_from(value).ok().is_some_and(otp_immediate_small) {
+        None
+    } else {
+        Some(value.magnitude().bits().div_ceil(u64::from(usize::BITS)) + 1)
     }
 }
 
