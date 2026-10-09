@@ -120,6 +120,13 @@ The router decodes distribution control messages into scheduler-facing
 - sequential-trace tokens and priority-message metadata; and
 - OTP 28's alternative-action signal form for pid, name, and alias targets.
 
+A proper spawn option list may span consecutive ETF `LIST_EXT` segments.
+The canonical erly decoder follows the complete tail spine in order before
+classifying its final tail. A list-valued tail continues the same list;
+only a final non-list tail remains improper and reaches the ordinary `badopt`
+reply. Unsupported option elements remain intact for scheduler validation.
+This matches the cons-tail walk in OTP's `erts_parse_spawn_opts`.
+
 The scheduler-facing event path is the production and direct-crate default.
 The node coordinator installs every gathered transport batch into its exact
 peer before sequential routing. Each peer retains the refused head, unread
