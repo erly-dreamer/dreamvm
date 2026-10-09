@@ -9250,6 +9250,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the invocation lends its original reader and wire snapshot explicitly"
+    )]
     fn preflight_rooted_pair_child_in_source<'owner>(
         &mut self,
         owner: &'owner RegionSetOwner,
