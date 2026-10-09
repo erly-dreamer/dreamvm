@@ -370,7 +370,8 @@ pub use resident_ops::{
     ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
     ResidentSendAuthoredTargetSource, ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress,
     ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
-    ResidentSendSourcePreparationFailure, ResidentSendSources,
+    ResidentSendSourceDetachSessionTransfer, ResidentSendSourcePreparationFailure,
+    ResidentSendSources,
 };
 
 #[doc(hidden)]

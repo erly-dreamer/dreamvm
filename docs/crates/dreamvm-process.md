@@ -2451,3 +2451,10 @@ observation boundary without adding an allocation owner.
 Ordinary remote-monitor admission retains the original connected epoch in its
 pending source. A cold request remains unbound until its first controller is
 selected. Exact old-controller cleanup never consumes a replacement request.
+
+Ordinary-send detach custody retains the original payload policy, prepared
+sequence-trace token, authored trace targets, partial output cohort and trace
+counts. The inert transfer carrier exposes no root visitor or send operation.
+Refusal conserves the exact source without repeating trace or detach effects.
+Its lower session rejoins the original seated heap; complete resident custody
+and destination admission remain scheduler responsibilities.

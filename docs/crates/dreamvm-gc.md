@@ -786,3 +786,10 @@ The upper installer validates all pending custody against the actual heap and
 consumes the receipt with the complete interpreter restore. No collection or
 BEAM execution runs between heap installation and that consumption. Source queue
 rollback stays owned by the scheduler until that installation succeeds.
+
+Bounded cohort-detach custody preserves the original role schema, partial
+owned outputs, compound count and lower detach progress. Its inert transfer
+carrier exposes no root visitor or publication operation. Preparation and
+restoration join the exact seated heap through ProcessTermScope; refusal
+retains the complete source transaction. Whole resident transfer and complete
+inventory provenance remain scheduler responsibilities.

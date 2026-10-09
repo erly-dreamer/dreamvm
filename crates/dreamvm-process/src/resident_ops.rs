@@ -4153,6 +4153,149 @@ pub struct ResidentSendSourceDetachSession {
     authored_trace_targets: Vec<OwnedTerm>,
 }
 
+/// Inert custody of the original bounded source transaction and its outputs.
+/// Moving this carrier grants no root projection or destination authority.
+#[doc(hidden)]
+#[must_use = "source transaction custody must restore or retire"]
+pub struct ResidentSendSourceDetachSessionTransfer {
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionTransfer>,
+    payload: ResidentSendDetachPayload,
+    prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
+    ordinary_trace_messages: Vec<OwnedTerm>,
+    ordinary_trace_count: usize,
+    authored_trace_target_count: usize,
+    authored_trace_targets: Vec<OwnedTerm>,
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ResidentSendSourceDetachSessionTransfer>();
+};
+
+impl ResidentSendSourceDetachSession {
+    /// Preserve every original role, output and progress stage.
+    ///
+    /// # Errors
+    /// Refusal retains the complete source without replaying prior work.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the complete source transaction"
+    )]
+    pub fn prepare_owner_transfer(
+        self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentSendSourceDetachSessionTransfer,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            Self,
+        ),
+    > {
+        let Self {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        } = self;
+        let detach = match detach {
+            None => None,
+            Some(detach) => match detach.prepare_owner_transfer(scope, lease) {
+                Ok(detach) => Some(detach),
+                Err((rejection, detach)) => {
+                    return Err((
+                        rejection,
+                        Self {
+                            detach: Some(detach),
+                            payload,
+                            prepared_token,
+                            ordinary_trace_messages,
+                            ordinary_trace_count,
+                            authored_trace_target_count,
+                            authored_trace_targets,
+                        },
+                    ));
+                }
+            },
+        };
+        Ok(ResidentSendSourceDetachSessionTransfer {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        })
+    }
+}
+
+impl ResidentSendSourceDetachSessionTransfer {
+    /// Preserve every original role, output and progress stage.
+    ///
+    /// # Errors
+    /// Refusal retains the complete source without replaying prior work.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the complete source transaction"
+    )]
+    pub fn restore_owner_transfer(
+        self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentSendSourceDetachSession,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            Self,
+        ),
+    > {
+        let Self {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        } = self;
+        let detach = match detach {
+            None => None,
+            Some(detach) => match detach.restore_owner_transfer(scope, lease) {
+                Ok(detach) => Some(detach),
+                Err((rejection, detach)) => {
+                    return Err((
+                        rejection,
+                        Self {
+                            detach: Some(detach),
+                            payload,
+                            prepared_token,
+                            ordinary_trace_messages,
+                            ordinary_trace_count,
+                            authored_trace_target_count,
+                            authored_trace_targets,
+                        },
+                    ));
+                }
+            },
+        };
+        Ok(ResidentSendSourceDetachSession {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        })
+    }
+}
+
 enum ResidentSendDetachPayload {
     Resident,
     Owned(OwnedTerm),

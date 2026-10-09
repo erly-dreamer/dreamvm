@@ -1769,6 +1769,132 @@ pub struct ProcessOwnedTermCohortDetachSession {
     detach: Option<RegionSetFragmentDetachSession>,
 }
 
+/// Inert custody of the original bounded source transaction and its outputs.
+/// Moving this carrier grants no root projection or destination authority.
+#[doc(hidden)]
+#[must_use = "source transaction custody must restore or retire"]
+pub struct ProcessOwnedTermCohortDetachSessionTransfer {
+    roles: Vec<ProcessOwnedTermCohortProjection>,
+    outputs: Vec<OwnedTerm>,
+    compound_count: usize,
+    detach: Option<dreamvm_term::RegionSetFragmentDetachSessionTransfer>,
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ProcessOwnedTermCohortDetachSessionTransfer>();
+};
+
+impl ProcessOwnedTermCohortDetachSession {
+    /// Preserve every original role, output and progress stage.
+    ///
+    /// # Errors
+    /// Refusal retains the complete source without replaying prior work.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the complete source transaction"
+    )]
+    pub fn prepare_owner_transfer(
+        self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ProcessOwnedTermCohortDetachSessionTransfer,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            Self,
+        ),
+    > {
+        let Self {
+            roles,
+            outputs,
+            compound_count,
+            detach,
+        } = self;
+        let detach = match detach {
+            None => None,
+            Some(detach) => {
+                match scope.prepare_fragment_detach_session_owner_transfer(lease, detach) {
+                    Ok(detach) => Some(detach),
+                    Err((rejection, detach)) => {
+                        return Err((
+                            rejection,
+                            Self {
+                                roles,
+                                outputs,
+                                compound_count,
+                                detach: Some(detach),
+                            },
+                        ));
+                    }
+                }
+            }
+        };
+        Ok(ProcessOwnedTermCohortDetachSessionTransfer {
+            roles,
+            outputs,
+            compound_count,
+            detach,
+        })
+    }
+}
+
+impl ProcessOwnedTermCohortDetachSessionTransfer {
+    /// Preserve every original role, output and progress stage.
+    ///
+    /// # Errors
+    /// Refusal retains the complete source without replaying prior work.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the complete source transaction"
+    )]
+    pub fn restore_owner_transfer(
+        self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ProcessOwnedTermCohortDetachSession,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            Self,
+        ),
+    > {
+        let Self {
+            roles,
+            outputs,
+            compound_count,
+            detach,
+        } = self;
+        let detach = match detach {
+            None => None,
+            Some(detach) => {
+                match scope.restore_fragment_detach_session_owner_transfer(lease, detach) {
+                    Ok(detach) => Some(detach),
+                    Err((rejection, detach)) => {
+                        return Err((
+                            rejection,
+                            Self {
+                                roles,
+                                outputs,
+                                compound_count,
+                                detach: Some(detach),
+                            },
+                        ));
+                    }
+                }
+            }
+        };
+        Ok(ProcessOwnedTermCohortDetachSession {
+            roles,
+            outputs,
+            compound_count,
+            detach,
+        })
+    }
+}
+
 /// Immutable outputs withdrawn from a cancelled process cohort detach.
 /// This owner has no execution seat or resume operation.
 #[doc(hidden)]
