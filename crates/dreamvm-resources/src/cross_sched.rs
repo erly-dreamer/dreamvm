@@ -33,7 +33,7 @@ use erly_symbols::Atom;
 
 #[cfg(not(loom))]
 use std::sync::{
-    Arc, Mutex, RwLock, RwLockWriteGuard,
+    Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -43,7 +43,7 @@ use std::sync::{
 // pattern.
 #[cfg(loom)]
 use loom::sync::{
-    Arc, Mutex, RwLock, RwLockWriteGuard,
+    Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -3872,7 +3872,7 @@ impl<T> Sender<T> {
 #[must_use = "a prepared send commit must be committed or explicitly dropped"]
 pub struct PreparedSendCommit<'sender, T> {
     shared: &'sender ChannelInner<T>,
-    queue: Option<std::sync::MutexGuard<'sender, OwnedBatchQueue<T>>>,
+    queue: Option<MutexGuard<'sender, OwnedBatchQueue<T>>>,
     batch: Option<PreparedOwnedBatch<T>>,
 }
 

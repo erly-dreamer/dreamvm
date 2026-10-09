@@ -1160,12 +1160,15 @@ impl SocketDeliveryRegistry {
     /// Returns storage refusal before any driver effect.
     #[doc(hidden)]
     pub fn prepare_driver_failure_notice(
-        self: &Arc<Self>,
+        #[cfg(not(loom))] self: &Arc<Self>,
+        #[cfg(loom)] registry: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
         home: usize,
     ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
-        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        #[cfg(not(loom))]
+        let registry = self;
+        let mut notice = Self::prepare_empty_out_notice(registry, owner, port)?;
         notice
             .pending
             .as_mut()
@@ -1182,12 +1185,15 @@ impl SocketDeliveryRegistry {
     /// Returns storage refusal before publishing the error.
     #[doc(hidden)]
     pub fn prepare_tcp_error_notice(
-        self: &Arc<Self>,
+        #[cfg(not(loom))] self: &Arc<Self>,
+        #[cfg(loom)] registry: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
         reason: erly_symbols::Atom,
     ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
-        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        #[cfg(not(loom))]
+        let registry = self;
+        let mut notice = Self::prepare_empty_out_notice(registry, owner, port)?;
         notice
             .pending
             .as_mut()
@@ -1206,17 +1212,20 @@ impl SocketDeliveryRegistry {
     /// Panics if owner or Port does not belong to this registry's VM.
     #[doc(hidden)]
     pub fn prepare_tcp_closed_notice(
-        self: &Arc<Self>,
+        #[cfg(not(loom))] self: &Arc<Self>,
+        #[cfg(loom)] registry: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
     ) -> Result<(PreparedSocketNotice, ClosedSocketNoticeReceipt), std::collections::TryReserveError>
     {
+        #[cfg(not(loom))]
+        let registry = self;
         let receipt = ClosedSocketNoticeReceipt(Arc::new(ClosedSocketNoticeState {
             owner: owner.clone(),
             published: AtomicBool::new(false),
-            waker: self.waker(),
+            waker: registry.waker(),
         }));
-        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        let mut notice = Self::prepare_empty_out_notice(registry, owner, port)?;
         notice
             .pending
             .as_mut()
@@ -1258,7 +1267,8 @@ impl SocketDeliveryRegistry {
     /// Returns storage refusal without publishing a notice.
     #[doc(hidden)]
     pub fn prepare_inet_reply_notice(
-        self: &Arc<Self>,
+        #[cfg(not(loom))] self: &Arc<Self>,
+        #[cfg(loom)] registry: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
         tag: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
@@ -1269,7 +1279,9 @@ impl SocketDeliveryRegistry {
             Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
         ),
     > {
-        let mut notice = match self.prepare_empty_out_notice(owner, port) {
+        #[cfg(not(loom))]
+        let registry = self;
+        let mut notice = match Self::prepare_empty_out_notice(registry, owner, port) {
             Ok(notice) => notice,
             Err(error) => return Err((error, tag)),
         };
@@ -1287,12 +1299,15 @@ impl SocketDeliveryRegistry {
     /// Storage refusal leaves mode and the original notice FIFO unchanged.
     #[doc(hidden)]
     pub fn prepare_passive_notice(
-        self: &Arc<Self>,
+        #[cfg(not(loom))] self: &Arc<Self>,
+        #[cfg(loom)] registry: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
         kind: SocketKind,
     ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
-        let mut notice = self.prepare_empty_out_notice(owner, port)?;
+        #[cfg(not(loom))]
+        let registry = self;
+        let mut notice = Self::prepare_empty_out_notice(registry, owner, port)?;
         let pending = notice.pending.as_mut().expect("original passive credit");
         pending.kind = kind;
         pending.notice = PreparedSocketNoticeKind::Passive;
@@ -1306,14 +1321,17 @@ impl SocketDeliveryRegistry {
     /// Returns storage refusal without subscribing or publishing a notice.
     #[doc(hidden)]
     pub fn prepare_empty_out_notice(
-        self: &Arc<Self>,
+        #[cfg(not(loom))] self: &Arc<Self>,
+        #[cfg(loom)] registry: &Arc<Self>,
         owner: Pid,
         port: dreamvm_term::Port,
     ) -> Result<PreparedSocketNotice, std::collections::TryReserveError> {
-        assert!(self.accepts_owner(&owner));
+        #[cfg(not(loom))]
+        let registry = self;
+        assert!(registry.accepts_owner(&owner));
         let socket = SocketIdentity::Port(port);
-        assert!(socket.accepts_domain(&self.identity_domain));
-        let mut reg = self
+        assert!(socket.accepts_domain(&registry.identity_domain));
+        let mut reg = registry
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1325,7 +1343,7 @@ impl SocketDeliveryRegistry {
         reg.reserved_notices = additional;
         drop(reg);
         Ok(PreparedSocketNotice {
-            registry: self.clone(),
+            registry: registry.clone(),
             pending: Some(PendingPassive {
                 owner,
                 socket,
@@ -1506,17 +1524,20 @@ impl SocketDeliveryRegistry {
     /// token as the mailbox cutoff.
     #[doc(hidden)]
     pub fn pause_owner_transfer(
-        self: &Arc<Self>,
+        #[cfg(not(loom))] self: &Arc<Self>,
+        #[cfg(loom)] registry: &Arc<Self>,
         id: u64,
         socket: impl Into<SocketIdentity>,
         old_owner: &Pid,
     ) -> Result<SocketOwnerTransferPause, SocketOwnerTransferPauseError> {
+        #[cfg(not(loom))]
+        let registry = self;
         let socket = socket.into();
-        if !socket.accepts_domain(&self.identity_domain) {
+        if !socket.accepts_domain(&registry.identity_domain) {
             return Err(SocketOwnerTransferPauseError::SocketMismatch);
         }
         let prior_active = {
-            let mut registry = self
+            let mut registry = registry
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1535,7 +1556,7 @@ impl SocketDeliveryRegistry {
             prior_active
         };
         Ok(SocketOwnerTransferPause {
-            registry: Arc::clone(self),
+            registry: Arc::clone(registry),
             id,
             socket: socket.clone(),
             old_owner: old_owner.clone(),
@@ -3989,10 +4010,6 @@ mod tests {
         Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
-    fn dummy_socket_term() -> ResourceRef {
-        dummy_socket_ref()
-    }
-
     fn dummy_socket_ref() -> ResourceRef {
         crate::Resource::new_unregistered(()).as_resource_ref()
     }
@@ -4020,9 +4037,9 @@ mod tests {
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
 
-        let pause = registry
-            .pause_owner_transfer(id, &socket, &old_owner)
-            .expect("exact old-owner pause");
+        let pause =
+            SocketDeliveryRegistry::pause_owner_transfer(&registry, id, &socket, &old_owner)
+                .expect("exact old-owner pause");
         assert_eq!(pause.prior_active(), ActiveMode::True);
         assert_eq!(registry.active_mode(id), Some(ActiveMode::Passive));
 
@@ -4057,9 +4074,9 @@ mod tests {
         assert_eq!(old_prefix.len(), 1);
         assert_eq!(old_prefix[0].owner, old_owner);
 
-        let pause = registry
-            .pause_owner_transfer(id, &socket, &old_owner)
-            .expect("cutoff after old-prefix drain");
+        let pause =
+            SocketDeliveryRegistry::pause_owner_transfer(&registry, id, &socket, &old_owner)
+                .expect("cutoff after old-prefix drain");
         pause
             .commit_with_owner(new_owner.clone(), |_| true)
             .expect("retarget exact socket");
@@ -4081,9 +4098,9 @@ mod tests {
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::Once, old_owner.clone(), None));
 
-        let pause = registry
-            .pause_owner_transfer(id, &socket, &old_owner)
-            .expect("exact old-owner pause");
+        let pause =
+            SocketDeliveryRegistry::pause_owner_transfer(&registry, id, &socket, &old_owner)
+                .expect("exact old-owner pause");
         drop(pause);
 
         assert_eq!(registered_owner(&registry, id), old_owner);
@@ -4103,11 +4120,11 @@ mod tests {
         assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
 
         assert!(matches!(
-            registry.pause_owner_transfer(id, &other_socket, &old_owner),
+            SocketDeliveryRegistry::pause_owner_transfer(&registry, id, &other_socket, &old_owner),
             Err(SocketOwnerTransferPauseError::SocketMismatch)
         ));
         assert!(matches!(
-            registry.pause_owner_transfer(id, &socket, &other_owner),
+            SocketDeliveryRegistry::pause_owner_transfer(&registry, id, &socket, &other_owner),
             Err(SocketOwnerTransferPauseError::NotOwner)
         ));
         assert_eq!(registered_owner(&registry, id), old_owner);
@@ -4124,9 +4141,9 @@ mod tests {
             .register(old_owner.clone(), socket.clone(), SocketKind::Tcp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
-        let pause = registry
-            .pause_owner_transfer(id, &socket, &old_owner)
-            .expect("exact old-owner pause");
+        let pause =
+            SocketDeliveryRegistry::pause_owner_transfer(&registry, id, &socket, &old_owner)
+                .expect("exact old-owner pause");
 
         assert_eq!(
             pause.commit_with_owner(new_owner, |_| false),
@@ -4148,9 +4165,9 @@ mod tests {
             .register(old_owner.clone(), socket.clone(), SocketKind::Udp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::Once, old_owner.clone(), None));
-        let pause = registry
-            .pause_owner_transfer(id, &socket, &old_owner)
-            .expect("exact old-owner pause");
+        let pause =
+            SocketDeliveryRegistry::pause_owner_transfer(&registry, id, &socket, &old_owner)
+                .expect("exact old-owner pause");
 
         assert_eq!(
             pause.commit_with_owner(foreign_owner, |_| true),
@@ -4165,7 +4182,7 @@ mod tests {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
-            .register(test_pid(&reg, 1), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg, 1), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::Passive, test_pid(&reg, 1), Some(rx));
         tx.send(SocketMessage::Data(b"hello".to_vec())).unwrap();
@@ -4181,7 +4198,7 @@ mod tests {
         let (tx, rx) = channel();
         let owner = test_pid(&reg, 43);
         let id = reg
-            .register(owner.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .register(owner.clone(), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::Multi(0), owner.clone(), Some(rx));
         tx.send(SocketMessage::Data(b"queued".to_vec())).unwrap();
@@ -4197,7 +4214,7 @@ mod tests {
     fn immediate_passive_notification_needs_no_reader_registration() {
         let reg = Arc::new(test_registry());
         let owner = test_pid(&reg, 41);
-        assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp));
+        assert!(reg.notify_passive(owner.clone(), dummy_socket_ref(), SocketKind::Udp));
 
         let delivered = reg.drain_where(|pid| pid == &owner);
         assert_eq!(delivered.len(), 1);
@@ -4222,19 +4239,24 @@ mod tests {
                 _ => panic!("scalar caller tag decodes without effects"),
             }
         };
-        let empty = reg
-            .prepare_empty_out_notice(owner.clone(), port.clone())
-            .unwrap();
-        let reply = reg
-            .prepare_inet_reply_notice(owner.clone(), port.clone(), caller_tag)
-            .unwrap();
-        let (closed, receipt) = reg
-            .prepare_tcp_closed_notice(owner.clone(), port.clone())
-            .unwrap();
-        let cancelled = reg.prepare_tcp_closed_notice(owner.clone(), port).unwrap();
+        let empty =
+            SocketDeliveryRegistry::prepare_empty_out_notice(&reg, owner.clone(), port.clone())
+                .unwrap();
+        let reply = SocketDeliveryRegistry::prepare_inet_reply_notice(
+            &reg,
+            owner.clone(),
+            port.clone(),
+            caller_tag,
+        )
+        .unwrap();
+        let (closed, receipt) =
+            SocketDeliveryRegistry::prepare_tcp_closed_notice(&reg, owner.clone(), port.clone())
+                .unwrap();
+        let cancelled =
+            SocketDeliveryRegistry::prepare_tcp_closed_notice(&reg, owner.clone(), port).unwrap();
         drop(cancelled);
         // Drains and ordinary passive publication keep outstanding credits.
-        assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp));
+        assert!(reg.notify_passive(owner.clone(), dummy_socket_ref(), SocketKind::Udp));
         assert_eq!(reg.drain().len(), 1);
         assert!(reg.drain().is_empty());
         empty.commit();
@@ -4259,7 +4281,7 @@ mod tests {
     fn immediate_passive_notification_waits_for_owning_scheduler() {
         let reg = test_registry();
         let owner = test_pid(&reg, 42);
-        assert!(reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Tcp));
+        assert!(reg.notify_passive(owner.clone(), dummy_socket_ref(), SocketKind::Tcp));
 
         assert!(reg.drain_where(|_| false).is_empty());
         let delivered = reg.drain_where(|pid| pid == &owner);
@@ -4272,7 +4294,7 @@ mod tests {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
-            .register(test_pid(&reg, 2), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg, 2), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::Once, test_pid(&reg, 2), Some(rx));
         tx.send(SocketMessage::Data(b"a".to_vec())).unwrap();
@@ -4298,7 +4320,7 @@ mod tests {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
-            .register(test_pid(&reg, 3), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg, 3), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::Multi(2), test_pid(&reg, 3), Some(rx));
         tx.send(SocketMessage::Data(b"1".to_vec())).unwrap();
@@ -4319,7 +4341,7 @@ mod tests {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
-            .register(test_pid(&reg, 4), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg, 4), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::True, test_pid(&reg, 4), Some(rx));
         for i in 0..5 {
@@ -4334,7 +4356,7 @@ mod tests {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
-            .register(test_pid(&reg, 5), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg, 5), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::True, test_pid(&reg, 5), Some(rx));
         tx.send(SocketMessage::Data(b"x".to_vec())).unwrap();
@@ -4357,7 +4379,7 @@ mod tests {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
-            .register(test_pid(&reg, 6), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg, 6), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::True, test_pid(&reg, 6), Some(rx));
         tx.send(SocketMessage::ErrorThenClosed("emsgsize".into()))
@@ -4383,7 +4405,7 @@ mod tests {
         let reg = test_registry();
         let (tx, rx) = channel();
         let id = reg
-            .register(test_pid(&reg, 20), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg, 20), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         reg.arm(id, ActiveMode::True, test_pid(&reg, 20), Some(rx));
 
@@ -4487,10 +4509,10 @@ mod tests {
         let (tx_b, rx_b) = channel();
 
         let id_a = reg_a
-            .register(test_pid(&reg_a, 10), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg_a, 10), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         let id_b = reg_b
-            .register(test_pid(&reg_b, 11), dummy_socket_term(), SocketKind::Tcp)
+            .register(test_pid(&reg_b, 11), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
 
         reg_a.arm(id_a, ActiveMode::True, test_pid(&reg_a, 10), Some(rx_a));
@@ -4525,17 +4547,17 @@ mod tests {
         let external = Pid::external(local.to_erly());
 
         assert_eq!(
-            reg.register(foreign.clone(), dummy_socket_term(), SocketKind::Tcp),
+            reg.register(foreign.clone(), dummy_socket_ref(), SocketKind::Tcp),
             None
         );
         assert_eq!(
-            reg.register(external.clone(), dummy_socket_term(), SocketKind::Tcp),
+            reg.register(external.clone(), dummy_socket_ref(), SocketKind::Tcp),
             None
         );
         assert_eq!(reg.registration_count(), 0);
 
         let id = reg
-            .register(local.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .register(local.clone(), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         assert!(!reg.arm(id, ActiveMode::True, foreign.clone(), None));
         assert!(!reg.arm(id, ActiveMode::True, external.clone(), None));
@@ -4547,7 +4569,7 @@ mod tests {
                 VmIdentityDomain::new()
                     .mint_pid(21, 4)
                     .expect("foreign owner"),
-                dummy_socket_term(),
+                dummy_socket_ref(),
                 SocketKind::Tcp,
             )
         );
@@ -4578,7 +4600,12 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            reg.pause_owner_transfer(id, SocketIdentity::Port(foreign.clone()), &owner),
+            SocketDeliveryRegistry::pause_owner_transfer(
+                &reg,
+                id,
+                SocketIdentity::Port(foreign.clone()),
+                &owner
+            ),
             Err(SocketOwnerTransferPauseError::SocketMismatch)
         ));
         assert!(!reg.notify_passive(
@@ -4609,7 +4636,7 @@ mod tests {
         let owner = domain.mint_pid(22, 1).expect("local owner");
         let (tx, rx) = channel();
         let id = reg
-            .register(owner.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .register(owner.clone(), dummy_socket_ref(), SocketKind::Tcp)
             .expect("local owner");
         assert!(reg.arm(id, ActiveMode::Once, owner.clone(), Some(rx)));
 
@@ -4654,7 +4681,7 @@ mod tests {
         );
 
         let id = registry
-            .register(owner_pid, dummy_socket_term(), SocketKind::Tcp)
+            .register(owner_pid, dummy_socket_ref(), SocketKind::Tcp)
             .expect("registration survives the poisoned lock");
         assert!(registry.active_mode(id).is_some());
         registry.deregister(id);
@@ -4686,8 +4713,8 @@ mod tests {
     fn a_panicking_owner_predicate_loses_no_pending_passive_notification() {
         let registry = std::sync::Arc::new(test_registry());
         let owner_pid = test_pid(&registry, 1);
-        assert!(registry.notify_passive(owner_pid.clone(), dummy_socket_term(), SocketKind::Tcp));
-        assert!(registry.notify_passive(owner_pid, dummy_socket_term(), SocketKind::Tcp));
+        assert!(registry.notify_passive(owner_pid.clone(), dummy_socket_ref(), SocketKind::Tcp));
+        assert!(registry.notify_passive(owner_pid, dummy_socket_ref(), SocketKind::Tcp));
         let queued_before = registry.pending_passive_count.load(Ordering::Relaxed);
         assert_eq!(queued_before, 2);
 

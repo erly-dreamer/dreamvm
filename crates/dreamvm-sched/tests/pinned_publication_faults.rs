@@ -32,6 +32,13 @@ fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
         .intern(&format!("pinned_fault_recv_{suffix}"))
         .expect("intern module name");
     let function = atoms.intern("loop").expect("intern function name");
+    let atom_image = dreamvm_ir::PortableModuleAtomImage::new(vec![
+        module.atom().clone(),
+        function.atom().clone(),
+    ])
+    .expect("portable parked receiver atoms");
+    let module_locus = atom_image.locus_of(module.atom()).expect("module locus");
+    let function_locus = atom_image.locus_of(function.atom()).expect("function locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::LoopRec {
@@ -51,9 +58,10 @@ fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
     }
     (
         DreamModule::with_defaults(
-            module,
+            atom_image,
+            module_locus,
             vec![FunctionIr {
-                name: function.clone(),
+                name: function_locus,
                 arity: 0,
                 entry: Label(1),
             }],
