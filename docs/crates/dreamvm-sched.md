@@ -3367,18 +3367,20 @@ the host sentinel is published only after subscriber delivery completes.
 
 Selected node-down uses a separate durable cursor because one connection loss
 can complete many independently owned relationships. Before the first effect,
-each scheduler snapshots connection and process link backstops, committed and
-not-yet-admitted process or channel monitors, registered-name monitor binds,
-`monitor_nodes` subscribers, one-shot `monitor_node` watches, sibling routes,
-and the optional `net_kernel` destination. The rootless `noconnection` reason
-enters the same exact exit and DOWN terminals as an inbound distribution
-opcode. One scheduler pass settles one relationship or observer destination,
-then advances its cursor, so capacity retry cannot repeat an earlier signal or
-message. Name-monitor backstops compare canonical atom identities rather than
-rebuilding a wire string. Captured distributed-spawn requests retain that same
-fanout until their exact cleanup terminals settle. Once the captured cohort is
-complete, the original FIFO head retires. Later requests are not included in a
-terminal node-name rescan, because their replies may be queued behind that head.
+the node coordinator captures the closing connection's exact link pairs and
+local-origin monitor refs. It also emits ref-keyed demonitor events for that
+connection's inbound PID and registered-name monitors. The scheduler retains
+those source events, exact-epoch distributed-spawn cleanup, `monitor_nodes`
+subscriptions, one-shot `monitor_node` watches, sibling routes, and the optional
+`net_kernel` destination. The rootless `noconnection` reason enters the same
+exact exit and DOWN terminals as an inbound distribution opcode, forwarding
+each process target to its owning scheduler. One pass settles one relationship
+or observer destination, then advances its cursor. Capacity retry cannot
+repeat an earlier signal or message. Unsent outbound link and process or
+channel monitor setup completes with a targeted `noconnection` at the node
+driver. The scheduler performs no node-name relationship rescan when the
+original FIFO head retires, so a later close cannot be consumed by an older
+event after reconnect.
 The initial spawn-request and pending spawn-monitor cohort is qualified by the
 original connection's opaque directory, entry generation, and nonwrapping
 serial. Requester reply and late-cleanup holders preserve that once-bound stamp;

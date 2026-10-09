@@ -7152,37 +7152,6 @@ impl ProcessState {
         true
     }
 
-    /// Snapshot every selected inbound name monitor owned by one peer.
-    ///
-    /// The shared registry stays read-locked through the exact reservation and
-    /// fill, so node-down can prepare its complete ref-keyed cleanup before the
-    /// first relationship effect.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_unit_err,
-        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
-    )]
-    pub fn snapshot_selected_inbound_name_monitors_for_peer(
-        &self,
-        peer_node: &NodeName,
-    ) -> Result<Vec<(DreamRef, Pid)>, ()> {
-        let registry = self
-            .inbound_dist_name_monitors
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = registry
-            .keys()
-            .filter(|(node, _)| node == peer_node)
-            .count();
-        let mut snapshot = Vec::new();
-        snapshot.try_reserve_exact(count).map_err(|_| ())?;
-        for ((_, ref_), target) in registry.iter().filter(|((node, _), _)| node == peer_node) {
-            snapshot.push((ref_.clone(), target.clone()));
-        }
-        debug_assert_eq!(snapshot.len(), count);
-        Ok(snapshot)
-    }
-
     /// Retire one exact pending spawn-monitor backstop after its DOWN commits.
     #[doc(hidden)]
     pub fn commit_selected_nodedown_spawn_monitor(
@@ -7198,23 +7167,6 @@ impl ProcessState {
             return false;
         };
         self.pending_dist_spawn_monitors.remove(at);
-        true
-    }
-
-    /// Retire one exact pending ordinary monitor after its DOWN commits.
-    #[doc(hidden)]
-    pub fn commit_selected_nodedown_pending_monitor(
-        &mut self,
-        pending: &PendingDistMonitor,
-    ) -> bool {
-        let Some(at) = self.pending_dist_monitors.iter().position(|entry| {
-            entry.watcher == pending.watcher
-                && entry.target == pending.target
-                && entry.ref_ == pending.ref_
-        }) else {
-            return false;
-        };
-        self.pending_dist_monitors.remove(at);
         true
     }
 

@@ -515,11 +515,11 @@ pub(crate) struct SelectedNodeDownSpawnReply {
     pub(crate) request_ref: dreamvm_term::Ref,
 }
 
-/// Durable non-spawn transaction for one selected node-down FIFO head.
+/// Durable transaction for one selected node-down FIFO head.
 ///
 /// The connection snapshot remains in the `DistEvent` itself. This holder
-/// retains scheduler-local relationship backstops and observer subscriptions
-/// before the first effect, then advances one exact destination per pass.
+/// retains exact-epoch spawn cleanup and observer subscriptions before the
+/// first effect, then advances one exact destination per pass.
 #[doc(hidden)]
 pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) node: erly_symbols::NodeName,
@@ -531,8 +531,6 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) connection_links: std::sync::Arc<[(DreamPid, DreamPid)]>,
     pub(crate) next_connection_link: usize,
     pub(crate) next_connection_monitor: usize,
-    pub(crate) backstop_links: Vec<(DreamPid, DreamPid)>,
-    pub(crate) next_backstop_link: usize,
     pub(crate) pending_spawn_monitors: Vec<dreamvm_process::PendingDistSpawnMonitor>,
     pub(crate) next_pending_spawn_monitor: usize,
     pub(crate) pending_spawn_replies: Vec<SelectedNodeDownSpawnReply>,
@@ -540,12 +538,6 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) noconnection_result: dreamvm_process::DistSpawnReplyResult,
     pub(crate) spawn_cleanups: Vec<Option<dreamvm_process::DistSpawnCleanupState>>,
     pub(crate) next_spawn_cleanup: usize,
-    pub(crate) pending_monitors: Vec<dreamvm_process::PendingDistMonitor>,
-    pub(crate) next_pending_monitor: usize,
-    pub(crate) pending_channel_monitors: Vec<dreamvm_term::Ref>,
-    pub(crate) next_pending_channel_monitor: usize,
-    pub(crate) inbound_name_monitors: Vec<(dreamvm_term::Ref, DreamPid)>,
-    pub(crate) next_inbound_name_monitor: usize,
     pub(crate) next_route: usize,
     pub(crate) route_end: usize,
     pub(crate) subscribers: Vec<SelectedNodeUpSubscriber>,

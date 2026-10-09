@@ -12154,8 +12154,6 @@ impl Scheduler {
             connection_links: Arc::from([]),
             next_connection_link: 0,
             next_connection_monitor: 0,
-            backstop_links: Vec::new(),
-            next_backstop_link: 0,
             pending_spawn_monitors: Vec::new(),
             next_pending_spawn_monitor: 0,
             pending_spawn_replies: Vec::new(),
@@ -12163,12 +12161,6 @@ impl Scheduler {
             noconnection_result: DistSpawnReplyResult::Refused(String::new()),
             spawn_cleanups: Vec::new(),
             next_spawn_cleanup: 0,
-            pending_monitors: Vec::new(),
-            next_pending_monitor: 0,
-            pending_channel_monitors: Vec::new(),
-            next_pending_channel_monitor: 0,
-            inbound_name_monitors: Vec::new(),
-            next_inbound_name_monitor: 0,
             next_route: usize::from(route_end != 0),
             route_end,
             subscribers: Vec::new(),
@@ -12190,39 +12182,18 @@ impl Scheduler {
         primary: bool,
         connection_links: &[(DreamPid, DreamPid)],
         connection_epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
-        connection_replaced: bool,
     ) -> Result<crate::io::PendingSelectedNodeDownFanout, ()> {
-        let replacement_active = connection_replaced
-            || connection_epoch.is_some_and(|old| {
-                self.kernel
-                    .state()
-                    .identity_domain()
-                    .connected_node_epoch(node.as_atom())
-                    .as_ref()
-                    .is_some_and(|current| current != old)
-            });
         let mut retained_connection_links = Vec::new();
         retained_connection_links
             .try_reserve_exact(connection_links.len())
             .map_err(|_| ())?;
         retained_connection_links.extend_from_slice(connection_links);
         let connection_links = Arc::<[(DreamPid, DreamPid)]>::from(retained_connection_links);
-        let mut backstop_count = Some(0usize);
         let mut subscriber_count = Some(0usize);
         let mut node_monitor_count = Some(0usize);
         let mut pending_spawn_reply_count = Some(0usize);
         self.kernel.visit_residents(|process| {
             if let Some(rare) = process.rare_opt() {
-                for remote in rare.links.iter().filter(|remote| {
-                    !replacement_active
-                        && remote.node_atom().as_str() == node.as_str()
-                        && !connection_links
-                            .iter()
-                            .any(|(local, candidate)| local == &process.pid && candidate == *remote)
-                }) {
-                    let _ = remote;
-                    backstop_count = backstop_count.and_then(|count| count.checked_add(1));
-                }
                 if notify_node_observers {
                     for watched in rare
                         .node_monitors
@@ -12256,17 +12227,12 @@ impl Scheduler {
                 }
             }
         });
-        let backstop_count = backstop_count.ok_or(())?;
         let subscriber_count = subscriber_count.ok_or(())?;
         let node_monitor_count = node_monitor_count.ok_or(())?;
         let pending_spawn_reply_count = pending_spawn_reply_count.ok_or(())?;
-        let mut backstop_links = Vec::new();
         let mut subscribers = Vec::new();
         let mut node_monitors = Vec::new();
         let mut pending_spawn_replies = Vec::new();
-        backstop_links
-            .try_reserve_exact(backstop_count)
-            .map_err(|_| ())?;
         subscribers
             .try_reserve_exact(subscriber_count)
             .map_err(|_| ())?;
@@ -12278,15 +12244,6 @@ impl Scheduler {
             .map_err(|_| ())?;
         self.kernel.visit_residents(|process| {
             if let Some(rare) = process.rare_opt() {
-                for remote in rare.links.iter().filter(|remote| {
-                    !replacement_active
-                        && remote.node_atom().as_str() == node.as_str()
-                        && !connection_links
-                            .iter()
-                            .any(|(local, candidate)| local == &process.pid && candidate == *remote)
-                }) {
-                    backstop_links.push((process.pid.clone(), remote.clone()));
-                }
                 if notify_node_observers {
                     for _ in rare
                         .node_monitors
@@ -12327,7 +12284,6 @@ impl Scheduler {
                 }
             }
         });
-        debug_assert_eq!(backstop_links.len(), backstop_count);
         debug_assert_eq!(subscribers.len(), subscriber_count);
         debug_assert_eq!(node_monitors.len(), node_monitor_count);
         debug_assert_eq!(pending_spawn_replies.len(), pending_spawn_reply_count);
@@ -12357,52 +12313,6 @@ impl Scheduler {
                 })
                 .cloned(),
         );
-        let pending_monitor_count = state
-            .pending_dist_monitors
-            .iter()
-            .filter(|entry| {
-                !replacement_active && entry.target.node_atom().as_str() == node.as_str()
-            })
-            .count();
-        let mut pending_monitors = Vec::new();
-        pending_monitors
-            .try_reserve_exact(pending_monitor_count)
-            .map_err(|_| ())?;
-        pending_monitors.extend(
-            state
-                .pending_dist_monitors
-                .iter()
-                .filter(|entry| {
-                    !replacement_active && entry.target.node_atom().as_str() == node.as_str()
-                })
-                .cloned(),
-        );
-        let pending_channel_monitor_count = state
-            .pending_off_vm_remote_channel_monitors
-            .iter()
-            .filter(|entry| {
-                !replacement_active && entry.target.node_atom().as_str() == node.as_str()
-            })
-            .count();
-        let mut pending_channel_monitors = Vec::new();
-        pending_channel_monitors
-            .try_reserve_exact(pending_channel_monitor_count)
-            .map_err(|_| ())?;
-        pending_channel_monitors.extend(
-            state
-                .pending_off_vm_remote_channel_monitors
-                .iter()
-                .filter(|entry| {
-                    !replacement_active && entry.target.node_atom().as_str() == node.as_str()
-                })
-                .map(|entry| entry.ref_.clone()),
-        );
-        let inbound_name_monitors = if replacement_active {
-            Vec::new()
-        } else {
-            state.snapshot_selected_inbound_name_monitors_for_peer(&node)?
-        };
-
         let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
             self.io
                 .dist_inbox_routes
@@ -12444,8 +12354,6 @@ impl Scheduler {
             connection_links,
             next_connection_link: 0,
             next_connection_monitor: 0,
-            backstop_links,
-            next_backstop_link: 0,
             pending_spawn_monitors,
             next_pending_spawn_monitor: 0,
             pending_spawn_replies,
@@ -12453,12 +12361,6 @@ impl Scheduler {
             noconnection_result,
             spawn_cleanups,
             next_spawn_cleanup: 0,
-            pending_monitors,
-            next_pending_monitor: 0,
-            pending_channel_monitors,
-            next_pending_channel_monitor: 0,
-            inbound_name_monitors,
-            next_inbound_name_monitor: 0,
             next_route,
             route_end,
             subscribers,
@@ -12706,7 +12608,6 @@ impl Scheduler {
                 primary,
                 connection_links,
                 connection_epoch,
-                connection_replaced,
             ) {
                 Ok(pending) => pending,
                 Err(()) => return Err(event),
@@ -12837,29 +12738,6 @@ impl Scheduler {
             }
         }
 
-        if let Some((local, remote)) = pending
-            .backstop_links
-            .get(pending.next_backstop_link)
-            .cloned()
-        {
-            let relationship = DistEvent::Exit {
-                to: local,
-                from: remote,
-                envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
-                    dreamvm_resources::SelectedEtfExitReason::Noconnection,
-                    None,
-                ),
-                link_exit: true,
-            };
-            if self.apply_selected_dist_event(relationship).is_err() {
-                self.io.pending_selected_nodedown = Some(pending);
-                return Err(event);
-            }
-            pending.next_backstop_link += 1;
-            self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
-        }
-
         if let Some(stale) = pending
             .pending_spawn_monitors
             .get(pending.next_pending_spawn_monitor)
@@ -12886,80 +12764,6 @@ impl Scheduler {
                 );
             }
             pending.next_pending_spawn_monitor += 1;
-            self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
-        }
-
-        if let Some(stale) = pending
-            .pending_monitors
-            .get(pending.next_pending_monitor)
-            .cloned()
-        {
-            if !settle_selected_nodedown_monitor_exit(
-                self.kernel.publish_selected_nodedown_pending_monitor(
-                    &stale,
-                    dreamvm_resources::SelectedEtfExitReason::Noconnection,
-                ),
-            ) {
-                self.io.pending_selected_nodedown = Some(pending);
-                return Err(event);
-            }
-            if !self
-                .kernel
-                .state_mut()
-                .commit_selected_nodedown_pending_monitor(&stale)
-            {
-                tracing::error!(
-                    target: "dreamvm_sched::distribution",
-                    "selected node-down pending-monitor source changed before commit"
-                );
-            }
-            pending.next_pending_monitor += 1;
-            self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
-        }
-
-        if let Some(ref_) = pending
-            .pending_channel_monitors
-            .get(pending.next_pending_channel_monitor)
-            .cloned()
-        {
-            if !settle_selected_nodedown_monitor_exit(
-                self.kernel.publish_selected_dist_channel_monitor_exit(
-                    &ref_,
-                    dreamvm_resources::SelectedEtfExitReason::Noconnection,
-                ),
-            ) {
-                self.io.pending_selected_nodedown = Some(pending);
-                return Err(event);
-            }
-            pending.next_pending_channel_monitor += 1;
-            self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
-        }
-
-        if let Some((ref_, _target)) = pending
-            .inbound_name_monitors
-            .get(pending.next_inbound_name_monitor)
-            .cloned()
-        {
-            match self
-                .kernel
-                .publish_selected_dist_name_demonitor(&pending.node, &ref_)
-            {
-                crate::process_kernel::SelectedInboundRelationshipPublication::Retry => {
-                    self.io.pending_selected_nodedown = Some(pending);
-                    return Err(event);
-                }
-                crate::process_kernel::SelectedInboundRelationshipPublication::Settled {
-                    incident,
-                } => {
-                    if let Some(incident) = incident {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                }
-            }
-            pending.next_inbound_name_monitor += 1;
             self.io.pending_selected_nodedown = Some(pending);
             return Err(event);
         }
@@ -18351,19 +18155,6 @@ mod resident_locality_tests {
                 .connected_node_epoch(node.as_atom())
                 .is_none()
         );
-        scheduler
-            .test_with_resident_mut_preserving_membership(&requester, |process| {
-                process
-                    .rare_mut()
-                    .links
-                    .insert(DreamPid::external(erly_symbols::Pid::new(
-                        node.as_atom().clone(),
-                        917,
-                        0,
-                        1,
-                    )));
-            })
-            .unwrap();
         let pending = scheduler
             .prepare_selected_nodedown_fanout(
                 node,
@@ -18373,13 +18164,8 @@ mod resident_locality_tests {
                 true,
                 &[],
                 Some(&epoch),
-                true,
             )
             .unwrap();
-        assert!(
-            pending.backstop_links.is_empty(),
-            "replacement source excludes name-wide backstops after its controller closes"
-        );
         assert_eq!(pending.pending_spawn_replies.len(), 1);
         assert_eq!(pending.pending_spawn_replies[0].request_ref, old_ref);
         assert_eq!(
@@ -18416,7 +18202,6 @@ mod resident_locality_tests {
                 true,
                 &[],
                 None,
-                false,
             )
             .unwrap();
         scheduler.io.pending_selected_nodedown = Some(pending);

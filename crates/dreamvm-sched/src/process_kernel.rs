@@ -62483,63 +62483,6 @@ impl ProcessKernel {
         self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged)
     }
 
-    /// Complete one monitor that was still waiting for distribution
-    /// admission when its peer went down.
-    ///
-    /// The pending target and the resident origin are both canonical identity
-    /// values. Qualifying them here avoids rebuilding the legacy wire-name
-    /// string during a retrying node-down fanout.
-    #[cfg(feature = "beam")]
-    pub(crate) fn publish_selected_nodedown_pending_monitor(
-        &mut self,
-        pending: &dreamvm_process::PendingDistMonitor,
-        reason: dreamvm_resources::SelectedEtfExitReason,
-    ) -> SelectedInboundMonitorExitPublication {
-        let origin = self
-            .with_resident(&pending.watcher, |process| {
-                let rare = process.rare_opt()?;
-                Some((
-                    rare.monitors_out.get(&pending.ref_)?.clone(),
-                    rare.selected_monitor_tags.contains_key(&pending.ref_),
-                ))
-            })
-            .flatten();
-        let Some((origin, tagged)) = origin else {
-            return SelectedInboundMonitorExitPublication::Settled {
-                retirement_incident: false,
-                incident: None,
-            };
-        };
-        let object = match (origin, &pending.target) {
-            (
-                dreamvm_process::OutgoingMonitorTarget::Pid(stored),
-                dreamvm_process::DistMonitorTarget::Pid(expected),
-            ) if &stored == expected => dreamvm_process::signal_queue::MonitorObject::Pid(stored),
-            (
-                dreamvm_process::OutgoingMonitorTarget::Name { name, node, .. },
-                dreamvm_process::DistMonitorTarget::Name {
-                    name: expected_name,
-                    node: expected_node,
-                },
-            ) if name.atom() == expected_name && node.atom() == expected_node => {
-                dreamvm_process::signal_queue::MonitorObject::Name { name, node }
-            }
-            _ => {
-                return SelectedInboundMonitorExitPublication::Settled {
-                    retirement_incident: false,
-                    incident: None,
-                };
-            }
-        };
-        self.publish_selected_dist_monitor_exit_object(
-            &pending.watcher,
-            &pending.ref_,
-            object,
-            reason,
-            tagged,
-        )
-    }
-
     #[cfg(feature = "beam")]
     fn publish_selected_dist_monitor_exit_object(
         &mut self,
