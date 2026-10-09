@@ -3874,6 +3874,67 @@ pub struct PreparedTermBuildPlan {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Inert custody of one original source-free semantic build recipe.
+///
+/// Moving this payload does not qualify its local-root ordinals against any
+/// heap. The destination must restore the ordinary thread-bound plan and
+/// supply its complete qualified root inventory before normal preparation.
+/// Retained backing, graph storage and their original allocators move intact.
+#[doc(hidden)]
+#[must_use = "a transferred term build recipe must restore or retire"]
+pub struct PreparedTermBuildPlanTransfer {
+    cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
+    values: BuildVec<TermBuildValue>,
+    nodes: BuildVec<TermBuildNode>,
+    root: usize,
+    local_root_count: usize,
+    node_placements: BuildBox<TermBuildNodePlacement>,
+    direct_starts: BuildBox<DirectStartShape>,
+    direct_words: usize,
+    allocation_words: usize,
+    cold_descriptors: usize,
+    young_binary_words: usize,
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<PreparedTermBuildPlanTransfer>();
+};
+
+impl PreparedTermBuildPlanTransfer {
+    /// Restore the original recipe without allocating or qualifying source roots.
+    #[must_use]
+    pub fn restore(self) -> PreparedTermBuildPlan {
+        let Self {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            local_root_count,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+        } = self;
+        PreparedTermBuildPlan {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            local_root_count,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+
 // Borrow-only inputs shared by original and destination-resolved precharge.
 struct TermBuildChargeView<'plan> {
     nodes: &'plan [TermBuildNode],
@@ -11942,6 +12003,29 @@ pub struct RegionSetPinnedTerm {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Inert custody of a pin while its complete resident owner changes thread.
+///
+/// This move-only carrier exposes no word, projection, or publication API.
+/// It does not retain the heap and can rejoin only the exact original owner
+/// generation and publication epoch. The caller must move the complete resident
+/// and its inventoried heap separately before resuming any operation.
+#[doc(hidden)]
+#[must_use = "a transferred pin must rejoin its original owner or retire"]
+pub struct RegionSetPinnedTermTransfer {
+    stamp: PublicationTargetReceipt,
+    word: ExecutionWord,
+}
+
+/// Why a pin cannot enter or leave inert transfer custody.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetPinnedTermTransferRejection {
+    /// The scheduler lease does not qualify the original term domain.
+    TermDomain(TermDomainClockRejection),
+    /// The original pin no longer qualifies the exact owner publication.
+    Pin(RegionSetPinnedTermBatchRejection),
+}
+
 /// Exact transaction-local resident root words with retained allocation origin.
 ///
 /// A fitting append only borrows these words. A capacity miss or refusal keeps
@@ -18485,6 +18569,66 @@ pub struct SelectedTermBuildSession {
     seal: Option<SelectedTermBuildSeal>,
 }
 
+/// Move-only inert custody of one partial selected semantic recipe build.
+///
+/// Branded handles, pending opcode work, partial sealing, retained backing and
+/// their allocation origins move together. No builder operation, term word,
+/// heap coordinate or destination authority is exposed. Restoration recovers
+/// the original thread-bound session and its private handles without allocation.
+/// The caller must retain the same immutable recipe and exact source cohort;
+/// destination installation still requires ordinary complete-root admission.
+#[doc(hidden)]
+#[must_use = "a transferred partial build must restore or retire"]
+pub struct SelectedTermBuildSessionTransfer {
+    cohort_outputs: Option<PreparedTermBuildCohortOutputs>,
+    local_root_count: usize,
+    values: BuildVec<TermBuildValue>,
+    nodes: BuildVec<TermBuildNode>,
+    root: Option<usize>,
+    stack: BuildVec<BuiltTerm<'static>>,
+    pending: Option<SelectedTermBuildPending>,
+    seal: Option<SelectedTermBuildSeal>,
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<SelectedTermBuildSessionTransfer>();
+};
+
+impl SelectedTermBuildSessionTransfer {
+    /// Restore the same partial recipe and private handles on this thread.
+    ///
+    /// This move allocates nothing and qualifies no source or destination.
+    /// Continue only with the original recipe and source-cohort ordinals.
+    #[must_use]
+    pub fn restore(self) -> SelectedTermBuildSession {
+        let Self {
+            cohort_outputs,
+            local_root_count,
+            values,
+            nodes,
+            root,
+            stack,
+            pending,
+            seal,
+        } = self;
+        SelectedTermBuildSession {
+            builder: TermBuilder {
+                cohort_outputs,
+                local_root_count,
+                values,
+                nodes,
+                root,
+                _brand: PhantomData,
+                _thread_bound: PhantomData,
+            },
+            stack,
+            pending,
+            seal,
+        }
+    }
+}
+
 struct SelectedTermBuildSeal {
     root: usize,
     marks: BuildVec<u8>,
@@ -19326,6 +19470,39 @@ pub enum SelectedTermBuildProgress {
 }
 
 impl SelectedTermBuildSession {
+    /// Move the whole partial build into inert custody without allocating.
+    ///
+    /// All branded handles stay private beside their original recipe fields.
+    /// The transfer grants no heap access or complete-root qualification.
+    #[must_use]
+    pub fn into_transfer(self) -> SelectedTermBuildSessionTransfer {
+        let Self {
+            builder,
+            stack,
+            pending,
+            seal,
+        } = self;
+        let TermBuilder {
+            cohort_outputs,
+            local_root_count,
+            values,
+            nodes,
+            root,
+            _brand: _,
+            _thread_bound: _,
+        } = builder;
+        SelectedTermBuildSessionTransfer {
+            cohort_outputs,
+            local_root_count,
+            values,
+            nodes,
+            root,
+            stack,
+            pending,
+            seal,
+        }
+    }
+
     /// Start one zero-root decoded graph build.
     #[must_use]
     pub fn new() -> Self {
@@ -19945,6 +20122,42 @@ impl Default for SelectedTermBuildSession {
 }
 
 impl PreparedTermBuildPlan {
+    /// Move this source-free recipe into inert custody without allocation.
+    ///
+    /// The original local-root roles and retained backing remain unchanged.
+    /// This operation grants no heap access or resident-transfer authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_transfer(self) -> PreparedTermBuildPlanTransfer {
+        let Self {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            local_root_count,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            _thread_bound: _,
+        } = self;
+        PreparedTermBuildPlanTransfer {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            local_root_count,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+        }
+    }
+
     /// Build one move-only semantic plan against an exact local root cohort.
     ///
     /// The higher-ranked brand prevents the builder, its root handles, and its
@@ -41398,6 +41611,89 @@ impl RegionSetOwner {
                 _thread_bound: PhantomData,
             },
         ))
+    }
+
+    /// Withdraw a pin into inert custody under its original owner and lease.
+    ///
+    /// No heap mutation, root remapping, or publication occurs. Refusal retains
+    /// the unchanged pin, and success preserves its original weak receipt.
+    ///
+    /// # Errors
+    /// Returns exact lease or pin refusal together with the original pin.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original pin"
+    )]
+    pub fn prepare_pinned_term_owner_transfer(
+        &self,
+        lease: &SchedulerTermLease,
+        pin: RegionSetPinnedTerm,
+    ) -> Result<
+        RegionSetPinnedTermTransfer,
+        (RegionSetPinnedTermTransferRejection, RegionSetPinnedTerm),
+    > {
+        if let Err(rejection) = self.validate_pin_transfer(lease, &pin) {
+            return Err((rejection, pin));
+        }
+        let RegionSetPinnedTerm {
+            stamp,
+            word,
+            _thread_bound: _,
+        } = pin;
+        Ok(RegionSetPinnedTermTransfer { stamp, word })
+    }
+
+    /// Restore a transferred pin after its original heap has been seated.
+    ///
+    /// Requalification preserves the original receipt instead of issuing a new
+    /// pin against a different heap or a changed publication.
+    ///
+    /// # Errors
+    /// Returns exact refusal with the unchanged transfer carrier.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original transfer carrier"
+    )]
+    pub fn restore_pinned_term_owner_transfer(
+        &self,
+        lease: &SchedulerTermLease,
+        transfer: RegionSetPinnedTermTransfer,
+    ) -> Result<
+        RegionSetPinnedTerm,
+        (
+            RegionSetPinnedTermTransferRejection,
+            RegionSetPinnedTermTransfer,
+        ),
+    > {
+        let RegionSetPinnedTermTransfer { stamp, word } = transfer;
+        let pin = RegionSetPinnedTerm {
+            stamp,
+            word,
+            _thread_bound: PhantomData,
+        };
+        if let Err(rejection) = self.validate_pin_transfer(lease, &pin) {
+            let RegionSetPinnedTerm {
+                stamp,
+                word,
+                _thread_bound: _,
+            } = pin;
+            return Err((rejection, RegionSetPinnedTermTransfer { stamp, word }));
+        }
+        Ok(pin)
+    }
+
+    fn validate_pin_transfer(
+        &self,
+        lease: &SchedulerTermLease,
+        pin: &RegionSetPinnedTerm,
+    ) -> Result<(), RegionSetPinnedTermTransferRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetPinnedTermTransferRejection::TermDomain)?;
+        self.validate_pinned_terms(&identity, core::iter::once(pin))
+            .map_err(RegionSetPinnedTermTransferRejection::Pin)
     }
 
     /// Lend one transaction pin beside one sibling owner word.
@@ -85785,6 +86081,149 @@ mod tests {
                 }
             })
             .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn term_build_recipe_transfer_preserves_storage_and_qualified_root_roles() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let root = external_word(1);
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let retained = builder.existing(roots.get(0).unwrap())?;
+            let small = builder.small(7)?;
+            let tuple = builder.tuple(&[retained, retained, small])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        let values = plan.values.as_ptr() as usize;
+        let nodes = plan.nodes.as_ptr() as usize;
+        let transfer = plan.into_transfer();
+        let transfer = std::thread::spawn(move || {
+            let plan = transfer.restore();
+            assert_eq!(plan.values.as_ptr() as usize, values);
+            assert_eq!(plan.nodes.as_ptr() as usize, nodes);
+            plan.into_transfer()
+        })
+        .join()
+        .unwrap();
+        let prepared = transfer
+            .restore()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([root]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 0,
+                    old_binary_words: 0,
+                },
+                prepared,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |tuple| {
+                tuple
+                    .with_tuple_element(0, |left| {
+                        tuple
+                            .with_tuple_element(1, |right| {
+                                assert!(left.exact_equal(&right).unwrap());
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(2, |small| assert_eq!(small.as_small(), Some(7)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn pinned_term_owner_transfer_moves_with_the_same_heap() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let word = external_word(1);
+        let pin = owner
+            .with_owner_term_ref(word, |value| value.pin().unwrap())
+            .unwrap();
+        let transfer = owner
+            .prepare_pinned_term_owner_transfer(&domain.lease, pin)
+            .unwrap_or_else(|(rejection, _)| panic!("pin transfer: {rejection:?}"));
+        let before = owner.owner_identity().unwrap();
+        let lease = domain.owner.acquire_scheduler_lease().unwrap();
+        let owner = std::thread::spawn(move || {
+            let pin = owner
+                .restore_pinned_term_owner_transfer(&lease, transfer)
+                .unwrap_or_else(|(rejection, _)| panic!("pin restore: {rejection:?}"));
+            assert_eq!(owner.owner_identity().unwrap(), before);
+            owner
+                .with_owner_pinned_term_ref_pair(&pin, word, |left, right| {
+                    assert!(left.exact_equal(&right).unwrap());
+                })
+                .unwrap();
+            drop(pin);
+            owner
+        })
+        .join()
+        .unwrap();
+        assert_eq!(owner.owner_identity().unwrap(), before);
+        owner.close();
+    }
+
+    #[test]
+    fn pinned_term_owner_transfer_refuses_other_heaps_and_preserves_sources() {
+        let domain = Domain::new();
+        let foreign_domain = Domain::new();
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let pin = owner
+            .with_owner_term_ref(nil_word(), |value| value.pin().unwrap())
+            .unwrap();
+        let (rejection, pin) =
+            match owner.prepare_pinned_term_owner_transfer(&foreign_domain.lease, pin) {
+                Err(failure) => failure,
+                Ok(_) => panic!("a foreign lease cannot detach a pin"),
+            };
+        assert!(matches!(
+            rejection,
+            RegionSetPinnedTermTransferRejection::TermDomain(
+                TermDomainClockRejection::DomainMismatch
+            )
+        ));
+        let transfer = owner
+            .prepare_pinned_term_owner_transfer(&domain.lease, pin)
+            .unwrap_or_else(|(rejection, _)| panic!("source retry: {rejection:?}"));
+        let (rejection, transfer) =
+            match sibling.restore_pinned_term_owner_transfer(&domain.lease, transfer) {
+                Err(failure) => failure,
+                Ok(_) => panic!("an immediate word cannot disguise a different heap"),
+            };
+        assert!(matches!(
+            rejection,
+            RegionSetPinnedTermTransferRejection::Pin(RegionSetPinnedTermBatchRejection::Pin {
+                rejection: RegionSetPinnedTermRejection::OwnerGenerationMismatch,
+                ..
+            })
+        ));
+        let pin = owner
+            .restore_pinned_term_owner_transfer(&domain.lease, transfer)
+            .unwrap_or_else(|(rejection, _)| panic!("original owner retry: {rejection:?}"));
+        owner
+            .with_owner_pinned_term_ref_pair(&pin, nil_word(), |left, right| {
+                assert!(left.exact_equal(&right).unwrap());
+            })
+            .unwrap();
+        drop(pin);
+        sibling.close();
         owner.close();
     }
 

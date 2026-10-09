@@ -1,5 +1,26 @@
 # `dreamvm-term`
 
+An owner-checked pin transfer preserves the original weak publication receipt
+and captured word in move-only inert custody. It exposes no projection or
+publication API and retains no heap backing. Preparation and restoration use
+the ordinary pin validator; another heap, even in the same VM with an equal
+immediate, cannot requalify the receipt. Original pins remain thread-bound.
+The complete resident handoff must separately move and seat the original heap
+and root inventory before restoring these pins. This lower operation does not
+enable production resident movement or detach arbitrary yielding continuations.
+
+The source-free PreparedTermBuildPlan has separate inert transfer custody.
+Only its original recipe storage, local-root ordinals, retained immutable
+backing and allocation origins move. Restoration recovers the same thread-bound
+plan without allocation; it supplies no destination root map or installation
+authority. Ordinary preparation still seals the complete destination inventory.
+
+Partial selected build sessions also have inert transfer custody. It moves
+the original builder fields, private handles, pending opcode staging, map
+ordering and partial seal together. Restoration reinstates both builder
+markers without allocating; it grants no heap or destination authority.
+The caller retains the original immutable recipe and source-cohort ordinals.
+
 Rooted arithmetic comparison can discharge fitting resident tuples inside
 the original qualified semantic source loan using the existing immediate
 tuple-order helper. It preserves the original arithmetic relation, charged

@@ -1,5 +1,11 @@
 # dreamvm-gc
 
+The lexical ProcessTermScope forwards owner-checked pin transfer and restoration
+to the sole RegionSet owner. Refusal returns the unchanged original pin or
+transfer carrier; success preserves the original publication receipt without
+heap mutation or remapping. Complete resident and continuation transfer remains
+the scheduler's responsibility and is not enabled by this pin operation.
+
 Ordinary same-VM Fragment mailbox installation keeps the complete stopped-root
 inventory through the existing nonmoving tuple/cons append transaction. Fits
 retain the receiver backing and root coordinates. Ineligible graphs and

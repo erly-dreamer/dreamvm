@@ -5,8 +5,8 @@ use std::fmt;
 use dreamvm_term::{
     BuiltTerm, CanonicalMapBuildBudget, IdentityClassificationError, OwnedBinaryBytes,
     OwnedBitstringBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
-    SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildStep, TermBuilder,
-    VmIdentityDomain, VmIdentityError,
+    SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
+    SelectedTermBuildStep, TermBuilder, VmIdentityDomain, VmIdentityError,
 };
 use erly_etf::{Sign, Term};
 use erly_symbols::{Atom, ConstructionError, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -1665,7 +1665,7 @@ pub struct SelectedEtfTermBuildRecipe {
 /// term session while the recipe remains available for a complete retry.
 #[doc(hidden)]
 pub struct SelectedEtfPlanSession {
-    term: Option<SelectedTermBuildSession>,
+    term: Option<SelectedTermBuildSessionTransfer>,
     next: usize,
 }
 
@@ -1777,7 +1777,7 @@ impl SelectedEtfTermBuildRecipe {
     #[must_use]
     pub fn start_plan_session(&self) -> SelectedEtfPlanSession {
         SelectedEtfPlanSession {
-            term: Some(SelectedTermBuildSession::new()),
+            term: Some(SelectedTermBuildSession::new().into_transfer()),
             next: 0,
         }
     }
@@ -1796,117 +1796,122 @@ impl SelectedEtfTermBuildRecipe {
         session: &mut SelectedEtfPlanSession,
         max_ops: usize,
     ) -> Result<(Option<PreparedTermBuildPlan>, usize), RegionSetTermBuildRejection> {
-        let mut work = 0;
-        let budget = max_ops.max(1);
-        while session.next < self.ops.len() && work < budget {
-            let term = session
-                .term
-                .as_mut()
-                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            let step = match &self.ops[session.next] {
-                BuildOp::Nil => SelectedTermBuildStep::Nil,
-                BuildOp::Small(value) => SelectedTermBuildStep::Small(*value),
-                BuildOp::BigInt(sign, digits) => {
-                    let limbs = build_magnitude_limbs(digits)?;
-                    let progress = term.apply_bounded(
-                        SelectedTermBuildStep::IntegerMagnitude {
-                            negative: *sign == Sign::Negative,
-                            limbs: &limbs,
-                        },
-                        budget - work,
-                    )?;
-                    let SelectedTermBuildProgress::Complete { work: charged } = progress else {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    };
-                    session.next += 1;
-                    work += charged;
-                    continue;
-                }
-                BuildOp::Float(value) => SelectedTermBuildStep::Float(*value),
-                BuildOp::Atom(atom) => SelectedTermBuildStep::Atom(atom),
-                BuildOp::Binary(bytes) => SelectedTermBuildStep::Binary(bytes),
-                BuildOp::BitBinary(bytes, bit_len) => SelectedTermBuildStep::BitBinary {
-                    bytes,
-                    bit_len: *bit_len,
-                },
-                BuildOp::Pid(pid) => SelectedTermBuildStep::Pid(pid),
-                BuildOp::Port(port) => SelectedTermBuildStep::Port(port),
-                BuildOp::Reference(reference) => SelectedTermBuildStep::Reference(reference),
-                BuildOp::MagicReference(reference, payload) => {
-                    SelectedTermBuildStep::MagicReference { reference, payload }
-                }
-                BuildOp::Tuple(count) => SelectedTermBuildStep::Tuple(*count),
-                BuildOp::List(count) => SelectedTermBuildStep::List(*count),
-                BuildOp::Map(count) => SelectedTermBuildStep::Map {
-                    pair_count: *count,
-                    budget: self.map_budget(*count)?,
-                },
-                BuildOp::NativeRecord {
-                    module,
-                    name,
-                    is_exported,
-                    field_names,
-                } => SelectedTermBuildStep::NativeRecord {
-                    module,
-                    name,
-                    is_exported: *is_exported,
-                    field_names,
-                },
-                BuildOp::ExternalFun {
-                    module,
-                    function,
-                    arity,
-                } => SelectedTermBuildStep::ExternalFun {
-                    module,
-                    function,
-                    arity: *arity,
-                },
-                BuildOp::LocalFun {
-                    module,
-                    creator,
-                    arity,
-                    index,
-                    old_index,
-                    old_uniq,
-                    new_uniq,
-                    environment_count,
-                } => SelectedTermBuildStep::LocalFun {
-                    module,
-                    creator,
-                    arity: *arity,
-                    index: *index,
-                    old_index: *old_index,
-                    old_uniq: *old_uniq,
-                    new_uniq: *new_uniq,
-                    environment_count: *environment_count,
-                },
-            };
-            match term.apply_bounded(step, budget - work)? {
-                SelectedTermBuildProgress::Pending { work: charged } => {
-                    work += charged;
-                    break;
-                }
-                SelectedTermBuildProgress::Complete { work: charged } => {
-                    session.next += 1;
-                    work += charged;
+        let mut term = session
+            .term
+            .take()
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            .restore();
+        let result = (|| {
+            let mut work = 0;
+            let budget = max_ops.max(1);
+            while session.next < self.ops.len() && work < budget {
+                let term = &mut term;
+                let step = match &self.ops[session.next] {
+                    BuildOp::Nil => SelectedTermBuildStep::Nil,
+                    BuildOp::Small(value) => SelectedTermBuildStep::Small(*value),
+                    BuildOp::BigInt(sign, digits) => {
+                        let limbs = build_magnitude_limbs(digits)?;
+                        let progress = term.apply_bounded(
+                            SelectedTermBuildStep::IntegerMagnitude {
+                                negative: *sign == Sign::Negative,
+                                limbs: &limbs,
+                            },
+                            budget - work,
+                        )?;
+                        let SelectedTermBuildProgress::Complete { work: charged } = progress else {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        };
+                        session.next += 1;
+                        work += charged;
+                        continue;
+                    }
+                    BuildOp::Float(value) => SelectedTermBuildStep::Float(*value),
+                    BuildOp::Atom(atom) => SelectedTermBuildStep::Atom(atom),
+                    BuildOp::Binary(bytes) => SelectedTermBuildStep::Binary(bytes),
+                    BuildOp::BitBinary(bytes, bit_len) => SelectedTermBuildStep::BitBinary {
+                        bytes,
+                        bit_len: *bit_len,
+                    },
+                    BuildOp::Pid(pid) => SelectedTermBuildStep::Pid(pid),
+                    BuildOp::Port(port) => SelectedTermBuildStep::Port(port),
+                    BuildOp::Reference(reference) => SelectedTermBuildStep::Reference(reference),
+                    BuildOp::MagicReference(reference, payload) => {
+                        SelectedTermBuildStep::MagicReference { reference, payload }
+                    }
+                    BuildOp::Tuple(count) => SelectedTermBuildStep::Tuple(*count),
+                    BuildOp::List(count) => SelectedTermBuildStep::List(*count),
+                    BuildOp::Map(count) => SelectedTermBuildStep::Map {
+                        pair_count: *count,
+                        budget: self.map_budget(*count)?,
+                    },
+                    BuildOp::NativeRecord {
+                        module,
+                        name,
+                        is_exported,
+                        field_names,
+                    } => SelectedTermBuildStep::NativeRecord {
+                        module,
+                        name,
+                        is_exported: *is_exported,
+                        field_names,
+                    },
+                    BuildOp::ExternalFun {
+                        module,
+                        function,
+                        arity,
+                    } => SelectedTermBuildStep::ExternalFun {
+                        module,
+                        function,
+                        arity: *arity,
+                    },
+                    BuildOp::LocalFun {
+                        module,
+                        creator,
+                        arity,
+                        index,
+                        old_index,
+                        old_uniq,
+                        new_uniq,
+                        environment_count,
+                    } => SelectedTermBuildStep::LocalFun {
+                        module,
+                        creator,
+                        arity: *arity,
+                        index: *index,
+                        old_index: *old_index,
+                        old_uniq: *old_uniq,
+                        new_uniq: *new_uniq,
+                        environment_count: *environment_count,
+                    },
+                };
+                match term.apply_bounded(step, budget - work)? {
+                    SelectedTermBuildProgress::Pending { work: charged } => {
+                        work += charged;
+                        break;
+                    }
+                    SelectedTermBuildProgress::Complete { work: charged } => {
+                        session.next += 1;
+                        work += charged;
+                    }
                 }
             }
+            if session.next != self.ops.len() {
+                return Ok((None, work));
+            }
+            if work == budget {
+                return Ok((None, work));
+            }
+            let term = &mut term;
+            let (plan, charged) = term.finish_bounded(budget - work)?;
+            Ok((plan, work + charged))
+        })();
+        // One custody transition per scheduler slice, including typed refusal.
+        // The immutable recipe remains the retry authority; an error still
+        // requires discarding this partial attempt and starting a fresh one.
+        if !matches!(&result, Ok((Some(_), _))) {
+            session.term = Some(term.into_transfer());
         }
-        if session.next != self.ops.len() {
-            return Ok((None, work));
-        }
-        if work == budget {
-            return Ok((None, work));
-        }
-        let term = session
-            .term
-            .as_mut()
-            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        let (plan, charged) = term.finish_bounded(budget - work)?;
-        if plan.is_some() {
-            session.term = None;
-        }
-        Ok((plan, work + charged))
+        result
     }
 
     fn map_budget(
@@ -3226,16 +3231,22 @@ mod tests {
             };
             let mut session = recipe.start_plan_session();
             let mut paused_inside_op = false;
+            let mut moved_partial = false;
             loop {
                 let before = session.next;
                 let (plan, work) = recipe.resume_plan_session(&mut session, 7).unwrap();
                 assert!((1..=7).contains(&work));
                 paused_inside_op |= plan.is_none() && session.next == before;
+                if paused_inside_op && !moved_partial {
+                    session = std::thread::spawn(move || session).join().unwrap();
+                    moved_partial = true;
+                }
                 if plan.is_some() {
                     break;
                 }
             }
             assert!(paused_inside_op);
+            assert!(moved_partial);
             assert!(recipe.prepare_plan().is_ok());
         }
     }
@@ -3257,16 +3268,22 @@ mod tests {
             };
             let mut session = recipe.start_plan_session();
             let mut paused_inside_op = false;
+            let mut moved_partial = false;
             loop {
                 let before = session.next;
                 let (plan, work) = recipe.resume_plan_session(&mut session, 257).unwrap();
                 assert!((1..=257).contains(&work));
                 paused_inside_op |= plan.is_none() && session.next == before;
+                if paused_inside_op && !moved_partial {
+                    session = std::thread::spawn(move || session).join().unwrap();
+                    moved_partial = true;
+                }
                 if plan.is_some() {
                     break;
                 }
             }
             assert!(paused_inside_op);
+            assert!(moved_partial);
         }
     }
 
@@ -3290,6 +3307,9 @@ mod tests {
             assert!((1..=7).contains(&work));
             if plan.is_none() && session.next == recipe.ops.len() {
                 seal_yields += 1;
+                if seal_yields == 1 {
+                    session = std::thread::spawn(move || session).join().unwrap();
+                }
             }
             if plan.is_some() {
                 break;

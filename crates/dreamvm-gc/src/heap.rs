@@ -3338,6 +3338,53 @@ impl ProcessTermScope<'_> {
             .with_owner_pinned_term_ref_pair(pinned, sibling, read)
     }
 
+    /// Prepare inert pin custody for the complete resident-owner handoff.
+    ///
+    /// # Errors
+    /// Returns exact owner or lease refusal with the original unchanged pin.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err, reason = "refusal retains the original pin")]
+    pub fn prepare_pinned_term_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        pin: RegionSetPinnedTerm,
+    ) -> Result<
+        dreamvm_term::RegionSetPinnedTermTransfer,
+        (
+            dreamvm_term::RegionSetPinnedTermTransferRejection,
+            RegionSetPinnedTerm,
+        ),
+    > {
+        self.heap
+            .region_set
+            .prepare_pinned_term_owner_transfer(lease, pin)
+    }
+
+    /// Rejoin original pin custody after the same heap is seated.
+    ///
+    /// # Errors
+    /// Returns exact refusal with the original unchanged transfer carrier.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original carrier"
+    )]
+    pub fn restore_pinned_term_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        transfer: dreamvm_term::RegionSetPinnedTermTransfer,
+    ) -> Result<
+        RegionSetPinnedTerm,
+        (
+            dreamvm_term::RegionSetPinnedTermTransferRejection,
+            dreamvm_term::RegionSetPinnedTermTransfer,
+        ),
+    > {
+        self.heap
+            .region_set
+            .restore_pinned_term_owner_transfer(lease, transfer)
+    }
+
     /// Capture one lexical resident value for this call's terminal build.
     ///
     /// The returned pin is opaque, move-only, and accepted only by

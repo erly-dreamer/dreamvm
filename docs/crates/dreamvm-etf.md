@@ -50,7 +50,11 @@ passes between decode, callback completion, and mailbox publication.
   before the runtime accepts the stop action; it owns only atoms and a PID.
 - The selected decoder BIF resumes plan construction one postfix recipe
   operation per slice. Its term-owned builder session retains only opaque
-  portable handles across yields. Wide tuple, list, map-pair, and native-record
+  portable handles across yields. Between resume slices its entire partial
+  builder recipe stays in move-only inert transfer custody, including pending
+  staging and partial sealing. Each slice restores the original thread-bound
+  builder once and repacks on yield or typed refusal. The custody move allocates
+  nothing and supplies no destination inventory or heap authority. Wide tuple, list, map-pair, and native-record
   child staging and binary payload copying yield within an operation.
   Canonical-map merge ordering and key comparison also yield through the
   term-owned session. Its key-graph census advances through wide nested keys
