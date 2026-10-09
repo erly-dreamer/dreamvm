@@ -89,8 +89,10 @@ The seed retains one original allocation account through every scheduler it
 builds. The doc-hidden `Vm::with_atom_limit_and_accounting` and matching seed
 constructor accept a composition owner's account before constructing atoms,
 logging state, BIF tables, or the private runtime. Default constructors create
-fresh uncertified accounts. Neither path installs an allocator observer or
-certifies complete accounting coverage. Existing imported values retain their
+fresh uncertified accounts. Neither facade constructor installs an allocator
+observer or certifies complete accounting coverage by itself. The ordinary CLI
+does both before constructing the facade; generic embedding must supply its
+own qualified adapter. Existing imported values retain their
 physical allocation origins. Portable module loading enters the original Code
 context; construction and the scoped runtime and BEAM worker threads enter
 System, with process slices retaining their scheduler-owned category scopes.
@@ -233,7 +235,7 @@ and a scheduler whose test executable installs the observing System allocator.
 It certifies only that scheduler's completed test adapter, then checks the
 ordered categories, same-snapshot relationships, long list traversal, and
 error frames. It compares structural results rather than VM-dependent byte
-counts. Ordinary VM construction does not certify allocator coverage.
+counts. The facade constructors do not certify allocator coverage on their own.
 
 Five integration tests (`phase5_phoenix_boot`, `phase6_3_liveview_mount`,
 `phase6_endpoint_bind`, `phase6_endpoint_bind_https`,

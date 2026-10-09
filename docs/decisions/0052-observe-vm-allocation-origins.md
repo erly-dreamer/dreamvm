@@ -1,15 +1,16 @@
 # 0052: Observe VM allocation origins without replacing value owners
 
-Status: Accepted for runtime integration; global activation remains open
+Status: Accepted for runtime integration; ordinary CLI activation implemented
 Date: 2026-10-09
 
 Relates to: ADRs 0008, 0009, 0041, 0048, 0049, and 0051.
 
 ## Context
 
-The selected runtime reports `error:notsup` for `erlang:memory/{0,1}`.
-Complete allocator accounting is absent; occupied heap words, payload lengths,
-and host-global allocator statistics cannot implement its categories.
+Before this decision's production cut, the selected runtime reports
+`error:notsup` for `erlang:memory/{0,1}` because complete allocator accounting
+is absent. Occupied heap words, payload lengths, and host-global allocator
+statistics cannot implement its categories.
 
 Standard shared allocations and hash tables do not expose their complete
 requested layouts. Imported `Arc<[u8]>` backing must retain its original
@@ -146,8 +147,11 @@ before another installation qualification; do not activate the rejected cut.
 The production cut joins the allocating contexts, accounting owner, retained
 query, failure terminals, and public memory contract together. Do not activate
 an always-running observer whose counters have no complete query consumer.
-Until that cut is ready, keep the current explicit unsupported result and the
-existing selected C1 heap, execution-word, and root authority.
+The ordinary CLI now installs the sole provider, certifies its original VM
+account before construction, and supports the complete memory query. Generic
+embedding retains the explicit unsupported result until its own adapter proves
+actual global observation and complete original-account coverage. Integrated
+file 02 acceptance still requires the unchanged correctness and CPU gates.
 
 ## Provider-owned allocation handles
 
