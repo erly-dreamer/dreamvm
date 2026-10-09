@@ -265,9 +265,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         lease: &SchedulerTermLease,
     ) -> Result<Option<bool>, SelectedMatchSpecSourceFailure> {
         self.with_selected_match_spec_semantic(request, |semantic| {
-            semantic.finish_map_lookup(lease)
+            if !semantic.map_finish_pending() {
+                return Ok(None);
+            }
+            semantic.finish_map_lookup(lease).map(Some)
         })?
-        .map(Some)
         .map_err(|_| SelectedMatchSpecSourceFailure::SourceProjection)
     }
 
