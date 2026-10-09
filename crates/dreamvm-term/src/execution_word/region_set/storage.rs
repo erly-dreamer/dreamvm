@@ -11337,6 +11337,52 @@ fn reject_lexical_semantic_pair(
     Ok(None)
 }
 
+// OTP's Flat-map immediate lookup compares the stored key word directly.
+// Qualify each selected resident key before taking that same-VM shortcut;
+// boxed and other scalar families keep the ordinary semantic comparison.
+fn compare_flat_lookup_immediate_word(
+    owner: &RegionSetOwner,
+    source: &LiveB5Source<'_>,
+    wire_identity: &(Atom, u32),
+    map_word: ExecutionWord,
+    candidate: usize,
+    query: ExecutionWord,
+) -> Result<Option<bool>, PersistentMapRejection> {
+    if !is_immediate_execution_word(query) {
+        return Ok(None);
+    }
+    let live = LiveRegionSemanticSource {
+        owner,
+        source: LiveRegionSemanticStorage::Borrowed(source),
+        root: map_word,
+        local_node: wire_identity.0.clone(),
+        local_creation: wire_identity.1,
+    };
+    let Ok(DecodedExecutionWord::External(reference)) = map_word.decode() else {
+        return Ok(None);
+    };
+    let qualified = LiveRegionSemanticSource::qualified_descriptor(owner, source, reference)?;
+    if qualified.kind != DescriptorRecordKind::ResidentFlatMap {
+        return Ok(None);
+    }
+    let SemanticValue::Object(LiveSemanticObject::Resident(map)) = live.root_value()? else {
+        return Ok(None);
+    };
+    if !matches!(map, LiveResidentSemanticObject::Descriptor(reference)
+        if reference.kind == DescriptorRecordKind::ResidentFlatMap)
+    {
+        return Ok(None);
+    }
+    let candidate_word = live.resident_field_word(map, candidate)?;
+    if !is_immediate_execution_word(candidate_word) {
+        return Ok(None);
+    }
+    let SemanticValue::Scalar(_) = live.word_value(candidate_word)? else {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    };
+    Ok(Some(candidate_word.raw() == query.raw()))
+}
+
 // Discharge only fully qualified immediate tuple fields in the current
 // immutable lookup loan. Unsupported fields leave the retained task intact.
 fn compare_flat_lookup_immediate_tuple(
@@ -39158,6 +39204,168 @@ impl RegionSetOwner {
                         required_seen: 0,
                     },
                 );
+            }
+
+            // A qualified immediate Flat key uses OTP's same-word point
+            // comparison. Keep the existing membership cursor, selection
+            // receipt and pair task so a boxed candidate resumes unchanged.
+            if matches!(
+                purpose,
+                PreparedLexicalSemanticPurpose::MapMembership
+                    | PreparedLexicalSemanticPurpose::GetMapElements
+            ) && work_charged < work_budget
+                && workspace.semantic.scalar_cursor.is_none()
+                && workspace.semantic.pair_tasks.len() == 1
+                && let Some(source) = open_source.as_ref()
+                && let PreparedLexicalSemanticOperandRef::Resident(query) = right
+                && is_immediate_execution_word(query)
+                && let Some(membership) = workspace.semantic.map_membership
+                && let PreparedLexicalSemanticObjectLocus::RootedResident(map_role) = membership.map
+                && matches!(workspace.semantic.pair_tasks.last(),
+                    Some(PreparedLexicalSemanticPairTask::Values {
+                        left: PreparedLexicalSemanticValueLocus::Child { object, index },
+                        right: PreparedLexicalSemanticValueLocus::Root,
+                        relation: PreparedLexicalSemanticRelation::ExactEquality,
+                    }) if *object == membership.map && *index == membership.next_candidate)
+                && workspace
+                    .semantic
+                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft)
+                    .is_none()
+                && workspace
+                    .semantic
+                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight)
+                    .is_none()
+            {
+                let map_word = roots.word(map_role).ok_or_else(|| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                        ),
+                        work_charged,
+                    }
+                })?;
+                let attempt = (|| {
+                    if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
+                        workspace.semantic.revalidate_get_map_elements_selection(
+                            workspace.resident_publication.as_ref().ok_or(
+                                PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
+                            )?,
+                            capability.qualification(),
+                        )?;
+                    }
+                    let operation = workspace
+                        .semantic
+                        .operation
+                        .as_ref()
+                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+                    if operation.purpose != purpose {
+                        return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+                    }
+                    if !operation.identity.same_publication(
+                        workspace
+                            .resident_publication
+                            .as_ref()
+                            .expect("qualified publication"),
+                    ) {
+                        return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
+                    }
+                    if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                        return Err(
+                            PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged,
+                        );
+                    }
+                    if wire_identity.is_none() {
+                        wire_identity = Some(
+                            source
+                                .marker()
+                                .current_vm_wire_identity()
+                                .map_err(|_| {
+                                    map_lexical_semantic_rejection(
+                                        PersistentMapRejection::InvalidFragmentProjection,
+                                    )
+                                })?,
+                        );
+                    }
+                    compare_flat_lookup_immediate_word(
+                        self,
+                        source,
+                        wire_identity.as_ref().expect("captured wire identity"),
+                        map_word,
+                        membership.next_candidate,
+                        query,
+                    )
+                    .map_err(map_lexical_semantic_rejection)
+                })()
+                .map_err(|rejection| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(rejection),
+                        work_charged,
+                    }
+                })?;
+                if let Some(equal) = attempt {
+                    work_charged = work_charged.checked_add(1).ok_or_else(|| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                    if equal {
+                        workspace.semantic.pair_tasks.pop();
+                        if work_charged == work_budget {
+                            return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
+                                work_charged,
+                            });
+                        }
+                        let result = finish_lexical_semantic_pair(
+                            &mut workspace.semantic,
+                            purpose,
+                            PreparedLexicalSemanticRelation::ExactEquality,
+                        )
+                        .map_err(|rejection| {
+                            workspace.clear();
+                            PreparedMapUpdateCandidateSemanticFailure {
+                                rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                    rejection,
+                                ),
+                                work_charged,
+                            }
+                        })?;
+                        let PreparedLexicalSemanticResult::Membership(selected) = result else {
+                            unreachable!("a qualified lookup finishes its membership receipt");
+                        };
+                        return Ok(
+                            PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                                work_charged,
+                                selected,
+                            },
+                        );
+                    }
+                    let progress =
+                        reject_lexical_semantic_pair(&mut workspace.semantic, work_charged)
+                            .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
+                                rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                    rejection,
+                                ),
+                                work_charged,
+                            })?;
+                    if progress.is_some() {
+                        return Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                            work_charged,
+                            selected: None,
+                        });
+                    }
+                    if work_charged == work_budget {
+                        return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
+                            work_charged,
+                        });
+                    }
+                    continue;
+                }
             }
 
             // A Flat candidate with immediate tuple fields needs no extra
@@ -97956,6 +98164,155 @@ mod tests {
                 .finish_map_update_get_map_elements_selection(
                     &domain.lease,
                     91,
+                    &mut workspace,
+                    PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots),
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                    Some(0),
+                    None,
+                )
+                .unwrap();
+            let words = match owner
+                .try_install_resident_get_map_elements_selection(&domain.lease, selected)
+            {
+                Ok(Ok(words)) => words,
+                _ => panic!("resident selection must retain its exact value pin"),
+            };
+            assert_eq!(words.as_ref(), &[ExecutionWord::small(83).unwrap()]);
+        }
+        owner.close();
+    }
+
+    #[test]
+    fn flat_immediate_lookup_retains_mixed_key_cursor_and_value_receipt() {
+        let domain = Domain::new();
+        let qualification = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = qualification.lexical_semantic_capability();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let small = builder.small(1)?;
+            let big = builder.bigint(NumBigInt::from(1_u8) << 100)?;
+            let atom = builder.atom(Atom::known("b_var"))?;
+            let selected_value = builder.small(83)?;
+            let map = builder.canonical_map(
+                &[(small, small), (big, small), (atom, selected_value)],
+                CanonicalMapBuildBudget::new(
+                    3,
+                    3,
+                    100_000,
+                    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                ),
+            )?;
+            let output = builder.tuple(&[map, atom])?;
+            builder.select_result(output)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let roots = owner
+            .with_term_ref(&domain.lease, commit.exported_root, |term| {
+                [
+                    term.tuple_element_word(0).unwrap().unwrap(),
+                    term.tuple_element_word(1).unwrap().unwrap(),
+                ]
+            })
+            .unwrap();
+        for (purpose, budget) in [
+            (PreparedLexicalSemanticPurpose::MapMembership, 1),
+            (PreparedLexicalSemanticPurpose::GetMapElements, 1),
+            (PreparedLexicalSemanticPurpose::GetMapElements, 64),
+        ] {
+            let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            let mut semantic_roots = Vec::new();
+            let mut selected = None;
+            for _ in 0..128 {
+                use PreparedMapUpdateCandidateSemanticProgress as Progress;
+                let progress = owner
+                    .start_or_resume_map_update_semantic_pair(
+                        &domain.lease,
+                        92,
+                        &mut workspace,
+                        PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots),
+                        &capability,
+                        purpose,
+                        PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                        Some(0),
+                        None,
+                        PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                        Some(1),
+                        None,
+                        budget,
+                    )
+                    .unwrap();
+                match progress {
+                    Progress::Pending { work_charged } => assert!(work_charged <= budget),
+                    Progress::NeedPairCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap()
+                    }
+                    Progress::NeedResidentIdentityCapacity { .. } => workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap(),
+                    Progress::NeedResidentSemanticRoot { need, work_charged } => {
+                        assert!(work_charged <= budget);
+                        let source = PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots)
+                            .word(need.source_role())
+                            .unwrap();
+                        let mut child = ExecutionWord::nil();
+                        owner
+                            .fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                source,
+                                92,
+                                need.source_role(),
+                                &need,
+                                &mut child,
+                            )
+                            .unwrap();
+                        let role = roots.len() + semantic_roots.len();
+                        semantic_roots.push(child);
+                        workspace.bind_resident_semantic_root(&need, role).unwrap();
+                    }
+                    Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
+                        assert_eq!(duplicate_role + 1, roots.len() + semantic_roots.len());
+                        semantic_roots.pop();
+                    }
+                    Progress::ReadyMembership {
+                        selected: candidate,
+                        work_charged,
+                    } => {
+                        assert!(work_charged <= budget);
+                        selected = candidate;
+                        break;
+                    }
+                    other => panic!("immediate lookup returned {other:?}"),
+                }
+            }
+            assert_eq!(selected, Some(2));
+            if purpose == PreparedLexicalSemanticPurpose::MapMembership {
+                continue;
+            }
+            let selected = owner
+                .finish_map_update_get_map_elements_selection(
+                    &domain.lease,
+                    92,
                     &mut workspace,
                     PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots),
                     &capability,

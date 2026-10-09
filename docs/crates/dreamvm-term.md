@@ -288,6 +288,13 @@ Flat insertion preparation can decide that same scoped tuple order before
 publishing a candidate key root. Unsupported candidates retain the ordinary
 FlatEntry admission; promotion still publishes its required hash roots.
 
+An immediate Small, Atom or Nil Flat-map query checks each immediate stored
+key by its qualified same-VM word, matching OTP's immediate Flat lookup.
+The original membership cursor, work budget and GetMapElements value receipt
+remain the only progress and result authority. A boxed or other unsupported
+stored key resumes at that exact candidate in the generic semantic engine;
+the already checked prefix is not replayed.
+
 A semantic pair may skip a nested object visit after both rooted sources
 qualify the same resident owner and identical live word. Equality and ordering
 pop and charge only that pair task; other pending siblings still determine the
