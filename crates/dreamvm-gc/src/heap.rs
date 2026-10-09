@@ -8859,9 +8859,10 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
     /// Install one move-only detached value into one unpublished holder slot.
     ///
     /// Inline values mint directly in the already validated owner. A selected
-    /// Fragment value replaces the owner atomically while traversing only its
-    /// selected reachable graph. Both arms preserve the complete existing
-    /// root inventory and all five binary-vheap policy words on rejection.
+    /// Fragment installs only its reachable graph. Fitting tuple and cons
+    /// graphs preserve the backing; other imports replace it atomically.
+    /// Rejection preserves the complete existing root inventory and all five
+    /// binary-vheap policy words.
     ///
     /// # Errors
     ///
