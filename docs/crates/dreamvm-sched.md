@@ -1,5 +1,12 @@
 # dreamvm-sched
 
+Construction and scheduler drive enter the original VM allocation accounting
+owner in System context; a resident process slice enters Processes context.
+Nested contexts restore their predecessor on return and unwind. Siblings share
+the same owner, while independent constructors create independent accounts.
+Supplied atom storage retains its allocation origin. These joins neither certify
+complete allocation coverage nor activate a supported memory query.
+
 The original Port Home serves prim_inet async accept control without a
 provider-TLS lookup. It admits the response, listener operation, canonical
 child Port and derived empty locator before polling the captured host runtime.

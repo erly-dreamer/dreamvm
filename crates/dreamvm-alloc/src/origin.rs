@@ -85,27 +85,42 @@ impl Origin {
 }
 
 fn scoped<R>(origin: Option<Current>, f: impl FnOnce() -> R) -> R {
-    CURRENT.with(|current| {
-        let previous = current.replace(origin);
-        let _guard = ScopeGuard {
-            current,
-            previous,
-            _not_send: PhantomData,
-        };
-        f()
-    })
+    let _guard = enter(origin);
+    f()
 }
-struct ScopeGuard<'a> {
-    current: &'a RefCell<Option<Current>>,
+
+fn enter(origin: Option<Current>) -> AccountingScopeGuard {
+    let previous = CURRENT.with(|current| current.replace(origin));
+    AccountingScopeGuard {
+        previous,
+        _not_send: PhantomData,
+    }
+}
+
+/// Owned thread-bound guard restoring the preceding allocation context.
+///
+/// Drop nested guards in reverse entry order on their originating thread. The
+/// guard retains the original previous owner/category and contains no borrowed
+/// token or self-reference. It must end before asynchronous suspension.
+#[must_use = "dropping the guard immediately restores the previous context"]
+pub struct AccountingScopeGuard {
     previous: Option<Current>,
     _not_send: PhantomData<Rc<()>>,
 }
-impl Drop for ScopeGuard<'_> {
+impl std::fmt::Debug for AccountingScopeGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountingScopeGuard")
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for AccountingScopeGuard {
     fn drop(&mut self) {
-        let retired = self.current.replace(self.previous.take());
-        // Release handles after the RefCell loan. Their final account storage
-        // is Host-origin and therefore cannot recurse into charged accounting.
-        drop(retired);
+        let previous = self.previous.take();
+        let displaced = CURRENT.try_with(|current| current.replace(previous));
+        // Release displaced handles after the RefCell loan. If TLS has already
+        // been destroyed, try_with drops the uncalled closure and its previous
+        // context offloan; final allocation release needs no TLS at all.
+        drop(displaced);
     }
 }
 
@@ -169,19 +184,16 @@ struct Current {
 pub(crate) fn host_scope<R>(f: impl FnOnce() -> R) -> R {
     scoped(None, f)
 }
-pub(crate) fn context_scope<R>(
+pub(crate) fn enter_context(
     context: crate::AccountingContext,
     origin: Origin,
-    f: impl FnOnce() -> R,
-) -> R {
-    scoped(
-        Some(Current {
-            origin,
-            context: Some(context),
-        }),
-        f,
-    )
+) -> AccountingScopeGuard {
+    enter(Some(Current {
+        origin,
+        context: Some(context),
+    }))
 }
+
 pub(crate) fn capture_context() -> Option<crate::AccountingContext> {
     CURRENT
         .try_with(|current| {

@@ -2074,6 +2074,10 @@ impl Scheduler {
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         runtime_limits: SchedulerRuntimeLimits,
     ) -> Result<Self, dreamvm_timer::ClockError> {
+        let accounting = dreamvm_alloc::VmAccounting::new();
+        let _accounting_scope = accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         let clock = Arc::new(dreamvm_timer::VmClock::new(
             dreamvm_timer::TimeWarpMode::Multi,
         )?);
@@ -2084,7 +2088,7 @@ impl Scheduler {
             environment,
             native_code_service,
             runtime_limits,
-            clock,
+            (clock, accounting),
         ))
     }
 
@@ -2097,6 +2101,30 @@ impl Scheduler {
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         clock: Arc<dreamvm_timer::VmClock>,
     ) -> Self {
+        Self::with_environment_clock_native_code_service_and_accounting(
+            atom_table,
+            bif_table,
+            environment,
+            native_code_service,
+            clock,
+            dreamvm_alloc::VmAccounting::new(),
+        )
+    }
+
+    /// Construct with the original boot accounting owner and qualified clock.
+    /// Supplied atom storage keeps its original allocation attribution.
+    #[doc(hidden)]
+    pub fn with_environment_clock_native_code_service_and_accounting(
+        atom_table: AtomTable,
+        bif_table: BifTable,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        clock: Arc<dreamvm_timer::VmClock>,
+        accounting: dreamvm_alloc::VmAccounting,
+    ) -> Self {
+        let _accounting_scope = accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         Self::build_with_clock(
             Arc::new(atom_table),
             bif_table,
@@ -2104,7 +2132,7 @@ impl Scheduler {
             Some(environment),
             native_code_service,
             SchedulerRuntimeLimits::default(),
-            clock,
+            (clock, accounting),
         )
     }
 
@@ -2115,8 +2143,12 @@ impl Scheduler {
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         runtime_limits: SchedulerRuntimeLimits,
-        clock: Arc<dreamvm_timer::VmClock>,
+        clock_and_accounting: (Arc<dreamvm_timer::VmClock>, dreamvm_alloc::VmAccounting),
     ) -> Self {
+        let (clock, accounting) = clock_and_accounting;
+        let _accounting_scope = accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         // Host filesystem probes belong to VM setup, before any BEAM process
         // can occupy this scheduler. `system_info/1` reads the cached snapshot.
         dreamvm_interp::warm_host_system_info();
@@ -2158,12 +2190,13 @@ impl Scheduler {
         let environment = environment
             .unwrap_or_else(|| Arc::new(dreamvm_resources::env_store::EnvStore::from_host()));
         let vm_registries = Arc::new(
-            VmRegistries::with_spawn_defaults_environment_identity_and_clock(
+            VmRegistries::with_spawn_defaults_environment_identity_clock_and_accounting(
                 spawn_defaults,
                 environment,
                 state.identity_domain().clone(),
                 clock,
                 state.clock_monitor_registry(),
+                accounting,
             ),
         );
         let module_registry = crate::module_registry::ModuleRegistry::new(
@@ -2498,6 +2531,12 @@ impl Scheduler {
     /// on an owner no other thread can yet observe, so a miss is an internal
     /// publication invariant failure.
     pub fn new_sibling(&self, id: SchedulerId) -> Self {
+        let _accounting_scope = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         let env = Arc::clone(&self.env);
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);

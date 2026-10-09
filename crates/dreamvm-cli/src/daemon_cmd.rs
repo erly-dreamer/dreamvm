@@ -2161,12 +2161,18 @@ fn run_inner(
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
     let memory_limit = dreamvm_config::read_memory_limit();
+    let memory_accounting = dreamvm_alloc::VmAccounting::new();
+    let _boot_accounting = memory_accounting
+        .context(dreamvm_alloc::AllocationCategory::System)
+        .enter();
+    let atom_table_size = extract_atom_table_size(&args, pre_effective_vm_args);
+    let atom_table = memory_accounting
+        .context(dreamvm_alloc::AllocationCategory::Atom)
+        .with_scope(|| configured_atom_table(atom_table_size, memory_limit))?;
     let resources = VmResourceSnapshot {
-        atom_table: configured_atom_table(
-            extract_atom_table_size(&args, pre_effective_vm_args),
-            memory_limit,
-        )?,
+        atom_table,
         memory_limit,
+        memory_accounting,
     };
 
     // 2b. Install the tracing subscriber with the resolved output format.
@@ -2417,14 +2423,21 @@ fn run_node_on_scheduler_thread(
         .name("dreamvm-scheduler".into())
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
-            let result = runtime.block_on(run_node(
-                args,
-                config,
-                release_layout,
-                panic_capture,
-                composition,
-                resources,
-            ));
+            let accounting = resources
+                .memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::System);
+            let result = runtime.block_on(async {
+                let future = run_node(
+                    args,
+                    config,
+                    release_layout,
+                    panic_capture,
+                    composition,
+                    resources,
+                );
+                tokio::pin!(future);
+                std::future::poll_fn(|cx| accounting.poll(future.as_mut(), cx)).await
+            });
 
             // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir`
             // with no Elixir install -> `elixir:start_cli/0` undef) can leave
@@ -4058,6 +4071,7 @@ async fn run_node(
     let VmResourceSnapshot {
         atom_table,
         memory_limit,
+        memory_accounting,
     } = resources;
     // Effective vm.args path: CLI `--vm-args` wins; fall back to the
     // release-discovered vm.args (when a layout was found). This is the same
@@ -4181,12 +4195,13 @@ async fn run_node(
         Some(dreamvm_jit_cranelift::native_code_service_factory().build(plan))
     });
     let clock = prepare_vm_clock(&args, effective_vm_args)?;
-    let mut scheduler = Scheduler::with_environment_clock_and_native_code_service(
+    let mut scheduler = Scheduler::with_environment_clock_native_code_service_and_accounting(
         atom_table,
         bif_table,
         environment,
         native_code_service,
         clock,
+        memory_accounting,
     );
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
@@ -8492,6 +8507,7 @@ fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) 
 struct VmResourceSnapshot {
     atom_table: AtomTable,
     memory_limit: Option<dreamvm_config::MemoryLimit>,
+    memory_accounting: dreamvm_alloc::VmAccounting,
 }
 
 /// Builds the VM atom table from an explicit `+t` value or the cgroup advisory.

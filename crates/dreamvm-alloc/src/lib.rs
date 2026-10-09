@@ -17,5 +17,5 @@ pub use accounting::{
     AccountingContext, AccountingError, AllocationCategory, AllocationSnapshot, GlobalObservation,
     VmAccounting, capture_context, with_current_category,
 };
-pub use origin::{Origin, OriginAccount, OriginSnapshot};
+pub use origin::{AccountingScopeGuard, Origin, OriginAccount, OriginSnapshot};
 pub use provider::Allocator;

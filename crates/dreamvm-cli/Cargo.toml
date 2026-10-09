@@ -67,6 +67,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 # layer 9 (a same-layer cli->node DAG edge per ADR 0001), all downward or
 # same-layer from the CLI at layer 9. (application/ets are reachable
 # transitively via sched; the CLI never names them directly.)
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-node = { path = "../dreamvm-node" }

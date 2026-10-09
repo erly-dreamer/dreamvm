@@ -2686,6 +2686,14 @@ before category, element, or improper-tail validation; other shapes raise
 `badarg`. The native memory diagnostic service remains a separate aggregate
 of VM-tracked process state, not the complete Erlang allocator query.
 
+The selected memory continuation is ready to consume one closed nine-value
+snapshot from the exact current VM. Its query accessor remains unavailable
+until process-used and atom-used ownership joins the allocated categories, so
+the public calls still return `notsup`. Once available, the continuation keeps
+one snapshot across destination retries; a bounded two-pass list build keeps
+input order and duplicates, while a retained improper tail uses the qualified
+private `memory_1/2` exception terminal. No partial category result publishes.
+
 Accounting must follow the lifetime of the allocating owner, including
 unpublished transaction candidates, shared backing, resize, and final release.
 The B5 heap exposes its exact published requested layout extent, but that

@@ -2410,6 +2410,7 @@ fn plan_running_gc_roots(
 /// The snapshots retain existing handles and attribution identities only.
 /// They contain no resident word or lease and stay on the calling thread.
 struct VmGlobalGuard {
+    _accounting: dreamvm_alloc::AccountingScopeGuard,
     vm: Option<Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>>,
     clock: Option<Arc<dreamvm_timer::VirtualClock>>,
     vm_clock: Option<Arc<dreamvm_timer::VmClock>>,
@@ -2476,8 +2477,11 @@ impl std::ops::DerefMut for SchedulerDriveContext<'_> {
 }
 
 impl VmGlobalGuard {
-    fn snapshot() -> Self {
+    fn snapshot(accounting: &dreamvm_alloc::VmAccounting) -> Self {
         Self {
+            _accounting: accounting
+                .context(dreamvm_alloc::AllocationCategory::System)
+                .enter(),
             vm: dreamvm_bif_erlang::vm_registries::snapshot_current_vm(),
             clock: dreamvm_timer::snapshot_virtual_clock(),
             vm_clock: dreamvm_timer::snapshot_vm_clock(),
@@ -3932,7 +3936,7 @@ impl Scheduler {
     /// registry set/clear cycle on every process slot. The test path
     /// (`run_one`) installs its own guard internally.
     fn install_vm_globals(&self) -> VmGlobalGuard {
-        let guard = VmGlobalGuard::snapshot();
+        let guard = VmGlobalGuard::snapshot(&self.env.vm_registries.memory_accounting);
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         dreamvm_timer::set_vm_clock(Arc::clone(&self.env.vm_registries.clock));
         // Pillar-3 virtual clock: only a test-capability VM installs one, so a
@@ -4749,6 +4753,11 @@ impl Scheduler {
                 return RunResult::TraceLifecycleWait;
             }
             let trace_lifecycle_progress = trace_lifecycle_request.is_some();
+            let process_accounting = self
+                .env
+                .vm_registries
+                .memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::Processes);
             let selected_system_monitor_sender = self.host_op_sender();
             let (kernel, slot) = self.split_beam_slot_driver();
 
@@ -9912,6 +9921,7 @@ impl Scheduler {
                 );
                 (slot_result, post_effect)
             };
+            let process_scope = process_accounting.enter();
             let driven = match &resuming_slot {
                 Some(state) => kernel.drive_same_beam_slot(
                     &state.0,
@@ -9934,6 +9944,9 @@ impl Scheduler {
                     halt_cleanup,
                 ),
             };
+            // Post-lease scheduler work has the same System attribution on
+            // immediate completion and deferred profile-delivery retries.
+            drop(process_scope);
             if let Some(continuation) = next_same_slot.borrow_mut().take() {
                 assert!(
                     matches!(&driven, Ok(Some(_))),

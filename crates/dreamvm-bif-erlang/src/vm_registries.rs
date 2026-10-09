@@ -426,6 +426,9 @@ pub struct CookieStore {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// Original allocation accounting owner, shared by every sibling scheduler.
+    /// Complete context and used-block qualification precede query support.
+    pub memory_accounting: dreamvm_alloc::VmAccounting,
     /// The sole paired clock shared by this VM and all sibling schedulers.
     pub clock: Arc<dreamvm_timer::VmClock>,
     /// Exact VM clock-monitor locator cohort shared with the process owner.
@@ -874,6 +877,12 @@ type SystemMonitorReceiverLiveness = Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Se
 type SystemProfilePortLiveness = Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>;
 
 impl VmRegistries {
+    /// Complete captured memory record, unavailable until every context and
+    /// used-block owner is qualified. Allocated counters alone are insufficient.
+    pub(crate) fn selected_memory_snapshot(&self) -> Option<dreamvm_error::YieldingMemoryRecord> {
+        None
+    }
+
     /// Assign one global order after a selected profile event is captured.
     ///
     /// # Panics
@@ -1365,107 +1374,142 @@ impl VmRegistries {
         clock: Arc<dreamvm_timer::VmClock>,
         clock_monitors: Arc<dreamvm_process::clock_monitor::ClockMonitorRegistry>,
     ) -> Self {
-        let atomics_magic_references =
-            crate::erts_internal::AtomicsMagicReferenceDomain::new(identity_domain.clone());
-        let counters_magic_references =
-            crate::counters::CountersMagicReferenceDomain::new(identity_domain.clone());
-        Self {
-            clock_monitors,
-            unique_integer_counter: AtomicU64::new(1),
-            identity_domain: identity_domain.clone(),
-            counters_magic_references,
-            atomics_magic_references,
-            blocking_pool: Arc::new(
-                dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
-            ),
-            prepared_code: crate::prepared_code::PreparedCodeRegistry::with_identity(
-                &identity_domain,
-            ),
-            regex_programs: crate::regex_registry::RegexRegistry::with_identity(&identity_domain),
-            gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
-            runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
-            scheduler_bindings: dreamvm_process::SchedulerBindings::default(),
-            system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),
+        Self::with_spawn_defaults_environment_identity_clock_and_accounting(
             spawn_defaults,
-            cookies: RwLock::new(CookieStore::default()),
-            is_alive: std::sync::atomic::AtomicBool::new(false),
-            debugger_enabled: AtomicBool::new(false),
-            virtual_clock: Arc::new(dreamvm_timer::VirtualClock::for_vm_clock(Arc::clone(
-                &clock,
-            ))),
-            clock,
-            virtual_clock_capable: std::sync::atomic::AtomicBool::new(false),
-            test_capabilities: RwLock::new(Vec::new()),
-            live_node: RwLock::new(None),
-            node_name_domain: std::sync::atomic::AtomicU8::new(0),
-            trace: RwLock::new(SessionMap::default()),
-
-            selected_trace_session_retirements: std::sync::Mutex::new(
-                SelectedTraceSessionRetirements::default(),
-            ),
-
-            selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
-            node_creation: std::sync::atomic::AtomicU32::new(0),
-            node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
-            node_flag_queue: std::sync::Mutex::new(Vec::new()),
-            disconnect_queue: std::sync::Mutex::new(Vec::new()),
-            net_kernel_start_queue: Arc::new(crate::lifecycle::NetKernelStartQueue::new()),
-            net_kernel_stop_queue: Arc::new(crate::lifecycle::NetKernelStopQueue::new()),
-            net_ticktime_state: Arc::new(crate::lifecycle::NetTicktimeState::new(60_000)),
-            dynamic_distribution_stop_allowed: std::sync::atomic::AtomicBool::new(false),
-            connect_state: Arc::new(
-                dreamvm_resources::connect_queue::ConnectState::with_identity(
-                    identity_domain.clone(),
-                ),
-            ),
             environment,
-            settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
-            os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
-            io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
-            os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
-                identity_domain,
-            )),
-            os_signal_watchers: Arc::new(crate::stdlib::OsSignalWatchers::new()),
-            services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
-            breakpoints: RwLock::new(HashSet::new()),
-            interpreted_count: AtomicUsize::new(0),
-            debugger: RwLock::new(None),
-            debugger_attached: AtomicBool::new(false),
-            debugger_session_seq: AtomicUsize::new(1),
-            line_breakpoints: RwLock::new(HashSet::new()),
-            line_bp_count: AtomicUsize::new(0),
-            wall_time_enabled: AtomicBool::new(false),
-            sched_wall_enabled_at: std::sync::Mutex::new(None),
-            online_schedulers: AtomicUsize::new(1),
-            total_schedulers: AtomicUsize::new(1),
-            dirty_cpu_schedulers: AtomicUsize::new(1),
-            dirty_cpu_schedulers_online: AtomicUsize::new(1),
-            sessions_with_patterns: AtomicU64::new(0),
-            sessions_with_call_count: AtomicU64::new(0),
-            sessions_with_call_time: AtomicU64::new(0),
-            sessions_with_call_memory: AtomicU64::new(0),
-            sessions_with_on_load: AtomicU64::new(0),
-            selected_trace_pattern_generation: AtomicU64::new(1),
-            system_seq_tracer: RwLock::new(None),
-            system_monitor_features: AtomicUsize::new(0),
+            identity_domain,
+            clock,
+            clock_monitors,
+            dreamvm_alloc::VmAccounting::new(),
+        )
+    }
 
-            system_monitor_receiver_liveness: OnceLock::new(),
+    /// Construct registries in the original boot-admitted accounting owner.
+    ///
+    /// Supplying this owner does not certify context coverage or used blocks.
+    #[doc(hidden)]
+    pub fn with_spawn_defaults_environment_identity_clock_and_accounting(
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+        identity_domain: dreamvm_term::VmIdentityDomain,
+        clock: Arc<dreamvm_timer::VmClock>,
+        clock_monitors: Arc<dreamvm_process::clock_monitor::ClockMonitorRegistry>,
+        memory_accounting: dreamvm_alloc::VmAccounting,
+    ) -> Self {
+        memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .with_scope(|| {
+                let atomics_magic_references =
+                    crate::erts_internal::AtomicsMagicReferenceDomain::new(identity_domain.clone());
+                let counters_magic_references =
+                    crate::counters::CountersMagicReferenceDomain::new(identity_domain.clone());
+                Self {
+                    memory_accounting: memory_accounting.clone(),
+                    clock_monitors,
+                    unique_integer_counter: AtomicU64::new(1),
+                    identity_domain: identity_domain.clone(),
+                    counters_magic_references,
+                    atomics_magic_references,
+                    blocking_pool: Arc::new(
+                        dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
+                    ),
+                    prepared_code: crate::prepared_code::PreparedCodeRegistry::with_identity(
+                        &identity_domain,
+                    ),
+                    regex_programs: crate::regex_registry::RegexRegistry::with_identity(
+                        &identity_domain,
+                    ),
+                    gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
+                    runtime_metrics: Arc::new(
+                        dreamvm_resources::runtime_metrics::RuntimeMetrics::new(),
+                    ),
+                    scheduler_bindings: dreamvm_process::SchedulerBindings::default(),
+                    system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),
+                    spawn_defaults,
+                    cookies: RwLock::new(CookieStore::default()),
+                    is_alive: std::sync::atomic::AtomicBool::new(false),
+                    debugger_enabled: AtomicBool::new(false),
+                    virtual_clock: Arc::new(dreamvm_timer::VirtualClock::for_vm_clock(Arc::clone(
+                        &clock,
+                    ))),
+                    clock,
+                    virtual_clock_capable: std::sync::atomic::AtomicBool::new(false),
+                    test_capabilities: RwLock::new(Vec::new()),
+                    live_node: RwLock::new(None),
+                    node_name_domain: std::sync::atomic::AtomicU8::new(0),
+                    trace: RwLock::new(SessionMap::default()),
 
-            system_profile_port_liveness: OnceLock::new(),
-            system_profile: RwLock::new(None),
+                    selected_trace_session_retirements: std::sync::Mutex::new(
+                        SelectedTraceSessionRetirements::default(),
+                    ),
 
-            system_profile_capture_sequence: AtomicU64::new(0),
+                    selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
+                    node_creation: std::sync::atomic::AtomicU32::new(0),
+                    node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
+                    node_flag_queue: std::sync::Mutex::new(Vec::new()),
+                    disconnect_queue: std::sync::Mutex::new(Vec::new()),
+                    net_kernel_start_queue: Arc::new(crate::lifecycle::NetKernelStartQueue::new()),
+                    net_kernel_stop_queue: Arc::new(crate::lifecycle::NetKernelStopQueue::new()),
+                    net_ticktime_state: Arc::new(crate::lifecycle::NetTicktimeState::new(60_000)),
+                    dynamic_distribution_stop_allowed: std::sync::atomic::AtomicBool::new(false),
+                    connect_state: Arc::new(
+                        dreamvm_resources::connect_queue::ConnectState::with_identity(
+                            identity_domain.clone(),
+                        ),
+                    ),
+                    environment,
+                    settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
+                    os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
+                    io_accounting: Arc::new(
+                        dreamvm_resources::io_accounting::IoAccounting::default(),
+                    ),
+                    os_signal_inbox: Arc::new(
+                        dreamvm_resources::os_signal_inbox::OsSignalInbox::new(identity_domain),
+                    ),
+                    os_signal_watchers: Arc::new(crate::stdlib::OsSignalWatchers::new()),
+                    services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
+                    breakpoints: RwLock::new(HashSet::new()),
+                    interpreted_count: AtomicUsize::new(0),
+                    debugger: RwLock::new(None),
+                    debugger_attached: AtomicBool::new(false),
+                    debugger_session_seq: AtomicUsize::new(1),
+                    line_breakpoints: RwLock::new(HashSet::new()),
+                    line_bp_count: AtomicUsize::new(0),
+                    wall_time_enabled: AtomicBool::new(false),
+                    sched_wall_enabled_at: std::sync::Mutex::new(None),
+                    online_schedulers: AtomicUsize::new(1),
+                    total_schedulers: AtomicUsize::new(1),
+                    dirty_cpu_schedulers: AtomicUsize::new(1),
+                    dirty_cpu_schedulers_online: AtomicUsize::new(1),
+                    sessions_with_patterns: AtomicU64::new(0),
+                    sessions_with_call_count: AtomicU64::new(0),
+                    sessions_with_call_time: AtomicU64::new(0),
+                    sessions_with_call_memory: AtomicU64::new(0),
+                    sessions_with_on_load: AtomicU64::new(0),
+                    selected_trace_pattern_generation: AtomicU64::new(1),
+                    system_seq_tracer: RwLock::new(None),
+                    system_monitor_features: AtomicUsize::new(0),
 
-            system_profile_capture_lock: std::sync::Mutex::new(()),
+                    system_monitor_receiver_liveness: OnceLock::new(),
 
-            system_profile_delivery: std::sync::Mutex::new(SelectedProfileDeliveryOrder::default()),
-            system_profile_active: AtomicBool::new(false),
-            msacc_enabled: AtomicBool::new(false),
-            msacc_counters: std::sync::Mutex::new(HashMap::new()),
+                    system_profile_port_liveness: OnceLock::new(),
+                    system_profile: RwLock::new(None),
 
-            console_input_eof: AtomicBool::new(false),
-            run_queue_observer: std::sync::Mutex::new(None),
-        }
+                    system_profile_capture_sequence: AtomicU64::new(0),
+
+                    system_profile_capture_lock: std::sync::Mutex::new(()),
+
+                    system_profile_delivery: std::sync::Mutex::new(
+                        SelectedProfileDeliveryOrder::default(),
+                    ),
+                    system_profile_active: AtomicBool::new(false),
+                    msacc_enabled: AtomicBool::new(false),
+                    msacc_counters: std::sync::Mutex::new(HashMap::new()),
+
+                    console_input_eof: AtomicBool::new(false),
+                    run_queue_observer: std::sync::Mutex::new(None),
+                }
+            })
     }
 
     /// Install the live per-normal-scheduler run-queue observer.

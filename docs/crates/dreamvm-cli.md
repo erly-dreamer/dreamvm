@@ -404,6 +404,13 @@ memory advisory; without `+t`, the advisory may choose a smaller checked
 default. The scheduler and every worker then share that exact table. Atom
 capacity cannot be corrected after boot by mutating another runtime setting.
 
+Boot admits one allocation accounting owner before constructing that atom
+storage. The resource snapshot carries the same owner to the scheduler thread;
+each node-future poll enters it and restores the preceding scope before
+suspension. This context join does not install a global allocation provider or
+certify complete category and used-block accounting. Memory queries remain
+unsupported until their complete runtime cut is qualified.
+
 `+zdntgc SECONDS|infinity` sets the VM's node-entry retirement delay before
 startup work runs. The default is 60 seconds, and finite values range from zero
 to 100 000 000. `erlang:system_info(delayed_node_table_gc)` reads that same

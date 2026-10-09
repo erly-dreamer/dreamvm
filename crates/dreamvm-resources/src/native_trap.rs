@@ -38,6 +38,40 @@ use crate::async_bif;
 use crate::cancel::{CancelOnDrop, CancelToken};
 use crate::socket_delivery::{self, SocketDeliveryWaker};
 
+// Keep the original future's cancellation destructor in its admission context.
+// The pinned allocation permits safe projection without a new unsafe kernel.
+struct AccountedFuture<F> {
+    future: Option<Pin<Box<F>>>,
+    context: Option<dreamvm_alloc::AccountingContext>,
+}
+
+impl<F: Future> Future for AccountedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = this
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        this.future
+            .as_mut()
+            .expect("original future remains until retirement")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl<F> Drop for AccountedFuture<F> {
+    fn drop(&mut self) {
+        let _scope = self
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        drop(self.future.take());
+    }
+}
+
 /// Selected admission of one host-valued asynchronous operation.
 ///
 /// Off a scheduler slot the host result remains a plain value. On a slot the
@@ -268,6 +302,7 @@ where
     T: Send + 'static,
     OP: FnOnce(CancelToken, Option<crate::blocking_pool::BlockingAdmission>) -> T + Send + 'static,
 {
+    let allocation_context = dreamvm_alloc::capture_context();
     let wake = socket_delivery::waker();
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let producer = match tokio::runtime::Handle::try_current() {
@@ -281,6 +316,9 @@ where
             let worker_wake = wake.clone();
             let worker_cancel = cancel.clone();
             let work = move || {
+                let _allocation_scope = allocation_context
+                    .as_ref()
+                    .map(dreamvm_alloc::AccountingContext::enter);
                 if worker_cancel.is_cancelled() {
                     worker_wake.wake();
                     return;
@@ -298,6 +336,9 @@ where
             let op_cancel = cancel.clone();
             let task =
                 crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, move || {
+                    let _allocation_scope = allocation_context
+                        .as_ref()
+                        .map(dreamvm_alloc::AccountingContext::enter);
                     let result = op(op_cancel, admission);
                     store_and_wake(&store, &worker_wake, result)
                 })
@@ -376,8 +417,18 @@ where
     Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
     Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
 {
+    let allocation_context = dreamvm_alloc::capture_context();
     let handle =
         tokio::runtime::Handle::try_current().map_err(|_| SelectedTrapAdmissionError::NoRuntime)?;
+    let io = {
+        let _scope = allocation_context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        AccountedFuture {
+            future: Some(Box::pin(io)),
+            context: allocation_context.clone(),
+        }
+    };
 
     if async_bif::owning_pid_attribution().is_some() {
         let wake = socket_delivery::waker();
@@ -385,6 +436,9 @@ where
         let store = Arc::clone(&slot);
         let join_handle = handle.spawn(async move {
             let data = io.await;
+            let _allocation_scope = allocation_context
+                .as_ref()
+                .map(dreamvm_alloc::AccountingContext::enter);
             store_and_wake(&store, &wake, data);
         });
         tracing::trace!(target: "dreamvm_resources::trap", "host_trap_future_resume_armed");
@@ -509,6 +563,7 @@ where
         async_bif::owning_pid_attribution().is_some(),
         "yielding-to-trap admission requires one attributed scheduler process"
     );
+    let allocation_context = dreamvm_alloc::capture_context();
     let accounting = crate::blocking_pool::current();
     let cancel = CancelToken::new();
     let guard = CancelOnDrop::new(cancel.clone());
@@ -517,6 +572,9 @@ where
     let store = Arc::clone(&slot);
     let worker_cancel = cancel.clone();
     let work = move || {
+        let _allocation_scope = allocation_context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
         if worker_cancel.is_cancelled() {
             return;
         }

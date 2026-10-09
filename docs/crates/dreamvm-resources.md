@@ -12,6 +12,11 @@ small pieces of VM-owned coordination state that several higher layers share.
 It contains no scheduler, socket implementation, process heap, or direct I/O.
 Canonical message, reason, inet-control, and process-group carriers are
 ordinary source paths. There is no term-storage composition selector.
+Native trap admission captures the current allocation accounting context. Each
+original asynchronous future poll and blocking worker closure enters that same
+context, restoring its predecessor before Pending or unwind. Off-slot drivers
+carry the same captured context; no complete memory capability is certified.
+
 Its runtime-neutral trap coordination may use an entered Tokio handle to launch
 work, but higher layers still supply every future, blocking closure, and
 BEAM-visible result shape. Source-bearing blocking work uses the same

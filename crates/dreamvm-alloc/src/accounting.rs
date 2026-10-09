@@ -195,10 +195,19 @@ impl AccountingContext {
         self.category
     }
 
+    /// Installs this context and returns an owned thread-bound restoration guard.
+    ///
+    /// Admission clones existing handles without allocating. Drop nested guards
+    /// in reverse entry order, and end the guard before asynchronous suspension.
+    pub fn enter(&self) -> crate::AccountingScopeGuard {
+        let origin = self.owner.0.accounts[self.category as usize].origin();
+        origin::enter_context(self.clone(), origin)
+    }
+
     /// Enters this context for synchronous work without allocating.
     pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        let origin = self.owner.0.accounts[self.category as usize].origin();
-        origin::context_scope(self.clone(), origin, f)
+        let _guard = self.enter();
+        f()
     }
 
     /// Polls the caller's original pinned future in its captured context.
@@ -228,6 +237,43 @@ pub fn with_current_category<R>(category: AllocationCategory, f: impl FnOnce() -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_guard_outlives_entry_handle_and_restores_after_nested_unwind() {
+        fn install(context: AccountingContext) -> crate::AccountingScopeGuard {
+            let guard = context.enter();
+            drop(context);
+            guard
+        }
+        let first = VmAccounting::new();
+        let second = VmAccounting::new();
+        let observation = GlobalObservation::probe().unwrap();
+        first.certify_complete_contexts(observation);
+        second.certify_complete_contexts(observation);
+        let outer = install(first.context(AllocationCategory::Processes));
+        let _ = std::panic::catch_unwind(|| {
+            let _inner = install(second.context(AllocationCategory::Processes));
+            panic!("nested owned scope unwind");
+        });
+        let first_before = first.snapshot().unwrap().processes;
+        let second_before = second.snapshot().unwrap().processes;
+        let value = std::hint::black_box(Box::new([1_u8; 8]));
+        assert_eq!(first.snapshot().unwrap().processes, first_before + 8);
+        assert_eq!(second.snapshot().unwrap().processes, second_before);
+        drop(value);
+        let inner = install(second.context(AllocationCategory::Code));
+        assert_eq!(
+            capture_context().unwrap().category(),
+            AllocationCategory::Code
+        );
+        drop(inner);
+        assert_eq!(
+            capture_context().unwrap().category(),
+            AllocationCategory::Processes
+        );
+        drop(outer);
+        assert!(capture_context().is_none());
+    }
 
     #[test]
     fn complete_context_snapshot_keeps_vm_categories_and_poll_scope_distinct() {

@@ -25,6 +25,7 @@ test-observability = []
 alias-trace = []
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 # Same-layer DAG: trace owns source-neutral timestamps and does not depend on resources.
 dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-term = { path = "../dreamvm-term" }
