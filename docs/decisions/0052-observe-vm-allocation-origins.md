@@ -135,9 +135,9 @@ Compare matched executable classes on existing BEAM workloads, with a bounded
 CPU acceptance threshold of at most five percent overhead and unchanged
 correctness deadlines. Stop on a clear regression rather than expanding a
 measurement packet. Remove this feature after ordinary activation or rejection;
-it grants no new provider, heap, or root authority. The first installation
-[misses this CPU gate](../perf/runs/allocation-origin-cpu-2026-10-09.md) and its
-private feature is deleted. Attribute and correct the selected callback work
+it grants no new provider, heap, or root authority. Both the original installation and its safe address-hash correction
+[miss this CPU gate](../perf/runs/allocation-origin-cpu-2026-10-09.md). Their
+private installation features are deleted. Attribute and correct the selected callback work
 before another installation qualification; do not activate the rejected cut.
 
 The production cut joins the allocating contexts, accounting owner, retained

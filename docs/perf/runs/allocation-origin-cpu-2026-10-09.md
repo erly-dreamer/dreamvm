@@ -45,3 +45,34 @@ self time to the index's shard, admission and removal methods, and another
 next actor. It is a coarse attribution, not a precise split between hashing,
 locking and accounting. No heap-layout or small memory-footprint optimization
 is justified by this result.
+
+## Corrected address hashing
+
+The safe index correction replaces general-purpose address hashing with one
+shared integer mixer for shard and map lookup. It preserves full-key equality,
+original pointers, allocation refusal, counters and lifetime rules. The actual
+provider's focused tests and strict-provenance Miri remain green.
+
+Matched executables rebuilt from the corrected source use the same test
+profile, backend, affinity, scheduler count, fixture and inputs described above.
+Interleaved runs return `1562` for both executables. Raw evidence stays outside
+Git. The corrected installation still fails the five percent CPU gate.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User CPU time | 3824.03 ms | 4136.81 ms | 8.18% |
+| User cycles | 18,914,167,679 | 20,890,999,114 | 10.45% |
+| User instructions | 43,166,159,516 | 48,773,054,477 | 12.99% |
+
+Baseline CPU samples span 3748.87 to 3906.72 ms; observer samples span 4127.21
+to 4188.63 ms. Every paired CPU result exceeds the gate. This is a test-profile
+rejection, not a release performance claim. Stop the attempt and delete its
+private installation feature. Preserve the qualified provider and safe
+correction, but keep ordinary installation and memory support closed. Further
+work must address evidenced callback cost before another qualification.
+
+A focused corrected-provider profile attributes approximately 11.7% of sampled
+self time to index admission and removal, and 4.8% to origin capture. Address
+sharding no longer appears above the profile's one percent display threshold.
+These samples locate remaining callback work; they do not prove a precise cost
+split or justify removing required final-release accounting.
