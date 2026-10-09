@@ -414,8 +414,13 @@ capacity cannot be corrected after boot by mutating another runtime setting.
 Boot admits one allocation accounting owner before constructing that atom
 storage. The resource snapshot carries the same owner to the scheduler thread;
 each node-future poll enters it and restores the preceding scope before
-suspension. This context join does not install a global allocation provider or
-certify complete category and used-block accounting. Memory queries remain
+suspension. Health listeners and their connections, boot and shutdown signal
+watchers, and live signal handlers retain that same System context for each
+poll and cancellation drop. Successful runtime teardown enters the original
+context after the node future finishes; fatal boot preserves its existing
+destructor-skipping exit policy. This context join does not install a global
+allocation provider or certify complete category and used-block accounting.
+Memory queries remain
 unsupported until their complete runtime cut is qualified.
 
 `+zdntgc SECONDS|infinity` sets the VM's node-entry retirement delay before

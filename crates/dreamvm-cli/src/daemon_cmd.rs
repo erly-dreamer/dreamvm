@@ -2403,6 +2403,21 @@ struct RuntimeComposition {
     native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 }
 
+// Capture the original daemon System scope for spawn, poll and cancellation.
+fn spawn_daemon_future<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let context = dreamvm_alloc::capture_context()
+        .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::System));
+    let future = crate::health_probe::AccountedFuture::new(future, context.clone());
+    match context {
+        Some(context) => context.with_scope(|| tokio::spawn(future)),
+        None => tokio::spawn(future),
+    }
+}
+
 /// Own one node's scheduler lifecycle on a single, adequately-sized OS thread.
 ///
 /// Boot actions drive the scheduler synchronously. The steady-state loop must
@@ -2435,8 +2450,7 @@ fn run_node_on_scheduler_thread(
                     composition,
                     resources,
                 );
-                tokio::pin!(future);
-                std::future::poll_fn(|cx| accounting.poll(future.as_mut(), cx)).await
+                crate::health_probe::AccountedFuture::new(future, Some(accounting.clone())).await
             });
 
             // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir`
@@ -2447,6 +2461,9 @@ fn run_node_on_scheduler_thread(
             // path; the OS reclaims its workers with the process.
             if result.is_err() {
                 std::mem::forget(runtime);
+            } else {
+                let _accounting = accounting.enter();
+                drop(runtime);
             }
             result
         })
@@ -4391,8 +4408,10 @@ async fn run_node(
         && let Some(bind_addr) = config.health.bind
     {
         let ready_clone = health_ready.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve_health_probe(bind_addr, ready_clone).await {
+        let listener_context = dreamvm_alloc::capture_context()
+            .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::System));
+        spawn_daemon_future(async move {
+            if let Err(e) = serve_health_probe(bind_addr, ready_clone, listener_context).await {
                 tracing::warn!(
                     bind = %bind_addr,
                     err = %e,
@@ -4440,7 +4459,7 @@ async fn run_node(
         // closes that window to "execution reaches this line", which is before
         // the slow boot-script work below.
         let term = signal(SignalKind::terminate());
-        tokio::spawn(async move {
+        spawn_daemon_future(async move {
             let mut term = match term {
                 Ok(s) => s,
                 Err(_) => return,
@@ -11286,7 +11305,7 @@ async fn drive_scheduler_until_signal(
         .collect();
 
     let stop_shutdown = Arc::clone(&stop);
-    let shutdown_task = tokio::spawn(async move {
+    let shutdown_task = spawn_daemon_future(async move {
         let mut shutdown_signals = shutdown_signals;
 
         // Wake on either a shutdown signal OR the scheduler loop finishing on
@@ -13024,7 +13043,7 @@ impl ShutdownSignals {
 /// signal and terminates the process explicitly; re-registering here would add
 /// another signal-loss window.
 fn arm_forced_shutdown_signal(mut signals: ShutdownSignals) {
-    tokio::spawn(async move {
+    spawn_daemon_future(async move {
         let code = signals.recv_forced().await;
         daemon_enote!("dreamvm daemon: second shutdown signal -- forcing exit");
         dreamvm_bif_erlang::prim_tty::force_restore_tty();
@@ -13947,7 +13966,7 @@ pub fn install_signal_handlers(
     // SIGUSR1: live crashdump without stopping.
     let path_usr1 = crashdump_path.clone();
     let secs_usr1 = erl_crash_dump_seconds;
-    tokio::spawn(async move {
+    spawn_daemon_future(async move {
         let mut stream = match signal(SignalKind::user_defined1()) {
             Ok(s) => s,
             Err(e) => {
@@ -13974,7 +13993,7 @@ pub fn install_signal_handlers(
     });
 
     // SIGUSR2: heart protocol noop.
-    tokio::spawn(async move {
+    spawn_daemon_future(async move {
         let mut stream = match signal(SignalKind::user_defined2()) {
             Ok(s) => s,
             Err(e) => {
@@ -13996,7 +14015,7 @@ pub fn install_signal_handlers(
     });
 
     // SIGHUP: log-file fd reopen for logrotate rename-and-create.
-    tokio::spawn(async move {
+    spawn_daemon_future(async move {
         let mut stream = match signal(SignalKind::hangup()) {
             Ok(s) => s,
             Err(e) => {

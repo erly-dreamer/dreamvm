@@ -34,12 +34,59 @@
 //! `std::sync::Arc<AtomicBool>` so it crosses async task boundaries without
 //! requiring a lock.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
+use dreamvm_alloc::AccountingContext;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Keep an original VM scope through future polling and cancellation.
+///
+/// The scope ends before a pending poll returns. A standalone probe retains
+/// no VM allocation owner.
+pub(crate) struct AccountedFuture<F> {
+    future: Option<Pin<Box<F>>>,
+    context: Option<AccountingContext>,
+}
+
+impl<F> AccountedFuture<F> {
+    pub(crate) fn new(future: F, context: Option<AccountingContext>) -> Self {
+        let future = match context.as_ref() {
+            Some(context) => context.with_scope(|| Box::pin(future)),
+            None => Box::pin(future),
+        };
+        Self {
+            future: Some(future),
+            context,
+        }
+    }
+}
+
+impl<F: Future> Future for AccountedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = this.context.as_ref().map(AccountingContext::enter);
+        this.future
+            .as_mut()
+            .expect("an accounted future remains until retirement")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl<F> Drop for AccountedFuture<F> {
+    fn drop(&mut self) {
+        let _scope = self.context.as_ref().map(AccountingContext::enter);
+        drop(self.future.take());
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ReadyFlag
@@ -94,7 +141,11 @@ impl Default for ReadyFlag {
 /// Returns an error if `bind_addr` cannot be bound. The daemon logs the error
 /// and continues without a health probe (non-fatal: the probe is a management
 /// aid, not a correctness constraint).
-pub async fn serve(bind_addr: SocketAddr, ready: ReadyFlag) -> std::io::Result<()> {
+pub async fn serve(
+    bind_addr: SocketAddr,
+    ready: ReadyFlag,
+    context: Option<AccountingContext>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     let bound = listener.local_addr().unwrap_or(bind_addr);
     tracing::info!(
@@ -105,7 +156,10 @@ pub async fn serve(bind_addr: SocketAddr, ready: ReadyFlag) -> std::io::Result<(
         match listener.accept().await {
             Ok((stream, _peer)) => {
                 let ready = ready.clone();
-                tokio::spawn(handle_connection(stream, ready));
+                tokio::spawn(AccountedFuture::new(
+                    handle_connection(stream, ready),
+                    context.clone(),
+                ));
             }
             Err(e) => {
                 // Accept errors on a live listener (e.g. EMFILE) are logged
@@ -198,6 +252,82 @@ mod tests {
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    #[test]
+    fn accounted_future_restores_ambient_scope_after_pending_and_drop() {
+        use dreamvm_alloc::{AllocationCategory, VmAccounting, capture_context};
+        use std::sync::Mutex;
+        use std::task::{Wake, Waker};
+
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        struct ScopeProbe(Arc<Mutex<Vec<Option<AllocationCategory>>>>);
+        impl Future for ScopeProbe {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                self.0
+                    .lock()
+                    .expect("scope observations")
+                    .push(capture_context().map(|context| context.category()));
+                Poll::Pending
+            }
+        }
+        impl Drop for ScopeProbe {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .expect("scope observations")
+                    .push(capture_context().map(|context| context.category()));
+            }
+        }
+
+        let owner = VmAccounting::new();
+        let selected = owner.context(AllocationCategory::System);
+        let ambient = owner.context(AllocationCategory::Processes);
+        let _ambient = ambient.enter();
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+
+        let selected_observations = Arc::new(Mutex::new(Vec::new()));
+        let mut selected_future = AccountedFuture::new(
+            ScopeProbe(Arc::clone(&selected_observations)),
+            Some(selected),
+        );
+        assert!(Pin::new(&mut selected_future).poll(&mut cx).is_pending());
+        assert_eq!(
+            capture_context().map(|context| context.category()),
+            Some(AllocationCategory::Processes)
+        );
+        drop(selected_future);
+        assert_eq!(
+            capture_context().map(|context| context.category()),
+            Some(AllocationCategory::Processes)
+        );
+        assert_eq!(
+            *selected_observations.lock().expect("scope observations"),
+            vec![
+                Some(AllocationCategory::System),
+                Some(AllocationCategory::System)
+            ]
+        );
+
+        let ambient_observations = Arc::new(Mutex::new(Vec::new()));
+        let mut standalone_future =
+            AccountedFuture::new(ScopeProbe(Arc::clone(&ambient_observations)), None);
+        assert!(Pin::new(&mut standalone_future).poll(&mut cx).is_pending());
+        drop(standalone_future);
+        assert_eq!(
+            *ambient_observations.lock().expect("scope observations"),
+            vec![
+                Some(AllocationCategory::Processes),
+                Some(AllocationCategory::Processes)
+            ]
+        );
+    }
 
     /// Bind the probe on an ephemeral port, return the actual bound address
     /// and the ready flag.
