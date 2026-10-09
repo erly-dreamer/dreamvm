@@ -1081,6 +1081,10 @@ static STATEM_STATE_TIMEOUT_POSTPONE_BEAM: &[u8] =
 /// the "closure child actually runs" behaviour from the unlink machinery.
 static CLOSURE_SPAWN_RUNS_BEAM: &[u8] = include_bytes!("../fixtures/closure_spawn_runs.beam");
 
+/// Runtime match-spec nesting and validation differential, invoked as main([]).
+static ETS_MATCH_SPEC_NESTING_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/ets_match_spec_nesting_probe.beam");
+
 /// Process-edge behavior differential, invoked as main([]) on both VMs.
 static PROCESS_EDGE_PARITY_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/process_edge_parity_probe.beam");
@@ -2208,6 +2212,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cprof_driver" => CPROF_DRIVER_BEAM,
         "d1c_stub" => D1C_STUB_BEAM,
         "eprof_driver" => EPROF_DRIVER_BEAM,
+        "ets_match_spec_nesting_probe" => ETS_MATCH_SPEC_NESTING_PROBE_BEAM,
         "fprof_driver" => FPROF_DRIVER_BEAM,
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
@@ -3008,6 +3013,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_foldl_tail_call_resume_test",
         "ets_magic_ref_test",
         "ets_match_bindings_test",
+        "ets_match_spec_nesting_probe",
         "eunit_framework_driver",
         "exc_sweep",
         "exceptions",
