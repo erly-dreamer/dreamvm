@@ -2404,9 +2404,12 @@ seats in the same complete root inventory. Numeric conversion, recipe copying
 and shared BigInt arithmetic use retained precharged limb work; aggregate
 construction and sealing use the canonical bounded term builder. The rooted
 replacement and numeric answer precede the exact directory/version commit.
-A stale version restarts from the retained table, while a successful commit
-cannot replay. Original sources, rejected point receipts and displaced
-versions retire through the existing ETS cleanup seat after the resident lease.
+A stale version consumes its prepared mutation and restarts from the retained
+table. Its completed scheduler action is released before selecting that
+restored query, as for Delete and Take. Waiting for an earlier cleanup seat
+retains the original action instead; this disposition is distinct from a
+consumed stale mutation. A successful commit cannot replay. Original sources,
+rejected point receipts and displaced versions retire through the existing ETS cleanup seat after the resident lease.
 
 Selected process trace mutation retains one target-owner acknowledgement for
 both the public wrapper's internal trace/3 call and session trace/4. Their

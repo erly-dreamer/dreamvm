@@ -5047,6 +5047,17 @@ struct ResidentEtsHolder {
     stage: ResidentEtsStage,
 }
 
+/// Disposition of the original selected counter publication action.
+#[doc(hidden)]
+pub enum ResidentEtsCounterCommitProgress {
+    /// The original result is published and the action is complete.
+    Published,
+    /// An earlier cleanup still owns its retirement seat; retain this action.
+    AwaitingRetirement,
+    /// A stale mutation was consumed and the same holder restored its query.
+    Restarted,
+}
+
 /// Next scheduler-owned action for one selected ETS point call.
 #[doc(hidden)]
 pub enum ResidentEtsAction {
@@ -27876,10 +27887,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn commit_ets_counter(
         &mut self,
         request: &ResidentEtsRequest,
-    ) -> Result<(), ResidentEtsFailure> {
+    ) -> Result<ResidentEtsCounterCommitProgress, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         if self.pending_ets_clear_retirement.is_some() {
-            return Err(ResidentEtsFailure::Retry);
+            return Ok(ResidentEtsCounterCommitProgress::AwaitingRetirement);
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
         if !matches!(
@@ -27969,7 +27980,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .expect("cleanup seat")
                     .displaced = Some(displaced);
                 self.finish_ets_result_validated(result);
-                Ok(())
+                Ok(ResidentEtsCounterCommitProgress::Published)
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::StalePublication) => {
                 holder.result_root = None;
@@ -28002,7 +28013,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 } else {
                     ResidentEtsStage::Hash { table }
                 };
-                Err(ResidentEtsFailure::Retry)
+                Ok(ResidentEtsCounterCommitProgress::Restarted)
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::Missing) => Err(ResidentEtsFailure::Badarg),
             Err(dreamvm_ets::ResidentEtsClearRejection::SystemLimit) => {

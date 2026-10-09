@@ -32248,8 +32248,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Action::CommitCounter => match task.interp.commit_ets_counter(&request) {
-                Ok(()) => RunningResidentMaterialization::Installed,
-                Err(Failure::Allocation | Failure::RootInventory | Failure::Retry) => {
+                Ok(
+                    dreamvm_interp::ResidentEtsCounterCommitProgress::Published
+                    | dreamvm_interp::ResidentEtsCounterCommitProgress::Restarted,
+                ) => {
+                    // Like stale Delete/Take, a consumed mutation releases the
+                    // action; the original holder selects its restored query.
+                    RunningResidentMaterialization::Installed
+                }
+                Ok(dreamvm_interp::ResidentEtsCounterCommitProgress::AwaitingRetirement) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(Failure::Allocation | Failure::RootInventory) => {
                     RunningResidentMaterialization::Retry(request)
                 }
                 Err(Failure::Badarg) => match task.interp.finish_ets_badarg(&request) {
