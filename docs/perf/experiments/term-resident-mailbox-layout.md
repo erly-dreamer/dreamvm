@@ -35,12 +35,13 @@ The historical candidate bounds are:
 - zero per-message placement allocations and `Arc` operations.
 
 This is 5c historical layout evidence, not a selected physical schema or
-production cutover. The candidate and token types exist only in a
-migration-feature integration test. The test no longer treats the current
-root-bearing resident inbox entry as the old control. The attached handle has
-no constructor or projection. Only Slice 5c may select and open attachment
-after its complete trace, quiescence, receiver-exit, retirement, reuse,
-current-main layout, and density proofs pass.
+production cutover. The candidate and token models lived only in the retired
+layout integration test, which Git history preserves. They are absent from
+current production and tests. The attached handle had no constructor or
+projection. Slice 5b remains heap-only and does not depend on this two-arm
+layout. A future Slice 5c must prove current-main layout, complete trace,
+quiescence, receiver-exit, retirement, reuse, and density before selecting
+attachment.
 
 ## Exact nonowning attached-root locator
 
@@ -70,11 +71,11 @@ different jobs and are not stored in the candidate mailbox layout.
 Rust uses the invalid zero value of the attached generation as a safe enum
 niche. Consequently the ordinary direct enum remains 16 bytes rather than
 adding a separate discriminant word. This is compiler-managed safe Rust, not
-manual bit packing, a tagged pointer, or an unsafe union. The focused test
-freezes the actual result for the pinned Rust toolchain and supported target
-and fails loudly on drift. Niche use is measured implementation evidence, not
-a portable ABI promise. A Rust compiler or target change must reproduce the
-bound before production adoption.
+manual bit packing, a tagged pointer, or an unsafe union. The retired focused
+test recorded the result for the pinned Rust toolchain and supported target.
+Niche use was measured implementation evidence, not a portable ABI promise.
+Any later Slice 5c work must prove the bound again on current main before
+production adoption.
 
 ## Measured candidates
 
@@ -134,8 +135,8 @@ look favorable only by omitting their per-message backing.
 
 ## Attachment storage stays separate
 
-The existing inhabited one-root Slice 4 fixture remains the physical backing
-control. Its actual private owners report:
+The then-existing inhabited one-root Slice 4 fixture was the physical backing
+control for this historical packet. Its measured private owners reported:
 
 | Physical owner | Requested bytes | Allocations | Accounting relation |
 | --- | ---: | ---: | --- |
@@ -176,31 +177,19 @@ A Boolean, side bitmap, parallel Fragment queue, manual union, raw pointer,
 and tagged-pointer scheme were not candidates. They either reconstruct the
 ownership distinction procedurally or violate the safe-Rust boundary.
 
-## Reproduction
+## Historical source and future reproduction
 
-Run the candidate layout, depth, and `VecDeque` capacity packet:
+Git history preserves the retired
+`crates/dreamvm-process/tests/resident_mailbox_layout_packet.rs` source and
+its local candidate, token, and control models. The tables above record that
+source revision and its contemporaneous backing fixture on rustc 1.95.0
+and `x86_64-unknown-linux-gnu`; they are not current-main layout assertions
+or runnable current tests. In particular, the
+48-byte manifest row describes the former private fixture, not the current
+`LocalFragmentManifest` layout.
 
-```console
-cargo test -p dreamvm-process --no-default-features \
-  --features term-heap-kernel-migration \
-  --test resident_mailbox_layout_packet -- --nocapture
-```
-
-Run the actual private attachment-table, payload, manifest, and backing
-ledger:
-
-```console
-cargo test -p dreamvm-term --no-default-features \
-  --features term-heap-kernel-migration --lib \
-  execution_word::region_set::tests::inhabited_layout_and_density_ledgers_remain_disjoint_and_checked \
-  -- --exact --nocapture
-```
-
-Both packets are load-independent structural measurements. The candidate
-packet uses local historical token and control models; it does not re-export
-or reconstruct the retired production `MsgToken`. A Rust or target change
-that cannot reproduce the historical 16-byte value, 32-byte entry, and
-zero-indirection bounds invalidates this evidence. Slice 5b does not depend on
-the two-arm result. Attachment construction and schema selection remain
-blocked until Slice 5c reruns current-main layout and closes its lifecycle and
-density gates.
+Slice 5b remains the independent heap-only `Heap(ExecutionWord)` authority.
+Any future Slice 5c must build a new focused candidate on current main and
+prove its layout, complete attachment lifecycle, fault and retirement paths,
+and realistic density before selecting a schema. The retired test and its
+historical measurements cannot serve as that proof.
