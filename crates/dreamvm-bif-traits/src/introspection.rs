@@ -3,8 +3,8 @@
 //! Runtime query and resident process projections read them from the owning
 //! scheduler or process state.
 //! Off-VM handles expose the same values through a scheduler round trip. The
-//! memory totals cover VM-managed process state; they do not include Rust heap
-//! allocations.
+//! memory snapshot reports process counts and heap words, not allocator byte
+//! totals. It excludes allocations outside the process heap.
 
 use erly_symbols::{Atom, Pid};
 
@@ -39,7 +39,7 @@ pub struct ProcessSummary {
     pub pending_message_limit: Option<u64>,
     /// Effective pending-signal limit, or `None` when unbounded.
     pub pending_signal_limit: Option<u64>,
-    /// VM-tracked heap words (young + old).
+    /// Occupied words reported by the process heap at snapshot time.
     ///
     /// This does not include Rust heap allocations owned by a native process.
     pub heap_words: usize,
@@ -54,16 +54,16 @@ pub struct ProcessSummary {
 
 /// Node-wide memory aggregates for VM-managed process state.
 ///
-/// These values do not include ETS tables, the atom table, binary carriers, or
-/// Rust heap allocations. DREAM does not currently attribute those allocations
-/// per VM.
+/// This is a process-state diagnostic, not `erlang:memory/{0,1}` allocator
+/// accounting. It does not include ETS tables, the atom table, external binary
+/// backing, or other allocations outside the process heap.
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryStats {
     /// The number of live processes.
     pub process_count: usize,
-    /// The summed VM-tracked heap words (young + old) across all live
-    /// processes, the process-tier analogue of
-    /// `erlang:memory(processes)`.
+    /// The summed occupied process-heap words across all live processes.
+    ///
+    /// This measures occupied words rather than allocated bytes or capacity.
     pub total_heap_words: usize,
     /// The summed mailbox depth across all live processes.
     pub total_message_queue_len: usize,
