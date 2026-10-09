@@ -873,22 +873,12 @@ impl FragmentCopyPlan {
         for root in roots.iter().rev().copied() {
             stack.push(VisitFrame { root, exit: false });
         }
+        // Each family reserves fallibly at its actual insertion. Tuple/cons
+        // graphs need none of these descriptor tables.
         let mut binary_by_locus = HashMap::new();
-        binary_by_locus
-            .try_reserve(root_count)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut binary_lease_by_carrier = HashMap::new();
-        binary_lease_by_carrier
-            .try_reserve(root_count)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut resource_by_locus = HashMap::new();
-        resource_by_locus
-            .try_reserve(root_count)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut magic_by_locus = HashMap::new();
-        magic_by_locus
-            .try_reserve(root_count)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
 
         while let Some(frame) = stack.pop() {
             if let Some(charge) = charge.as_mut() {

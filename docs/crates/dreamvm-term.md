@@ -74,7 +74,10 @@ enclosing tuple, are prepared before one vacant-tail publication. Empty maps
 use the existing zero-child FlatMap descriptor with checked cold slots and
 typed record extents. They introduce no Store or binary lease charge.
 Imported children use their qualified copy plans;
-resident children retain live-root admission. Shape or capacity misses return
+resident children retain live-root admission. Fragment-copy binary, lease,
+resource and magic-reference tables reserve fallibly only when the corresponding
+family is discovered. Tuple and cons graphs do not allocate empty descriptor
+family tables; graph validation and publication retain the same transaction. Shape or capacity misses return
 the same prepared literal cohort. Before moving installation, every original
 source word and local-to-complete ordinal is validated before the prepared plan
 is rebound. Other imported shapes retain the complete-root transaction.
