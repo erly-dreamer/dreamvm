@@ -14,10 +14,26 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_resources::fault_inject::{self, Point};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{
+    EntryPoint, RootRustHostConfig, RunResult, Scheduler, SchedulerSet, SpawnOpts,
+};
 use dreamvm_term::Pid as DreamPid;
 
 static FAULT_SERIAL: Mutex<()> = Mutex::new(());
+
+// The selected host-send lane requires an actual native attachment, not merely
+// a live BEAM PID in the directory. This host remains on its admission Home.
+struct PublicationSender;
+
+impl RustProcess for PublicationSender {
+    fn handle_message_owned(
+        &mut self,
+        _message: dreamvm_term::OwnedTerm,
+    ) -> Vec<dreamvm_term::OwnedTerm> {
+        Vec::new()
+    }
+}
 
 struct FaultReset;
 
@@ -154,11 +170,15 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
         .recv_timeout(Duration::from_secs(5))
         .expect("receiver admission completes on its original worker");
     let sender_start = Arc::clone(&start);
-    let sender_suffix = format!("{suffix}_sender");
     let sender_thread = std::thread::Builder::new()
         .name(format!("pinned-fault-sender-{suffix}"))
         .spawn(move || {
-            let sender_pid = spawn_parked_receiver(&mut sender, &sender_suffix);
+            let sender_pid = sender
+                .admit_root_rust_host(
+                    PublicationSender,
+                    RootRustHostConfig::new(SpawnOpts::default(), "gen_server"),
+                )
+                .expect("admit the original native publication sender");
             sender_ready_tx
                 .send(())
                 .expect("retain sender admission lane");
