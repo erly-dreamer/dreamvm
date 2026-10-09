@@ -746,9 +746,9 @@ fn selected_gc_trace_info(
 
 /// Clears the selected collector's process-local allocation-pressure cap at
 /// slot exit.
-struct SnapshotAllocPressureGuard;
+struct SlotAllocPressureGuard;
 
-impl Drop for SnapshotAllocPressureGuard {
+impl Drop for SlotAllocPressureGuard {
     fn drop(&mut self) {
         dreamvm_gc::clear_alloc_pressure_cap();
     }
@@ -5551,7 +5551,7 @@ impl Scheduler {
                 let _alloc_pressure_guard = {
                     let (young_limit, young_len) = heap_scope.young_allocation_pressure_base();
                     dreamvm_gc::arm_alloc_pressure_cap(young_limit, young_len);
-                    SnapshotAllocPressureGuard
+                    SlotAllocPressureGuard
                 };
                 dreamvm_gc::set_stack_words(task.interp.stack_words);
 
