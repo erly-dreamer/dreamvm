@@ -1846,7 +1846,8 @@ pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
     let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
     let zero = WordOffset::new(0).expect("zero is a valid Fragment offset");
     let manifest_offset = WordOffset::new(2).expect("two is a valid Fragment offset");
-    let mut words = Vec::new();
+    let allocator = capture_allocator();
+    let mut words = BuildVec::new_in(allocator.clone());
     words
         .try_reserve_exact(3)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -1858,7 +1859,7 @@ pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
         super::super::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
     ));
     words.push(FragmentStorageWord::from_region_set_scalar(1));
-    let mut starts = Vec::new();
+    let mut starts = BuildVec::new_in(allocator.clone());
     starts
         .try_reserve_exact(1)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -1872,12 +1873,12 @@ pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
         words,
         starts,
     );
-    let mut segments = Vec::new();
+    let mut segments = BuildVec::new_in(allocator.clone());
     segments
         .try_reserve_exact(1)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     segments.push(fragment);
-    let mut roots = Vec::new();
+    let mut roots = BuildVec::new_in(allocator.clone());
     roots
         .try_reserve_exact(1)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -1886,13 +1887,13 @@ pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
         segment,
         zero,
     ));
-    let roots = finish_exact_box(roots, 1)
+    let roots = finish_exact_build_box(roots, 1)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     let (proof, report) = FragmentStorageSealCandidate::from_region_set_detach(segments, roots)
         .seal()
         .map_err(|error| RegionSetFragmentDetachRejection::Structural(error.reason()))?
         .into_parts();
-    let mut manifest = Vec::new();
+    let mut manifest = BuildVec::new_in(allocator.clone());
     manifest
         .try_reserve_exact(1)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -1901,7 +1902,7 @@ pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
         segment,
         manifest_offset,
     ));
-    let manifest = finish_exact_box(manifest, 1)
+    let manifest = finish_exact_build_box(manifest, 1)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     let detached = lease
         .seal_region_set_detach(proof, manifest)

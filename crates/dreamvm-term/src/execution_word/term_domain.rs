@@ -1018,10 +1018,7 @@ impl SchedulerTermLease {
     pub(super) fn seal_region_set_detach(
         &self,
         proof: ValidatedFragmentStorageProof,
-        entries: allocator_api2::boxed::Box<
-            [RegionSetDetachBinaryManifestEntry],
-            dreamvm_alloc::OriginAllocator,
-        >,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
     ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
         {
             let control = self.state.lock_control();
@@ -1061,10 +1058,7 @@ impl SchedulerTermLease {
     pub(super) fn seal_region_set_detach_manifest_fault(
         &self,
         proof: ValidatedFragmentStorageProof,
-        entries: allocator_api2::boxed::Box<
-            [RegionSetDetachBinaryManifestEntry],
-            dreamvm_alloc::OriginAllocator,
-        >,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
     ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
         {
             let control = self.state.lock_control();
@@ -1081,10 +1075,7 @@ impl SchedulerTermLease {
     pub(super) fn seal_region_set_detach_after_join_fault(
         &self,
         proof: ValidatedFragmentStorageProof,
-        entries: allocator_api2::boxed::Box<
-            [RegionSetDetachBinaryManifestEntry],
-            dreamvm_alloc::OriginAllocator,
-        >,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
     ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
         {
             let control = self.state.lock_control();
@@ -1105,10 +1096,7 @@ impl SchedulerTermLease {
     pub(super) fn seal_region_set_detach_publication_fault(
         &self,
         proof: ValidatedFragmentStorageProof,
-        entries: allocator_api2::boxed::Box<
-            [RegionSetDetachBinaryManifestEntry],
-            dreamvm_alloc::OriginAllocator,
-        >,
+        entries: impl Into<super::structural_fragment::FragmentBox<RegionSetDetachBinaryManifestEntry>>,
     ) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
         {
             let control = self.state.lock_control();

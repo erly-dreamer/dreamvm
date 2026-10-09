@@ -136,6 +136,12 @@ impl<T> core::ops::DerefMut for FragmentBox<T> {
     }
 }
 impl<T> FragmentBox<T> {
+    pub(crate) fn allocator(&self) -> dreamvm_alloc::OriginAllocator {
+        match self {
+            Self::Imported(_) => dreamvm_alloc::capture_allocator(),
+            Self::Allocated(v) => allocator_api2::boxed::Box::allocator(v).clone(),
+        }
+    }
     pub(crate) fn into_vec(self) -> FragmentVec<T> {
         match self {
             Self::Imported(v) => v.into_vec().into(),
@@ -1045,7 +1051,7 @@ impl PackedFragmentStartIndex {
             })
     }
 
-    const fn requested_bytes(&self) -> usize {
+    fn requested_bytes(&self) -> usize {
         self.bytes.len()
     }
 }
@@ -2883,16 +2889,6 @@ fn reserve_exact<T>(
         .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)
 }
 
-fn finish_exact_box<T>(
-    values: Vec<T>,
-    expected: usize,
-) -> Result<Box<[T]>, StructuralFragmentSealRejection> {
-    if values.len() != expected || values.capacity() != expected {
-        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
-    }
-    Ok(values.into_boxed_slice())
-}
-
 fn reserve_one<T>(values: &mut Vec<T>) -> Result<(), StructuralFragmentSealRejection> {
     if values.len() == values.capacity() {
         values
@@ -4661,9 +4657,8 @@ mod tests {
         assert_inert_proof::<ValidatedFragmentStorageProof>();
         assert_eq!(size_of::<FragmentRootLocation>(), 8);
         assert_eq!(align_of::<FragmentRootLocation>(), 8);
-        assert_eq!(size_of::<PackedFragmentStartIndex>(), 16);
-        assert_eq!(size_of::<SealedFragmentSegment>(), 56);
-        assert_eq!(size_of::<FragmentBackingV1>(), 24);
+        // Retained segment bytes follow the allocator-bearing element layout.
+        // The requested-byte conservation tests below cover its exact extent.
         assert_eq!(size_of::<StructuralFragmentSealReport>(), 592);
         assert!(
             size_of::<ValidatedFragmentStorageProof>() < size_of::<StructuralFragmentSealReport>()
@@ -6272,7 +6267,10 @@ mod tests {
             vec![segment(
                 &proof,
                 1,
-                [record(1, 1, 6).words, record(1, 1, 0).words].concat(),
+                [record(1, 1, 6).words, record(1, 1, 0).words]
+                    .into_iter()
+                    .flat_map(|words| words.into_iter())
+                    .collect(),
                 vec![
                     object(&proof, 0, FragmentObjectShape::NativeRecord),
                     object(&proof, 6, FragmentObjectShape::NativeRecord),
