@@ -21,6 +21,17 @@ const RESULT_BYTES_PER_SLICE: usize = 128;
 /// a full buffer may end inside a UTF-8 sequence.
 const MATCH_SPEC_DIAGNOSTIC_BYTES: usize = 99;
 
+/// Why a diagnostic byte prefix or template cannot be retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MatchSpecDiagnosticError {
+    /// The supplied prefix exceeds the pinned C-buffer payload width.
+    #[error("diagnostic prefix exceeds the pinned payload width")]
+    PrefixTooLong,
+    /// Template placeholders and supplied arguments do not match exactly.
+    #[error("diagnostic template arguments do not match its placeholders")]
+    ArgumentMismatch,
+}
+
 /// One exact C-buffer-width diagnostic, ready for a destination-owned byte
 /// charlist build. The payload intentionally has no UTF-8 invariant.
 #[derive(Clone)]
@@ -34,9 +45,9 @@ impl MatchSpecDiagnosticBytes {
     ///
     /// # Errors
     /// Rejects a byte sequence longer than the pinned 99-byte payload.
-    pub fn from_prefix(bytes: &[u8]) -> Result<Self, ()> {
+    pub fn from_prefix(bytes: &[u8]) -> Result<Self, MatchSpecDiagnosticError> {
         if bytes.len() > MATCH_SPEC_DIAGNOSTIC_BYTES {
-            return Err(());
+            return Err(MatchSpecDiagnosticError::PrefixTooLong);
         }
         let mut result = Self {
             bytes: [0; MATCH_SPEC_DIAGNOSTIC_BYTES],
@@ -75,7 +86,7 @@ pub fn format_match_spec_diagnostic_bytes(
     template: &str,
     term: Option<&[u8]>,
     number: Option<u32>,
-) -> Result<MatchSpecDiagnosticBytes, ()> {
+) -> Result<MatchSpecDiagnosticBytes, MatchSpecDiagnosticError> {
     let mut out = MatchSpecDiagnosticBytes {
         bytes: [0; MATCH_SPEC_DIAGNOSTIC_BYTES],
         len: 0,
@@ -91,11 +102,11 @@ pub fn format_match_spec_diagnostic_bytes(
         match source.next() {
             Some(b'%') => out.push(b'%'),
             Some(b'T') if !used_term => {
-                out.extend(term.ok_or(())?);
+                out.extend(term.ok_or(MatchSpecDiagnosticError::ArgumentMismatch)?);
                 used_term = true;
             }
             Some(b'd') if !used_number => {
-                let value = number.ok_or(())? as i32;
+                let value = number.ok_or(MatchSpecDiagnosticError::ArgumentMismatch)? as i32;
                 if value < 0 {
                     out.push(b'-');
                 }
@@ -116,11 +127,11 @@ pub fn format_match_spec_diagnostic_bytes(
                 }
                 used_number = true;
             }
-            _ => return Err(()),
+            _ => return Err(MatchSpecDiagnosticError::ArgumentMismatch),
         }
     }
     if used_term != term.is_some() || used_number != number.is_some() {
-        return Err(());
+        return Err(MatchSpecDiagnosticError::ArgumentMismatch);
     }
     Ok(out)
 }

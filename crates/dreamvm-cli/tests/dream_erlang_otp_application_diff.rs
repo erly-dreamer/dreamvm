@@ -38,10 +38,8 @@
 //!
 //! ## Gating
 //!
-//! The full app-suite run is `#[ignore]`d so the default `cargo test` stays
-//! fast and never boots a heavyweight in-process OTP application. Run it with
-//! `cargo test -p dreamvm-cli --test dream_erlang_otp_application_diff -- \
-//! --ignored`.
+//! The app-suite runs in ordinary workspace nextest. For a focused replay, use
+//! `cargo nextest run -p dreamvm-cli --test dream_erlang_otp_application_diff`.
 //!
 //! Skipped when the pinned OTP toolchain is unavailable.
 

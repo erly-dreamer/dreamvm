@@ -238,6 +238,10 @@ impl std::task::Wake for ClassicAsyncAcceptWake {
 impl PendingClassicAsyncAccept {
     // Qualification and caller generation precede source withdrawal. A later
     // Closing transition cancels this same accepted operation in the Home drive.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one admitted accept keeps its identity, generation, plan, and credits together"
+    )]
     fn bind(
         listener: DreamPort,
         reference: u16,
@@ -4234,6 +4238,10 @@ pub struct GuardedPortMonitorDowns<'table> {
 /// One selected host-owned port delivery awaiting destination publication.
 #[doc(hidden)]
 #[must_use = "a committed port-delivery source must retire under containment"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "completed accept work enters its reserved FIFO without a later allocation"
+)]
 enum SelectedPortDeliveryEntry {
     Driver(SelectedPortDelivery),
     AsyncAccept(PreparedClassicAsyncAcceptWork),
@@ -8618,9 +8626,7 @@ impl PortTable {
     #[doc(hidden)]
     #[must_use]
     pub fn take_selected_port_delivery_front(&mut self) -> Option<SelectedPortDelivery> {
-        if self.selected_port_delivery_front().is_none() {
-            return None;
-        }
+        self.selected_port_delivery_front()?;
         match self.pending_port_deliveries.pop_front()? {
             SelectedPortDeliveryEntry::Driver(value) => Some(value),
             _ => unreachable!(),
