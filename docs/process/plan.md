@@ -103,6 +103,14 @@ plan](../plans/aot.md) and ADR 0038.
 
 ### OTP performance gap closure - active
 
+The current C1/C3 release measurement exposes large message, term and compiler
+CPU/time gaps. The authority cut is accepted, but its performance objective is
+unfinished until measured improvements over the pre-arc product demonstrate
+removal of the structural ceilings. Prioritize the current profiles and the
+same-host historical comparison before smaller metadata or memory differences.
+Restore generated execution against the new C1/C3 contracts through the existing
+native-code plan. See the [current runtime evidence](../perf/runs/c1-c3-current-runtime-2026-10-09.md).
+
 The complete v0.8 baseline exposes order-of-magnitude gaps in Phoenix scheduler
 saturation, socket-list construction, process and message protocols,
 application compilation, binary parsing, and sieve. Performance work now begins

@@ -1,11 +1,41 @@
 # Performance status
 
-This page records the latest maintained performance baseline. Ratios are DREAM
-divided by OTP, so lower is better, unless a table labels a throughput ratio
-as OTP divided by DREAM. Measurements compare the release defaults at the
-time of capture with OTP 29.0.1 at matched scheduler settings. They predate
-the C1 heap and root cutover and its disabled legacy generated execution;
-they do not characterize the current runtime composition.
+This page records maintained performance evidence. Ratios are DREAM divided
+by OTP, so lower is better, unless a table labels a throughput ratio as OTP
+divided by DREAM.
+
+## Current C1/C3 product
+
+The [current-runtime measurement](runs/c1-c3-current-runtime-2026-10-09.md)
+uses the ordinary interpreter-only release defaults and pinned OTP 29.0.5 on
+a quiet host. It is a focused baseline, not a refresh of every historical row.
+
+| Workload | Instruction ratio | Cycle ratio |
+| --- | ---: | ---: |
+| Ring | 109.23 | 135.22 |
+| Gen_server | 137.47 | 193.48 |
+| Socket receive, list | 78.72 | 76.64 |
+| ETF round-trip | 177.81 | 461.69 |
+
+A fresh-VM Mix app rebuild takes 68.801 seconds versus OTP's 0.359 seconds;
+its no-op control takes 6.335 seconds versus 0.227 seconds. Binary parsing
+reaches its existing correctness-run timeout. Fib has a large gap but a
+startup-sensitive OTP net; the report preserves its qualified values.
+
+The C1 authority and deletion boundary is closed. The C1/C3 performance
+objective remains open: these results do not demonstrate removal of the
+structural performance ceilings or improvement over the pre-arc product.
+The reconstructed historical default and interpreter comparison is pending.
+Current profiles identify repeated term validation, allocation, call-trace
+preparation and resident/message work alongside interpreter dispatch. Restoring
+a compatible JIT and reducing these costs belong to the remaining work.
+
+## Historical baseline
+
+The following complete baseline compares the release defaults at capture with
+OTP 29.0.1 at matched scheduler settings. It predates the C1 heap and root
+cutover and its disabled legacy generated execution. Its tables characterize
+the historical product, not the current runtime composition.
 
 The latest complete baseline is
 [v0.8-full-baseline-2026-08-02.md](runs/v0.8-full-baseline-2026-08-02.md).
