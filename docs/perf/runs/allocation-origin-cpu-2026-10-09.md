@@ -209,3 +209,28 @@ installation feature; restore the previously qualified map. Fewer instructions
 than another rejected candidate cannot qualify execution-time cost, and safe
 correctness alone does not warrant retaining a more complex index. Ordinary
 observation and memory-query activation remain closed.
+
+## Traced tuple caller simplification
+
+Live debugger captures, gated after ordinary token sends begin, reach cold
+holder admission, tuple settlement scratch and transient-pin root mapping.
+These spaced captures identify repeated callers, not their relative dominance.
+The committed correction avoids cold holder admission for fitting tuples and
+retains contiguous transient-root bounds instead of an allocated ordinal array.
+Existing pinned-OTP tuple alias oracles and affected production lints pass.
+
+A matched release pair includes the current exact connection-source cleanup.
+The same selected header-free provider, backend, affinity, scheduler count,
+fixture, input and warm-pair protocol apply. Every result remains `1562`.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User task-clock | 2875.57 ms | 3214.70 ms | 11.79% |
+| User cycles | 14,491,107,886 | 16,212,391,008 | 11.88% |
+| User instructions | 31,682,839,785 | 35,044,361,112 | 10.61% |
+
+The correction does not qualify whole-provider CPU cost. Delete the private
+installation feature and keep ordinary observation and memory-query activation
+closed. Do not infer an isolated tuple speed gain from earlier executables
+containing other source differences. Further changes need actual remaining
+caller attribution, rather than another index layout or a larger packet.

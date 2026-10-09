@@ -76,24 +76,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-// Qualification observes the selected backend without certifying VM contexts.
-#[cfg(all(feature = "allocation-origin-candidate", feature = "alloc-mimalloc"))]
-#[global_allocator]
-static GLOBAL: dreamvm_alloc::Allocator<mimalloc::MiMalloc> =
-    dreamvm_alloc::Allocator::from_allocator(mimalloc::MiMalloc);
-
-#[cfg(all(feature = "allocation-origin-candidate", feature = "alloc-jemalloc"))]
-#[global_allocator]
-static GLOBAL: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
-    dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
-
-#[cfg(all(
-    feature = "allocation-origin-candidate",
-    not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))
-))]
-#[global_allocator]
-static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
-
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
