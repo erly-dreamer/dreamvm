@@ -256,3 +256,24 @@ installation. Completing activation needs a source-backed architectural
 reduction of allocation observation work or a fresh governing observer design,
 alongside complete asynchronous context coverage. Neither smaller instruction
 counts nor certification alone closes the CPU blocker.
+
+## Complete receiver Fragment import cut
+
+Ordinary single-source mailbox delivery now uses the existing checked
+nonmoving append transaction for fitting tuple and cons graphs. The regression
+fails before the cut and passes afterward; affected ownership, literal,
+refusal and GC-root laws pass. The same matched release protocol measures
+this complete receiver boundary, including the original asynchronous context
+corrections. Every execution returns `1562`.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User task-clock | 2720.69 ms | 3035.26 ms | 11.56% |
+| User cycles | 13,667,785,186 | 15,291,941,426 | 11.88% |
+| User instructions | 28,338,710,564 | 31,600,275,511 | 11.51% |
+
+Every measured pair still exceeds the CPU gate. Delete the private feature;
+retain the qualified receiver transaction without claiming that it qualifies
+the observer. End caller and index experiments here. Exact observation cost
+remains unresolved, and no source-backed faster allocator-origin mechanism is
+qualified. Memory support and ordinary observer installation stay closed.
