@@ -68525,12 +68525,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let decoded = (|| {
-            let context = self.proc_ctx.as_deref()?.term_context?;
+            let process_context = self.proc_ctx.as_deref()?;
+            let context = process_context.term_context?;
             let arguments = self.process.x_regs.get(..arity as usize)?;
             let backend = DirectProcessBifTermBackend { arguments, context };
             let brand = NativeCallBrand::new();
             let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
             let port = selected_port_arg_port(args, 0).ok()?;
+            // The Port Home owns only this VM's current local identities.
+            // External exit targets retain the selected exit producer's OTP
+            // stale-local no-op and foreign-port badarg classification.
+            if func_name != "unlink"
+                && port
+                    .local_parts(process_context.services.identity_domain())
+                    .is_none()
+            {
+                return None;
+            }
             Some(if func_name == "unlink" {
                 ResidentPortCallRecipe::Unlink { port }
             } else {

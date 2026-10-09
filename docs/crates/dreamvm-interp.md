@@ -2668,6 +2668,13 @@ Canonical Port UDP sends run the loaded OTP ancillary and caller-tag encoder bef
 the existing port command purpose. Dynamic apply and external fun calls use
 this same funnel. No alternate classic birth registry is published.
 
+Local `erlang:exit/2` and `exit_signal/2` Port targets use the canonical
+Port Home only after qualification against the current VM identity domain.
+External Port identities retain the selected exit producer: an old incarnation
+of the local node returns `true`, while a foreign-node Port raises `badarg`,
+as in OTP `bif.c::send_exit_signal_bif`. The same MFA funnel preserves this
+classification for dynamic apply and external fun calls.
+
 Canonical TCP send, shutdown and TCP/UDP controlling_process use the loaded
 OTP wrappers after the same readiness and tracing gates. The wrappers retain
 inet_db backend selection, caller-tagged command publication, receive flush,
