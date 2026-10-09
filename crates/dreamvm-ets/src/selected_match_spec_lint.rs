@@ -130,7 +130,6 @@ impl SelectedMatchSpecLintReport {
 
     /// Move the sole original source to the selected compiler, retaining only
     /// source-free diagnostic ordinals for later rendering.
-    #[must_use]
     pub fn into_compiler_source(self) -> (OwnedTerm, SelectedMatchSpecLintIndexedDiagnostics) {
         (
             self.source,
@@ -855,21 +854,21 @@ impl SelectedMatchSpecLintWorkspace {
                     .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
                 let child = source_edge.child;
                 let next = source_edge.next;
-                if map_pairs && map_key {
-                    if let SourceNodeKind::Atom(atom) = &self
+                if map_pairs
+                    && map_key
+                    && let SourceNodeKind::Atom(atom) = &self
                         .index
                         .node(child)
                         .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
                         .kind
-                    {
-                        if atom.as_str() == "_" {
-                            self.push_error("Underscore found in map key.")?;
-                            return Ok(());
-                        }
-                        if self.parse_variable(atom.as_str())?.is_some() {
-                            self.push_error("Variable found in map key.")?;
-                            return Ok(());
-                        }
+                {
+                    if atom.as_str() == "_" {
+                        self.push_error("Underscore found in map key.")?;
+                        return Ok(());
+                    }
+                    if self.parse_variable(atom.as_str())?.is_some() {
+                        self.push_error("Variable found in map key.")?;
+                        return Ok(());
                     }
                 }
                 self.tasks
@@ -949,10 +948,10 @@ impl SelectedMatchSpecLintWorkspace {
                     .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
                 match &source.kind {
                     SourceNodeKind::Atom(atom) => {
-                        if let Some(variable) = self.parse_variable(atom.as_str())? {
-                            if !self.variable_is_bound(variable) {
-                                self.push_number_error("Variable $%d is unbound.", variable)?;
-                            }
+                        if let Some(variable) = self.parse_variable(atom.as_str())?
+                            && !self.variable_is_bound(variable)
+                        {
+                            self.push_number_error("Variable $%d is unbound.", variable)?;
                         }
                     }
                     SourceNodeKind::Tuple { arity } if *arity > 0 => {
@@ -1238,6 +1237,11 @@ impl SelectedMatchSpecLintWorkspace {
     ///
     /// Reports a malformed source projection, allocation refusal, exhausted
     /// syntax-node bound, or reuse of a completed workspace.
+    ///
+    /// # Panics
+    /// Panics only if a private phase invariant is broken: `Diagnosing` has
+    /// confirmed a nonempty task stack before popping it, and `Complete` is
+    /// rejected before entering the traversal loop.
     pub fn resume(
         &mut self,
         work_budget: usize,

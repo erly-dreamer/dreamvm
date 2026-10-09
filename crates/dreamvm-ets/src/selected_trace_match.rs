@@ -4116,7 +4116,6 @@ impl SelectedTraceMatchEvaluationWorkspace {
 
     /// Share the original immutable source for a term-bearing diagnostic.
     /// The evaluator keeps the same program backing until this result leaves.
-    #[must_use]
     pub fn source_for_diagnostic(&self) -> OwnedTerm {
         self.program.source_for_trace_info()
     }

@@ -103,6 +103,10 @@ impl ResidentEtsOrderedQueryRoute {
     ///
     /// # Errors
     /// Returns the intact route on allocation refusal or an absent candidate.
+    ///
+    /// # Panics
+    /// Panics only if the private route invariant is broken: `check_cached`
+    /// requires the cached traversal retained by route construction.
     pub fn advance(
         mut self,
         query_to_candidate: Ordering,
@@ -1233,6 +1237,10 @@ impl ResidentEtsOrderedTableQueryStep {
     ///
     /// # Errors
     /// Returns the intact route and publication on allocation or candidate refusal.
+    ///
+    /// The error retains the move-only route and publication. Boxing it would
+    /// add a fallible allocation to the refusal path that must return both.
+    #[allow(clippy::result_large_err)]
     pub fn advance(self, relation: Ordering) -> Result<Self, ResidentEtsOrderedTableRouteFailure> {
         let Self::Next {
             table,
