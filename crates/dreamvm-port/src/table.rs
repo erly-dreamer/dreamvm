@@ -536,10 +536,9 @@ impl PendingClassicAsyncAccept {
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
         );
-        PortTable::retain_first_incident(
-            &mut first,
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(admission))),
-        );
+        // The admission owns independent observer and backing sources. Use
+        // its original contained retirement instead of composite field Drop.
+        PortTable::retain_first_incident(&mut first, admission.retire());
         PortTable::retain_first_incident(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(listener))),
@@ -5461,8 +5460,7 @@ impl PortTable {
                 },
                 operation,
             };
-            self.stage_classic_async_accept_ready(work)
-                .unwrap_or_else(|_| unreachable!("original completion credit admits close reply"));
+            self.stage_classic_async_accept_ready(work);
         }
     }
 
@@ -5498,11 +5496,18 @@ impl PortTable {
             else {
                 return Ok(None);
             };
-            if port != listener || data.len() != 4 {
+            if port != listener {
                 return Err(Error::Badarg);
             }
             let mut reply = Vec::new();
-            reply.try_reserve_exact(3).map_err(|_| Error::SystemLimit)?;
+            reply.try_reserve_exact(7).map_err(|_| Error::SystemLimit)?;
+            // inet_drv ACCEPT rejects invalid request length with the original
+            // driver error response, not an erlang:port_control exception.
+            if data.len() != 4 {
+                reply.push(0);
+                reply.extend_from_slice(b"einval");
+                return Ok(Some(reply));
+            }
             let raw_timeout = u32::from_be_bytes(data.try_into().expect("validated timeout bytes"));
             let timeout = (raw_timeout != u32::MAX).then_some(u64::from(raw_timeout));
             let (plan, monitors) = match resource.prepare_async_accept(
@@ -5765,16 +5770,12 @@ impl PortTable {
     }
 
     /// Stage only a completed original accept in the existing delivery FIFO.
-    /// Capacity refusal leaves the same Ready source and child admission intact.
+    /// The original completion credit admits publication without allocation.
+    ///
+    /// # Panics
+    /// Panics if the operation is not Ready or lacks its original FIFO credit.
     #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves original accepted host custody"
-    )]
-    pub fn stage_classic_async_accept_ready(
-        &mut self,
-        mut work: PreparedClassicAsyncAcceptWork,
-    ) -> Result<(), PreparedClassicAsyncAcceptWork> {
+    pub fn stage_classic_async_accept_ready(&mut self, mut work: PreparedClassicAsyncAcceptWork) {
         assert!(
             work.operation.ready().is_some(),
             "only completed accepts enter delivery FIFO"
@@ -5792,7 +5793,6 @@ impl PortTable {
         self.pending_port_deliveries
             .push_back(SelectedPortDeliveryEntry::AsyncAccept(work));
         self.data_notify.notify_one();
-        Ok(())
     }
 
     /// Borrow the same completed source at the original delivery FIFO front.

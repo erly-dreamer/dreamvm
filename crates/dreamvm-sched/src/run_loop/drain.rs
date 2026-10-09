@@ -14197,10 +14197,8 @@ impl Scheduler {
                 // Only a completed source enters the original delivery FIFO.
                 // A pending host future returns to its exact listener seat.
                 let restored = if work.operation_mut().ready().is_some() {
-                    self.io
-                        .port_table
-                        .stage_classic_async_accept_ready(work)
-                        .or_else(|work| self.io.port_table.restore_classic_async_accept_work(work))
+                    self.io.port_table.stage_classic_async_accept_ready(work);
+                    Ok(())
                 } else {
                     self.io.port_table.restore_classic_async_accept_work(work)
                 };

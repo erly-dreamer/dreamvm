@@ -999,3 +999,166 @@ fn check_classic_port_original_home(parent_home: usize) {
         )))
     );
 }
+
+/// The original INET_REQ_ACCEPT protocol conserves success, timeout and closed
+/// replies, and cancels a Closing caller before a later live accept can consume
+/// its connection. OTP inet_drv.c tcp_close_check sends closed to each pending
+/// live caller; tcp_inet_process_exit removes only the dead caller's operation.
+#[test]
+fn classic_async_accept_conserves_reply_and_cancellation_sources() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP supplies the original accept oracle");
+    let dir = unique_tmpdir("async-accept-custody");
+    compile(
+        &otp.executable("erlc").expect("pinned erlc"),
+        &dir,
+        "async_accept_cases",
+        r#"-module(async_accept_cases).
+-export([run/0]).
+run() ->
+    {ok,L} = gen_tcp:listen(0,[binary,{active,false}]),
+    [0|"einval"] = erlang:port_control(L,16#03f1a31a,[]),
+    {ok,Port} = inet:port(L),
+    {ok,R} = prim_inet:async_accept(L,1000),
+    {ok,C} = gen_tcp:connect({127,0,0,1},Port,[binary,{active,false}]),
+    receive {inet_async,L,R,{ok,A}} -> true = erlang:port_close(A)
+    after 2000 -> error(happy_accept_timeout) end,
+    ok = gen_tcp:close(C),
+    {ok,T} = prim_inet:async_accept(L,1),
+    receive {inet_async,L,T,{error,timeout}} -> ok
+    after 2000 -> error(accept_timeout_reply_missing) end,
+    {ok,F1} = prim_inet:async_accept(L,-1),
+    {ok,F2} = prim_inet:async_accept(L,-1),
+    ok = gen_tcp:close(L),
+    receive {inet_async,L,F1,{error,closed}} -> ok
+    after 2000 -> error(first_closed_reply_missing) end,
+    receive {inet_async,L,F2,{error,closed}} -> ok
+    after 2000 -> error(second_closed_reply_missing) end,
+    {ok,L2} = gen_tcp:listen(0,[binary,{active,false}]),
+    {ok,Port2} = inet:port(L2),
+    Parent = self(),
+    {Child,M} = spawn_monitor(fun() ->
+        {ok,DeadRef} = prim_inet:async_accept(L2,-1),
+        Parent ! {pending,self(),DeadRef},
+        receive never -> ok end
+    end),
+    receive {pending,Child,_} -> ok after 2000 -> error(child_not_pending) end,
+    true = exit(Child,kill),
+    receive {'DOWN',M,process,Child,killed} -> ok
+    after 2000 -> error(child_close_missing) end,
+    {ok,LiveRef} = prim_inet:async_accept(L2,1000),
+    {ok,C2} = gen_tcp:connect({127,0,0,1},Port2,[binary,{active,false}]),
+    receive {inet_async,L2,LiveRef,{ok,A2}} -> true = erlang:port_close(A2)
+    after 2000 -> error(cancelled_accept_consumed_socket) end,
+    ok = gen_tcp:close(C2),
+    ok = gen_tcp:close(L2),
+    ok.
+"#,
+    );
+    let oracle = Command::new("timeout")
+        .arg("15s")
+        .arg(otp.executable("erl").expect("pinned erl"))
+        .args(["+S", "1:1", "-noshell", "-pa"])
+        .arg(&dir)
+        .args([
+            "-eval",
+            "io:format(\"~p\", [async_accept_cases:run()]), halt().",
+        ])
+        .output()
+        .expect("bounded original accept oracle");
+    assert!(
+        oracle.status.success(),
+        "OTP accept oracle failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&oracle.stdout).trim(), "ok");
+    let rt = tokio::runtime::Runtime::new().expect("original accept runtime");
+    let _runtime = rt.enter();
+    let mut sched =
+        Scheduler::new(AtomTable::default(), selected_bifs()).expect("qualified test clock");
+    activate_erlang_wrappers(&mut sched);
+    for path in otp.ebin_dirs().expect("pinned OTP paths") {
+        sched.code_path_mut().add_pathz(path);
+    }
+    sched.code_path_mut().add_pathz(dir.clone());
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = dreamvm_sched::kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+        .expect("kernel.app on the genuine OTP code path");
+    let packed_kernel = dreamvm_sched::pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("pack the original kernel application descriptor");
+    dreamvm_sched::BootExecutor::new(&mut sched)
+        .run(&dreamvm_code_server::BootScript {
+            name: "inet-db-original-home-startup".into(),
+            version: "1.0".into(),
+            instructions: vec![
+                dreamvm_code_server::BootInstruction::KernelProcess(
+                    dreamvm_code_server::KernelProcessEntry {
+                        name: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        module: erly_symbols::Atom::from_utf8(b"application_controller")
+                            .expect("AC atom"),
+                        function: erly_symbols::Atom::from_utf8(b"start").expect("start atom"),
+                        args: vec![packed_kernel],
+                    },
+                ),
+                dreamvm_code_server::BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
+                    module: erly_symbols::Atom::from_utf8(b"inet_db").expect("module atom"),
+                    function: erly_symbols::Atom::from_utf8(b"start").expect("function atom"),
+                    args: vec![],
+                }),
+            ],
+        })
+        .unwrap_or_else(|error| match error {
+            dreamvm_sched::BootExecError::ApplyFailed {
+                module,
+                function,
+                arity,
+                reason,
+            } => {
+                let original = dreamvm_etf::owned_to_etf(reason)
+                    .expect("project original inet_db boot exception");
+                panic!("inet_db startup {module}:{function}/{arity} failed: {original:?}");
+            }
+            other => panic!("inet_db startup failed: {other}"),
+        });
+
+    let bytes =
+        std::fs::read(dir.join("async_accept_cases.beam")).expect("original accept fixture");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("original accept beam");
+    let module = lower(&repr, &selected_bifs()).expect("lower original accept fixture");
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate original accept fixture");
+    let entry = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function: sched.atom_table().intern("run").expect("original entry"),
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original async accept fixture stalled"
+        );
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                let result = dreamvm_etf::owned_to_etf(value).expect("project original reply");
+                assert!(
+                    matches!(&result, Term::Atom(atom) if atom.as_str() == "ok"),
+                    "original accept result differs from OTP: {result:?}"
+                );
+                break;
+            }
+            RunResult::Exception(pid, error) if pid == entry => panic!(
+                "original accept fixture raised: {:?}",
+                exception_projection(error)
+            ),
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
