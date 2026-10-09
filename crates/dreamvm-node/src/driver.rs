@@ -2143,6 +2143,7 @@ impl PendingDistSendBatch {
 /// the primary scheduler can collect it normally. A worker must detach that
 /// reason before handing the intent to the distribution coordinator.
 pub(crate) struct DetachedDistSpawnLink {
+    connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     peer_node: NodeName,
     requester: DreamPid,
     child: DreamPid,
@@ -2321,6 +2322,7 @@ pub(crate) fn detach_dist_spawn_links(
     pending
         .into_iter()
         .map(|entry| DetachedDistSpawnLink {
+            connection_epoch: entry.connection_epoch,
             peer_node: entry.peer_node,
             requester: entry.requester,
             child: entry.child,
@@ -3869,6 +3871,7 @@ async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Sc
         flush_dist_spawn_link(
             node,
             DetachedDistSpawnLink {
+                connection_epoch: entry.connection_epoch,
                 peer_node: entry.peer_node,
                 requester: entry.requester,
                 child: entry.child,
@@ -3907,7 +3910,11 @@ pub(crate) async fn flush_dist_spawn_monitors(
     scheduler: &mut Scheduler,
 ) {
     for entry in pending {
-        if node.bind_spawn_reply_monitor(
+        if entry.connection_epoch.as_ref().is_some_and(|epoch| {
+            node.selected_dist_spawn_connection_epoch(&entry.peer_node)
+                .as_ref()
+                == Some(epoch)
+        }) && node.bind_spawn_reply_monitor(
             &entry.peer_node,
             entry.ref_.clone(),
             entry.watcher.clone(),
@@ -3961,6 +3968,22 @@ async fn flush_dist_spawn_link(
     entry: DetachedDistSpawnLink,
     scheduler: &mut Scheduler,
 ) {
+    let matching_epoch = entry.connection_epoch.as_ref().is_some_and(|epoch| {
+        node.selected_dist_spawn_connection_epoch(&entry.peer_node)
+            .as_ref()
+            == Some(epoch)
+    });
+    if !matching_epoch {
+        match entry.outcome {
+            DetachedDistSpawnLinkOutcome::Bind => {
+                deliver_noconnection_link_exit(&entry.requester, &entry.child, scheduler);
+            }
+            DetachedDistSpawnLinkOutcome::Exit(reason) => {
+                retire_selected_owned(reason);
+            }
+        }
+        return;
+    }
     match entry.outcome {
         DetachedDistSpawnLinkOutcome::Exit(reason) => {
             let result = node
@@ -4566,6 +4589,72 @@ mod selected_tests {
     }
 
     #[tokio::test]
+    async fn selected_spawn_link_bind_cannot_cross_connection_replacement() {
+        use erly_erldist_tokio::{
+            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+        };
+        let (mut scheduler, module) = selected_receive_scenario();
+        activate_selected_test_identity(&scheduler, "selected-spawn@127.0.0.1");
+        let requester = selected_waiting_receiver(&mut scheduler, &module);
+        let peer = NodeName::parse("spawn-epoch-peer@127.0.0.1").unwrap();
+        let child = DreamPid::external(erly_symbols::Pid::new(peer.as_atom().clone(), 90, 0, 1));
+        scheduler
+            .test_with_resident_mut_rescheduled(&requester, |process| {
+                process.flags.trap_exit = true;
+                process.rare_mut().links.insert(child.clone());
+            })
+            .unwrap();
+        let identity =
+            HandshakeIdentity::new(peer.clone(), 1, HandshakeRole::Acceptor, DFlags::default());
+        let mut listener = bind_without_epmd(
+            &identity,
+            "cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("selected-spawn@127.0.0.1").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+            "127.0.0.1:9".parse().unwrap(),
+            scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
+        )
+        .unwrap()
+        .with_erl_dist_port(Some(listener.local_addr().port()));
+        let (first, connected) = tokio::join!(listener.accept(), node.connect(&peer));
+        let first = first.unwrap();
+        connected.unwrap();
+        let original_epoch = node.selected_dist_spawn_connection_epoch(&peer).unwrap();
+        let (replacement, connected) = tokio::join!(listener.accept(), node.connect(&peer));
+        let replacement = replacement.unwrap();
+        connected.unwrap();
+        let replacement_epoch = node.selected_dist_spawn_connection_epoch(&peer).unwrap();
+        assert_ne!(original_epoch, replacement_epoch);
+        flush_dist_spawn_link(
+            &mut node,
+            DetachedDistSpawnLink {
+                connection_epoch: Some(original_epoch),
+                peer_node: peer.clone(),
+                requester: requester.clone(),
+                child: child.clone(),
+                outcome: DetachedDistSpawnLinkOutcome::Bind,
+            },
+            &mut scheduler,
+        )
+        .await;
+        assert_noconnection_exit(selected_exit_message(&mut scheduler, &requester), &child);
+        assert_eq!(
+            node.selected_dist_spawn_connection_epoch(&peer),
+            Some(replacement_epoch)
+        );
+        assert_eq!(node.dist_peer_queue_size(&peer), Some(0));
+        drop((first, replacement));
+    }
+
+    #[tokio::test]
     async fn selected_spawn_link_bind_after_disconnect_queues_one_exit() {
         use dreamvm_process::{DistSpawnLinkOutcome, PendingDistSpawnLink};
 
@@ -4584,6 +4673,7 @@ mod selected_tests {
             })
             .unwrap();
         scheduler.test_queue_dist_spawn_link(PendingDistSpawnLink {
+            connection_epoch: None,
             peer_node: NodeName::parse("peer@host").unwrap(),
             requester: requester.clone(),
             child: child.clone(),

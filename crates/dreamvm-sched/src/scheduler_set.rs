@@ -920,7 +920,7 @@ mod tests {
         }));
         assert!(!set.schedulers[1].test_with_resident_ops(|residents| {
             residents.record_dist_spawn_cleanup(
-                requester,
+                requester.clone(),
                 domain.mint_ref([2, 0, 0]).expect("valid local ref"),
                 cleanup(),
             )
@@ -945,6 +945,28 @@ mod tests {
                 "a fresh connection must wait for the remaining scheduler shard"
             );
         }
+        let replacement = domain
+            .prepare_node_entry(peer.as_atom().clone())
+            .expect("replacement entry")
+            .commit_pending()
+            .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+            .expect("replacement connection");
+        let replacement_epoch = replacement.epoch();
+        for (id, expected) in [(3, true), (4, false)] {
+            assert_eq!(
+                set.schedulers[0].test_with_resident_ops(|residents| {
+                    residents.record_dist_spawn_cleanup(
+                        requester.clone(),
+                        domain.mint_ref([id, 0, 0]).unwrap(),
+                        DistSpawnCleanupState {
+                            connection_epoch: Some(replacement_epoch.clone()),
+                            ..cleanup()
+                        },
+                    )
+                }),
+                expected
+            );
+        }
         set.schedulers[2]
             .dist_inbox_sender()
             .push(dreamvm_resources::DistEvent::NodeDown {
@@ -958,6 +980,29 @@ mod tests {
                 local_monitors: vec![],
             });
         let _ = set.schedulers[2].run_one();
+        assert!(
+            set.schedulers[0].dist_spawn_cleanup_peer_quarantined(&peer),
+            "old connection acknowledgments must not release replacement quarantine"
+        );
+        assert_eq!(
+            set.schedulers[0].dist_spawn_cleanup_quarantined_peers(),
+            vec![(peer.clone(), replacement_epoch.clone())]
+        );
+        for scheduler in &mut set.schedulers {
+            scheduler
+                .dist_inbox_sender()
+                .push(dreamvm_resources::DistEvent::NodeDown {
+                    node: peer.clone(),
+                    connection_epoch: Some(replacement_epoch.clone()),
+                    connection_replaced: false,
+                    cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+                    is_hidden: false,
+                    notify_node_observers: false,
+                    link_pairs: vec![],
+                    local_monitors: vec![],
+                });
+            let _ = scheduler.run_one();
+        }
         assert!(!set.schedulers[0].dist_spawn_cleanup_peer_quarantined(&peer));
     }
 

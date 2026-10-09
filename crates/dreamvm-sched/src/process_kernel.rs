@@ -65080,7 +65080,7 @@ impl ProcessKernel {
             }
             let dreamvm_process::DistSpawnCleanupState {
                 peer_node,
-                connection_epoch: _,
+                connection_epoch,
                 link,
                 monitor: _,
                 abandoned,
@@ -65101,6 +65101,7 @@ impl ProcessKernel {
                     .pending_dist_spawn_links
                     .push(dreamvm_process::PendingDistSpawnLink {
                         peer_node,
+                        connection_epoch,
                         requester: requester.clone(),
                         child: child.clone(),
                         outcome: DistSpawnLinkOutcome::Exit(reason),
@@ -65256,6 +65257,7 @@ impl ProcessKernel {
                     self.state.pending_dist_spawn_links.push(
                         dreamvm_process::PendingDistSpawnLink {
                             peer_node: peer_node.clone(),
+                            connection_epoch: connection_epoch.clone(),
                             requester: requester.clone(),
                             child: child.clone(),
                             outcome: DistSpawnLinkOutcome::Bind,
@@ -65523,6 +65525,7 @@ impl ProcessKernel {
                     rare.links.insert(child.clone());
                     dreamvm_process::PendingDistSpawnLink {
                         peer_node: peer_node.clone(),
+                        connection_epoch: connection_epoch.clone(),
                         requester: requester.clone(),
                         child: child.clone(),
                         outcome: DistSpawnLinkOutcome::Bind,

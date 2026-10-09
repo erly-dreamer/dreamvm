@@ -1626,6 +1626,8 @@ impl PendingDistSpawnRequest {
 pub struct PendingDistSpawnLink {
     /// Remote peer that owns the spawned child.
     pub peer_node: NodeName,
+    /// Original connection that accepted this distributed spawn.
+    pub connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     /// Local process that issued the spawn request.
     pub requester: Pid,
     /// Remote child returned by the successful spawn reply.
@@ -1774,11 +1776,13 @@ impl PendingDistSpawnLink {
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
+            connection_epoch,
             requester,
             child,
             outcome,
         } = self;
         let _: &NodeName = peer_node;
+        let _: &Option<dreamvm_term::VmNodeConnectionEpoch> = connection_epoch;
         let _: &Pid = requester;
         let _: &Pid = child;
         let _: &DistSpawnLinkOutcome = outcome;

@@ -875,3 +875,9 @@ A registered-name record keeps its original name before and after binding,
 including unresolved records; PID records preserve their qualified bound target.
 Cleanup quarantine disconnects only the recorded connection epoch, never a
 replacement admitted under the same node name.
+
+Successful spawn replies retain the admitted connection epoch through queued
+link and monitor reconciliation. Replacement or loss produces the original
+local noconnection terminal rather than installing a relationship on another
+controller. A late remote-child exit reason retires without sending through a
+replacement connection.
