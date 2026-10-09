@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{AbiParam, Block, Inst, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{
+    AbiParam, Block, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Value, ValueDef,
+};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dreamvm_bif_erlang::BifTable;
@@ -21,9 +23,10 @@ use dreamvm_ir::{
     InstructionSource, Label, Operand, Register,
 };
 use dreamvm_native_statepoint::{
-    StatepointInterruptRule, StatepointLocation, StatepointLocationMutability,
-    StatepointReductionRule, StatepointValue, StatepointValueLocation,
-    StatepointValueRepresentation, StaticResumePoint,
+    IntegerRecursionParentRejection, IntegerRecursionParentSchema, StatepointInterruptRule,
+    StatepointLocation, StatepointLocationMutability, StatepointReductionRule, StatepointValue,
+    StatepointValueLocation, StatepointValueRepresentation, StaticResumePoint,
+    verify_integer_recursion_parent_schema,
 };
 use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT};
 
@@ -68,6 +71,7 @@ pub(crate) struct IntegerBodyParent {
     pub(crate) record_words: u32,
     pub(crate) push_block: Block,
     pub(crate) term_store: Inst,
+    pub(crate) saved_scalar: Value,
     pub(crate) coordinate_store: Inst,
     pub(crate) continuation_block: Block,
 }
@@ -137,6 +141,109 @@ impl IntegerBodyDraft {
             .iter()
             .flat_map(|execution| execution.instructions())
             .find(|node| node.source == source)
+    }
+    /// Join actual emitted parent stores, loads and dispatch with the canonical
+    /// repeated-record schema. This is a required compiler construction gate;
+    /// it supplies no current-frame or whole-function statepoint certificate.
+    pub(crate) fn parent_schema(
+        &self,
+    ) -> Result<IntegerRecursionParentSchema<'_>, IntegerRecursionParentRejection> {
+        let function = &self.context.func;
+        let mut actions = Vec::new();
+        actions
+            .try_reserve_exact(self.parents.len())
+            .map_err(|_| IntegerRecursionParentRejection::Allocation)?;
+        for parent in &self.parents {
+            let InstructionData::Store {
+                args: term_args,
+                offset: term_offset,
+                ..
+            } = function.dfg.insts[parent.term_store]
+            else {
+                return Err(IntegerRecursionParentRejection::Layout);
+            };
+            let InstructionData::Store {
+                args: coordinate_args,
+                offset: coordinate_offset,
+                ..
+            } = function.dfg.insts[parent.coordinate_store]
+            else {
+                return Err(IntegerRecursionParentRejection::Layout);
+            };
+            let target = parent
+                .action
+                .target
+                .ok_or(IntegerRecursionParentRejection::Semantic)?;
+            if i32::from(term_offset) != 0
+                || i32::from(coordinate_offset) != 8
+                || term_args[1] != coordinate_args[1]
+                || function.layout.inst_block(parent.term_store) != Some(parent.push_block)
+                || function.layout.inst_block(parent.coordinate_store) != Some(parent.push_block)
+                || !is_selected_tagged_small(function, term_args[0], parent.saved_scalar)
+                || integer_constant(function, coordinate_args[0])
+                    != Some(
+                        selector_for(target.offset().index())
+                            .map_err(|_| IntegerRecursionParentRejection::Coordinate)?
+                            as u64,
+                    )
+            {
+                return Err(IntegerRecursionParentRejection::Layout);
+            }
+            let dispatch = self
+                .parent_dispatches
+                .iter()
+                .find(|dispatch| dispatch.action == parent.action)
+                .ok_or(IntegerRecursionParentRejection::ActionInventory)?;
+            let InstructionData::Brif { blocks, .. } = &function.dfg.insts[dispatch.branch] else {
+                return Err(IntegerRecursionParentRejection::Layout);
+            };
+            if blocks[0].block(&function.dfg.value_lists) != parent.continuation_block
+                || dispatch.target_block != parent.continuation_block
+            {
+                return Err(IntegerRecursionParentRejection::Layout);
+            }
+            actions.push(&parent.action);
+        }
+        if self.parent_dispatches.len() != self.parents.len() {
+            return Err(IntegerRecursionParentRejection::ActionInventory);
+        }
+        for restore in &self.parent_restores {
+            let InstructionData::Load {
+                arg: term_base,
+                offset: term_offset,
+                ..
+            } = function.dfg.insts[restore.term_load]
+            else {
+                return Err(IntegerRecursionParentRejection::Layout);
+            };
+            let InstructionData::Load {
+                arg: coordinate_base,
+                offset: coordinate_offset,
+                ..
+            } = function.dfg.insts[restore.coordinate_load]
+            else {
+                return Err(IntegerRecursionParentRejection::Layout);
+            };
+            if term_base != coordinate_base
+                || i32::from(term_offset) != 0
+                || i32::from(coordinate_offset) != 8
+                || function.layout.inst_block(restore.term_load) != Some(restore.block)
+                || function.layout.inst_block(restore.coordinate_load) != Some(restore.block)
+            {
+                return Err(IntegerRecursionParentRejection::Layout);
+            }
+        }
+        if !self.parents.is_empty() && self.parent_restores.is_empty() {
+            return Err(IntegerRecursionParentRejection::ActionInventory);
+        }
+        let words = u32::try_from(self.parent_record_bytes / 8)
+            .map_err(|_| IntegerRecursionParentRejection::Layout)?;
+        if self.parent_record_bytes % 8 != 0 {
+            return Err(IntegerRecursionParentRejection::Layout);
+        }
+        let maximum = u32::try_from(self.max_parent_records)
+            .map_err(|_| IntegerRecursionParentRejection::Bound)?;
+        verify_integer_recursion_parent_schema(&self.execution, &actions, words, maximum)
     }
 }
 
@@ -610,8 +717,8 @@ pub(crate) fn lower_integer_body(
                     builder.ins().brif(fits, accepted, &[], capacity_exit, &[]);
                     builder.switch_to_block(accepted);
                     let address = record_address(&mut builder, inputs.parents, count);
-                    let saved = builder.use_var(variables.y);
-                    let saved = tag_small(&mut builder, saved);
+                    let saved_scalar = builder.use_var(variables.y);
+                    let saved = tag_small(&mut builder, saved_scalar);
                     let term_store = builder.ins().store(MemFlagsData::new(), saved, address, 0);
                     let action = parent_actions
                         .get(&ip)
@@ -638,6 +745,7 @@ pub(crate) fn lower_integer_body(
                         record_words: 2,
                         push_block: builder.current_block().expect("parent push block"),
                         term_store,
+                        saved_scalar,
                         coordinate_store,
                         continuation_block: *blocks
                             .get(&next_ip)
@@ -784,7 +892,7 @@ pub(crate) fn lower_integer_body(
     }
     builder.seal_all_blocks();
     builder.finalize();
-    Ok(IntegerBodyDraft {
+    let draft = IntegerBodyDraft {
         context,
         publications,
         parents: parent_facts,
@@ -800,7 +908,49 @@ pub(crate) fn lower_integer_body(
         max_parent_records: MAX_CONTINUATION_RECORDS,
         running_x_words: 2,
         current_y_words: 1,
-    })
+    };
+    draft
+        .parent_schema()
+        .map_err(|_| RecursiveCallPublicationError::Semantic)?;
+    Ok(draft)
+}
+
+fn integer_constant(function: &cranelift_codegen::ir::Function, value: Value) -> Option<u64> {
+    let ValueDef::Result(inst, _) = function.dfg.value_def(value) else {
+        return None;
+    };
+    match function.dfg.insts[inst] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => Some(imm.bits() as u64),
+        _ => None,
+    }
+}
+
+fn is_selected_tagged_small(
+    function: &cranelift_codegen::ir::Function,
+    tagged: Value,
+    scalar: Value,
+) -> bool {
+    let ValueDef::Result(tag_inst, _) = function.dfg.value_def(tagged) else {
+        return false;
+    };
+    let tag_args = function.dfg.inst_args(tag_inst);
+    if function.dfg.insts[tag_inst].opcode() != Opcode::Bor
+        || tag_args.len() != 2
+        || integer_constant(function, tag_args[1]) != Some(SMALL_TAG)
+    {
+        return false;
+    }
+    let ValueDef::Result(shift_inst, _) = function.dfg.value_def(tag_args[0]) else {
+        return false;
+    };
+    let shift_args = function.dfg.inst_args(shift_inst);
+    function.dfg.insts[shift_inst].opcode() == Opcode::Ishl
+        && shift_args.len() == 2
+        && function.dfg.resolve_aliases(shift_args[0]) == function.dfg.resolve_aliases(scalar)
+        && integer_constant(function, shift_args[1]) == Some(u64::from(TAG_SHIFT))
 }
 
 fn selector_for(ip: usize) -> Result<i64, RecursiveCallPublicationError> {
@@ -1281,6 +1431,77 @@ mod tests {
             }
         }
         assert_eq!(draft.parent_record_bytes, 16);
+    }
+
+    #[test]
+    fn real_fib_parent_schema_independently_checks_runtime_records() {
+        let draft = draft("fib", "fib");
+        let schema = draft.parent_schema().expect("actual emitted parent schema");
+        schema
+            .bind(&draft.execution)
+            .expect("exact complete IR binding");
+        let coordinate =
+            selector_for(draft.parents[0].action.target.unwrap().offset().index()).unwrap() as u64;
+        // The schema checks ordinals and coordinates, not term ownership. A
+        // later term-root loan must qualify each selected execution word.
+        let words = [0, coordinate, 0, coordinate, 0, u64::MAX];
+        let records = schema
+            .verify_records(&words, 2, 3)
+            .expect("exact active prefix");
+        assert_eq!(records.term_word_ordinals().collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(records.actions().count(), 2);
+        assert!(matches!(
+            schema.verify_records(&words, 3, 3),
+            Err(IntegerRecursionParentRejection::Coordinate)
+        ));
+        assert!(matches!(
+            schema.verify_records(&words, 4, 3),
+            Err(IntegerRecursionParentRejection::Extent)
+        ));
+        assert!(matches!(
+            schema.verify_records(&words[..4], 2, 3),
+            Err(IntegerRecursionParentRejection::Extent)
+        ));
+    }
+
+    #[test]
+    fn real_fib_parent_certificate_rejects_changed_actual_store() {
+        let mut draft = draft("fib", "fib");
+        let store = draft.parents[0].coordinate_store;
+        let InstructionData::Store { offset, .. } = &mut draft.context.func.dfg.insts[store] else {
+            panic!("actual parent store");
+        };
+        *offset = 0.into();
+        assert!(matches!(
+            draft.parent_schema(),
+            Err(IntegerRecursionParentRejection::Layout)
+        ));
+    }
+
+    #[test]
+    fn real_fib_parent_certificate_rejects_missing_emitted_action() {
+        let mut draft = draft("fib", "fib");
+        draft.parents.pop();
+        assert!(matches!(
+            draft.parent_schema(),
+            Err(IntegerRecursionParentRejection::ActionInventory)
+        ));
+    }
+
+    #[test]
+    fn real_fib_parent_schema_rejects_duplicate_offset_and_wrong_arity() {
+        let mut draft = draft("fib", "fib");
+        draft.execution.push(draft.execution[0].clone());
+        assert!(matches!(
+            draft.parent_schema(),
+            Err(IntegerRecursionParentRejection::Binding)
+        ));
+        draft.execution.pop();
+        draft.execution[0].function.arity = 2;
+        assert!(matches!(
+            draft.parent_schema(),
+            Err(IntegerRecursionParentRejection::Semantic)
+        ));
     }
 
     #[test]

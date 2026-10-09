@@ -42,7 +42,12 @@ use dreamvm_ir::{
 };
 use thiserror::Error;
 
+mod integer_recursion_parents;
 mod liveness;
+pub use integer_recursion_parents::{
+    IntegerRecursionParentRejection, IntegerRecursionParentSchema,
+    VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
+};
 
 /// Current static statepoint descriptor schema.
 pub const STATEPOINT_SCHEMA_VERSION: StatepointSchemaVersion = StatepointSchemaVersion::V1;

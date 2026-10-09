@@ -47,6 +47,26 @@ carry no statepoint certificate and do not open this crate's production path.
 - Exact structural counters and requested-memory evidence for the schema and
   bounded backend-dataflow producer.
 
+## Integer recursion parked-parent component
+
+The actual integer recursion compiler now joins its emitted two-word parent
+push, restore and return-dispatch operations to an opaque component schema.
+Each record contains writable caller Y0 followed by a non-term semantic
+call-return coordinate. Construction verifies the complete emitted call-return
+inventory against every exact fused member's owned execution IR. The schema
+borrows that complete IR and requires exact equality when rebound; it is not a
+persistent identity or a whole-function statepoint certificate.
+
+An independent record verifier checks the full allocated extent, bounded
+capacity, active prefix and each semantic continuation coordinate. It returns
+only active root word ordinals and exact reconstruction actions. Inactive rows
+contribute no roots. Runtime still must qualify the selected words through the
+term owner's complete root loan and retain the exact binding and run leases.
+A scalar-only refusal is never a reconstructed activation. Current-frame
+before-instruction exits remain distinct from V1 operation descriptors: guard
+and overflow deoptimization re-executes original bytecode before its operation,
+so no exception result or completed action is fabricated.
+
 ## Out of scope
 
 ### Out of domain
@@ -74,8 +94,9 @@ carry no statepoint certificate and do not open this crate's production path.
   complete execution overlay and cannot enter an object manifest. The
   rejection-only audit packet is not that fingerprint, and a zero, empty,
   absent, version-only, or sentinel value cannot stand in for one.
-- Production evidence constructors remain absent until their owning compiler
-  analyses exist. Missing storage, materialization, synchronization, action,
+- Whole-operation evidence constructors remain absent until their owning
+  compiler analyses exist. The parked-parent component has its own narrow
+  production verifier beside the actual emitted record consumer. Missing storage, materialization, synchronization, action,
   effect, exception, reduction, or interrupt evidence rejects rather than
   selecting a default.
 - Single-commit effects remain blocked until one authority supplies exact

@@ -56,7 +56,12 @@ effect, and logical statepoint inventories alongside those physical facts.
 The shared invalid-input refusal is separately recorded as scalar-only and
 supplies no reconstruction proof. Real fib and tail-chain fixtures exercise
 CLIF verification, complete emitted-exit accounting, and object emission.
-The draft has no persistent product, statepoint certificate, runtime root
+Compiler construction now validates the actual parent stores, loads and
+return branch before joining the native-statepoint owner's repeated-parent
+component certificate. Its independent record verifier checks exact active
+root ordinals and semantic return coordinates; it supplies no term ownership,
+current-frame certificate or execution authority.
+The draft has no persistent product, whole-function statepoint certificate, runtime root
 provider, binding or invocation surface. Independent validation of current and
 parent storage, typed resume integration, exact code bindings and the production
 RunLease remain necessary before product selection.
