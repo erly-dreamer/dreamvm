@@ -2722,13 +2722,21 @@ buffer, or interval where a route names a destination whose resident has not
 arrived.
 
 Every resident remains on its admission scheduler until process close or VM
-teardown. A fresh child stays with its spawning scheduler. Siblings can observe
-run-queue depth for VM statistics but cannot remove another owner's token.
+teardown. An ordinary fresh BEAM child is admitted round-robin across currently
+online homes; an explicit scheduler option selects its admission home. Siblings
+can observe run-queue depth for VM statistics but cannot remove another owner's
+token.
 Reducing `schedulers_online` does not suspend an existing owner: that worker
 continues to service local runnable work, ingress, timers, finalizers, and
-control traffic, and a resident which runs there can still spawn a local child.
+control traffic. New ordinary BEAM births select a currently online home.
 The reported online topology is therefore only partially enforced until
-owner-granted transfer and its placement policy can move complete residents.
+owner-granted transfer can move complete unbound residents and explicitly
+bound residents park on an offline home. A pinned OTP reduction from four
+online schedulers to one moves an unbound child's execution to scheduler one,
+while a process bound to scheduler four remains suspended until that scheduler
+returns online. A shared capacity counter alone cannot preserve scheduler ID
+or physical accounting. Default birth spreading remains an unaccepted
+checkpoint until this production execution boundary closes.
 
 Node-wide reads still collect one contribution from each scheduler-owned table
 and restore OTP's global ordering after collection. System-info and ETS views
@@ -4497,9 +4505,12 @@ argument list, and publication uses the existing process signal or Port frame
 transaction after child admission succeeds. Postpublication failures enter the
 existing contained caller terminal path, without replaying child admission.
 
-An explicit alternate scheduler for local spawn uses the existing child
-lifecycle lane. The requester detaches its authored roots and freezes trace
-inheritance before target admission. The target reserves the PID and pending
+A selected alternate admission home for local BEAM spawn uses the existing
+child lifecycle lane. The persistent scheduler birth cursor selects ordinary
+births among currently online homes; the existing cold completion freezes that
+choice through lifecycle and allocation retries. A single-home runtime retains
+its direct local admission path. The requester detaches its authored roots and
+freezes trace inheritance before target admission. The target reserves the PID and pending
 BEAM plan on its own physical home, retaining the existing startup ticket as
 a gate. The caller's existing cold materialization seat holds the reply and
 cancellation phases. Parent link, monitor, alias and reply publication precede

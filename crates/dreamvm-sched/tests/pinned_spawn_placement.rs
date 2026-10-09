@@ -21,21 +21,13 @@ fn spawn_burst_module(scheduler: &Scheduler) -> (DreamModule, dreamvm_term::Atom
     (module, run)
 }
 
-#[test]
-fn spawn_burst_children_stay_local_with_coherent_routing() {
+fn assert_spawn_burst_placement(online: usize) {
     const N: usize = 4;
     const K: i64 = 32;
 
     let primary =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
-    let domain = primary.vm_identity_domain().clone();
-    let set = SchedulerSet::build_with_home_of(
-        primary,
-        N,
-        Arc::new(move |pid: &dreamvm_term::Pid| {
-            home_index(pid, &domain, N).expect("spawned pids belong to the scheduler VM")
-        }),
-    );
+    let set = SchedulerSet::build_with_online(primary, N, online);
     let mut schedulers = set.into_schedulers();
     let (module, run) = spawn_burst_module(&schedulers[0]);
     let module = schedulers[0]
@@ -46,71 +38,92 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
         .expect("admit exact burst argument");
     let parent = schedulers[0].spawn_activated_module(module, entry, SpawnOpts::default());
 
-    let mut owner = schedulers.remove(0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let children = owner
-            .test_resident_pids()
-            .into_iter()
-            .filter(|pid| owner.has_task(pid) && *pid != parent)
-            .count();
+        let children = schedulers
+            .iter()
+            .map(|owner| {
+                owner
+                    .test_resident_pids()
+                    .into_iter()
+                    .filter(|pid| owner.has_task(pid) && *pid != parent)
+                    .count()
+            })
+            .sum::<usize>();
         if children >= K as usize || std::time::Instant::now() >= deadline {
             break;
         }
-        match owner.run_one() {
-            RunResult::Drained => owner.park_for_io_public(1),
-            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => break,
-            _ => {}
+        for owner in &mut schedulers {
+            match owner.run_one() {
+                RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                    panic!("burst owner stopped")
+                }
+                _ => {}
+            }
         }
     }
 
-    let children: Vec<_> = owner
-        .test_resident_pids()
-        .into_iter()
-        .filter(|pid| owner.has_task(pid) && *pid != parent)
+    let children: Vec<_> = schedulers
+        .iter()
+        .enumerate()
+        .flat_map(|(home, owner)| {
+            owner
+                .test_resident_pids()
+                .into_iter()
+                .filter(|pid| owner.has_task(pid) && *pid != parent)
+                .map(move |pid| (home, pid))
+        })
         .collect();
     assert_eq!(children.len(), K as usize, "the complete burst is admitted");
-    let placement = owner.migration_override();
-    let domain = owner.vm_identity_domain().clone();
-    let mut overrides = 0usize;
+    for home in 0..N {
+        assert_eq!(
+            children
+                .iter()
+                .filter(|(actual, _)| *actual == home)
+                .count(),
+            if home < online {
+                K as usize / online
+            } else {
+                0
+            },
+            "ordinary births use only the online homes"
+        );
+    }
+    let placement = schedulers[0].migration_override();
+    let domain = schedulers[0].vm_identity_domain().clone();
     let mut departing_child = None;
-    for child in &children {
+    for (home, child) in &children {
+        let owner = &schedulers[*home];
         assert!(
             owner.test_contains_resident(child),
-            "the admitting scheduler remains the child's physical owner"
+            "the admission scheduler remains the child's physical owner"
         );
         let base_home = home_index(child, &domain, N).expect("the child belongs to this VM");
-        let expected_override = (base_home != 0).then_some(0);
+        let expected_override = (base_home != *home).then_some(*home);
         assert_eq!(placement.get(child), expected_override);
-        overrides += usize::from(expected_override.is_some());
         if expected_override.is_some() && departing_child.is_none() {
-            departing_child = Some(child.clone());
+            departing_child = Some((*home, child.clone()));
         }
-        for sibling in &schedulers {
-            assert!(
-                !sibling.test_contains_resident(child),
-                "a sibling must route the child to its admitting scheduler"
-            );
+        for (sibling_home, sibling) in schedulers.iter().enumerate() {
+            if sibling_home != *home {
+                assert!(
+                    !sibling.test_contains_resident(child),
+                    "a sibling must route the child to its admission scheduler"
+                );
+            }
+        }
+    }
+    let (home, departing) = departing_child.expect("the burst includes a non-base child");
+    schedulers[home].terminate_process(&departing, ExitReason::Kill);
+    while schedulers[home].test_contains_resident(&departing)
+        && std::time::Instant::now() < deadline
+    {
+        for owner in &mut schedulers {
+            let _ = owner.run_one();
         }
     }
     assert!(
-        overrides > 0,
-        "the burst must exercise static override publication"
-    );
-
-    let departing = departing_child.expect("the burst includes a non-base child");
-    owner.terminate_process(&departing, ExitReason::Kill);
-    // The retained owner-exit service commits physical close before routing
-    // cleanup becomes observable.
-    while owner.test_contains_resident(&departing) && std::time::Instant::now() < deadline {
-        match owner.run_one() {
-            RunResult::Drained => owner.park_for_io_public(1),
-            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => break,
-            _ => {}
-        }
-    }
-    assert!(
-        !owner.test_contains_resident(&departing),
+        !schedulers[home].test_contains_resident(&departing),
         "the exact departing child physically retires within the original deadline"
     );
     assert_eq!(
@@ -118,6 +131,16 @@ fn spawn_burst_children_stay_local_with_coherent_routing() {
         None,
         "exact exit cleanup removes the child's static placement override"
     );
+}
+
+#[test]
+fn spawn_burst_children_spread_with_permanent_coherent_routing() {
+    assert_spawn_burst_placement(4);
+}
+
+#[test]
+fn spawn_burst_children_avoid_initially_offline_homes() {
+    assert_spawn_burst_placement(2);
 }
 
 #[test]

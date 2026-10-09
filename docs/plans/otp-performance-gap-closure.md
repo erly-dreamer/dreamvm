@@ -63,6 +63,14 @@ preparation and resident/message work. Restore compatible generated execution
 through the existing native-code design. Small metadata or memory differences
 are not the primary frontier.
 
+Ordinary birth spreading uses the existing target admission and parent-ACK
+protocol, but fixed residency cannot enforce a later online-scheduler decrease.
+Acceptance also needs owner-granted transfer of unbound residents to an online
+physical scheduler and offline suspension of explicitly bound residents.
+A global slot-capacity counter alone does not preserve OTP scheduler IDs or
+accounting. This is a required execution boundary, not an optional placement
+policy experiment.
+
 The table and attribution below preserve the preceding baseline's frontier.
 They do not characterize the interpreter-only C1/C3 product; the linked current
 record and performance status own the new measurements. Unmeasured application

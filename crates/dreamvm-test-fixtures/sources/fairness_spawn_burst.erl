@@ -1,16 +1,16 @@
-%% Pinned admission-home placement fixture.
+%% Permanent admission-home placement fixture.
 %%
-%% A BEAM-initiated `spawn/1,3` child stays on the spawning scheduler. When that
-%% physical admission home differs from the base pid-id resolver, the scheduler
-%% publishes a static routing override so sibling delivery still reaches the
-%% exact resident owner.
+%% Ordinary BEAM births spread across online scheduler homes. Each child stays
+%% on its exact admission home. When that home differs from the base pid-id
+%% resolver, the scheduler publishes a static routing override so sibling
+%% delivery still reaches the exact resident owner.
 %%
-%% `run/1` spawns K children all from one parent process (so all are created on
-%% the parent's scheduler), each running `child/0`, a tight CPU-bound spin that
-%% stays runnable across slots. The pinned-residency oracle
-%% (`dreamvm-sched/tests/pinned_spawn_placement.rs`) asserts that every child
-%% remains on the parent's scheduler, physical residency and routing agree, and
-%% only non-base homes receive static override entries.
+%% `run/1` spawns K children from one parent, each running `child/0`, a tight
+%% CPU-bound spin that stays runnable across slots. The admission-home oracle
+%% (`dreamvm-sched/tests/pinned_spawn_placement.rs`) drives all workers and
+%% checks online-home spreading, permanent physical residency, sibling routing,
+%% and removal of the original static override after the child departs.
+%% The fixture's executable behavior remains an ordinary BEAM spawn burst.
 -module(fairness_spawn_burst).
 -export([run/1, child/0]).
 

@@ -15498,6 +15498,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     dist_buf_busy_limit: Option<&'scope std::sync::atomic::AtomicU64>,
     query_router: Option<&'scope SubstrateQueryRouter>,
     beam_birth_routes: Option<&'scope Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
+    beam_birth_cursor: &'scope Cell<usize>,
 
     classic_datagram_home: Option<dreamvm_node_substrate::HostOpSender>,
     host_op_router: Option<&'scope HostOpRouter>,
@@ -16252,6 +16253,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_wake: _,
             tracer_scheduler_id: _,
             beam_birth_routes: _,
+            beam_birth_cursor: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -16441,6 +16443,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_wake: _,
             tracer_scheduler_id: _,
             beam_birth_routes: _,
+            beam_birth_cursor: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -37765,43 +37768,72 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             vm.total_schedulers
                 .load(std::sync::atomic::Ordering::Relaxed)
         });
-        if !request.asynchronous.is_some_and(|reply| reply.bad_options)
-            && request.scheduler.is_some_and(|requested| {
-                requested != 0 && requested <= count && requested != home + 1
-            })
-        {
-            let target = request.scheduler.expect("qualified target home") - 1;
-            return self
-                .start_running_selected_remote_spawn(task, heap_scope, call, request, target);
-        }
-        let lifecycle = match self
-            .context
-            .state
-            .pid_directory_handle()
-            .try_admit_lifecycle()
-        {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
-                    crate::task::PendingResidentLocalSpawn {
-                        call: Some(call),
-                        request,
-                        phase: crate::task::PendingResidentLocalSpawnPhase::LifecycleAdmission {
-                            home,
+        if count == 1 {
+            let lifecycle = match self
+                .context
+                .state
+                .pid_directory_handle()
+                .try_admit_lifecycle()
+            {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
+                        crate::task::PendingResidentLocalSpawn {
+                            call: Some(call),
+                            request,
+                            phase:
+                                crate::task::PendingResidentLocalSpawnPhase::LifecycleAdmission {
+                                    home,
+                                },
                         },
-                    },
-                ));
+                    ));
+                }
+            };
+            return self.settle_running_selected_local_spawn_admission(
+                task,
+                heap_scope,
+                port_table,
+                &mut Some(call),
+                request,
+                None,
+                lifecycle,
+            );
+        }
+        task.pending_resident_materialization
+            .try_admit()
+            .map_err(|_| Failure::HolderAllocation)?;
+        let valid_options = !request.asynchronous.is_some_and(|reply| reply.bad_options)
+            && request.scheduler.is_none_or(|requested| requested <= count);
+        let target = if valid_options {
+            match request.scheduler {
+                Some(requested) if requested != 0 => requested - 1,
+                _ => {
+                    let online = self.vm_registries.map_or(1, |vm| {
+                        vm.online_schedulers
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    });
+                    let available = self.beam_birth_routes.map_or(1, |routes| routes.len());
+                    let online = online.min(available).max(1);
+                    let target = self.beam_birth_cursor.get() % online;
+                    self.beam_birth_cursor.set((target + 1) % online);
+                    if self.beam_birth_routes.is_some() {
+                        target
+                    } else {
+                        home
+                    }
+                }
             }
+        } else {
+            home
         };
-        self.settle_running_selected_local_spawn_admission(
-            task,
-            heap_scope,
-            port_table,
-            &mut Some(call),
+        // The existing cold completion owns the choice before any lifecycle,
+        // root, or allocation refusal. Retrying never selects another home.
+        let pending = crate::task::PendingResidentLocalSpawn {
+            call: Some(call),
             request,
-            None,
-            lifecycle,
-        )
+            phase: crate::task::PendingResidentLocalSpawnPhase::LifecycleAdmission { home: target },
+        };
+        self.settle_running_selected_remote_spawn(task, heap_scope, port_table, pending)
     }
 
     fn start_running_selected_native_spawn(
@@ -37972,53 +38004,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::NativeSpawn(pending))
     }
 
-    fn start_running_selected_remote_spawn(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        call: dreamvm_interp::ResidentProcessBifCall,
-        request: dreamvm_process::SelectedLocalSpawnRequest,
-        home: usize,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
-    {
-        let lifecycle = match self
-            .context
-            .state
-            .pid_directory_handle()
-            .try_admit_lifecycle()
-        {
-            Ok(permit) => permit,
-            Err(_) => {
-                // No Ref, source owner, or inherited trace has been withdrawn.
-                // Gathering retries this same admitted call at its producer IP;
-                // terminal shutdown retires it through the existing task seat.
-                return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
-                    crate::task::PendingResidentLocalSpawn {
-                        call: Some(call),
-                        request,
-                        phase: crate::task::PendingResidentLocalSpawnPhase::LifecycleAdmission {
-                            home,
-                        },
-                    },
-                ));
-            }
-        };
-        self.start_running_selected_remote_spawn_admitted(
-            task, heap_scope, call, request, home, lifecycle,
-        )
-    }
-
     fn start_running_selected_remote_spawn_admitted(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        call: dreamvm_interp::ResidentProcessBifCall,
+        call_owner: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         request: dreamvm_process::SelectedLocalSpawnRequest,
         home: usize,
         lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let call = call_owner
+            .as_ref()
+            .expect("one retained cross-home spawn call");
         let route = self
             .beam_birth_routes
             .and_then(|routes| routes.get(home))
@@ -38065,7 +38064,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.detach_direct_process_bif_argument(
                     heap_scope,
                     lease,
-                    &call,
+                    call,
                     request.args_argument,
                 )
             })
@@ -38079,7 +38078,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     inventory.detach_direct_process_bif_argument(
                         heap_scope,
                         lease,
-                        &call,
+                        call,
                         options_argument,
                     )
                 })
@@ -38142,7 +38141,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
             crate::task::PendingResidentLocalSpawn {
-                call: Some(call),
+                call: call_owner.take(),
                 request,
                 phase: crate::task::PendingResidentLocalSpawnPhase::Enqueue { source, route },
             },
@@ -38168,26 +38167,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let phase = std::mem::replace(&mut pending.phase, Phase::Ready);
         match phase {
             Phase::LifecycleAdmission { home } => {
-                let call = pending
-                    .call
-                    .take()
-                    .expect("lifecycle retry retains the original call");
-                if self.context.state.resident_home() == Some(home) {
-                    return self.settle_running_selected_local_spawn(
+                pending.phase = Phase::LifecycleAdmission { home };
+                let lifecycle = match self
+                    .context
+                    .state
+                    .pid_directory_handle()
+                    .try_admit_lifecycle()
+                {
+                    Ok(permit) => permit,
+                    Err(_) => return Ok(RunningSelectedProcessBifSettlement::LocalSpawn(pending)),
+                };
+                let request = selected_local_spawn_request_view(&pending.request);
+                let result = if self.context.state.resident_home() == Some(home) {
+                    self.settle_running_selected_local_spawn_admission(
                         task,
                         heap_scope,
                         port_table,
-                        call,
-                        pending.request,
-                    );
-                }
-                return self.start_running_selected_remote_spawn(
-                    task,
-                    heap_scope,
-                    call,
-                    pending.request,
-                    home,
-                );
+                        &mut pending.call,
+                        request,
+                        None,
+                        lifecycle,
+                    )
+                } else {
+                    self.start_running_selected_remote_spawn_admitted(
+                        task,
+                        heap_scope,
+                        &mut pending.call,
+                        request,
+                        home,
+                        lifecycle,
+                    )
+                };
+                return match result {
+                    Err(Failure::HolderAllocation | Failure::RootInventory) => {
+                        Ok(RunningSelectedProcessBifSettlement::LocalSpawn(pending))
+                    }
+                    Err(failure) => {
+                        task.pending_resident_materialization
+                            .set(Some(Materialization::LocalSpawn(pending)));
+                        Err(failure)
+                    }
+                    result => result,
+                };
             }
 
             Phase::Enqueue { source, route } => {
@@ -53024,6 +53045,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             query_wake: _,
             tracer_scheduler_id: _,
             beam_birth_routes: _,
+            beam_birth_cursor: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -58012,6 +58034,8 @@ pub struct ProcessKernel {
     query_router: Option<SubstrateQueryRouter>,
     #[cfg(feature = "beam")]
     beam_birth_routes: Option<Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
+    #[cfg(feature = "beam")]
+    beam_birth_cursor: Cell<usize>,
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -58748,6 +58772,8 @@ impl ProcessKernel {
             query_router,
             #[cfg(feature = "beam")]
             beam_birth_routes,
+            #[cfg(feature = "beam")]
+            beam_birth_cursor,
             spawn_child_tx: _,
             spawn_child_rx: _,
             host_attachments,
@@ -58818,6 +58844,7 @@ impl ProcessKernel {
                         dist_buf_busy_limit: Some(dist_buf_busy_limit),
                         query_router: query_router.as_ref(),
                         beam_birth_routes: beam_birth_routes.as_ref(),
+                        beam_birth_cursor,
 
                         classic_datagram_home: Some(classic_datagram_home),
                         host_op_router: host_op_router.as_ref(),
@@ -59397,6 +59424,7 @@ impl ProcessKernel {
             selected_ingress_gate: _,
             #[cfg(feature = "beam")]
                 beam_birth_routes: _,
+            beam_birth_cursor: _,
         } = self;
         #[cfg(test)]
         {
@@ -59504,6 +59532,7 @@ impl ProcessKernel {
             selected_ingress_gate: _,
             #[cfg(feature = "beam")]
                 beam_birth_routes: _,
+            beam_birth_cursor: _,
         } = self;
         #[cfg(test)]
         {
@@ -67852,6 +67881,8 @@ impl ProcessKernel {
             query_router: None,
             #[cfg(feature = "beam")]
             beam_birth_routes: None,
+            #[cfg(feature = "beam")]
+            beam_birth_cursor: Cell::new(home),
             spawn_child_tx,
             spawn_child_rx,
             host_attachments: HostAttachmentStore::new(identity_domain.clone()),
@@ -90037,6 +90068,7 @@ impl ProcessKernel {
                 dist_buf_busy_limit: None,
                 query_router,
                 beam_birth_routes: None,
+                beam_birth_cursor: &Cell::new(0),
                 classic_datagram_home: None,
                 host_op_router: None,
                 query_sender,
@@ -90103,6 +90135,7 @@ impl ProcessKernel {
                 dist_buf_busy_limit: None,
                 query_router,
                 beam_birth_routes: None,
+                beam_birth_cursor: &Cell::new(0),
                 classic_datagram_home: None,
                 host_op_router: None,
                 query_sender,

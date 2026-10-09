@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-09T04:14:08Z"
-git_commit       = "774a49a8552012aaeef67036868bbf0a0802404d"
+generated_at     = "2026-10-09T22:50:26Z"
+git_commit       = "11c5a5b3f36e234c929357e7d8cc0a03b188b740"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -123,7 +123,7 @@ factorial_no_type_opt = "8b50024417497a552c80a936589e10c0e4bf57080a81ca298a272c3
 fairness_balanced = "41c8ce24d611d7e805b46acb9a3fc06b468c710e528ee8a2e4b49a073e28f97b"
 fairness_length = "de093267db0d3dfc3d93b7614ff748f2405d4b9d7a9988110f3e579d4c5ad4ba"
 fairness_producer_consumer = "742eaa793f96617d42f35ae2dad7ba7db55e6aae30fbca834aef48e8427abb21"
-fairness_spawn_burst = "bdd347a2ecfa36901327c692994dcabc96aa6abd5af384578daad734c9c5e302"
+fairness_spawn_burst = "1103c5bc068eaf79318415e8c1e03f5670740612eba38e20d1ab8c7d313cf38e"
 fib = "ee5692f7e8d156c4a589635ce529c0b841a70faec8195498306abc6828547c50"
 fiber_via_registry = "9846f62c2b299a68023c0736af87fd5a04a91f518f2676d26b9d78617e288d68"
 file_bif_test = "d2752b8ae7b1a02c5bebbfae7c676083caf1074209cd1d25baa31dc062c3e459"
