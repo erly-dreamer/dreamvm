@@ -1,5 +1,12 @@
 # dreamvm-host-runtime
 
+Supervised host futures retain their allocation context across Tokio polling
+and cancellation retirement. BEAM-admitted gen_server wiring supplies the
+original resident runtime's System context explicitly, including off-slot
+startup. Deferred blocking callback work captures that same owner before
+submission. Host-only tasks without an admitted context retain host allocation
+behavior; this boundary does not certify complete native runtime coverage.
+
 Embedded scheduler construction preserves a rejected host clock qualification
 as the original typed runtime-service source. Module activation failures also
 retain their exact typed source; unexpected failures cross as owned error text

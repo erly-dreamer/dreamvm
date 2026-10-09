@@ -1,5 +1,10 @@
 //! Runtime ownership for one inbound distribution handshake task.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use dreamvm_alloc::AccountingContext;
 use dreamvm_distribution::PeerConnection;
 use erly_symbols::NodeName;
 use tokio::task::{JoinError, JoinHandle};
@@ -9,6 +14,49 @@ use crate::{DreamNode, InboundAcceptor, NodeCoordError};
 
 type AcceptResult = Result<(NodeName, PeerConnection), NodeCoordError>;
 type AcceptJoin = Result<(InboundAcceptor, AcceptResult), JoinError>;
+
+/// Poll and retire one original future under its admitting VM context.
+///
+/// The boxed future remains pinned while a cancellation destructor runs under
+/// the same owner. No allocation scope survives a pending poll.
+pub(crate) struct AccountedNodeFuture<F> {
+    future: Option<Pin<Box<F>>>,
+    context: Option<AccountingContext>,
+}
+
+impl<F> AccountedNodeFuture<F> {
+    pub(crate) fn new(future: F, context: Option<AccountingContext>) -> Self {
+        let future = match context.as_ref() {
+            Some(context) => context.with_scope(|| Box::pin(future)),
+            None => Box::pin(future),
+        };
+        Self {
+            future: Some(future),
+            context,
+        }
+    }
+}
+
+impl<F: Future> Future for AccountedNodeFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = this.context.as_ref().map(AccountingContext::enter);
+        this.future
+            .as_mut()
+            .expect("original distribution future remains until retirement")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl<F> Drop for AccountedNodeFuture<F> {
+    fn drop(&mut self) {
+        let _scope = self.context.as_ref().map(AccountingContext::enter);
+        drop(self.future.take());
+    }
+}
 
 /// The result of settling a completed inbound handshake task.
 #[derive(Debug)]
@@ -44,6 +92,7 @@ pub struct InboundListenerTask {
     task: Option<JoinHandle<(InboundAcceptor, AcceptResult)>>,
     completed: Option<AcceptJoin>,
     source: Option<InboundAcceptorSource>,
+    context: Option<AccountingContext>,
 }
 
 impl InboundListenerTask {
@@ -53,6 +102,7 @@ impl InboundListenerTask {
             task: None,
             completed: None,
             source: None,
+            context: None,
         }
     }
 
@@ -70,11 +120,17 @@ impl InboundListenerTask {
         if self.task.is_some() || self.completed.is_some() {
             return false;
         }
+        let context = node.allocation_context().cloned();
+        let _scope = context.as_ref().map(AccountingContext::enter);
         let Some(acceptor) = node.detach_acceptor() else {
             return false;
         };
         self.source = Some(acceptor.source());
-        self.task = Some(tokio::spawn(acceptor.accept()));
+        self.context = context.clone();
+        self.task = Some(tokio::spawn(AccountedNodeFuture::new(
+            acceptor.accept(),
+            context,
+        )));
         true
     }
 
@@ -99,6 +155,11 @@ impl InboundListenerTask {
     /// This wait is cancellation-safe. Until the join completes, the handle
     /// remains owned by this driver.
     pub async fn wait_ready(&mut self) -> bool {
+        let context = self.context.clone();
+        AccountedNodeFuture::new(self.wait_ready_inner(), context).await
+    }
+
+    async fn wait_ready_inner(&mut self) -> bool {
         if self.completed.is_some() {
             return true;
         }
@@ -132,6 +193,11 @@ impl InboundListenerTask {
     /// can leave the peer in the pool without completing that flush. Runtime
     /// loops should call this outside `select!`, as shown in the type contract.
     pub async fn settle_ready(&mut self, node: &mut DreamNode) -> Option<InboundListenerEvent> {
+        let context = self.context.clone();
+        AccountedNodeFuture::new(self.settle_ready_inner(node), context).await
+    }
+
+    async fn settle_ready_inner(&mut self, node: &mut DreamNode) -> Option<InboundListenerEvent> {
         if self
             .source
             .as_ref()
@@ -184,6 +250,11 @@ impl InboundListenerTask {
     /// await. Cancelling the shutdown future can stop the join wait, but cannot
     /// leave the accept task running.
     pub async fn shutdown(&mut self, node: &mut DreamNode) {
+        let context = self.context.clone();
+        AccountedNodeFuture::new(self.shutdown_inner(node), context).await;
+    }
+
+    async fn shutdown_inner(&mut self, node: &mut DreamNode) {
         node.close_dist_listener();
         self.cancel_active().await;
     }
@@ -202,6 +273,7 @@ impl InboundListenerTask {
     /// This is for hard-exit paths that deliberately skip graceful drain. Use
     /// [`shutdown`](Self::shutdown) for normal lifecycle cleanup.
     pub fn abort(&mut self) {
+        let _scope = self.context.as_ref().map(AccountingContext::enter);
         self.completed = None;
         if let Some(task) = self.task.as_ref() {
             task.abort();
@@ -218,5 +290,7 @@ impl Default for InboundListenerTask {
 impl Drop for InboundListenerTask {
     fn drop(&mut self) {
         self.abort();
+        let _scope = self.context.as_ref().map(AccountingContext::enter);
+        drop(self.task.take());
     }
 }

@@ -11,6 +11,7 @@ use dreamvm_process::PendingDistLinkExitDrain;
 use dreamvm_sched::{Scheduler, SchedulerId};
 
 use crate::driver::WorkerDistOp;
+use crate::listener::AccountedNodeFuture;
 use crate::{DreamNode, EpmdLease, EpmdOwnership, InboundListenerEvent, InboundListenerTask};
 
 const WORKER_DIST_OPS_PER_DRIVE: usize = 64;
@@ -46,6 +47,7 @@ pub struct DistributionRuntime {
 
 pub(crate) struct DistributionWorkerRuntime {
     ops: mpsc::Sender<WorkerDistOp>,
+    context: Option<dreamvm_alloc::AccountingContext>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     node_name: Option<erly_symbols::NodeName>,
     identity_installed: bool,
@@ -294,6 +296,10 @@ impl DistributionRuntime {
     /// lease's [`EpmdLease::address`]. The node may already be listening; this
     /// constructor performs no I/O and starts no task.
     pub fn new(node: DreamNode, epmd: Option<EpmdLease>) -> Self {
+        let context = node.allocation_context().cloned();
+        let _scope = context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
         let (worker_ops_tx, worker_ops_rx) = mpsc::channel();
         Self {
             node,
@@ -572,6 +578,11 @@ impl DistributionRuntime {
     /// registered identity remain available until
     /// [`finish_shutdown`](Self::finish_shutdown). Repeated calls are harmless.
     pub async fn begin_shutdown(&mut self) {
+        let context = self.node.allocation_context().cloned();
+        AccountedNodeFuture::new(self.begin_shutdown_inner(), context).await;
+    }
+
+    async fn begin_shutdown_inner(&mut self) {
         self.accepting = false;
         self.listener.shutdown(&mut self.node).await;
     }
@@ -593,7 +604,12 @@ impl DistributionRuntime {
     /// disconnects every peer, resets the VM domain to non-distributed, and
     /// finally stops an owned EPMD task. Consuming the runtime prevents later
     /// work from accidentally restarting its listener.
-    pub async fn finish_shutdown(mut self) {
+    pub async fn finish_shutdown(self) {
+        let context = self.node.allocation_context().cloned();
+        AccountedNodeFuture::new(self.finish_shutdown_inner(), context).await;
+    }
+
+    async fn finish_shutdown_inner(mut self) {
         self.begin_shutdown().await;
         self.node.stop_listening();
         for peer in self.node.nodes_connected() {
@@ -608,8 +624,13 @@ impl DistributionRuntime {
 
 impl SchedulerRuntimeService for DistributionRuntime {
     fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+        let context = self.node.allocation_context().cloned();
+        let _scope = context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
         Some(Box::new(DistributionWorkerRuntime {
             ops: self.worker_ops_tx.clone(),
+            context,
             coordinator_notify: self.coordinator_notify.clone(),
             node_name: self.worker_node_name.clone(),
             identity_installed: false,
@@ -617,35 +638,39 @@ impl SchedulerRuntimeService for DistributionRuntime {
     }
 
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
-        runtime.block_on(async {
-            if matches!(
-                scheduler.arc_environment().halt_cell.get(),
-                Some((_, dreamvm_sched::HaltKind::Immediate))
-            ) {
+        let context = self.node.allocation_context().cloned();
+        runtime.block_on(AccountedNodeFuture::new(
+            async {
+                if matches!(
+                    scheduler.arc_environment().halt_cell.get(),
+                    Some((_, dreamvm_sched::HaltKind::Immediate))
+                ) {
+                    self.flush_worker_ops(scheduler, WORKER_DIST_OPS_PER_DRIVE)
+                        .await;
+                    return;
+                }
+                trace_listener_event(self.service_listener().await);
+                crate::driver::quarantine_dist_spawn_cleanup_overflows(&mut self.node, scheduler);
+                let peer_queries = self.drive_control(scheduler).await;
+                // A worker can publish an operation immediately after its BIF
+                // queues the shared auto-connect request. Resolve those requests
+                // before touching the worker FIFO so the operation sees the new
+                // connection rather than producing a premature `noconnection`.
+                // `drive_scheduler_once` repeats this drain as the ordinary
+                // scheduler-facing backstop.
+                crate::driver::drain_beam_connect_requests(&mut self.node, scheduler).await;
                 self.flush_worker_ops(scheduler, WORKER_DIST_OPS_PER_DRIVE)
                     .await;
-                return;
-            }
-            trace_listener_event(self.service_listener().await);
-            crate::driver::quarantine_dist_spawn_cleanup_overflows(&mut self.node, scheduler);
-            let peer_queries = self.drive_control(scheduler).await;
-            // A worker can publish an operation immediately after its BIF
-            // queues the shared auto-connect request. Resolve those requests
-            // before touching the worker FIFO so the operation sees the new
-            // connection rather than producing a premature `noconnection`.
-            // `drive_scheduler_once` repeats this drain as the ordinary
-            // scheduler-facing backstop.
-            crate::driver::drain_beam_connect_requests(&mut self.node, scheduler).await;
-            self.flush_worker_ops(scheduler, WORKER_DIST_OPS_PER_DRIVE)
-                .await;
-            if let Err(error) = self.node.drive_scheduler_once(scheduler).await {
-                tracing::debug!(%error, "embedded distribution drive failed");
-            }
-            trace_listener_event(self.service_listener().await);
-            for reply in peer_queries {
-                let _ = reply.send(self.node.nodes_connected());
-            }
-        });
+                if let Err(error) = self.node.drive_scheduler_once(scheduler).await {
+                    tracing::debug!(%error, "embedded distribution drive failed");
+                }
+                trace_listener_event(self.service_listener().await);
+                for reply in peer_queries {
+                    let _ = reply.send(self.node.nodes_connected());
+                }
+            },
+            context,
+        ));
     }
 
     fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
@@ -1007,6 +1032,10 @@ impl DistributionRuntime {
 
 impl DistributionWorkerRuntime {
     fn publish_ops(&mut self, scheduler: &mut Scheduler) {
+        let _scope = self
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
         let publication = publish_worker_ops(
             scheduler,
             self.node_name.as_ref(),

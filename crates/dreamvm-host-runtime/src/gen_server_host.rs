@@ -404,6 +404,15 @@ where
     };
 
     let wiring = GenServerWiring {
+        #[cfg(feature = "beam")]
+        accounting: Some(
+            sched
+                .vm_registries()
+                .memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::System),
+        ),
+        #[cfg(not(feature = "beam"))]
+        accounting: None,
         effects: ResidentHostEffects::try_bind_current(
             sched.host_op_sender(),
             supervisor_pid.clone(),
@@ -505,6 +514,7 @@ struct PreparedChildGenServer {
 }
 
 struct GenServerWiring {
+    accounting: Option<dreamvm_alloc::AccountingContext>,
     effects: ResidentHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -513,6 +523,7 @@ struct GenServerWiring {
 impl GenServerWiring {
     fn from_runtime(runtime: &ResidentRuntime) -> Self {
         Self {
+            accounting: runtime.allocation_context(),
             effects: runtime.resident_effects(),
             pid_gen: runtime.pid_generator(),
             atom_table: runtime.atom_table(),
@@ -522,6 +533,7 @@ impl GenServerWiring {
     fn terminal_producer_exit_route(&self, pid: &DreamPid) -> crate::supervise::HostExitRoute {
         debug_assert_eq!(self.effects.pid(), pid);
         crate::supervise::HostExitRoute::terminal_producer_for_resident(self.effects.clone())
+            .with_accounting(self.accounting.clone())
     }
 
     fn into_substrate(self, pid: &DreamPid) -> (DreamSubstrateTx, Arc<AtomTable>) {

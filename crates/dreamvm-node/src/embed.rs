@@ -237,28 +237,35 @@ fn build_named_node(
     runtime.block_on(async move {
         let epmd = EpmdLease::start(config.epmd_strategy, config.epmd_address).await?;
         let epmd_address = epmd.address();
-        let mut node = match DreamNode::with_epmd_in_domain(
-            config.name.clone(),
-            &config.cookie,
-            scheduler.arc_atom_table(),
-            epmd_address,
-            scheduler.vm_identity_domain().clone(),
-            scheduler.port_id_generator(),
-        ) {
-            Ok(node) => node
-                .with_io_accounting(scheduler.io_accounting())
-                .with_net_ticktime(std::time::Duration::from_secs(u64::from(
-                    config.net_ticktime,
-                )))
-                .with_visibility(config.visible)
-                .with_native_callback_handle(scheduler.native_callback_handle())
-                .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
-                // Outgoing handshakes read the VM cookie store at dial time, so
-                // `erlang:set_cookie/{1,2}` reaches the wire (OTP's
-                // `auth:get_cookie(Node)` per handshake).
-                .with_cookie_resolver(std::sync::Arc::new(crate::VmCookieResolver::new(
-                    scheduler.vm_registries(),
-                ))),
+        let allocation_context = scheduler
+            .vm_registries()
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::System);
+        let constructed = allocation_context.with_scope(|| {
+            DreamNode::with_epmd_in_domain(
+                config.name.clone(),
+                &config.cookie,
+                scheduler.arc_atom_table(),
+                epmd_address,
+                scheduler.vm_identity_domain().clone(),
+                scheduler.port_id_generator(),
+            )
+        });
+        let mut node = match constructed {
+            Ok(node) => allocation_context.with_scope(|| {
+                node.with_allocation_context(allocation_context.clone())
+                    .with_io_accounting(scheduler.io_accounting())
+                    .with_net_ticktime(std::time::Duration::from_secs(u64::from(
+                        config.net_ticktime,
+                    )))
+                    .with_visibility(config.visible)
+                    .with_native_callback_handle(scheduler.native_callback_handle())
+                    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+                    // Outgoing handshakes read the VM cookie store at dial time.
+                    .with_cookie_resolver(std::sync::Arc::new(crate::VmCookieResolver::new(
+                        scheduler.vm_registries(),
+                    )))
+            }),
             Err(error) => {
                 epmd.shutdown().await;
                 return Err(error.into());

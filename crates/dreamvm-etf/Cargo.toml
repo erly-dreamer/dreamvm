@@ -7,6 +7,7 @@ license.workspace = true
 description = "Erlang external term format encoding and decoding for DREAM terms"
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term       = { path = "../dreamvm-term" }
 erly-etf           = { workspace = true }
 erly-symbols       = { workspace = true }

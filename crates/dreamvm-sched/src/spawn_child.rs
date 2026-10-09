@@ -2438,6 +2438,12 @@ impl<'a> ChildAdmission<'a> {
             directory,
         );
         let runtime = Arc::new(ResidentRuntime {
+            #[cfg(feature = "beam")]
+            allocation_context: self
+                .scheduler
+                .vm_registries()
+                .memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::System),
             startup_slot: std::sync::OnceLock::new(),
             resource_owner: std::sync::Mutex::new(resource_owner),
             resident_effects,
@@ -2671,6 +2677,8 @@ impl Drop for ChildAdmission<'_> {
 /// into a sealed slot, but no effect, query, sibling-spawn, PID-mint, or eval
 /// handle is caller-visible until the activation claim is consumed.
 pub struct ResidentRuntime {
+    #[cfg(feature = "beam")]
+    allocation_context: dreamvm_alloc::AccountingContext,
     startup_slot: std::sync::OnceLock<Arc<ResidentRuntimeSlot>>,
     resource_owner: std::sync::Mutex<Option<dreamvm_resources::ResourceOwner>>,
     resident_effects: dreamvm_node_substrate::ResidentHostEffects,
@@ -2688,6 +2696,19 @@ pub struct ResidentRuntime {
 }
 
 impl ResidentRuntime {
+    /// Retains the admitted VM allocation owner for native host work.
+    #[must_use]
+    pub fn allocation_context(&self) -> Option<dreamvm_alloc::AccountingContext> {
+        #[cfg(feature = "beam")]
+        {
+            Some(self.allocation_context.clone())
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            None
+        }
+    }
+
     fn bind_startup_slot(&self, slot: Arc<ResidentRuntimeSlot>) {
         assert!(
             self.startup_slot.set(slot).is_ok(),

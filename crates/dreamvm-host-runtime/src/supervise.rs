@@ -23,12 +23,54 @@ use std::any::Any;
 use std::future::Future;
 use tokio::runtime::Handle;
 
+// Retain the original future and scope its polling and cancellation retirement.
+struct AccountedFuture<F> {
+    future: Option<std::pin::Pin<Box<F>>>,
+    context: Option<dreamvm_alloc::AccountingContext>,
+}
+impl<F> AccountedFuture<F> {
+    fn new(future: F, context: Option<dreamvm_alloc::AccountingContext>) -> Self {
+        Self {
+            future: Some(Box::pin(future)),
+            context,
+        }
+    }
+}
+impl<F: Future> Future for AccountedFuture<F> {
+    type Output = F::Output;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = this
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        this.future
+            .as_mut()
+            .expect("original supervised future remains until retirement")
+            .as_mut()
+            .poll(cx)
+    }
+}
+impl<F> Drop for AccountedFuture<F> {
+    fn drop(&mut self) {
+        let _scope = self
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        drop(self.future.take());
+    }
+}
+
 /// Exact resident authority and lifecycle role for one supervised host task.
 ///
 /// A task with no BEAM-visible pid passes no route and keeps log-only behavior.
 pub(crate) struct HostExitRoute {
     /// Exact resident-generation effect authority captured after admission.
     effects: ResidentHostEffects,
+    accounting: Option<dreamvm_alloc::AccountingContext>,
     /// Whether this task owns the service's terminal completion producer.
     role: SupervisedHostTaskRole,
 }
@@ -37,6 +79,7 @@ impl HostExitRoute {
     #[cfg(feature = "beam")]
     pub(crate) fn terminal_producer(pid: dreamvm_term::Pid, host_op_tx: HostOpSender) -> Self {
         Self {
+            accounting: dreamvm_alloc::capture_context(),
             effects: ResidentHostEffects::try_bind_current(host_op_tx, pid)
                 .expect("a supervised host task starts after exact resident publication"),
             role: SupervisedHostTaskRole::TerminalProducer,
@@ -45,6 +88,7 @@ impl HostExitRoute {
 
     pub(crate) fn terminal_producer_for_resident(effects: ResidentHostEffects) -> Self {
         Self {
+            accounting: dreamvm_alloc::capture_context(),
             effects,
             role: SupervisedHostTaskRole::TerminalProducer,
         }
@@ -52,9 +96,18 @@ impl HostExitRoute {
 
     pub(crate) fn auxiliary(effects: ResidentHostEffects) -> Self {
         Self {
+            accounting: dreamvm_alloc::capture_context(),
             effects,
             role: SupervisedHostTaskRole::Auxiliary,
         }
+    }
+
+    pub(crate) fn with_accounting(
+        mut self,
+        accounting: Option<dreamvm_alloc::AccountingContext>,
+    ) -> Self {
+        self.accounting = accounting;
+        self
     }
 
     fn stopped(self, outcome: SupervisedHostTaskOutcome) {
@@ -135,42 +188,51 @@ fn spawn_supervised_tracked_inner<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let handle = runtime.spawn(fut);
+    let context = match exit_route.as_ref() {
+        Some(route) => route.accounting.clone(),
+        None => dreamvm_alloc::capture_context(),
+    };
+    let _scope = context
+        .as_ref()
+        .map(dreamvm_alloc::AccountingContext::enter);
+    let handle = runtime.spawn(AccountedFuture::new(fut, context.clone()));
     let abort = handle.abort_handle();
-    let watcher = runtime.spawn(async move {
-        match handle.await {
-            Ok(()) => {}
-            Err(join_err) if join_err.is_panic() => {
-                // Bound the payload so a runaway panic message cannot bloat
-                // the log line or the exit reason (the same 256-byte cap the
-                // native-process tier's `{rust_panic, Msg}` exit applies).
-                let payload = dreamvm_resources::RustPanicMessage::new(&payload_string(
-                    join_err.into_panic(),
-                ));
-                report(&HostTaskPanic {
-                    service,
-                    payload: payload.clone(),
-                });
-                // Translate the panic when the call site supplied the backing
-                // pid. Selected mode leaves destination-scoped
-                // `{rust_panic, Msg}` construction to the scheduler. Default
-                // mode retains the detached compatibility reason. A closed
-                // channel means the scheduler is already gone, so the failed
-                // push is a benign no-op.
-                if let Some(route) = exit_route {
-                    route.stopped(supervised_panic_outcome(payload));
+    let watcher = runtime.spawn(AccountedFuture::new(
+        async move {
+            match handle.await {
+                Ok(()) => {}
+                Err(join_err) if join_err.is_panic() => {
+                    // Bound the payload so a runaway panic message cannot bloat
+                    // the log line or the exit reason (the same 256-byte cap the
+                    // native-process tier's `{rust_panic, Msg}` exit applies).
+                    let payload = dreamvm_resources::RustPanicMessage::new(&payload_string(
+                        join_err.into_panic(),
+                    ));
+                    report(&HostTaskPanic {
+                        service,
+                        payload: payload.clone(),
+                    });
+                    // Translate the panic when the call site supplied the backing
+                    // pid. Destination-scoped `{rust_panic, Msg}` construction
+                    // remains with the scheduler. A closed
+                    // channel means the scheduler is already gone, so the failed
+                    // push is a benign no-op.
+                    if let Some(route) = exit_route {
+                        route.stopped(supervised_panic_outcome(payload));
+                    }
+                }
+                // Cancellation is not a callback fault, so it stays log-quiet. A
+                // BEAM-visible task still has to release its pid immediately: no
+                // future remains which could send the orderly completion fence.
+                Err(_cancelled) => {
+                    if let Some(route) = exit_route {
+                        route.stopped(SupervisedHostTaskOutcome::Cancelled);
+                    }
                 }
             }
-            // Cancellation is not a callback fault, so it stays log-quiet. A
-            // BEAM-visible task still has to release its pid immediately: no
-            // future remains which could send the orderly completion fence.
-            Err(_cancelled) => {
-                if let Some(route) = exit_route {
-                    route.stopped(SupervisedHostTaskOutcome::Cancelled);
-                }
-            }
-        }
-    });
+        },
+        context,
+    ));
     (watcher, abort)
 }
 

@@ -47,6 +47,7 @@ use erly_symbols::NodeName;
 use futures_util::future::join_all;
 
 use crate::error::NodeCoordError;
+use crate::listener::AccountedNodeFuture;
 
 fn owned_seq_trace_to_etf(
     owner: &DreamPid,
@@ -463,6 +464,9 @@ impl std::error::Error for InboundAcceptorReattachError {
 pub struct DreamNode {
     /// The local node name.
     local_name: NodeName,
+    /// Original VM owner for distribution work outside a scheduler slot.
+    /// Standalone coordinators have no VM allocation owner.
+    allocation_context: Option<dreamvm_alloc::AccountingContext>,
     /// VM identity shared with the scheduler, resident Store, and native
     /// boundaries for this node.
     identity_domain: VmIdentityDomain,
@@ -1081,6 +1085,7 @@ impl DreamNode {
 
         Ok(Self {
             local_name,
+            allocation_context: None,
             identity_domain,
             controller_port_ids,
             dynamic_name: false,
@@ -1247,6 +1252,21 @@ impl DreamNode {
         self.io_accounting = Arc::clone(&io_accounting);
         self.dialer = self.dialer.with_io_accounting(io_accounting);
         self
+    }
+
+    /// Retain the original named VM's System account across distribution polls.
+    ///
+    /// Named runtime composition supplies this before listening or dialing.
+    /// An independent coordinator retains no allocation owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_allocation_context(mut self, context: dreamvm_alloc::AccountingContext) -> Self {
+        self.allocation_context = Some(context);
+        self
+    }
+
+    pub(crate) fn allocation_context(&self) -> Option<&dreamvm_alloc::AccountingContext> {
+        self.allocation_context.as_ref()
     }
 
     /// Look the outgoing cookie up per peer at dial time.
@@ -1776,6 +1796,11 @@ impl DreamNode {
     /// EPMD registration: `erl_epmd` sends `?EPMD_ALIVE2_REQ`.
     /// Acceptor loop shape: `inet_tcp_dist`.
     pub async fn listen(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
+        let context = self.allocation_context.clone();
+        AccountedNodeFuture::new(self.listen_inner(listen_addr), context).await
+    }
+
+    async fn listen_inner(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
         if self.dynamic_name {
             return Err(NodeCoordError::DynamicNodeCannotListen);
         }
@@ -2871,6 +2896,11 @@ impl DreamNode {
     /// `dist_util`'s `handshake_we_started/1`: initiator side of the dist
     /// handshake.
     pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), NodeCoordError> {
+        let context = self.allocation_context.clone();
+        AccountedNodeFuture::new(self.connect_inner(peer_node), context).await
+    }
+
+    async fn connect_inner(&mut self, peer_node: &NodeName) -> Result<(), NodeCoordError> {
         // This exact entry remains pending through resolution, handshake, and
         // cancellation. The established peer takes its own controller lease.
         let _pending = self
@@ -4154,6 +4184,19 @@ impl DreamNode {
     /// window so quiet sockets cannot multiply boot latency; transport ticks
     /// and dead-peer checks still run before that bounded read.
     pub(crate) async fn poll_all_with_read_window(
+        &mut self,
+        inbox: &DistInboxSender,
+        read_window: Duration,
+    ) -> Result<usize, NodeCoordError> {
+        let context = self.allocation_context.clone();
+        AccountedNodeFuture::new(
+            self.poll_all_with_read_window_inner(inbox, read_window),
+            context,
+        )
+        .await
+    }
+
+    async fn poll_all_with_read_window_inner(
         &mut self,
         inbox: &DistInboxSender,
         read_window: Duration,

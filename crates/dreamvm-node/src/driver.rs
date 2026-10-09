@@ -2397,6 +2397,19 @@ impl DreamNode {
         scheduler: &mut Scheduler,
         read_policy: PeerReadPolicy,
     ) -> Result<usize, NodeCoordError> {
+        let context = self.allocation_context().cloned();
+        crate::listener::AccountedNodeFuture::new(
+            self.drive_scheduler_once_with_read_policy_inner(scheduler, read_policy),
+            context,
+        )
+        .await
+    }
+
+    async fn drive_scheduler_once_with_read_policy_inner(
+        &mut self,
+        scheduler: &mut Scheduler,
+        read_policy: PeerReadPolicy,
+    ) -> Result<usize, NodeCoordError> {
         quarantine_dist_spawn_cleanup_overflows(self, scheduler);
         let inbox = scheduler.dist_inbox_sender();
         let net_ticktime_state = scheduler.net_ticktime_state();

@@ -2417,8 +2417,10 @@ fn take_last<'build>(
 
 fn clone_build_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
     let mut copy = Vec::new();
-    copy.try_reserve_exact(bytes.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
+        copy.try_reserve_exact(bytes.len())
+    })
+    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     copy.extend_from_slice(bytes);
     Ok(copy)
 }

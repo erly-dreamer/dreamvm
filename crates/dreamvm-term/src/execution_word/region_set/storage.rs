@@ -19370,9 +19370,11 @@ impl SelectedTermBuildSession {
             }
             None => {
                 let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(source.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                dreamvm_alloc::with_current_category(
+                    dreamvm_alloc::AllocationCategory::Binary,
+                    || bytes.try_reserve_exact(source.len()),
+                )
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                 (0, bytes)
             }
             _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),

@@ -3928,30 +3928,38 @@ async fn start_static_configured_distribution(
         .unwrap_or(configured_epmd_addr);
     seed_epmd_port_init_arg(scheduler, epmd_addr);
 
-    let mut node = DreamNode::with_epmd_in_domain(
-        NodeName::parse(node_name)
-            .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?,
-        &cookie,
-        scheduler.arc_atom_table(),
-        epmd_addr,
-        scheduler.vm_identity_domain().clone(),
-        scheduler.port_id_generator(),
-    )
-    .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?
-    .with_io_accounting(scheduler.io_accounting())
-    .with_visibility(true)
-    .with_erl_dist_port(config.dist.erl_dist_port)
-    .with_epmd_module(Some(config.dist.effective_epmd_module()))
-    .with_native_callback_handle(scheduler.native_callback_handle())
-    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
-    // Outgoing handshakes read the VM cookie store at dial time, so
-    // `erlang:set_cookie/{1,2}` reaches the wire (OTP's `auth:get_cookie(Node)`
-    // per handshake) instead of being pinned to the boot cookie.
-    .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(Arc::clone(
-        &vm_regs,
-    ))));
+    let allocation_context = vm_regs
+        .memory_accounting
+        .context(dreamvm_alloc::AllocationCategory::System);
+    let mut node = {
+        let _scope = allocation_context.enter();
+        DreamNode::with_epmd_in_domain(
+            NodeName::parse(node_name).map_err(|error| {
+                DaemonError::usage(format!("invalid node configuration: {error}"))
+            })?,
+            &cookie,
+            scheduler.arc_atom_table(),
+            epmd_addr,
+            scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
+        )
+        .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?
+        .with_allocation_context(allocation_context.clone())
+        .with_io_accounting(scheduler.io_accounting())
+        .with_visibility(true)
+        .with_erl_dist_port(config.dist.erl_dist_port)
+        .with_epmd_module(Some(config.dist.effective_epmd_module()))
+        .with_native_callback_handle(scheduler.native_callback_handle())
+        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+        // Outgoing handshakes read the VM cookie store at dial time, so
+        // `erlang:set_cookie/{1,2}` reaches the wire (OTP's `auth:get_cookie(Node)`
+        // per handshake) instead of being pinned to the boot cookie.
+        .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(Arc::clone(
+            &vm_regs,
+        ))))
+    };
     if let Some(tls_params) = &config.dist.tls {
-        node = node.with_tls(build_tls_config(tls_params));
+        node = allocation_context.with_scope(|| node.with_tls(build_tls_config(tls_params)));
     }
 
     install_native_net_kernel_host(scheduler, node_name, config.node_name_mode.is_long());
@@ -4010,19 +4018,29 @@ async fn start_dynamic_remsh_distribution(
         .epmd
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
     seed_epmd_port_init_arg(scheduler, configured_epmd_addr);
-    let mut node = DreamNode::dynamic_with_epmd_in_domain(
-        host,
-        &cookie,
-        scheduler.arc_atom_table(),
-        configured_epmd_addr,
-        scheduler.vm_identity_domain().clone(),
-        scheduler.port_id_generator(),
-    )
-    .map_err(|error| DaemonError::usage(format!("invalid dynamic node configuration: {error}")))?
-    .with_io_accounting(scheduler.io_accounting())
-    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+    let allocation_context = scheduler
+        .vm_registries()
+        .memory_accounting
+        .context(dreamvm_alloc::AllocationCategory::System);
+    let mut node = {
+        let _scope = allocation_context.enter();
+        DreamNode::dynamic_with_epmd_in_domain(
+            host,
+            &cookie,
+            scheduler.arc_atom_table(),
+            configured_epmd_addr,
+            scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
+        )
+        .map_err(|error| {
+            DaemonError::usage(format!("invalid dynamic node configuration: {error}"))
+        })?
+        .with_allocation_context(allocation_context.clone())
+        .with_io_accounting(scheduler.io_accounting())
+        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+    };
     if let Some(tls_params) = &config.dist.tls {
-        node = node.with_tls(build_tls_config(tls_params));
+        node = allocation_context.with_scope(|| node.with_tls(build_tls_config(tls_params)));
     }
     let target_name = NodeName::parse(target).map_err(|error| {
         DaemonError::usage(format!("invalid remote-shell target {target:?}: {error}"))

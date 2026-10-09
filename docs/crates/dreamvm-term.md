@@ -35,6 +35,8 @@ or resource and cloning a retained lease preserve the backing's original
 allocation origin. Adoption does not reclassify bytes allocated by another
 producer; those producers must scope their own initial allocation. These
 scopes do not establish complete VM allocation-context coverage.
+Incremental selected binary construction scopes its final byte reservation to
+Binary before retaining that same buffer through bounded copy and publication.
 Canonical atom-registry insertion scopes newly allocated text, entries, lookup
 storage and index segments to the current original VM's Atom category. Existing
 name lookups avoid that scope and retain their immortal canonical identity;

@@ -35,6 +35,7 @@ beam = [
 test-observability = ["beam", "dreamvm/test-observability"]
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 # The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a
 # SchedulerRuntime, which is the machinery behind `Vm::start`. The production
 # edge is downward (layer 8 -> 7); dreamvm's reciprocal dependency is test-only.

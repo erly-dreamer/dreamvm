@@ -397,6 +397,16 @@ Configure the node before listening or connecting:
 - `with_native_callback_handle` allows that custom module's BEAM callbacks to
   execute on the VM.
 
+Named runtime composition also retains the scheduler VM's original System
+allocation context before distribution listening or dialing. Coordinator
+drive and peer receive/decode enter it only while polling their original
+futures; a pending poll restores the previous thread context. The detached
+inbound handshake retains that same owner through task polling, cancellation,
+and future drop. Standalone coordinators have no inferred VM allocation
+owner. `IoAccounting` remains the separate wire-byte counter for
+`statistics(io)`; this join does not classify every erly wire buffer as a
+Binary allocation or enable `erlang:memory`.
+
 The fixed-port mode takes precedence over a custom `epmd_module`. The default
 `erl_epmd` path and fixed-port path use Rust I/O. A custom module calls into
 BEAM and therefore needs both a native callback handle and a scheduler that is

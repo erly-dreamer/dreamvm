@@ -198,12 +198,20 @@ impl<'a> Context<'a> {
             return Err(BlockingSubmitError::Closed);
         }
         let cancel = dreamvm_resources::cancel::CancelToken::new();
+        let _allocation_scope = self
+            .runtime
+            .accounting
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
         let task = dreamvm_resources::native_trap::submit_blocking_with(
             Some(Arc::clone(&self.runtime.blocking_pool)),
             cancel.clone(),
             op,
         )?;
-        let exit_route = self.host_op_tx.auxiliary_exit_route(self.service_pid);
+        let exit_route = self
+            .host_op_tx
+            .auxiliary_exit_route(self.service_pid)
+            .with_accounting(self.runtime.accounting.clone());
         crate::supervise::spawn_supervised(runtime, service, Some(exit_route), async move {
             let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
             if *lifetime.borrow() {
@@ -334,7 +342,8 @@ impl<'a> Context<'a> {
             .capture_hosted_callback_effects(self.service_pid.clone())
             .ok_or(EffectError::VmStopped)?;
         let pid = self.service_pid.clone();
-        let exit_route = crate::supervise::HostExitRoute::auxiliary(effects.clone());
+        let exit_route = crate::supervise::HostExitRoute::auxiliary(effects.clone())
+            .with_accounting(self.runtime.accounting.clone());
         crate::supervise::spawn_supervised(
             runtime,
             "memsup largest process",
@@ -1083,6 +1092,7 @@ pub trait Hibernate: GenServer {
 #[derive(Clone)]
 #[cfg(feature = "beam")]
 struct RawServiceRuntime {
+    accounting: Option<dreamvm_alloc::AccountingContext>,
     handle: Option<Handle>,
     query: Option<dreamvm_node_substrate::QueryHandle>,
     blocking_pool: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
@@ -1110,6 +1120,12 @@ impl ReplyRouter {
             service_pid: None,
             #[cfg(feature = "beam")]
             runtime: RawServiceRuntime {
+                accounting: Some(
+                    sched
+                        .vm_registries()
+                        .memory_accounting
+                        .context(dreamvm_alloc::AllocationCategory::System),
+                ),
                 handle: Some(runtime.clone()),
                 query: Some(dreamvm_node_substrate::QueryHandle::new(
                     sched.substrate_query_sender(),
@@ -1133,6 +1149,7 @@ impl ReplyRouter {
             service_pid: None,
             #[cfg(feature = "beam")]
             runtime: RawServiceRuntime {
+                accounting: resident.allocation_context(),
                 handle: Some(runtime.clone()),
                 query: Some(resident.query_handle()),
                 blocking_pool: resident.blocking_pool_accounting(),
@@ -1212,6 +1229,7 @@ mod context_tests {
             service_pid: None,
             #[cfg(feature = "beam")]
             runtime: RawServiceRuntime {
+                accounting: None,
                 handle: None,
                 query: None,
                 blocking_pool: Arc::default(),
