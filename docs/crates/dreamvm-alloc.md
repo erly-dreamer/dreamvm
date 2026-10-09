@@ -33,6 +33,12 @@ allocation. Host allocations have no origin entry and delegate resize to the
 inner allocator, preserving Host attribution even inside a VM scope. Backend
 refusal leaves the original pointer and initialized bytes intact.
 
+The compact origin-capture and checked-counter leaves expose their bodies to
+the executable crate that monomorphizes the allocator. This permits ordinary
+compiler inlining at the profiled callback boundary without forcing inlining
+of the mutex and hash-map index operations. It changes no attribution, refusal
+or lifetime rule and establishes no measured performance gain.
+
 One private `provider.rs` contains the audited allocation forwarding kernel.
 All other code is safe. Charge the original requested extent once, without a
 prefix header, allocator usable size or carrier slack. Final release uses the

@@ -124,6 +124,9 @@ impl Drop for AccountingScopeGuard {
     }
 }
 
+// The allocator is monomorphized in the executable crate. Expose this compact
+// TLS leaf to that optimizer without forcing the larger index operations.
+#[inline]
 pub(crate) fn current() -> Option<Origin> {
     CURRENT
         .try_with(|current| {
@@ -137,6 +140,7 @@ pub(crate) fn current() -> Option<Origin> {
 }
 // This immutable per-origin sink is sealed: no callback can allocate, unwind,
 // inspect a value, or release a charged runtime owner. No reset is available.
+#[inline]
 pub(crate) fn allocated(origin: Option<&Origin>, extent: usize) -> bool {
     origin.is_none_or(|Origin(account)| {
         account
@@ -147,6 +151,7 @@ pub(crate) fn allocated(origin: Option<&Origin>, extent: usize) -> bool {
             .is_ok()
     })
 }
+#[inline]
 pub(crate) fn released(origin: Option<&Origin>, extent: usize) {
     if let Some(Origin(account)) = origin
         && account
