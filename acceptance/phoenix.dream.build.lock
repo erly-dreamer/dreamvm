@@ -1030,6 +1030,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-alloc"
+version = "0.8.0-dev"
+dependencies = [
+ "allocator-api2",
+ "hashbrown 0.17.1",
+]
+
+[[package]]
 name = "dreamvm-assembled"
 version = "0.0.0"
 dependencies = [
@@ -1041,6 +1049,7 @@ dependencies = [
 name = "dreamvm-atom-table"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-term",
  "erly-symbols",
  "rustc-hash",
@@ -1120,6 +1129,7 @@ dependencies = [
  "aho-corasick",
  "chrono",
  "crc32fast",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-file",
  "dreamvm-bif-macro",
@@ -1187,6 +1197,7 @@ dependencies = [
 name = "dreamvm-bif-inet"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -1367,6 +1378,7 @@ version = "0.8.0-dev"
 dependencies = [
  "clap",
  "dreamvm",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
@@ -1511,6 +1523,7 @@ dependencies = [
 name = "dreamvm-etf"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-term",
  "erly-etf",
  "erly-symbols",
@@ -1523,6 +1536,7 @@ dependencies = [
 name = "dreamvm-ets"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -1568,6 +1582,7 @@ name = "dreamvm-host-runtime"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-os-mon",
  "dreamvm-bif-traits",
@@ -1795,6 +1810,7 @@ dependencies = [
 name = "dreamvm-node"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-distribution",
@@ -1824,6 +1840,7 @@ dependencies = [
 name = "dreamvm-node-substrate"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
  "dreamvm-bif-traits",
@@ -1876,6 +1893,7 @@ name = "dreamvm-process"
 version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -1895,6 +1913,7 @@ dependencies = [
 name = "dreamvm-resources"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
@@ -1929,6 +1948,7 @@ dependencies = [
  "arc-swap",
  "core_affinity",
  "crossbeam-deque",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
@@ -1979,6 +1999,7 @@ version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
  "bytes",
+ "dreamvm-alloc",
  "erly-etf",
  "erly-symbols",
  "erly-term-hash",
@@ -3519,6 +3540,7 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
+ "allocator-api2",
  "foldhash 0.2.0",
 ]
 
