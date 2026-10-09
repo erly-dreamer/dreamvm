@@ -95593,7 +95593,7 @@ mod tests {
         finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
         assert_eq!(session.hybrid.replacements.len(), 2);
         assert_eq!(
-            session.hybrid.detached_root_count, 1,
+            session.hybrid.detached_roots.len(), 1,
             "the repeated nested Hybrid key/value is detached once and cloned by owner"
         );
         let detached = owner
