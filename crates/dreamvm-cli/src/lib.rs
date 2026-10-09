@@ -62,11 +62,17 @@
 #[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
 compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
 
-#[cfg(all(feature = "alloc-mimalloc", not(feature = "allocation-origin-candidate")))]
+#[cfg(all(
+    feature = "alloc-mimalloc",
+    not(feature = "allocation-origin-candidate")
+))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(all(feature = "alloc-jemalloc", not(feature = "allocation-origin-candidate")))]
+#[cfg(all(
+    feature = "alloc-jemalloc",
+    not(feature = "allocation-origin-candidate")
+))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
