@@ -3746,6 +3746,35 @@ fn decode_spawn_opts_field(opts: Term) -> SpawnOptList {
     }
 }
 
+/// Consecutive ETF list segments are one proper option list. The final
+/// non-list tail alone remains improper, matching OTP's cons-tail walk.
+#[test]
+fn spawn_opts_nested_list_segments_follow_final_tail() {
+    let proper = Term::List {
+        elements: vec![Term::Atom(Atom::known("link"))],
+        tail: Box::new(Term::List {
+            elements: vec![Term::Atom(Atom::known("monitor"))],
+            tail: Box::new(Term::Nil),
+        }),
+    };
+    let decoded = decode_spawn_opts_field(proper);
+    assert_eq!(
+        decoded.options(),
+        Ok(&[SpawnOption::Link, SpawnOption::Monitor][..])
+    );
+
+    let improper = Term::List {
+        elements: vec![Term::Atom(Atom::known("link"))],
+        tail: Box::new(Term::List {
+            elements: vec![Term::Atom(Atom::known("monitor"))],
+            tail: Box::new(Term::SmallInteger(42)),
+        }),
+    };
+    let decoded = decode_spawn_opts_field(improper);
+    assert_eq!(decoded.improper_tail(), Some(&Term::SmallInteger(42)));
+    assert_eq!(decoded.options(), Err(&Term::SmallInteger(42)));
+}
+
 /// An improper Opts list decodes; the tail is carried, not dropped, and the
 /// control message does not fail to decode.
 #[test]

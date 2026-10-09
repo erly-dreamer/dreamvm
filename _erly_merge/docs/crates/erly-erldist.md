@@ -687,7 +687,10 @@ v0.1 supports the following control-message variants
   cannot parse, so it becomes `Other(Term)` verbatim. Likewise
   an improper `Opts` list, or an `Opts` field that is not a list
   at all, is carried on `SpawnOptList` rather than failing the
-  control-message decode. This mirrors where OTP draws the line:
+  control-message decode. Consecutive ETF `LIST_EXT` segments with
+  a final `nil` tail are one proper list; the decoder follows every
+  segment before deciding whether the final tail is improper. This
+  mirrors where OTP draws the line:
   `erts_parse_spawn_opts` returns `-1` for an option it does not
   accept and `1` for a non-`nil` tail
   (`erl_process.c:12425-12427`, the only positive value it can

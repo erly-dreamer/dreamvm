@@ -2547,9 +2547,9 @@ fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
 ///
 /// Infallible. Each element is either a bare atom (`link`, `monitor`) or a
 /// 2-tuple `{Key, Value}`; shapes this decoder does not model are preserved
-/// as `SpawnOption::Other`, and a non-`nil` list tail -- or an `Opts` field
-/// that is not a list at all -- is carried on the returned `SpawnOptList`
-/// rather than failing the control-message decode.
+/// as `SpawnOption::Other`. Consecutive `LIST_EXT` segments form one proper
+/// list when their final tail is `nil`; only a final non-list tail, or an
+/// `Opts` field that is not a list at all, is carried on `SpawnOptList`.
 ///
 /// This mirrors where OTP draws the line. `erts_parse_spawn_opts`
 /// (`erts/emulator/beam/erl_process.c:12222`) returns `-1` for an option it
@@ -2562,15 +2562,22 @@ fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
 /// invalid_message` guard is unreachable. Failing the decode here would kill
 /// a connection OTP keeps alive.
 fn decode_spawn_opts(term: &Term) -> SpawnOptList {
-    match term {
-        Term::Nil => SpawnOptList::proper(Vec::new()),
-        Term::List { elements, tail } => {
-            let opts: Vec<SpawnOption> = elements.iter().map(decode_one_spawn_opt).collect();
-            SpawnOptList::improper(opts, tail.as_ref().clone())
+    let mut options = Vec::new();
+    let mut tail = term;
+    loop {
+        match tail {
+            Term::Nil => return SpawnOptList::proper(options),
+            Term::List {
+                elements,
+                tail: next,
+            } => {
+                options.extend(elements.iter().map(decode_one_spawn_opt));
+                tail = next.as_ref();
+            }
+            // OTP follows each cons tail. Only the final non-list value makes
+            // the option list improper; preserve it for the caller's badopt.
+            other => return SpawnOptList::improper(options, other.clone()),
         }
-        // Not a list at all: OTP's walk never starts and the whole term is
-        // the improper "tail" its `is_not_nil(ap)` check trips on.
-        other => SpawnOptList::improper(Vec::new(), other.clone()),
     }
 }
 
