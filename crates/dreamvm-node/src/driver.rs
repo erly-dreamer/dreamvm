@@ -2368,8 +2368,8 @@ pub(crate) fn quarantine_dist_spawn_cleanup_overflows(node: &mut DreamNode, sche
     // quarantine. The latter matters when the remote side reconnects inbound
     // before every scheduler home has applied the old connection's node-down.
     let _ = scheduler.take_dist_spawn_cleanup_quarantines();
-    for (peer, epoch) in scheduler.dist_spawn_cleanup_quarantined_peers() {
-        if node.selected_dist_spawn_connection_epoch(&peer).as_ref() != Some(&epoch) {
+    for (peer, _) in scheduler.dist_spawn_cleanup_quarantined_peers() {
+        if node.selected_dist_spawn_connection_epoch(&peer).is_none() {
             continue;
         }
         tracing::warn!(

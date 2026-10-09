@@ -10567,21 +10567,13 @@ impl ProcessState {
     /// Whether `node` must remain disconnected until node-down cleanup lands.
     #[must_use]
     pub fn dist_spawn_cleanup_peer_quarantined(&self, node: &NodeName) -> bool {
-        let epoch = self.identity_domain.connected_node_epoch(node.as_atom());
-        let registry = self
-            .dist_spawn_cleanup
+        self.dist_spawn_cleanup
             .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match epoch {
-            Some(epoch) => registry
-                .quarantined_peers
-                .contains_key(&(node.clone(), Some(epoch))),
-            None => registry
-                .quarantined_peers
-                .keys()
-                .any(|(peer, _)| peer == node),
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .quarantined_peers
+            .keys()
+            .any(|(peer, _)| peer == node)
     }
 
     /// Snapshot peers held disconnected until every scheduler applies node-down.

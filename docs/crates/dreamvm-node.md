@@ -873,8 +873,11 @@ notify node observers.
 Inbound monitor teardown emits one cleanup for each original connection record.
 A registered-name record keeps its original name before and after binding,
 including unresolved records; PID records preserve their qualified bound target.
-Cleanup quarantine disconnects only the recorded connection epoch, never a
-replacement admitted under the same node name.
+Cleanup records and scheduler acknowledgments qualify the original connection
+epoch. The cleanup-budget resource fence still rejects reconnects, including
+inbound replacements, until every original scheduler shard acknowledges
+teardown. A fenced replacement retires through its own connection event rather
+than being attributed to the old cleanup cohort.
 
 Successful spawn replies retain the admitted connection epoch through queued
 link and monitor reconciliation. Replacement or loss produces the original
