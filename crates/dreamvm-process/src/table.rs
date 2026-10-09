@@ -1886,8 +1886,9 @@ impl PreparedSelectedDistSpawnLateReply {
 struct DistSpawnCleanupRegistryState {
     entries: HashMap<(LocalPidIdentityKey, LocalRefIdentityKey), DistSpawnCleanupState>,
     scheduler_shards: usize,
-    quarantined_peers: HashMap<NodeName, HashSet<usize>>,
-    pending_quarantines: HashSet<NodeName>,
+    quarantined_peers:
+        HashMap<(NodeName, Option<dreamvm_term::VmNodeConnectionEpoch>), HashSet<usize>>,
+    pending_quarantines: HashSet<(NodeName, Option<dreamvm_term::VmNodeConnectionEpoch>)>,
 
     selected_reserved_entries: usize,
 }
@@ -1909,8 +1910,10 @@ impl DistSpawnCleanupRegistryState {
         let _: &HashMap<(LocalPidIdentityKey, LocalRefIdentityKey), DistSpawnCleanupState> =
             entries;
         let _: &usize = scheduler_shards;
-        let _: &HashMap<NodeName, HashSet<usize>> = quarantined_peers;
-        let _: &HashSet<NodeName> = pending_quarantines;
+        let _: &HashMap<(NodeName, Option<dreamvm_term::VmNodeConnectionEpoch>), HashSet<usize>> =
+            quarantined_peers;
+        let _: &HashSet<(NodeName, Option<dreamvm_term::VmNodeConnectionEpoch>)> =
+            pending_quarantines;
 
         let _: &usize = selected_reserved_entries;
         let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
@@ -8942,8 +8945,10 @@ impl ProcessState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         registry.entries.retain(|_, state| &state.peer_node != node);
-        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
-            homes.insert(scheduler_home);
+        for ((peer, _), homes) in &mut registry.quarantined_peers {
+            if peer == node {
+                homes.insert(scheduler_home);
+            }
         }
         release_completed_dist_spawn_quarantines(&mut registry);
     }
@@ -8963,7 +8968,7 @@ impl ProcessState {
         &self,
         node: &NodeName,
     ) -> Result<Vec<Option<DistSpawnCleanupState>>, ()> {
-        self.take_selected_dist_spawn_cleanups_matching(node, |_| true)
+        self.take_selected_dist_spawn_cleanups_matching(node, |_| true, |_| true)
     }
 
     /// Claim only cleanup attributed to the original disconnected connection.
@@ -8977,15 +8982,18 @@ impl ProcessState {
         node: &NodeName,
         epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
     ) -> Result<Vec<Option<DistSpawnCleanupState>>, ()> {
-        self.take_selected_dist_spawn_cleanups_matching(node, |state| {
-            epoch.is_some() && state.connection_epoch.as_ref() == epoch
-        })
+        self.take_selected_dist_spawn_cleanups_matching(
+            node,
+            |state| epoch.is_some() && state.connection_epoch.as_ref() == epoch,
+            |key| epoch.is_some() && key.1.as_ref() == epoch,
+        )
     }
 
     fn take_selected_dist_spawn_cleanups_matching(
         &self,
         node: &NodeName,
         matches: impl Fn(&DistSpawnCleanupState) -> bool,
+        acknowledges: impl Fn(&(NodeName, Option<dreamvm_term::VmNodeConnectionEpoch>)) -> bool,
     ) -> Result<Vec<Option<DistSpawnCleanupState>>, ()> {
         let scheduler_home = self.scheduler_home().unwrap_or(0);
         let mut registry = self
@@ -8993,8 +9001,10 @@ impl ProcessState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
-            homes.try_reserve(1).map_err(|_| ())?;
+        for (key, homes) in &mut registry.quarantined_peers {
+            if &key.0 == node && acknowledges(key) {
+                homes.try_reserve(1).map_err(|_| ())?;
+            }
         }
         let count = registry
             .entries
@@ -9020,8 +9030,10 @@ impl ProcessState {
                     .expect("one selected cleanup key remains installed until claim"),
             ));
         }
-        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
-            homes.insert(scheduler_home);
+        for (key, homes) in &mut registry.quarantined_peers {
+            if &key.0 == node && acknowledges(key) {
+                homes.insert(scheduler_home);
+            }
         }
         release_completed_dist_spawn_quarantines(&mut registry);
         Ok(cleanups)
@@ -9408,7 +9420,8 @@ impl ProcessState {
         request_ref: DreamRef,
         state: DistSpawnCleanupState,
     ) -> bool {
-        if requester.local_parts(&self.identity_domain).is_none()
+        if state.connection_epoch.is_none()
+            || requester.local_parts(&self.identity_domain).is_none()
             || request_ref.local_parts(&self.identity_domain).is_none()
         {
             return false;
@@ -9425,14 +9438,21 @@ impl ProcessState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (requester_key, request_ref_key);
-        if let Some(existing) = registry.entries.get_mut(&key) {
-            *existing = state;
+        if registry.entries.contains_key(&key) {
+            let previous = registry.entries.insert(key, state);
+            drop(registry);
+            drop(previous);
             return true;
         }
 
         let selected_reserved_entries = registry.selected_reserved_entries;
+        if state.connection_epoch.is_none() {
+            drop(registry);
+            return false;
+        }
+        let cohort = (state.peer_node.clone(), state.connection_epoch.clone());
 
-        if registry.quarantined_peers.contains_key(&state.peer_node)
+        if registry.quarantined_peers.contains_key(&cohort)
             || registry
                 .entries
                 .len()
@@ -9441,9 +9461,10 @@ impl ProcessState {
         {
             registry
                 .quarantined_peers
-                .entry(state.peer_node.clone())
+                .entry(cohort.clone())
                 .or_default();
-            registry.pending_quarantines.insert(state.peer_node);
+            registry.pending_quarantines.insert(cohort);
+            drop(registry);
             return false;
         }
         if registry
@@ -9451,6 +9472,7 @@ impl ProcessState {
             .try_reserve(selected_reserved_entries.saturating_add(1))
             .is_err()
         {
+            drop(registry);
             return false;
         }
         registry.entries.insert(key, state);
@@ -9497,7 +9519,10 @@ impl ProcessState {
             .expect("one selected cleanup consumes one global reservation");
         let key = (requester_key, request_ref_key);
         if registry.entries.contains_key(&key)
-            || registry.quarantined_peers.contains_key(&state.peer_node)
+            || state.connection_epoch.is_none()
+            || registry
+                .quarantined_peers
+                .contains_key(&(state.peer_node.clone(), state.connection_epoch.clone()))
             || registry.entries.len() >= self.dist_spawn_cleanup.limit().get() as usize
         {
             return Err(state);
@@ -10520,37 +10545,54 @@ impl ProcessState {
     /// The quarantine itself remains armed until node-down cleanup calls
     /// [`Self::drop_dist_spawn_cleanup_for_node`]. This prevents work produced
     /// before the disconnect event is applied from reopening the leak window.
-    pub fn take_dist_spawn_cleanup_quarantines(&self) -> Vec<NodeName> {
+    pub fn take_dist_spawn_cleanup_quarantines(
+        &self,
+    ) -> Vec<(NodeName, dreamvm_term::VmNodeConnectionEpoch)> {
         let mut registry = self
             .dist_spawn_cleanup
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.pending_quarantines.drain().collect()
+        registry
+            .pending_quarantines
+            .drain()
+            .filter_map(|(node, epoch)| epoch.map(|epoch| (node, epoch)))
+            .collect()
     }
 
     /// Whether `node` must remain disconnected until node-down cleanup lands.
     #[must_use]
     pub fn dist_spawn_cleanup_peer_quarantined(&self, node: &NodeName) -> bool {
-        self.dist_spawn_cleanup
+        let epoch = self.identity_domain.connected_node_epoch(node.as_atom());
+        let registry = self
+            .dist_spawn_cleanup
             .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .quarantined_peers
-            .contains_key(node)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match epoch {
+            Some(epoch) => registry
+                .quarantined_peers
+                .contains_key(&(node.clone(), Some(epoch))),
+            None => registry
+                .quarantined_peers
+                .keys()
+                .any(|(peer, _)| peer == node),
+        }
     }
 
     /// Snapshot peers held disconnected until every scheduler applies node-down.
     #[doc(hidden)]
     #[must_use]
-    pub fn dist_spawn_cleanup_quarantined_peers(&self) -> Vec<NodeName> {
+    pub fn dist_spawn_cleanup_quarantined_peers(
+        &self,
+    ) -> Vec<(NodeName, dreamvm_term::VmNodeConnectionEpoch)> {
         self.dist_spawn_cleanup
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .quarantined_peers
             .keys()
-            .cloned()
+            .filter_map(|(node, epoch)| epoch.clone().map(|epoch| (node.clone(), epoch)))
             .collect()
     }
 
@@ -14383,8 +14425,10 @@ impl ProcessTable {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         registry.entries.retain(|_, state| &state.peer_node != node);
-        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
-            homes.insert(scheduler_home);
+        for ((peer, _), homes) in &mut registry.quarantined_peers {
+            if peer == node {
+                homes.insert(scheduler_home);
+            }
         }
         release_completed_dist_spawn_quarantines(&mut registry);
     }
@@ -14392,12 +14436,13 @@ impl ProcessTable {
     /// Claim a pending quarantine for one direct connection driver.
     #[must_use]
     pub fn take_dist_spawn_cleanup_quarantine(&self, node: &NodeName) -> bool {
+        let epoch = self.identity_domain.connected_node_epoch(node.as_atom());
         self.dist_spawn_cleanup
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending_quarantines
-            .remove(node)
+            .remove(&(node.clone(), epoch))
     }
 
     /// Number of retained cleanup records (tests and diagnostics).
@@ -17429,6 +17474,7 @@ mod selected_tests {
         assert_eq!(state.pending_dist_spawn_requests.len(), 1);
         assert_eq!(state.pending_dist_spawn_requests[0].request_ref, second_ref);
 
+        let mut connections = Vec::new();
         for (id, node, reason) in [
             (19, peer.clone(), "first_reason"),
             (20, peer.clone(), "second_reason"),
@@ -17437,12 +17483,20 @@ mod selected_tests {
             let cleanup_ref = domain
                 .mint_ref([id, 0, 0])
                 .expect("the cleanup reference is valid");
+            let connection = domain
+                .prepare_node_entry(node.as_atom().clone())
+                .expect("node entry")
+                .commit_pending()
+                .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+                .expect("connection");
+            let epoch = connection.epoch();
+            connections.push(connection);
             assert!(state.record_dist_spawn_cleanup(
                 requester.clone(),
                 cleanup_ref,
                 DistSpawnCleanupState {
                     peer_node: node,
-                    connection_epoch: None,
+                    connection_epoch: Some(epoch),
                     link: true,
                     monitor: true,
                     abandoned: false,

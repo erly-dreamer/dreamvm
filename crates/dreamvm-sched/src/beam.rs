@@ -5593,13 +5593,17 @@ impl Scheduler {
     ///
     /// The quarantine itself stays armed until node-down cleanup releases it;
     /// this claims only the edge-triggered notification.
-    pub fn take_dist_spawn_cleanup_quarantines(&self) -> Vec<erly_symbols::NodeName> {
+    pub fn take_dist_spawn_cleanup_quarantines(
+        &self,
+    ) -> Vec<(erly_symbols::NodeName, dreamvm_term::VmNodeConnectionEpoch)> {
         self.kernel.state().take_dist_spawn_cleanup_quarantines()
     }
 
     /// Snapshot peers held disconnected until every scheduler has applied
     /// their node-down.
-    pub fn dist_spawn_cleanup_quarantined_peers(&self) -> Vec<erly_symbols::NodeName> {
+    pub fn dist_spawn_cleanup_quarantined_peers(
+        &self,
+    ) -> Vec<(erly_symbols::NodeName, dreamvm_term::VmNodeConnectionEpoch)> {
         self.kernel.state().dist_spawn_cleanup_quarantined_peers()
     }
 
@@ -5636,6 +5640,20 @@ impl Scheduler {
     pub fn register_name(&mut self, name: AtomIndex, pid: DreamPid) -> Result<(), NameRegError> {
         self.kernel
             .with_resident_ops(|residents| residents.register_name(name, pid))
+    }
+
+    /// Retire exact abandoned cleanup for a request whose frame was not installed.
+    #[doc(hidden)]
+    pub fn retire_uninstalled_dist_spawn_request(
+        &self,
+        requester: &DreamPid,
+        request_ref: &DreamRef,
+    ) -> bool {
+        let cleanup = self
+            .kernel
+            .state()
+            .take_dist_spawn_cleanup(requester, request_ref);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cleanup))).is_err()
     }
 
     /// Bind an original distributed-spawn request to its selected live connection.

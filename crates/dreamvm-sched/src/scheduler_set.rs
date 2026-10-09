@@ -840,6 +840,13 @@ mod tests {
         let domain = set.schedulers[0].vm_identity_domain().clone();
         let requester = domain.mint_pid(1, 0).expect("valid local pid");
         let peer = erly_symbols::NodeName::parse("peer@host").expect("valid peer node");
+        let connection = domain
+            .prepare_node_entry(peer.as_atom().clone())
+            .expect("node entry")
+            .commit_pending()
+            .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+            .expect("live connection");
+        let epoch = connection.epoch();
         for id in 0..limit.get() {
             let request_ref = domain.mint_ref([id + 1, 0, 0]).expect("valid local ref");
             assert!(
@@ -849,6 +856,7 @@ mod tests {
                         request_ref,
                         dreamvm_process::DistSpawnCleanupState {
                             peer_node: peer.clone(),
+                            connection_epoch: Some(epoch.clone()),
                             link: true,
                             monitor: true,
                             abandoned: true,
@@ -864,6 +872,7 @@ mod tests {
                 domain.mint_ref([99, 0, 0]).expect("valid local ref"),
                 dreamvm_process::DistSpawnCleanupState {
                     peer_node: peer,
+                    connection_epoch: Some(epoch.clone()),
                     link: true,
                     monitor: true,
                     abandoned: true,
@@ -887,8 +896,16 @@ mod tests {
         let domain = set.schedulers[0].vm_identity_domain().clone();
         let requester = domain.mint_pid(1, 0).expect("valid local pid");
         let peer = NodeName::parse("peer@host").expect("valid peer node");
+        let connection = domain
+            .prepare_node_entry(peer.as_atom().clone())
+            .expect("node entry")
+            .commit_pending()
+            .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+            .expect("live connection");
+        let epoch = connection.epoch();
         let cleanup = || DistSpawnCleanupState {
             peer_node: peer.clone(),
+            connection_epoch: Some(epoch.clone()),
             link: true,
             monitor: true,
             abandoned: true,
@@ -913,7 +930,7 @@ mod tests {
             scheduler
                 .dist_inbox_sender()
                 .push(dreamvm_resources::DistEvent::NodeDown {
-                    connection_epoch: None,
+                    connection_epoch: Some(epoch.clone()),
                     node: peer.clone(),
                     cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                     is_hidden: false,
@@ -930,7 +947,7 @@ mod tests {
         set.schedulers[2]
             .dist_inbox_sender()
             .push(dreamvm_resources::DistEvent::NodeDown {
-                connection_epoch: None,
+                connection_epoch: Some(epoch.clone()),
                 node: peer.clone(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 is_hidden: false,

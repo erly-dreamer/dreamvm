@@ -3380,7 +3380,13 @@ original connection's opaque directory, entry generation, and nonwrapping
 serial. Requester reply and late-cleanup holders preserve that once-bound stamp;
 unbound cold requests and replacement-connection requests are not old-connection
 cleanup. The outbound head checks its original stamp before preparation and
-commit, while the transport's original frame owner still guards publication.
+commit, while the transport's original frame owner still guards publication. Cleanup quarantine and each
+scheduler acknowledgment use that exact connection stamp, so old teardown cannot
+disconnect or release quarantine for a replacement. A retired unpublished head
+withdraws only its exact requester/reference cleanup and retires the original
+reason off the registry lock. Replacement teardown excludes node-name backstops;
+its original connection link, monitor, and named-demonitor sources remain exact.
+
 
 An inbound distribution link advances through the same one-front discipline.
 The scheduler reserves its `noproc` response before preparing the target's

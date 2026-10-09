@@ -12191,6 +12191,14 @@ impl Scheduler {
         connection_links: &[(DreamPid, DreamPid)],
         connection_epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
     ) -> Result<crate::io::PendingSelectedNodeDownFanout, ()> {
+        let replacement_active = connection_epoch.is_some_and(|old| {
+            self.kernel
+                .state()
+                .identity_domain()
+                .connected_node_epoch(node.as_atom())
+                .as_ref()
+                .is_some_and(|current| current != old)
+        });
         let mut retained_connection_links = Vec::new();
         retained_connection_links
             .try_reserve_exact(connection_links.len())
@@ -12204,7 +12212,8 @@ impl Scheduler {
         self.kernel.visit_residents(|process| {
             if let Some(rare) = process.rare_opt() {
                 for remote in rare.links.iter().filter(|remote| {
-                    remote.node_atom().as_str() == node.as_str()
+                    !replacement_active
+                        && remote.node_atom().as_str() == node.as_str()
                         && !connection_links
                             .iter()
                             .any(|(local, candidate)| local == &process.pid && candidate == *remote)
@@ -12268,7 +12277,8 @@ impl Scheduler {
         self.kernel.visit_residents(|process| {
             if let Some(rare) = process.rare_opt() {
                 for remote in rare.links.iter().filter(|remote| {
-                    remote.node_atom().as_str() == node.as_str()
+                    !replacement_active
+                        && remote.node_atom().as_str() == node.as_str()
                         && !connection_links
                             .iter()
                             .any(|(local, candidate)| local == &process.pid && candidate == *remote)
@@ -12348,7 +12358,9 @@ impl Scheduler {
         let pending_monitor_count = state
             .pending_dist_monitors
             .iter()
-            .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+            .filter(|entry| {
+                !replacement_active && entry.target.node_atom().as_str() == node.as_str()
+            })
             .count();
         let mut pending_monitors = Vec::new();
         pending_monitors
@@ -12358,13 +12370,17 @@ impl Scheduler {
             state
                 .pending_dist_monitors
                 .iter()
-                .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+                .filter(|entry| {
+                    !replacement_active && entry.target.node_atom().as_str() == node.as_str()
+                })
                 .cloned(),
         );
         let pending_channel_monitor_count = state
             .pending_off_vm_remote_channel_monitors
             .iter()
-            .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+            .filter(|entry| {
+                !replacement_active && entry.target.node_atom().as_str() == node.as_str()
+            })
             .count();
         let mut pending_channel_monitors = Vec::new();
         pending_channel_monitors
@@ -12374,11 +12390,16 @@ impl Scheduler {
             state
                 .pending_off_vm_remote_channel_monitors
                 .iter()
-                .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
+                .filter(|entry| {
+                    !replacement_active && entry.target.node_atom().as_str() == node.as_str()
+                })
                 .map(|entry| entry.ref_.clone()),
         );
-        let inbound_name_monitors =
-            state.snapshot_selected_inbound_name_monitors_for_peer(&node)?;
+        let inbound_name_monitors = if replacement_active {
+            Vec::new()
+        } else {
+            state.snapshot_selected_inbound_name_monitors_for_peer(&node)?
+        };
 
         let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
             self.io

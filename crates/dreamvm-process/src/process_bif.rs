@@ -1428,7 +1428,7 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         let unsent = ResidentOps::cancel_queued_dist_spawn_request(self, requester, reference);
         if !unsent && (reply_state.link || reply_state.monitor) {
             // A saturated cleanup registry quarantines the peer and closes it
-            // through the transport owner. The old callback uses this policy.
+            // through the transport owner for this exact connection epoch.
             ResidentOps::record_dist_spawn_cleanup(
                 self,
                 requester.clone(),
