@@ -84,6 +84,12 @@ process_info(NativePid, [status, message_queue_len, memory]).
 holding a large `Vec` looks small here, so instrument the Rust side for
 Rust-side allocation.
 
+VM-wide allocator categories are currently unavailable: `erlang:memory/0`
+and `erlang:memory/1` raise `error:notsup`. Process inspection and native
+logical statistics do not provide complete atom, binary, code, ETS, process
+and system allocation totals. OTP tools that catch `notsup`, including the
+`etop` memory-info collector, can therefore report unavailable memory data.
+
 For a snapshot of every native process, `dreamvm:native_info/0` paginates:
 
 ```erlang
