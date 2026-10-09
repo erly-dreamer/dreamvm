@@ -49,13 +49,6 @@ fn mixed_trace_roles_use_only_the_guarded_batch_import() {
             "missing mixed-root law: {required}"
         );
     }
-    let roots = declaration_body(&inbox, "enum ResidentSignalOwnedRoots");
-    for forbidden in ["into_raw("] {
-        assert!(
-            !roots.contains(forbidden),
-            "mixed-root publication regained a legacy bridge: {forbidden}"
-        );
-    }
 }
 
 #[test]

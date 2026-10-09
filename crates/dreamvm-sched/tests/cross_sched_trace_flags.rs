@@ -225,7 +225,10 @@ fn run_trace_fixture(
         .iter_mut()
         .enumerate()
         .map(|(index, scheduler)| {
-            format!("scheduler {index}:\n{}", scheduler.render_process_snapshot())
+            format!(
+                "scheduler {index}:\n{}",
+                scheduler.render_process_snapshot()
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
