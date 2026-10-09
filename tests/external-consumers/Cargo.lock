@@ -1001,6 +1001,7 @@ dependencies = [
 name = "dreamvm"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
@@ -2027,12 +2028,14 @@ dependencies = [
 name = "dreamvm-term"
 version = "0.8.0-dev"
 dependencies = [
+ "allocator-api2",
  "arc-swap",
  "bytes",
  "dreamvm-alloc",
  "erly-etf",
  "erly-symbols",
  "erly-term-hash",
+ "hashbrown 0.17.1",
  "num-bigint",
  "num-traits",
  "smallvec",
