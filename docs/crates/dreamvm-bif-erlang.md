@@ -2683,25 +2683,22 @@ ordinary call before argument validation, matching OTP's privileged code-purger
 role check. Public purge operations retain their canonical code-service path.
 No process name or token confers the internal C execution role.
 
-The selected `erlang:memory/{0,1}` producers explicitly report `error:notsup`
-because DREAM has no complete per-VM allocator accounting for the requested
-process, atom, binary, code, and ETS categories. No count-based estimates are
-returned. As in the pinned `erlang.erl` unavailable-allocator branch, `memory/1`
-checks its top-level atom or cons/nil guard first: those inputs raise `notsup`
-before category, element, or improper-tail validation; other shapes raise
-`badarg`. The native memory diagnostic service remains a separate aggregate
-of VM-tracked process state, not the complete Erlang allocator query.
+The ordinary CLI `erlang:memory/{0,1}` producers consume one closed nine-value
+snapshot from the exact current VM's original accounting owner. The query
+requires actual global-provider observation and complete allocating-context
+certification. An uncertified embedding adapter retains `error:notsup`;
+`memory/1` checks its top-level atom or cons/nil guard first, so other shapes
+raise `badarg` even when allocator coverage is unavailable. No count-based
+estimate or partial category result publishes. The native memory diagnostic
+service remains a separate aggregate of VM-tracked process state.
 
-The selected memory continuation is ready to consume one closed nine-value
-snapshot from the exact current VM. Its query accessor remains unavailable
-until allocating-context coverage is qualified, so the public calls still
-return `notsup`. Live process blocks have no separate fixed allocator pool;
-atom table and exact name blocks have no separately reserved text arena. Their
-requested extents count equally in allocated and used fields, without estimates.
-Once available, the continuation keeps
-one snapshot across destination retries; a bounded two-pass list build keeps
-input order and duplicates, while a retained improper tail uses the qualified
-private `memory_1/2` exception terminal. No partial category result publishes.
+Live process blocks have no separate fixed allocator pool; atom table and
+exact name blocks have no separately reserved text arena. Their requested
+extents count equally in allocated and used fields, without estimates. The
+continuation keeps one snapshot across destination retries; a bounded two-pass
+list build keeps input order and duplicates, while a retained improper tail
+uses the qualified private `memory_1/2` exception terminal. Ordinary CLI and
+Observer differentials preserve pinned OTP's result and error shapes.
 
 Accounting must follow the lifetime of the allocating owner, including
 unpublished transaction candidates, shared backing, resize, and final release.
