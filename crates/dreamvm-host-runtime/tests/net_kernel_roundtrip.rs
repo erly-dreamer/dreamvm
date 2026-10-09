@@ -320,6 +320,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     // --- Leg 3: NodeDown forwards into net_kernel -> {nodedown, peer}. ---
     sched.dist_inbox_sender().push(DistEvent::NodeDown {
         connection_epoch: None,
+        connection_replaced: false,
         is_hidden: false,
         node: erly_symbols::NodeName::parse(PEER).expect("valid peer node"),
         cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,

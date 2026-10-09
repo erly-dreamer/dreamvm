@@ -962,6 +962,7 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // is the `{nodedown, Node}` subscriber message alone.
     subject.sched.dist_inbox_sender().push(DistEvent::NodeDown {
         connection_epoch: None,
+        connection_replaced: false,
         is_hidden: false,
         node: erly_symbols::NodeName::parse(peer).unwrap(),
         cause: DistInboxNodeDownCause::ConnectionClosed,

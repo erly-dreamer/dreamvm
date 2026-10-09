@@ -12190,15 +12190,17 @@ impl Scheduler {
         primary: bool,
         connection_links: &[(DreamPid, DreamPid)],
         connection_epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
+        connection_replaced: bool,
     ) -> Result<crate::io::PendingSelectedNodeDownFanout, ()> {
-        let replacement_active = connection_epoch.is_some_and(|old| {
-            self.kernel
-                .state()
-                .identity_domain()
-                .connected_node_epoch(node.as_atom())
-                .as_ref()
-                .is_some_and(|current| current != old)
-        });
+        let replacement_active = connection_replaced
+            || connection_epoch.is_some_and(|old| {
+                self.kernel
+                    .state()
+                    .identity_domain()
+                    .connected_node_epoch(node.as_atom())
+                    .as_ref()
+                    .is_some_and(|current| current != old)
+            });
         let mut retained_connection_links = Vec::new();
         retained_connection_links
             .try_reserve_exact(connection_links.len())
@@ -12652,6 +12654,18 @@ impl Scheduler {
             DistEvent::MonitorNodeConnectFailed { .. } => None,
             _ => unreachable!("node-down retains its exact connection source"),
         };
+        let connection_replaced = match &event {
+            DistEvent::NodeDown {
+                connection_replaced,
+                ..
+            }
+            | DistEvent::NodeDownShard {
+                connection_replaced,
+                ..
+            } => *connection_replaced,
+            DistEvent::MonitorNodeConnectFailed { .. } => false,
+            _ => unreachable!("node-down retains its original replacement disposition"),
+        };
         let monitor_only = matches!(&event, DistEvent::MonitorNodeConnectFailed { .. });
         let mut pending = match self.io.pending_selected_nodedown.take() {
             Some(pending) => {
@@ -12692,6 +12706,7 @@ impl Scheduler {
                 primary,
                 connection_links,
                 connection_epoch,
+                connection_replaced,
             ) {
                 Ok(pending) => pending,
                 Err(()) => return Err(event),
@@ -12968,6 +12983,7 @@ impl Scheduler {
                 destination.push(DistEvent::NodeDownShard {
                     node: pending.node.clone(),
                     connection_epoch: connection_epoch.cloned(),
+                    connection_replaced,
                     cause: pending.cause,
                     is_hidden: pending.is_hidden,
                     notify_node_observers: pending.notify_node_observers,
@@ -18291,6 +18307,7 @@ mod resident_locality_tests {
         };
         let original = connect();
         let replacement = connect();
+        let replacement_epoch = replacement.epoch();
         let old_ref = scheduler
             .vm_identity_domain()
             .mint_ref([714, 0, 0])
@@ -18327,6 +18344,26 @@ mod resident_locality_tests {
             })
             .unwrap();
         let epoch = original.epoch();
+        drop(replacement);
+        assert!(
+            scheduler
+                .vm_identity_domain()
+                .connected_node_epoch(node.as_atom())
+                .is_none()
+        );
+        scheduler
+            .test_with_resident_mut_preserving_membership(&requester, |process| {
+                process
+                    .rare_mut()
+                    .links
+                    .insert(DreamPid::external(erly_symbols::Pid::new(
+                        node.as_atom().clone(),
+                        917,
+                        0,
+                        1,
+                    )));
+            })
+            .unwrap();
         let pending = scheduler
             .prepare_selected_nodedown_fanout(
                 node,
@@ -18336,8 +18373,13 @@ mod resident_locality_tests {
                 true,
                 &[],
                 Some(&epoch),
+                true,
             )
             .unwrap();
+        assert!(
+            pending.backstop_links.is_empty(),
+            "replacement source excludes name-wide backstops after its controller closes"
+        );
         assert_eq!(pending.pending_spawn_replies.len(), 1);
         assert_eq!(pending.pending_spawn_replies[0].request_ref, old_ref);
         assert_eq!(
@@ -18348,7 +18390,7 @@ mod resident_locality_tests {
                 .len()),
             Some(3)
         );
-        assert_ne!(epoch, replacement.epoch());
+        assert_ne!(epoch, replacement_epoch);
     }
 
     #[test]
@@ -18366,7 +18408,16 @@ mod resident_locality_tests {
             .unwrap();
         let cause = dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed;
         let pending = scheduler
-            .prepare_selected_nodedown_fanout(node.clone(), cause, false, false, true, &[], None)
+            .prepare_selected_nodedown_fanout(
+                node.clone(),
+                cause,
+                false,
+                false,
+                true,
+                &[],
+                None,
+                false,
+            )
             .unwrap();
         scheduler.io.pending_selected_nodedown = Some(pending);
         scheduler
@@ -18390,6 +18441,7 @@ mod resident_locality_tests {
         inbox.push(DistEvent::NodeDown {
             node,
             connection_epoch: None,
+            connection_replaced: false,
             cause,
             is_hidden: false,
             notify_node_observers: false,

@@ -783,6 +783,8 @@ pub enum DistEvent {
         node: NodeName,
         /// Exact displaced connection incarnation, absent for synthetic events.
         connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
+        /// Whether the producer displaced this physical connection with another.
+        connection_replaced: bool,
         /// The disconnect cause used for process exits and observer messages.
         cause: DistInboxNodeDownCause,
         /// Whether the disconnected peer was hidden.
@@ -885,6 +887,8 @@ pub enum DistEvent {
         node: NodeName,
         /// Exact displaced connection incarnation, absent for synthetic events.
         connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
+        /// Whether the producer displaced this physical connection with another.
+        connection_replaced: bool,
         /// The disconnect cause; maps to the OTP `nodedown_reason` atom.
         cause: DistInboxNodeDownCause,
         /// Whether the peer was a HIDDEN node (did not negotiate
@@ -1268,6 +1272,7 @@ impl DistInboxRouter {
             node,
             cause,
             connection_epoch,
+            connection_replaced,
             is_hidden,
             notify_node_observers,
             link_pairs,
@@ -1278,6 +1283,7 @@ impl DistInboxRouter {
                 node: node.clone(),
                 cause: *cause,
                 connection_epoch: connection_epoch.clone(),
+                connection_replaced: *connection_replaced,
                 is_hidden: *is_hidden,
                 notify_node_observers: *notify_node_observers,
                 connection_links: Arc::from(link_pairs.clone()),
@@ -1423,6 +1429,7 @@ mod tests {
         let router = DistInboxRouter::new(vec![tx1, tx2]);
         router.route(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
@@ -1464,6 +1471,7 @@ mod tests {
         let ref_ = Ref::external(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
         router.route(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,

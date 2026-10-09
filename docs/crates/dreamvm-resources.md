@@ -1074,5 +1074,6 @@ existing cooperative cancellation token and result-slot protocol. No
 process-local term or scheduler loan enters the worker.
 
 Node-down events and their scheduler-shard projections retain the displaced
-connection epoch. The token qualifies cleanup without retaining a controller
+connection epoch and the original physical-replacement fact. Delayed cleanup
+retains that fact even after the replacement also closes. The token qualifies cleanup without retaining a controller
 or granting transport authority; synthetic events may carry no epoch.

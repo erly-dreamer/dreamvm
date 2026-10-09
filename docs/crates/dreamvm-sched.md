@@ -3384,7 +3384,8 @@ commit, while the transport's original frame owner still guards publication. Cle
 scheduler acknowledgment use that exact connection stamp, so old teardown cannot
 disconnect or release quarantine for a replacement. A retired unpublished head
 withdraws only its exact requester/reference cleanup and retires the original
-reason off the registry lock. Replacement teardown excludes node-name backstops;
+reason off the registry lock. Replacement teardown retains its original source marker even after the
+replacement closes, and excludes node-name backstops;
 its original connection link, monitor, and named-demonitor sources remain exact.
 
 

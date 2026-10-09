@@ -14141,6 +14141,7 @@ mod tests {
         assert!(outcomes.lock().expect("outcome lock").is_empty());
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             node: erly_symbols::NodeName::parse("remote@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
@@ -15164,6 +15165,7 @@ mod tests {
         // Now the hidden peer goes down. Same filtering applies.
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             is_hidden: true,
             node: erly_symbols::NodeName::parse("hidden@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
@@ -15234,6 +15236,7 @@ mod tests {
         // ends with two messages we can contrast directly.
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             is_hidden: false,
             node: erly_symbols::NodeName::parse("forced@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
@@ -15243,6 +15246,7 @@ mod tests {
         });
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             is_hidden: false,
             node: erly_symbols::NodeName::parse("dropped@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
@@ -15387,6 +15391,7 @@ mod tests {
             .unwrap();
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             is_hidden: false,
             node: erly_symbols::NodeName::parse("gone@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
@@ -15524,6 +15529,7 @@ mod tests {
 
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             connection_epoch: None,
+            connection_replaced: false,
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
