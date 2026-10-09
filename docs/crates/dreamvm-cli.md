@@ -1,10 +1,9 @@
 # `dreamvm-cli`
 
-The direct, default-off `allocation-origin-candidate` feature wraps the selected
-CLI allocator in the sole allocation-origin provider for qualification. It
-preserves jemalloc/mimalloc mutual exclusion and wraps System when neither is
-selected. It does not certify VM context coverage or enable memory queries.
-The feature is removed after ordinary activation is accepted or rejected.
+Ordinary allocator installation remains unwrapped. The first private origin
+installation misses its CPU gate and is deleted. Runtime context joins remain
+in place; the selected library provider has no global installation.
+See the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
 
 Layer: 9
 
