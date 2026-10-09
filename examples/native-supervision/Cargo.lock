@@ -18,6 +18,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator-api2"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+
+[[package]]
 name = "arc-swap"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -118,9 +124,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-alloc"
+version = "0.8.0-dev"
+dependencies = [
+ "allocator-api2",
+ "hashbrown",
+]
+
+[[package]]
 name = "dreamvm-atom-table"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-term",
  "erly-symbols",
  "rustc-hash",
@@ -151,6 +166,7 @@ dependencies = [
 name = "dreamvm-etf"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-term",
  "erly-etf",
  "erly-symbols",
@@ -185,6 +201,7 @@ dependencies = [
 name = "dreamvm-host-runtime"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -281,6 +298,7 @@ dependencies = [
 name = "dreamvm-node-substrate"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-etf",
@@ -301,6 +319,7 @@ name = "dreamvm-process"
 version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -320,6 +339,7 @@ dependencies = [
 name = "dreamvm-resources"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
@@ -351,6 +371,7 @@ name = "dreamvm-sched"
 version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -383,6 +404,7 @@ version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
  "bytes",
+ "dreamvm-alloc",
  "erly-etf",
  "erly-symbols",
  "erly-term-hash",
@@ -581,6 +603,9 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "allocator-api2",
+]
 
 [[package]]
 name = "heck"
