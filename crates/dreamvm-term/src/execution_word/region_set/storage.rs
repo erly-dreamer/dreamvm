@@ -41270,7 +41270,17 @@ impl RegionSetOwner {
         } else {
             None
         };
-        self.validate_owner_term_word_in_source(word, source.as_ref())?;
+        // Immediate structure is already decoded above. Only owner-backed
+        // coordinates need the published-source admission path.
+        match decoded {
+            DecodedExecutionWord::NonValue => return Err(RegionSetTermRefRejection::NonValue),
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
+                self.validate_decoded_owner_term_in_source(decoded, source.as_ref())?;
+            }
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => {}
+        }
         Ok(read(RegionSetTermRef {
             owner: self,
             word,
@@ -41364,7 +41374,15 @@ impl RegionSetOwner {
                         .map_err(RegionSetTermRefRejection::Root)?,
                 );
             }
-            self.validate_owner_term_word_in_source(word, source.as_ref())?;
+            match decoded {
+                DecodedExecutionWord::NonValue => return Err(RegionSetTermRefRejection::NonValue),
+                DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
+                    self.validate_decoded_owner_term_in_source(decoded, source.as_ref())?;
+                }
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil => {}
+            }
         }
         Ok(read(
             RegionSetTermRef {
@@ -41884,6 +41902,14 @@ impl RegionSetOwner {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
+        self.validate_decoded_owner_term_in_source(decoded, source)
+    }
+
+    fn validate_decoded_owner_term_in_source(
+        &self,
+        decoded: DecodedExecutionWord,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<(), RegionSetTermRefRejection> {
         match decoded {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)

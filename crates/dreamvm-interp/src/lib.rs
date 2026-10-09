@@ -61392,6 +61392,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let function = callee_module
             .function_at_ip(target_ip)
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
+        if self.process.selected_call_trace.is_none()
+            && self.process.selected_completed_call_trace_entry.is_none()
+            && let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries)
+        {
+            // Read the canonical session rows on every admission. Meta
+            // breakpoints do not require tracee flags and are not included
+            // in sessions_with_patterns. Retained evaluations and completed
+            // entries must still finish even after their session is removed.
+            let sessions = vm
+                .trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let has_routes = sessions.0.values().any(|registry| {
+                !registry.meta_patterns.is_empty()
+                    || registry
+                        .selected_tracees
+                        .get(&self.process.pid)
+                        .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
+            });
+            if !has_routes
+                && vm
+                    .sessions_with_call_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0
+                && vm
+                    .sessions_with_call_time
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0
+                && vm
+                    .sessions_with_call_memory
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0
+            {
+                return Ok(None);
+            }
+        }
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
         if let Some(entry) = self.process.selected_completed_call_trace_entry.take()
@@ -62455,6 +62491,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if function.entry != label || function.arity != arity {
             return None;
         }
+        // Most local entries have no public native provider. Resolve before
+        // projecting socket arguments or scanning the instruction prefix.
+        let bif = dreamvm_term::BifResolver::resolve_bif(
+            self.bif_table,
+            module.atom(module.name).atom(),
+            module.atom(function.name).atom(),
+            arity,
+        )?;
         if self.uses_socket_backend_wrapper(
             module.module().module_name().as_str(),
             module.atom(function.name).atom().as_str(),
@@ -62500,12 +62544,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if matches!(first, Instruction::NifStartBifIntercept { .. }) {
             return None;
         }
-        let bif = dreamvm_term::BifResolver::resolve_bif(
-            self.bif_table,
-            module.atom(module.name).atom(),
-            module.atom(function.name).atom(),
-            arity,
-        )?;
         Some(bif)
     }
 

@@ -138,26 +138,27 @@ pub struct MsaccCounters {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LiveSpan {
     state: MsaccState,
-    start: std::time::Instant,
+    // Disabled accounting needs the actual phase, but no clock sample. Either
+    // enable writer establishes a start under the same counter lock.
+    start: Option<std::time::Instant>,
 }
 
 impl MsaccCounters {
     fn settle_live_span(&mut self, now: std::time::Instant, enabled: bool, wall_enabled: bool) {
         if let Some(span) = self.live_span {
+            let ns = span.start.map_or(0, |start| {
+                u64::try_from(now.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
+            });
             if wall_enabled && span.state != MsaccState::Sleep {
-                self.wall_active_ns = self.wall_active_ns.saturating_add(
-                    u64::try_from(now.saturating_duration_since(span.start).as_nanos())
-                        .unwrap_or(u64::MAX),
-                );
+                self.wall_active_ns = self.wall_active_ns.saturating_add(ns);
             }
             if enabled {
-                self.add(
-                    span.state,
-                    u64::try_from(now.saturating_duration_since(span.start).as_nanos())
-                        .unwrap_or(u64::MAX),
-                );
+                self.add(span.state, ns);
             }
-            self.live_span = Some(LiveSpan { start: now, ..span });
+            self.live_span = Some(LiveSpan {
+                start: Some(now),
+                ..span
+            });
         }
     }
 
@@ -289,16 +290,21 @@ pub fn transition_home_phase(
     state: Option<MsaccState>,
 ) {
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
-    let now = std::time::Instant::now();
     let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let wall_enabled = vm
+        .wall_time_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
     let home = counters.entry(sched_id).or_default();
-    home.settle_live_span(
-        now,
-        enabled,
-        vm.wall_time_enabled
-            .load(std::sync::atomic::Ordering::Relaxed),
-    );
-    home.live_span = state.map(|state| LiveSpan { state, start: now });
+    let start = if enabled || wall_enabled {
+        let now = std::time::Instant::now();
+        home.settle_live_span(now, enabled, wall_enabled);
+        Some(now)
+    } else {
+        // Retain the sole published phase authority for sibling enables and
+        // nested-home restoration without sampling an unused clock.
+        None
+    };
+    home.live_span = state.map(|state| LiveSpan { state, start });
 }
 
 /// Settle all live normal-home prefixes before gathering under the same lock.
@@ -525,6 +531,40 @@ pub fn is_enabled_on(vm: &crate::vm_registries::VmRegistries) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_phases_start_clocks_at_each_accounting_enable() {
+        let vm = crate::vm_registries::VmRegistries::new().expect("qualified test VM clock");
+        transition_home_phase(&vm, 1, Some(MsaccState::Emulator));
+        transition_home_phase(&vm, 1, Some(MsaccState::Gc));
+        let disabled = vm.msacc_counters.lock().unwrap()[&1];
+        assert_eq!(disabled.live_span.unwrap().state, MsaccState::Gc);
+        assert!(disabled.live_span.unwrap().start.is_none());
+
+        assert!(!set_enabled_on(&vm, Some(true)));
+        let mut enabled = vm.msacc_counters.lock().unwrap()[&1];
+        assert_eq!(enabled.gc_ns, 0);
+        let start = enabled.live_span.unwrap().start.unwrap();
+        enabled.settle_live_span(start + std::time::Duration::from_nanos(37), true, false);
+        assert_eq!(enabled.gc_ns, 37);
+
+        assert!(set_enabled_on(&vm, Some(false)));
+        let retained = vm.msacc_counters.lock().unwrap()[&1].gc_ns;
+        transition_home_phase(&vm, 1, Some(MsaccState::Sleep));
+        transition_home_phase(&vm, 1, Some(MsaccState::Aux));
+        assert!(!set_wall_time_enabled(&vm, true));
+        let mut wall_enabled = vm.msacc_counters.lock().unwrap()[&1];
+        assert_eq!(wall_enabled.gc_ns, retained);
+        assert_eq!(wall_enabled.wall_active_ns, 0);
+        let start = wall_enabled.live_span.unwrap().start.unwrap();
+        wall_enabled.settle_live_span(start + std::time::Duration::from_nanos(53), false, true);
+        assert_eq!(wall_enabled.wall_active_ns, 53);
+        assert_eq!(wall_enabled.aux_ns, 0);
+
+        assert!(set_wall_time_enabled(&vm, false));
+        transition_home_phase(&vm, 1, None);
+        assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());
+    }
 
     #[test]
     fn live_phases_preserve_reset_noop_and_nested_restoration() {

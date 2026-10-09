@@ -41,6 +41,17 @@ The program also delivers a reusable evidence system that can answer:
 
 ## Active emergency frontier
 
+C1/C3 performance recovery has a stricter acceptance target than the staged
+OTP gap classes below. Every maintained metric must match or improve the
+qualified pre-arc product or pinned OTP. For a lower-is-better metric, the
+ceiling is the larger reference value; for throughput, the floor is the
+smaller reference value. A pre-arc win over OTP therefore needs OTP parity,
+while a pre-arc loss needs at least recovery to that earlier performance.
+Use matched existing workloads and account for measurement noise. CPU and
+execution time lead the work; memory remains an acceptance observation rather
+than a reason to delay fixing execution regressions. Compatible generated
+execution and useful scheduler scaling are part of this recovery objective.
+
 The [current C1/C3 product measurement](../perf/runs/c1-c3-current-runtime-2026-10-09.md)
 now supplies a quiet-host comparison with both pinned OTP and the reconstructed
 pre-arc default and interpreter. Process/message, term and application work
