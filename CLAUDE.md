@@ -64,9 +64,10 @@ crate whose behaviour must match (ADR 0008); safe Rust is the default
 and swappable algorithmic `unsafe` is allowed only behind a per-crate Cargo
 feature gate with benchmark evidence (ADR 0009). The canonical tagged word and
 coallocated B5 RegionSet use only the narrow audited foundation exceptions
-selected by ADRs 0013 and 0049. ADR 0052 separately authorizes one
-production-unreachable allocation-origin qualification kernel, with no runtime
-consumer or production-provider approval. No raw representation tournament is currently open;
+selected by ADRs 0013 and 0049. ADR 0052 separately selects one
+qualified allocation-origin provider for safe runtime integration. Global
+installation remains gated on complete accounting and CPU evidence. No raw
+representation tournament is currently open;
 a future one needs a fresh coordinated ADR, a default-off direct-crate feature
 with no facade forwarding or runtime consumer, one narrow audited module,
 Miri, property, and fault CI, and mandatory deletion after rejection. ADR 0046

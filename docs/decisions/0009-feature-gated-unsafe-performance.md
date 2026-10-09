@@ -5,14 +5,14 @@ Date: 2026-05-26
 
 ## ADR 0052 amendment
 
-ADR 0052 authorizes one production-unreachable allocation-origin provider
-qualification kernel in `dreamvm-alloc/src/provider.rs`. It uses a direct,
-default-off crate feature, has no facade forwarding or runtime consumer, and
-requires Miri, property, fault, provenance, failure, and retirement evidence.
-The necessity is exact observation of opaque allocation origins, not a
-swappable algorithm speedup. It selects no production provider; activation
-requires a later selection amendment and measured overhead. The ordinary
-algorithmic policy and the earlier foundation exceptions remain unchanged.
+ADR 0052 selects one qualified allocation-origin provider in
+`dreamvm-alloc/src/provider.rs` for safe runtime integration. Its original
+qualification requires Miri, property, fault, provenance, failure and retirement
+evidence; that coverage remains mandatory. The necessity is exact observation
+of opaque allocation origins, not a swappable algorithm speedup. There is no
+provider selector. Global installation remains gated on complete accounting
+and measured CPU overhead. The ordinary algorithmic policy and earlier
+foundation exceptions remain unchanged.
 
 ## ADR 0049 amendment
 

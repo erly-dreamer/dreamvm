@@ -1,4 +1,4 @@
-//! Audited inactive allocator forwarding kernel.
+//! Audited allocation-origin forwarding kernel.
 //!
 //! The exact inner pointer and layout are returned unchanged. Safe System-backed
 //! metadata retains allocation origin out of band; object addresses are lookup
@@ -13,7 +13,7 @@ use crate::{
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 
-/// Inactive allocator candidate, exposed only by its direct qualification feature.
+/// Allocation-origin observer forwarding to the original allocator.
 pub struct Allocator<A> {
     inner: A,
     index: Index,
@@ -28,7 +28,7 @@ impl<A> Allocator<A> {
     }
 }
 impl Allocator<System> {
-    /// Wraps the system allocator for explicit qualification binaries.
+    /// Wraps the system allocator for explicit application installation.
     pub const fn system() -> Self {
         Self::from_allocator(System)
     }

@@ -13,7 +13,7 @@ pub(crate) struct Account {
     live: AtomicUsize,
 }
 
-/// A dynamic qualification account whose own storage has Host origin.
+/// A dynamic allocation account whose own storage has Host origin.
 ///
 /// Original allocation index entries retain this same account after its public
 /// owner and scope tokens are dropped. No VM or category registry is supplied.
@@ -65,7 +65,7 @@ pub struct Origin(Arc<Account>);
 thread_local! {
     // Admission and restoration clone only existing Arc handles, never an
     // allocating stack. Final release does not consult this destructible TLS.
-    static CURRENT: RefCell<Option<Origin>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
 }
 
 impl Origin {
@@ -74,11 +74,17 @@ impl Origin {
     /// Return and unwind both restore the original scope. End the closure before
     /// an asynchronous suspension; enter again when the future is polled.
     pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        scoped(Some(self.clone()), f)
+        scoped(
+            Some(Current {
+                origin: self.clone(),
+                context: None,
+            }),
+            f,
+        )
     }
 }
 
-fn scoped<R>(origin: Option<Origin>, f: impl FnOnce() -> R) -> R {
+fn scoped<R>(origin: Option<Current>, f: impl FnOnce() -> R) -> R {
     CURRENT.with(|current| {
         let previous = current.replace(origin);
         let _guard = ScopeGuard {
@@ -90,8 +96,8 @@ fn scoped<R>(origin: Option<Origin>, f: impl FnOnce() -> R) -> R {
     })
 }
 struct ScopeGuard<'a> {
-    current: &'a RefCell<Option<Origin>>,
-    previous: Option<Origin>,
+    current: &'a RefCell<Option<Current>>,
+    previous: Option<Current>,
     _not_send: PhantomData<Rc<()>>,
 }
 impl Drop for ScopeGuard<'_> {
@@ -109,7 +115,7 @@ pub(crate) fn current() -> Option<Origin> {
             let Ok(loan) = current.try_borrow() else {
                 std::process::abort();
             };
-            loan.clone()
+            loan.as_ref().map(|current| current.origin.clone())
         })
         .ok()
         .flatten()
@@ -152,4 +158,38 @@ pub(crate) fn same_account(left: &Origin, right: &Origin) -> bool {
 #[cfg(test)]
 pub(crate) fn inject_live_bytes(account: &OriginAccount, bytes: usize) {
     account.0.live.store(bytes, Ordering::Relaxed);
+}
+
+#[derive(Clone)]
+struct Current {
+    origin: Origin,
+    context: Option<crate::AccountingContext>,
+}
+
+pub(crate) fn host_scope<R>(f: impl FnOnce() -> R) -> R {
+    scoped(None, f)
+}
+pub(crate) fn context_scope<R>(
+    context: crate::AccountingContext,
+    origin: Origin,
+    f: impl FnOnce() -> R,
+) -> R {
+    scoped(
+        Some(Current {
+            origin,
+            context: Some(context),
+        }),
+        f,
+    )
+}
+pub(crate) fn capture_context() -> Option<crate::AccountingContext> {
+    CURRENT
+        .try_with(|current| {
+            let Ok(loan) = current.try_borrow() else {
+                std::process::abort();
+            };
+            loan.as_ref().and_then(|current| current.context.clone())
+        })
+        .ok()
+        .flatten()
 }

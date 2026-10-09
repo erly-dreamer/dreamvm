@@ -11,13 +11,12 @@ heaps, terms, processes, VM identity, relocation, or collection.
 
 ## Current boundary
 
-Provider qualification is authorized. Production selection and the complete
-memory-query cut are open. The default crate exposes no allocation observer.
-The direct, default-off `allocation-origin-qualification` feature exposes only
-the candidate and its proof surface. No facade forwarding or runtime consumer
-may enable it before selection.
+The qualified header-free provider is selected for safe runtime integration.
+The library exposes one provider without a qualification selector. Global
+application installation and the complete memory-query cut remain open; no
+partial accounting makes a memory query supported.
 
-The candidate returns the exact original allocator pointer and layout. A safe
+The provider returns the exact original allocator pointer and layout. A safe
 sharded index retains a dynamic atomic account through an `Arc` handle, keyed
 only by allocation address. Neither keys nor metadata reconstruct a pointer.
 Account and index metadata originate in Host scope; index storage uses the
@@ -43,12 +42,36 @@ nothing. Tracker publication is immutable and one-time; there is no reset or
 tracking-disable operation. Callbacks allocate nothing and do not unwind or
 retire charged runtime owners.
 
+## Accounting and scoped contexts
+
+A VM supplies one `VmAccounting` owner; it does not replace VM identity.
+Processes, atom, binary, code, ETS and other-system accounts retain exact live
+requested extents. Accounts and their context metadata are constructed in
+explicit Host scope. Captured contexts retain the same owner and category
+across threads and shutdown. Synchronous entry and original pinned-future
+polling restore the preceding context on return or unwind, without allocation;
+the scope ends before a poll suspends. Provider index entries retain the exact
+category account until final release.
+
+An explicit global observation probe enters a fresh origin and checks the
+exact requested extent of a black-boxed live allocation and its final release.
+Elision or an unobserved allocator refuses capability. An unrelated positive
+counter cannot certify installation. The integrating adapter separately
+certifies complete allocating-context coverage. Neither certification nor
+partial counters alone implement the BEAM memory query.
+
+Allocated snapshots read categories independently and check all sums.
+`system` includes atom, binary, code, ETS and other-system once;
+`total = processes + system`. Used process and atom extents are not exposed:
+their actual block and pool ownership remains a required integration proof.
+There is no estimated occupied-word deduction or fabricated used value.
+
 ## Qualification and activation
 
 The actual provider must preserve null, overflow, zeroing, alignment, realloc,
 provenance and final-release contracts under Miri, property and injected-fault
 checks. Include cross-thread final release, shared-import conservation and TLS
-teardown. Keep tests beside the owning code and run this feature directly.
+teardown. Keep tests beside the owning code and run the crate directly.
 Reject and delete a nonconforming candidate.
 
 Commit candidate source before measuring overhead. Default activation requires

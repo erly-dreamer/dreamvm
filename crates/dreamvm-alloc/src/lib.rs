@@ -1,20 +1,21 @@
-//! Allocation-origin provider qualification, without a runtime consumer.
+//! Exact allocation-origin observation without replacing runtime value owners.
 //!
-//! The default build exposes no observer. The direct qualification feature
-//! supplies an allocator candidate and dynamic origin accounts for its tests.
-//! It does not identify VMs, classify memory, or implement a memory query.
-#![cfg_attr(not(feature = "allocation-origin-qualification"), forbid(unsafe_code))]
-#![cfg_attr(feature = "allocation-origin-qualification", deny(unsafe_code))]
+//! Installing [`Allocator`] observes original requested allocations. Scoped
+//! contexts assign them to a supplied accounting owner and category; imports
+//! and clones preserve their original attribution. Complete runtime context
+//! integration and used-block qualification are required before a memory query
+//! can be supported. This crate does not identify VMs or implement that query.
+#![deny(unsafe_code)]
 
-#[cfg(feature = "allocation-origin-qualification")]
+mod accounting;
 mod origin;
-#[cfg(feature = "allocation-origin-qualification")]
 mod origin_index;
-#[cfg(feature = "allocation-origin-qualification")]
 #[allow(unsafe_code)]
 mod provider;
 
-#[cfg(feature = "allocation-origin-qualification")]
+pub use accounting::{
+    AccountingContext, AccountingError, AllocationCategory, AllocationSnapshot, GlobalObservation,
+    VmAccounting, capture_context, with_current_category,
+};
 pub use origin::{Origin, OriginAccount, OriginSnapshot};
-#[cfg(feature = "allocation-origin-qualification")]
 pub use provider::Allocator;

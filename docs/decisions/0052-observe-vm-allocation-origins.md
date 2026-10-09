@@ -1,6 +1,6 @@
 # 0052: Observe VM allocation origins without replacing value owners
 
-Status: Accepted for provider qualification; production activation remains open
+Status: Accepted for runtime integration; global activation remains open
 Date: 2026-10-09
 
 Relates to: ADRs 0008, 0009, 0041, 0048, 0049, and 0051.
@@ -79,12 +79,18 @@ payload-size estimate or host-global allocator total does not meet the contract.
 The allocator boundary itself is necessary; it does not replace a value owner
 or optimize a swappable heap algorithm.
 
-Authorize one production-unreachable candidate in
-`dreamvm-alloc/src/provider.rs`, behind the direct, default-off
-`allocation-origin-qualification` feature. No facade forwarding or runtime
-consumer may enable it during qualification. This is a fresh narrow amendment
-to ADR 0009; it reuses neither the tagged-word nor the B5 exception. It selects
-no production provider and grants no unsafe permission elsewhere.
+Select the qualified header-free provider in `dreamvm-alloc/src/provider.rs`
+as the sole allocation-origin implementation for runtime integration. Its
+layout, refusal, shared-import, cross-thread, teardown and strict-provenance
+Miri evidence closes provider qualification. Retire the direct qualification
+feature rather than adding a runtime provider selector. Safe origin accounts
+and context wiring may now be consumed by runtime owners. This fresh narrow
+amendment to ADR 0009 reuses neither the tagged-word nor B5 exception and grants
+no unsafe permission elsewhere.
+
+The provider's presence in a library is not global installation. Do not install
+it as the ordinary application allocator or make memory queries supported until
+the complete producer/context/query/retirement cut and CPU evidence close.
 
 The private kernel forwards the original allocation and retains its origin in
 a safe sharded index keyed only by object address. An address is never converted
@@ -105,14 +111,14 @@ Use immutable one-time tracker publication; omit tracker replacement and
 tracking-disable APIs. Callback execution must neither allocate nor retire
 charged runtime owners. Scope admission must not allocate.
 
-Qualify this fixed candidate with Miri, property and injected-fault CI,
+Preserve qualification coverage with Miri, property and injected-fault CI,
 shared-import conservation, cross-thread release and TLS teardown. The tests
 exercise the actual allocator boundary, rather than simulating byte counters.
-No representation tournament or heap-density comparison is opened. Reject and
-delete the candidate if it cannot preserve those contracts; source history
-retains the attempt. Commit its controlling source before overhead measurement.
-A passing qualification can support a later production-selection amendment;
-it cannot by itself enable a runtime consumer.
+No representation tournament or heap-density comparison is opened. Delete a
+rejected mechanism; source history retains the attempt. Commit the complete
+integration source before overhead measurement. The selected library has one
+provider and no qualification selector. Its unchanged correctness evidence
+must remain green as the runtime joins are added.
 
 Validate nested VM/category scopes, allocation refusal, shared imports,
 cross-thread final release, TLS teardown, and multiple embedded VMs against
