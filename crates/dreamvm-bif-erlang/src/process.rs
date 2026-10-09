@@ -1008,7 +1008,7 @@ fn bif_list_to_port_selected<'call>(
 }
 
 // erlang:send/2,3 and callable !/2 enter the same selected interpreter
-// transaction as the send opcode. There is no owning-Term callback route.
+// transaction as the send opcode, retaining its original arguments and reply.
 
 // ---------------------------------------------------------------------------
 // Chain B trace helper: emit spawn event

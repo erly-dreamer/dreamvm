@@ -35,6 +35,11 @@ or resource and cloning a retained lease preserve the backing's original
 allocation origin. Adoption does not reclassify bytes allocated by another
 producer; those producers must scope their own initial allocation. These
 scopes do not establish complete VM allocation-context coverage.
+Canonical atom-registry insertion scopes newly allocated text, entries, lookup
+storage and index segments to the current original VM's Atom category. Existing
+name lookups avoid that scope and retain their immortal canonical identity;
+imported atom text keeps its original allocation origin. VM atom-table callers
+retain their explicit owner context around this inner insertion boundary.
 
 A rootless single-PID build may use the existing audited term-tail installer
 before requesting complete moving roots. The attempt validates the exact

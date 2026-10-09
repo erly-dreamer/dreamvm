@@ -877,10 +877,28 @@ type SystemMonitorReceiverLiveness = Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Se
 type SystemProfilePortLiveness = Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>;
 
 impl VmRegistries {
-    /// Complete captured memory record, unavailable until every context and
-    /// used-block owner is qualified. Allocated counters alone are insufficient.
+    /// Capture the complete memory record after allocating-context qualification.
+    ///
+    /// Process blocks have no separately reserved fixed-process pool. Atom
+    /// table blocks and exact shared name allocations have no text arena slack.
+    /// Their live requested block extents therefore serve both allocated and
+    /// used values, as OTP's eheap and atom-table accounting does. Scheduler
+    /// seat capacity belongs to System, not an estimated used-process deduction.
     pub(crate) fn selected_memory_snapshot(&self) -> Option<dreamvm_error::YieldingMemoryRecord> {
-        None
+        let snapshot = self.memory_accounting.snapshot().ok()?;
+        let processes = u64::try_from(snapshot.processes).ok()?;
+        let atom = u64::try_from(snapshot.atom).ok()?;
+        Some(dreamvm_error::YieldingMemoryRecord {
+            total: u64::try_from(snapshot.total).ok()?,
+            processes,
+            processes_used: processes,
+            system: u64::try_from(snapshot.system).ok()?,
+            atom,
+            atom_used: atom,
+            binary: u64::try_from(snapshot.binary).ok()?,
+            code: u64::try_from(snapshot.code).ok()?,
+            ets: u64::try_from(snapshot.ets).ok()?,
+        })
     }
 
     /// Assign one global order after a selected profile event is captured.
@@ -984,6 +1002,13 @@ impl VmRegistries {
             })
             .ok()
             .and_then(|value| i64::try_from(value).ok())
+    }
+
+    /// Whether these registries belong to the supplied original VM domain.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn belongs_to_vm(&self, domain: &dreamvm_term::VmIdentityDomain) -> bool {
+        self.identity_domain.same_vm(domain)
     }
 
     /// Whether a tracer identity is an internal process of this VM.

@@ -7,6 +7,7 @@
 use std::fmt;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use dreamvm_alloc::{AccountingContext, AllocationCategory};
 use dreamvm_term::{
     OwnedTerm, ResidentEtsHashCandidate, ResidentEtsHashMutationFailure,
     ResidentEtsHashPreparedMutation, ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute,
@@ -17,6 +18,13 @@ use dreamvm_term::{
 };
 
 use crate::TableId;
+
+fn with_ets_accounting<R>(accounting: &Option<AccountingContext>, f: impl FnOnce() -> R) -> R {
+    match accounting {
+        Some(context) => context.with_scope(f),
+        None => dreamvm_alloc::with_current_category(AllocationCategory::Ets, f),
+    }
+}
 
 /// Why a prepared selected ETS table mutation did not publish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,7 +389,7 @@ impl ResidentEtsHashVersionTransition {
         let Some(transform) = self.transform.as_mut() else {
             return Ok(true);
         };
-        if !transform.resume(budget)? {
+        if !with_ets_accounting(&self.snapshot.accounting, || transform.resume(budget))? {
             return Ok(false);
         }
         let transform = self
@@ -404,6 +412,7 @@ pub struct ResidentEtsHashTableSnapshot {
     table: TableId,
     generation: u64,
     version: ResidentEtsHashStoreVersion,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsHashTableSnapshot {
@@ -429,10 +438,12 @@ impl ResidentEtsHashTableSnapshot {
         dreamvm_term::ResidentEtsHashAnchorTransform,
         dreamvm_term::ResidentEtsSetStoreRejection,
     > {
-        self.version
-            .clone()
-            .prepare_anchor_transform(true)
-            .map_err(|(_, reason)| reason)
+        with_ets_accounting(&self.accounting, || {
+            self.version
+                .clone()
+                .prepare_anchor_transform(true)
+                .map_err(|(_, reason)| reason)
+        })
     }
     /// Begin exact key-seat traversal, preserving deleted-anchor qualification.
     ///
@@ -449,21 +460,27 @@ impl ResidentEtsHashTableSnapshot {
         &self,
         fixed: bool,
     ) -> Result<ResidentEtsHashVersionTransition, dreamvm_term::ResidentEtsSetStoreRejection> {
-        let (transform, replacement) = if fixed {
-            (None, Some(self.version.prepare_fixed_version()))
-        } else {
-            let transform = self
-                .version
-                .clone()
-                .prepare_anchor_transform(false)
-                .map_err(|(_, reason)| reason)?;
-            (Some(transform), None)
-        };
+        let (transform, replacement) = with_ets_accounting(
+            &self.accounting,
+            || -> Result<_, dreamvm_term::ResidentEtsSetStoreRejection> {
+                if fixed {
+                    Ok((None, Some(self.version.prepare_fixed_version())))
+                } else {
+                    let transform = self
+                        .version
+                        .clone()
+                        .prepare_anchor_transform(false)
+                        .map_err(|(_, reason)| reason)?;
+                    Ok((Some(transform), None))
+                }
+            },
+        )?;
         Ok(ResidentEtsHashVersionTransition {
             snapshot: Self {
                 table: self.table,
                 generation: self.generation,
                 version: self.version.clone(),
+                accounting: self.accounting.clone(),
             },
             transform,
             replacement,
@@ -545,6 +562,7 @@ impl ResidentEtsHashTableSnapshot {
             table: self.table,
             base_generation: self.generation,
             route: self.version.query(exact_hash)?,
+            accounting: self.accounting.clone(),
         })
     }
 }
@@ -555,6 +573,7 @@ pub struct ResidentEtsHashTableQueryRoute {
     table: TableId,
     base_generation: u64,
     route: ResidentEtsHashQueryRoute,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsHashTableQueryRoute {
@@ -590,6 +609,7 @@ impl ResidentEtsHashTableQueryRoute {
             table: self.table,
             base_generation: self.base_generation,
             route: self.route.select(index)?,
+            accounting: self.accounting,
         })
     }
 
@@ -610,20 +630,24 @@ impl ResidentEtsHashTableQueryRoute {
     ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTablePrepareFailure> {
         let table = self.table;
         let base_generation = self.base_generation;
-        self.route
-            .prepare_missing_insert(key, objects, collision_insertion)
-            .map(|prepared| {
-                ResidentEtsHashPreparedTableMutation::from_mutation(
+        let accounting = self.accounting;
+        with_ets_accounting(&accounting, || {
+            self.route
+                .prepare_missing_insert(key, objects, collision_insertion)
+                .map(|prepared| {
+                    ResidentEtsHashPreparedTableMutation::from_mutation(
+                        table,
+                        base_generation,
+                        prepared,
+                    )
+                })
+                .map_err(|failure| ResidentEtsHashTablePrepareFailure {
                     table,
                     base_generation,
-                    prepared,
-                )
-            })
-            .map_err(|failure| ResidentEtsHashTablePrepareFailure {
-                table,
-                base_generation,
-                failure,
-            })
+                    failure,
+                    accounting: accounting.clone(),
+                })
+        })
     }
 }
 
@@ -633,6 +657,7 @@ pub struct ResidentEtsHashTableSelectedRoute {
     table: TableId,
     base_generation: u64,
     route: ResidentEtsHashSelectedRoute,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsHashTableSelectedRoute {
@@ -662,20 +687,24 @@ impl ResidentEtsHashTableSelectedRoute {
     ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTablePrepareFailure> {
         let table = self.table;
         let base_generation = self.base_generation;
-        self.route
-            .prepare_replace(key, objects)
-            .map(|prepared| {
-                ResidentEtsHashPreparedTableMutation::from_mutation(
+        let accounting = self.accounting;
+        with_ets_accounting(&accounting, || {
+            self.route
+                .prepare_replace(key, objects)
+                .map(|prepared| {
+                    ResidentEtsHashPreparedTableMutation::from_mutation(
+                        table,
+                        base_generation,
+                        prepared,
+                    )
+                })
+                .map_err(|failure| ResidentEtsHashTablePrepareFailure {
                     table,
                     base_generation,
-                    prepared,
-                )
-            })
-            .map_err(|failure| ResidentEtsHashTablePrepareFailure {
-                table,
-                base_generation,
-                failure,
-            })
+                    failure,
+                    accounting: accounting.clone(),
+                })
+        })
     }
 
     /// Prepare removal of this exact key.
@@ -689,16 +718,24 @@ impl ResidentEtsHashTableSelectedRoute {
     ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTableRemovalFailure> {
         let table = self.table;
         let base_generation = self.base_generation;
-        self.route
-            .prepare_remove()
-            .map(|prepared| {
-                ResidentEtsHashPreparedTableMutation::from_removal(table, base_generation, prepared)
-            })
-            .map_err(|failure| ResidentEtsHashTableRemovalFailure {
-                table,
-                base_generation,
-                failure,
-            })
+        let accounting = self.accounting;
+        with_ets_accounting(&accounting, || {
+            self.route
+                .prepare_remove()
+                .map(|prepared| {
+                    ResidentEtsHashPreparedTableMutation::from_removal(
+                        table,
+                        base_generation,
+                        prepared,
+                    )
+                })
+                .map_err(|failure| ResidentEtsHashTableRemovalFailure {
+                    table,
+                    base_generation,
+                    failure,
+                    accounting: accounting.clone(),
+                })
+        })
     }
 }
 
@@ -768,6 +805,7 @@ pub struct ResidentEtsHashTablePrepareFailure {
     table: TableId,
     base_generation: u64,
     failure: ResidentEtsHashMutationFailure,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsHashTablePrepareFailure {
@@ -791,21 +829,25 @@ impl ResidentEtsHashTablePrepareFailure {
             table,
             base_generation,
             failure,
+            accounting,
         } = self;
-        failure
-            .retry()
-            .map(|prepared| {
-                ResidentEtsHashPreparedTableMutation::from_mutation(
+        with_ets_accounting(&accounting, || {
+            failure
+                .retry()
+                .map(|prepared| {
+                    ResidentEtsHashPreparedTableMutation::from_mutation(
+                        table,
+                        base_generation,
+                        prepared,
+                    )
+                })
+                .map_err(|failure| ResidentEtsHashTablePrepareFailure {
                     table,
                     base_generation,
-                    prepared,
-                )
-            })
-            .map_err(|failure| ResidentEtsHashTablePrepareFailure {
-                table,
-                base_generation,
-                failure,
-            })
+                    failure,
+                    accounting: accounting.clone(),
+                })
+        })
     }
 }
 
@@ -815,6 +857,7 @@ pub struct ResidentEtsHashTableRemovalFailure {
     table: TableId,
     base_generation: u64,
     failure: ResidentEtsHashRemovalFailure,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsHashTableRemovalFailure {
@@ -836,17 +879,25 @@ impl ResidentEtsHashTableRemovalFailure {
             table,
             base_generation,
             failure,
+            accounting,
         } = self;
-        failure
-            .retry()
-            .map(|prepared| {
-                ResidentEtsHashPreparedTableMutation::from_removal(table, base_generation, prepared)
-            })
-            .map_err(|failure| ResidentEtsHashTableRemovalFailure {
-                table,
-                base_generation,
-                failure,
-            })
+        with_ets_accounting(&accounting, || {
+            failure
+                .retry()
+                .map(|prepared| {
+                    ResidentEtsHashPreparedTableMutation::from_removal(
+                        table,
+                        base_generation,
+                        prepared,
+                    )
+                })
+                .map_err(|failure| ResidentEtsHashTableRemovalFailure {
+                    table,
+                    base_generation,
+                    failure,
+                    accounting: accounting.clone(),
+                })
+        })
     }
 }
 
@@ -854,6 +905,7 @@ impl ResidentEtsHashTableRemovalFailure {
 pub struct ResidentEtsHashTable {
     table: TableId,
     publication: RwLock<ResidentEtsHashPublication>,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsHashTable {
@@ -903,13 +955,14 @@ impl ResidentEtsHashTable {
     /// Create one empty hash-backed table for an exact VM.
     #[must_use]
     pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
-        Self {
+        dreamvm_alloc::with_current_category(AllocationCategory::Ets, || Self {
             table,
+            accounting: dreamvm_alloc::capture_context(),
             publication: RwLock::new(ResidentEtsHashPublication {
                 generation: 0,
                 version: ResidentEtsHashStoreVersion::new(vm),
             }),
-        }
+        })
     }
 
     /// Retain one immutable current version.
@@ -926,6 +979,7 @@ impl ResidentEtsHashTable {
             table: self.table,
             generation: current.generation,
             version: current.version.clone(),
+            accounting: self.accounting.clone(),
         }
     }
 
@@ -940,6 +994,7 @@ impl ResidentEtsHashTable {
             table: self.table,
             generation: current.generation,
             version: current.version.clone(),
+            accounting: self.accounting.clone(),
         })
     }
 

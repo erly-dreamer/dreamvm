@@ -1139,6 +1139,7 @@ fn normalized_terminal(
 /// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
+    allocation_context: Option<dreamvm_alloc::AccountingContext>,
     port_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     pub(crate) read_half: Arc<TokioMutex<Option<OwnedReadHalf>>>,
     /// Signals a passive receive when the active reader returns ownership of
@@ -2169,6 +2170,9 @@ impl SocketState {
         };
         Self {
             inner: SocketInner {
+                allocation_context: dreamvm_alloc::capture_context().map(|context| {
+                    context.with_category(dreamvm_alloc::AllocationCategory::System)
+                }),
                 port_activity: None,
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 read_handoff: Arc::new(tokio::sync::Notify::new()),
@@ -2772,6 +2776,39 @@ fn publish_active_terminal(
     true
 }
 
+// Poll and retire the original reader under its socket admission account.
+// Pinning the original future provides safe projection and cancellation Drop.
+struct AccountedSocketReader<F> {
+    future: Option<Pin<Box<F>>>,
+    context: Option<dreamvm_alloc::AccountingContext>,
+}
+
+impl<F: std::future::Future> std::future::Future for AccountedSocketReader<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = this
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        this.future
+            .as_mut()
+            .expect("original socket reader remains until retirement")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl<F> Drop for AccountedSocketReader<F> {
+    fn drop(&mut self) {
+        let _scope = self
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        drop(self.future.take());
+    }
+}
+
 pub fn spawn_socket_reader(
     inner: SocketInner,
     tx: std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
@@ -2782,7 +2819,13 @@ pub fn spawn_socket_reader(
     use tokio::io::AsyncReadExt;
 
     let shutdown = Arc::clone(&inner.shutdown);
-    handle.spawn(async move {
+    let context = inner.allocation_context.clone();
+    let _scope = context
+        .as_ref()
+        .map(dreamvm_alloc::AccountingContext::enter);
+    handle.spawn(AccountedSocketReader {
+        context: context.clone(),
+        future: Some(Box::pin(async move {
         // Take the read half out of the Option under a single lock acquisition.
         // After this the mutex is released and the loop runs lock-free.
         let mut reader_half: Option<OwnedReadHalf> = {
@@ -2794,7 +2837,7 @@ pub fn spawn_socket_reader(
         };
 
         let rearm = Arc::clone(&inner.rearm);
-        let mut buf = vec![0u8; 4096];
+        let mut buf = dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || vec![0u8; 4096]);
         'reader: loop {
             // `{active, once | N}` becomes passive as soon as its framing
             // credit reaches zero. Return the read half before parking so an
@@ -3054,6 +3097,7 @@ pub fn spawn_socket_reader(
         // An armed `reader_half` drops here and closes the read side. When the
         // reader is parked passive, the half is back in `inner.read_half` and
         // follows the socket resource lifetime instead.
+    })),
     });
 }
 
@@ -3160,9 +3204,19 @@ fn drain_active_frames(
                 };
             }
             let message = if deliver_term {
-                SocketMessage::Data(new_bytes.to_vec())
+                SocketMessage::Data(dreamvm_alloc::with_current_category(
+                    dreamvm_alloc::AllocationCategory::Binary,
+                    || new_bytes.to_vec(),
+                ))
             } else {
-                port_data_message(new_bytes.to_vec(), binary_mode, header)
+                port_data_message(
+                    dreamvm_alloc::with_current_category(
+                        dreamvm_alloc::AllocationCategory::Binary,
+                        || new_bytes.to_vec(),
+                    ),
+                    binary_mode,
+                    header,
+                )
             };
             return DrainOutcome {
                 alive: send_active_message(inner, tx, message).is_ok(),
@@ -3171,7 +3225,9 @@ fn drain_active_frames(
             };
         }
     };
-    leftover.extend_from_slice(new_bytes);
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
+        leftover.extend_from_slice(new_bytes)
+    });
 
     // Passive / exhausted: hold everything raw for a later re-frame (OTP buffers
     // raw in the driver while the socket is passive).
@@ -3236,11 +3292,16 @@ fn drain_active_frames(
         FrameMode::Http { binary } => {
             use crate::http_parser::{HttpState, parse_line};
             while remaining > 0 {
-                let line = match try_extract_frame_limited(
-                    &mut leftover,
-                    &FrameMode::Http { binary },
-                    b'\n',
-                    packet_size,
+                let line = match dreamvm_alloc::with_current_category(
+                    dreamvm_alloc::AllocationCategory::Binary,
+                    || {
+                        try_extract_frame_limited(
+                            &mut leftover,
+                            &FrameMode::Http { binary },
+                            b'\n',
+                            packet_size,
+                        )
+                    },
                 ) {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
@@ -3299,20 +3360,21 @@ fn drain_active_frames(
         }
         other => {
             while remaining > 0 {
-                let frame =
-                    match try_extract_frame_limited(&mut leftover, &other, line_delim, packet_size)
-                    {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => break,
-                        Err(FrameError::PacketTooLarge) => {
-                            leftover.clear();
-                            return DrainOutcome {
-                                alive: true,
-                                delivered,
-                                packet_error: true,
-                            };
-                        }
-                    };
+                let frame = match dreamvm_alloc::with_current_category(
+                    dreamvm_alloc::AllocationCategory::Binary,
+                    || try_extract_frame_limited(&mut leftover, &other, line_delim, packet_size),
+                ) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(FrameError::PacketTooLarge) => {
+                        leftover.clear();
+                        return DrainOutcome {
+                            alive: true,
+                            delivered,
+                            packet_error: true,
+                        };
+                    }
+                };
                 // Binary mode: pre-build the (Arc-backed) binary payload. List
                 // mode: carry raw bytes so the charlist is consed in-slot at
                 // delivery, not off-slot here.

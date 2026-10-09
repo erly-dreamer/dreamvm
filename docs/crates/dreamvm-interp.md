@@ -1331,10 +1331,10 @@ construct their charlist results through the resident build and replay path.
 The code path and code server remain the read authority; replay completes the
 retained answer before another read can observe a changed path.
 
-Under `term-heap-kernel-migration`, both the ordinary reply channel and the
-retained `load_binary` purge handshake carry the same one-shot
-`TrapCompletion`. The scheduler captures only purpose-specific host data in its
-recipe. The interpreter stores that recipe unchanged until the exact parked
+The ordinary reply channel and the retained `load_binary` purge handshake
+carry the same one-shot `TrapCompletion`. The scheduler captures only
+purpose-specific host data in its recipe. The interpreter stores that recipe
+unchanged until the exact parked
 resident builds the return or exception, including nested native-import and
 module-list results. No `Term` or `OffHeapTerm` conversion crosses the selected
 reply boundary. Completed purge work carries its scalar reduction charge in

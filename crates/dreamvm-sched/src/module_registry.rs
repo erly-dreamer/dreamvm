@@ -109,6 +109,7 @@ struct ModulePublicationSnapshot {
 }
 
 struct ModulePublicationOwner {
+    accounting: dreamvm_alloc::AccountingContext,
     vm: VmIdentityDomain,
     registries: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
     current: ArcSwap<ModulePublicationSnapshot>,
@@ -122,7 +123,7 @@ impl ModulePublicationOwner {
     }
 
     fn mutate_non_code(&self, mutate: impl FnOnce(&mut ModulePublicationSnapshot)) {
-        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+        self.accounting.with_scope(|| {
             let _writer = self
                 .writer
                 .lock()
@@ -135,7 +136,7 @@ impl ModulePublicationOwner {
     }
 
     fn publish_code(&self, mut next: ModulePublicationSnapshot) {
-        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+        self.accounting.with_scope(|| {
             next.generation = next
                 .generation
                 .checked_add(1)
@@ -170,7 +171,7 @@ impl ExportLookup for ModuleRegistryExportLookup {
     }
 
     fn stage_etf_export_entries(&self, entries: &[ExportEntry]) {
-        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+        self.owner.accounting.with_scope(|| {
             let _writer = self
                 .owner
                 .writer
@@ -243,6 +244,7 @@ impl ExportLookup for ModuleRegistryExportLookup {
         include_locals: bool,
         charge: &mut dyn FnMut(usize),
     ) -> Result<Vec<(Atom, Atom, u32)>, dreamvm_bif_traits::TraceFunctionSnapshotRejection> {
+        let _accounting = self.owner.accounting.enter();
         // The canonical code publisher prunes trace state while holding this
         // writer, then swaps its callable snapshot before releasing it.
         let _writer = self
@@ -311,19 +313,24 @@ impl ModuleRegistry {
         registries: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
         code_load_epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> Self {
-        Self {
+        let accounting = registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::Code);
+        accounting.with_scope(|| Self {
             owner: Arc::new(ModulePublicationOwner {
+                accounting: accounting.clone(),
                 vm,
                 registries,
                 current: ArcSwap::from_pointee(ModulePublicationSnapshot::default()),
                 writer: Mutex::new(()),
                 code_load_epoch,
             }),
-        }
+        })
     }
 
     /// Create the resident-independent observation view of this exact owner.
     pub(crate) fn export_lookup(&self) -> Arc<dyn ExportLookup> {
+        let _accounting = self.owner.accounting.enter();
         Arc::new(ModuleRegistryExportLookup {
             owner: Arc::clone(&self.owner),
         })
@@ -367,6 +374,7 @@ impl ModuleRegistry {
 
     /// Detach the metadata needed by crashdump and break-info reporting.
     pub(crate) fn metadata_observations(&self) -> Vec<DispatchModuleObservation> {
+        let _accounting = self.owner.accounting.enter();
         self.owner
             .load()
             .dispatch
@@ -434,7 +442,7 @@ impl ModuleRegistry {
         activated: &[Arc<ActivatedExecutionModule>],
         publish_etf_entries: bool,
     ) -> Result<PreparedModuleRegistrationBatch<'_>, ModuleRegistrationBatchPreparationError> {
-        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+        self.owner.accounting.with_scope(|| {
             for module in activated {
                 self.validate_vm(module)
                     .map_err(ModuleRegistrationBatchPreparationError::Foreign)?;
@@ -654,7 +662,7 @@ impl ModuleRegistry {
     /// An absent module returns before either half changes, so a failed delete
     /// does not become an empty code-index flip.
     pub(crate) fn remove(&self, module: &AtomIndex) -> bool {
-        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+        self.owner.accounting.with_scope(|| {
             let _writer = self
                 .owner
                 .writer

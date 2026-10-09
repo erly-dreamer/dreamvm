@@ -1,17 +1,25 @@
 # dreamvm-sched
 
-Resident-body boxing and original BEAM Task admission enter the current VM's
-Processes allocation category. These admission scopes do not encompass
-scheduler arena or index growth, and introduce no vacant-slot byte estimate.
+Resident-body boxing and original BEAM Task admission enter the original
+scheduler VM's Processes allocation category, including admission outside a
+VM drive or under another VM's context. Registry attachment qualifies that
+same identity domain and retains only its accounting handle. Original seat
+capacity preparation enters that VM's System category for arena, index and
+pending-locator growth. No vacant-slot byte estimate is introduced; standalone
+stores without registry attachment retain the current context.
 
 Module publication preparation and snapshot replacement allocate new
-code-index metadata in the current VM's Code accounting category. Existing
+code-index metadata in the registry's retained original VM Code context,
+including calls outside a scheduler slot or under another VM's ambient context. Existing
 activated modules retain their original allocation origin, including modules
 prepared by a host before VM entry. Publication does not recharge imports.
 Code-operation workers capture that original VM's Code context before crossing
 the thread boundary. Parsing, lowering and activation allocate within it;
-scheduler activation scopes only the code producer, leaving caller result
+scheduler activation selects the explicit original VM Code context even outside
+an installed drive scope. It scopes only the code producer, leaving caller result
 term publication in its process context.
+Concurrent read-only query workers capture the original VM's System context
+before submission; their response preparation does not reclassify loaded code.
 
 Construction and scheduler drive enter the original VM allocation accounting
 owner in System context; a resident process slice enters Processes context.
@@ -1642,10 +1650,10 @@ historical Slice-4 guard is deleted.
 `TermDomainState` never owns, discovers, or projects process RegionSets. Each
 `RegionSetOwner` remains inside the scheduler-owned resident's `ProcessHeap`.
 
-Under `term-heap-kernel-migration`, this scheduler join is current. Primary
-construction first creates one identity runtime owner, consumes its one-shot
-term-domain claim, moves the unique owner into `Environment`, and keeps the
-atomically returned lease. Each successfully constructed sibling asks that
+The scheduler join starts when primary construction creates one identity
+runtime owner, consumes its one-shot term-domain claim, moves the unique owner
+into `Environment`, and keeps the atomically returned lease. Each successfully
+constructed sibling asks that
 owner for one fresh non-cloneable lease. `Scheduler::begin_vm_shutdown` is the
 single environment-backed admission seal used by VM-global halt, node
 termination, host-runtime shutdown, and CLI signal shutdown. It first takes
@@ -1711,10 +1719,10 @@ ordinary BIF table. The environment carries no separate lists or maps
 higher-order BIF table; their resident continuations settle through the
 selected lexical request path.
 
-Under `term-heap-kernel-migration`, a selected stateless BIF request is handled
-while the process slot remains withdrawn. The scheduler imports the request's
-activated literals through a complete running `RootInventory`, invokes the
-interpreter's call-local `BifArgs` authority, and settles the owned result
+A stateless BIF request is handled while the process slot remains withdrawn.
+The scheduler imports the request's activated literals through a complete
+running `RootInventory`, invokes the interpreter's call-local `BifArgs`
+authority, and settles the owned result
 recipe before replay. The selected invocation installs the withdrawn process
 PID in both async-BIF attribution and resource ownership, then clears both
 through an unwind-safe guard before handling its result. Initial requests,
@@ -3596,10 +3604,10 @@ trace delivery. Every build verifies the category counts against the single
 enumeration and fails closed before moving or installing if a provider's
 declaration disagrees.
 
-Under `term-heap-kernel-migration`, the selected `RootInventory` word is
-`ExecutionWord`. Interpreter and Process owners expose opaque per-role counts
-and higher-ranked mutable visitors rather than fields or root vectors. The
-inventory reserves one category-major allocation, fills it once, and exposes
+The `RootInventory` word is `ExecutionWord`. Interpreter and Process owners
+expose opaque per-role counts and higher-ranked mutable visitors rather than
+fields or root vectors. The inventory reserves one category-major allocation,
+fills it once, and exposes
 it only after exact counts, complete filling, and every typed-zero disposition
 agree. Its lifecycle schemas cover running, `hibernate/0`, `hibernate/3`, and
 taskless owners. They include the exact live X and Y extents, dictionary,
@@ -3745,13 +3753,13 @@ retains the complete prepared close across host deferral. Its final publication
 tail uses allocation-complete inbox, arrival, fiber-cancellation, and
 distribution batches, with each signal and arrival notice guarded as one
 durable admission.
-The selected feature always includes the BEAM owner. Its fibers therefore
+The ordinary BEAM composition includes the BEAM owner. Its fibers therefore
 complete through the interpreter trap poller and carry the prepared terminal
 through `DrivenBeam` into scheduler cleanup. The direct `ProcessKernel`
 native-fiber registry poller belongs only to the native-only topology and is
-not compiled with `beam`; a future unconditional selected composition must
-design that native owner boundary explicitly instead of treating the direct
-poller as a second selected exit authority. After the sealed prefix fold,
+not compiled with `beam`; adding it to the BEAM composition would require an
+explicit native-owner join instead of treating the direct poller as a second
+exit authority. After the sealed prefix fold,
 queued Link, Monitor,
 and Unlink cleanup preflights its responses in FIFO order. Queued Unlink is
 logically projected out of the effective established-link census while the

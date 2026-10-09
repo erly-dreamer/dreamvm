@@ -149,8 +149,8 @@ bits it releases the parent, and above 512 bits it retains the original root
 across nested extraction, unaligned whole-byte repacking, re-matching, clone,
 detach, and destination copy.
 
-Under `term-heap-kernel-migration`, the live resident binary-match range path
-applies that rule without reconstructing an owning `Term`. Its move-only
+The live resident binary-match range path applies that rule without
+reconstructing an owning `Term`. Its move-only
 prepared source retains either inline bytes or one immutable binary lease.
 Above 512 bits, aligned whole-byte and partial-bit results clone the checked
 lease window. An unaligned whole-byte result stores canonical offset-zero

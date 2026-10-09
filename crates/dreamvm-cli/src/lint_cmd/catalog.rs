@@ -262,21 +262,21 @@ iteration, you want an ETS table or process state, not persistent_term.",
         slug: "big-parent-pinned",
         tier: Tier::B,
         default: DefaultLevel::Advisory,
-        title: "small DecodeRef slice of a large binary stored long-lived",
+        title: "small slice of a large binary retained long-lived",
         blessed: "copy small slices out of large parents before retaining them",
         doc: "terms-and-codec.md",
         explain: "\
-A `DecodeRef` borrow is a sub-binary: a (offset, len) view that keeps its\n\
-WHOLE parent binary alive. Storing a small borrowed slice of a large parent\n\
-into a long-lived structure pins the entire parent in memory -- a classic\n\
-sub-binary retention leak.\n\
+A Rust byte slice borrows its parent storage. Retaining that borrow requires\n\
+keeping the parent alive, even when the slice selects only a few bytes.\n\
+Likewise, a shared buffer view can retain its entire backing allocation.\n\
 \n\
-This needs type information (which fields are `DecodeRef`, how large the\n\
-parent is, whether the destination outlives the borrow), so it is Tier-B /\n\
-advisory. The Tier-A scanner does not emit it.\n\
+This needs type and lifetime information about the parent and destination,\n\
+so it is Tier-B / advisory. The Tier-A scanner does not emit it.\n\
 \n\
-Blessed: copy the small slice out of the large parent (`.to_vec()` / a `Bytes`)\n\
-before retaining it, so the parent can be collected.",
+Blessed: copy the small slice with `.to_vec()` before retaining it. Use\n\
+`dreamvm_native::codec::Bytes::from` on that Vec for a BEAM binary. The\n\
+codec's `Decode` already returns owned storage; it does not expose borrowed\n\
+sub-binary views.",
     },
     LintDef {
         id: "DVM-L032",

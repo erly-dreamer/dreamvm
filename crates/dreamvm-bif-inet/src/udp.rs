@@ -133,6 +133,8 @@ struct UdpReconnect {
 /// callers and the reader task can share the handle without ownership transfer.
 #[derive(Clone)]
 pub(crate) struct UdpInner {
+    /// Original socket-admission account for the active reader's whole life.
+    allocation_context: Option<dreamvm_alloc::AccountingContext>,
     classic_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     /// The live socket (None after close).
     ///
@@ -267,7 +269,15 @@ const RECV_BUFFER_BYTES: usize = 65536;
 
 /// Allocate one receive buffer.
 fn recv_buffer() -> Vec<u8> {
-    vec![0u8; RECV_BUFFER_BYTES]
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
+        vec![0u8; RECV_BUFFER_BYTES]
+    })
+}
+
+fn copy_datagram_bytes(bytes: &[u8]) -> Vec<u8> {
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
+        bytes.to_vec()
+    })
 }
 
 const RECV_CONTROL_TOS: u8 = 1 << 0;
@@ -496,7 +506,9 @@ impl UdpInner {
             }
         } else {
             let mut raw = port_peer_prefix;
-            raw.extend_from_slice(&data);
+            dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
+                raw.extend_from_slice(&data)
+            });
             // inet_drv packet_reply_binary_data uses byte output only for
             // active deliver=port, including this peer prefix. Passive replies
             // use inet_async_binary_data and do not contribute input bytes.
@@ -644,6 +656,11 @@ impl UdpSocketState {
         binary_mode: bool,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
+        let allocation_context = dreamvm_alloc::capture_context()
+            .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::System));
+        let _scope = allocation_context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
         let local_addr = socket.local_endpoint();
         let soft_opts = crate::resource::SoftOpts {
             binary_mode: i32::from(binary_mode),
@@ -667,6 +684,7 @@ impl UdpSocketState {
         });
         Self {
             inner: UdpInner {
+                allocation_context,
                 classic_activity: None,
                 socket: Arc::new(TokioMutex::new(Some(Arc::clone(&socket_arc)))),
                 sock_handle: socket_arc,
@@ -1318,6 +1336,43 @@ async fn reserve_udp_reader_activity(
     }
 }
 
+// Poll and retire the original active reader under its socket admission
+// account, including cancellation on a Tokio worker with no VM TLS installed.
+struct AccountedUdpReader<F> {
+    future: Option<std::pin::Pin<Box<F>>>,
+    context: Option<dreamvm_alloc::AccountingContext>,
+}
+
+impl<F: std::future::Future> std::future::Future for AccountedUdpReader<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = this
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        this.future
+            .as_mut()
+            .expect("original UDP reader remains until retirement")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl<F> Drop for AccountedUdpReader<F> {
+    fn drop(&mut self) {
+        let _scope = self
+            .context
+            .as_ref()
+            .map(dreamvm_alloc::AccountingContext::enter);
+        drop(self.future.take());
+    }
+}
+
 fn spawn_udp_reader(
     inner: UdpInner,
     tx: std::sync::mpsc::Sender<socket_delivery::SocketMessage>,
@@ -1325,8 +1380,12 @@ fn spawn_udp_reader(
     handle: &tokio::runtime::Handle,
 ) {
     let shutdown = Arc::clone(&inner.shutdown);
+    let context = inner.allocation_context.clone();
+    let _scope = context
+        .as_ref()
+        .map(dreamvm_alloc::AccountingContext::enter);
 
-    handle.spawn(async move {
+    let future = async move {
         // Clone the Arc under the mutex briefly, then drop the lock.
         let socket_arc: Option<Arc<DatagramSocket>> = { inner.socket.lock().await.clone() };
         let socket_arc = match socket_arc {
@@ -1479,6 +1538,10 @@ fn spawn_udp_reader(
                 Err(_) => break,
             }
         }
+    };
+    handle.spawn(AccountedUdpReader {
+        context: context.clone(),
+        future: Some(Box::pin(future)),
     });
 }
 
@@ -1493,7 +1556,7 @@ fn spawn_udp_reader(
 ///
 /// OTP: `erts/emulator/drivers/common/inet_drv.c` `inet_get_address`.
 fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
-    match peer {
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || match peer {
         Endpoint::Inet(peer) => {
             let mut encoded = Vec::with_capacity(match peer {
                 SocketAddr::V4(_) => 7,
@@ -1522,7 +1585,7 @@ fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
             encoded.extend_from_slice(&path[..len]);
             encoded
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2778,12 +2841,20 @@ async fn udp_recv_from_connected_peer(
 ) -> std::io::Result<ReceivedDatagram> {
     if matches!(expected_peer, Endpoint::Unix(_)) {
         let bytes = socket.recv(scratch).await?;
-        return Ok((expected_peer.clone(), Vec::new(), scratch[..bytes].to_vec()));
+        return Ok((
+            expected_peer.clone(),
+            Vec::new(),
+            copy_datagram_bytes(&scratch[..bytes]),
+        ));
     }
     loop {
         let (bytes, actual_peer) = socket.recv_from(scratch).await?;
         if same_endpoint(&actual_peer, expected_peer) {
-            return Ok((actual_peer, Vec::new(), scratch[..bytes].to_vec()));
+            return Ok((
+                actual_peer,
+                Vec::new(),
+                copy_datagram_bytes(&scratch[..bytes]),
+            ));
         }
     }
 }
@@ -2808,7 +2879,7 @@ async fn udp_recv_datagram(
     // always takes the plain `recvfrom` path.
     let Some(socket) = socket.as_inet().filter(|_| receive_control) else {
         let (bytes, peer) = socket.recv_from(scratch).await?;
-        return Ok((peer, Vec::new(), scratch[..bytes].to_vec()));
+        return Ok((peer, Vec::new(), copy_datagram_bytes(&scratch[..bytes])));
     };
     // `async_io` may call its closure on any worker thread and more than
     // once, so the borrow is handed over through a lock rather than captured
@@ -2872,7 +2943,7 @@ async fn udp_recv_datagram(
                 }
                 (Endpoint::Inet(peer), ancillary, message.bytes)
             };
-            Ok((peer, ancillary, buffer[..bytes].to_vec()))
+            Ok((peer, ancillary, copy_datagram_bytes(&buffer[..bytes])))
         })
         .await
 }
@@ -2888,7 +2959,7 @@ async fn udp_recv_datagram(
         return udp_recv_from_connected_peer(socket, peer, scratch).await;
     }
     let (bytes, peer) = socket.recv_from(scratch).await?;
-    Ok((peer, Vec::new(), scratch[..bytes].to_vec()))
+    Ok((peer, Vec::new(), copy_datagram_bytes(&scratch[..bytes])))
 }
 
 /// Send one datagram with per-message IPv4 or IPv6 control values.

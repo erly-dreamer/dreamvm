@@ -189,6 +189,18 @@ pub struct AccountingContext {
     category: AllocationCategory,
 }
 impl AccountingContext {
+    /// Selects another category of this same original accounting owner.
+    ///
+    /// This clones existing handles without allocating. Existing backing keeps
+    /// its original attribution; only new allocations enter the selected category.
+    #[must_use]
+    pub fn with_category(&self, category: AllocationCategory) -> Self {
+        Self {
+            owner: self.owner.clone(),
+            category,
+        }
+    }
+
     /// Returns the captured category.
     #[must_use]
     pub fn category(&self) -> AllocationCategory {

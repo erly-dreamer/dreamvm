@@ -102,6 +102,14 @@ provider registries reserve derived weak lookup rows before host effects; the
 original canonical seat owns rollback and removal. Those rows neither retain
 socket lifetime nor authorize membership, ownership or close.
 
+An active UDP reader retains the socket admission's original VM System
+account through task spawn, every poll, and cancellation drop. Its receive
+scratch and copied datagram bytes enter that VM's Binary category; reader
+queues, control metadata, and delivery receipts remain System work. Rearming
+the same socket reuses its captured account, including when a later call runs
+under another ambient VM. This attribution does not certify complete memory
+coverage or change datagram custody and credit order.
+
 ## Responsibilities
 
 - Create, bind, connect, listen, accept, read, write, configure, and close TCP
@@ -609,6 +617,13 @@ its host read observes EOF. Only explicit close or an already prepared terminal
 can end that reader directly from the shared shutdown notification. The
 ordinary EOF transition then publishes the original close event to the TLS
 transport and other active consumers.
+
+The connected socket captures its original VM allocation context at admission.
+The same active reader enters that System context for each poll and for
+cancellation destruction, restoring the previous thread context before Pending
+or unwind. New read and framed payload buffers allocate in Binary; imported
+backing is never recharged. These scopes preserve the existing reader, framing
+credit, I/O counters and delivery order, and do not certify complete accounting.
 
 Read-side resets follow the same active-credit boundary. With
 `exit_on_close` disabled, a visible reset is reported as `econnreset` once and

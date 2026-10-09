@@ -3316,7 +3316,13 @@ impl Scheduler {
             placement,
             task: dreamvm_alloc::with_current_category(
                 dreamvm_alloc::AllocationCategory::Processes,
-                || Task::new(pid, interp, module),
+                || {
+                    let accounting = kernel.process_accounting_context();
+                    let _scope = accounting
+                        .as_ref()
+                        .map(dreamvm_alloc::AccountingContext::enter);
+                    Task::new(pid, interp, module)
+                },
             ),
         })
     }
@@ -3459,7 +3465,13 @@ impl Scheduler {
         interp.ip = entry_ip;
         let task = dreamvm_alloc::with_current_category(
             dreamvm_alloc::AllocationCategory::Processes,
-            || Task::new(pid.clone(), interp, module),
+            || {
+                let accounting = kernel.process_accounting_context();
+                let _scope = accounting
+                    .as_ref()
+                    .map(dreamvm_alloc::AccountingContext::enter);
+                Task::new(pid.clone(), interp, module)
+            },
         );
         Ok(ReservedBeamProcess {
             process,
@@ -3697,7 +3709,18 @@ impl Scheduler {
             placement,
             task: dreamvm_alloc::with_current_category(
                 dreamvm_alloc::AllocationCategory::Processes,
-                || Task::new(pid.clone(), interp, activated),
+                || {
+                    let accounting = Some(
+                        self.env
+                            .vm_registries
+                            .memory_accounting
+                            .context(dreamvm_alloc::AllocationCategory::Processes),
+                    );
+                    let _scope = accounting
+                        .as_ref()
+                        .map(dreamvm_alloc::AccountingContext::enter);
+                    Task::new(pid.clone(), interp, activated)
+                },
             ),
         };
         let io = &mut self.io;
@@ -3879,7 +3902,18 @@ impl Scheduler {
             placement,
             task: dreamvm_alloc::with_current_category(
                 dreamvm_alloc::AllocationCategory::Processes,
-                || Task::new(pid.clone(), interp, activated),
+                || {
+                    let accounting = Some(
+                        self.env
+                            .vm_registries
+                            .memory_accounting
+                            .context(dreamvm_alloc::AllocationCategory::Processes),
+                    );
+                    let _scope = accounting
+                        .as_ref()
+                        .map(dreamvm_alloc::AccountingContext::enter);
+                    Task::new(pid.clone(), interp, activated)
+                },
             ),
         };
         match reserved.publish(&mut self.kernel) {

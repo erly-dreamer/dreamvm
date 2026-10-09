@@ -2694,8 +2694,11 @@ of VM-tracked process state, not the complete Erlang allocator query.
 
 The selected memory continuation is ready to consume one closed nine-value
 snapshot from the exact current VM. Its query accessor remains unavailable
-until process-used and atom-used ownership joins the allocated categories, so
-the public calls still return `notsup`. Once available, the continuation keeps
+until allocating-context coverage is qualified, so the public calls still
+return `notsup`. Live process blocks have no separate fixed allocator pool;
+atom table and exact name blocks have no separately reserved text arena. Their
+requested extents count equally in allocated and used fields, without estimates.
+Once available, the continuation keeps
 one snapshot across destination retries; a bounded two-pass list build keeps
 input order and duplicates, while a retained improper tail uses the qualified
 private `memory_1/2` exception terminal. No partial category result publishes.

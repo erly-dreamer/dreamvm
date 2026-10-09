@@ -341,11 +341,33 @@ impl AtomRegistry {
     /// a valid `erly_symbols::Atom`, or [`AtomRegistryError::CapacityExceeded`]
     /// if the registry is full (see
     /// [`try_intern_atom`](Self::try_intern_atom)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the selected name shard's lock is poisoned or an interned
+    /// index does not resolve to its published entry. New-name insertion has
+    /// the same bookkeeping invariants as [`try_intern_atom`](Self::try_intern_atom).
     pub fn try_intern(&self, name: &str) -> Result<AtomIndex, AtomRegistryError> {
-        let atom = name
-            .parse::<Atom>()
-            .map_err(AtomRegistryError::InvalidName)?;
-        self.try_intern_atom(&atom)
+        // Existing names already passed canonical atom validation. Avoid creating
+        // another text owner or entering an allocation scope on this hit.
+        let shard = &self.interns[self.shard_index(name)];
+        {
+            let interns = shard.read().expect("atom registry shard lock poisoned");
+            if let Some(&index) = interns.by_name.get(name) {
+                return Ok(self
+                    .entries
+                    .get(index)
+                    .expect("interned index resolves")
+                    .atom_index()
+                    .clone());
+            }
+        }
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Atom, || {
+            let atom = name
+                .parse::<Atom>()
+                .map_err(AtomRegistryError::InvalidName)?;
+            self.try_intern_atom(&atom)
+        })
     }
 
     /// Intern `atom`, returning its canonical [`AtomIndex`] (interning if absent).
@@ -422,19 +444,21 @@ impl AtomRegistry {
             })?;
         let index = index_usize as u32;
 
-        let entry: &'static AtomEntry = Box::leak(Box::new(AtomEntry {
-            atom_index: AtomIndex::pack(atom.clone(), index, 0),
-            ord0: ord0_of(name),
-        }));
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Atom, || {
+            let entry: &'static AtomEntry = Box::leak(Box::new(AtomEntry {
+                atom_index: AtomIndex::pack(atom.clone(), index, 0),
+                ord0: ord0_of(name),
+            }));
 
-        // Publish the entry BEFORE recording the name, so any lookup that
-        // observes `index` (only ever obtained from an atom word, which does not
-        // exist until this returns) resolves a fully-built entry.
-        self.entries.publish(index, entry);
-        interns.by_name.insert(Box::from(name), index);
-        self.entry_count.fetch_add(1, Ordering::Release);
+            // Publish the entry BEFORE recording the name, so any lookup that
+            // observes `index` (only ever obtained from an atom word, which does not
+            // exist until this returns) resolves a fully-built entry.
+            self.entries.publish(index, entry);
+            interns.by_name.insert(Box::from(name), index);
+            self.entry_count.fetch_add(1, Ordering::Release);
 
-        Ok(entry.atom_index().clone())
+            Ok(entry.atom_index().clone())
+        })
     }
 
     /// Recover the immortal entry for `index`, or `None` if `index` was never

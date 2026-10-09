@@ -8,9 +8,17 @@
 use std::cmp::Ordering;
 use std::sync::{Arc, RwLock, Weak};
 
+use dreamvm_alloc::{AccountingContext, AllocationCategory};
 use dreamvm_term::{OwnedTerm, VmIdentityDomain};
 
 use crate::TableId;
+
+fn with_ets_accounting<R>(accounting: &Option<AccountingContext>, f: impl FnOnce() -> R) -> R {
+    match accounting {
+        Some(context) => context.with_scope(f),
+        None => dreamvm_alloc::with_current_category(AllocationCategory::Ets, f),
+    }
+}
 
 type Link = Option<Arc<ResidentEtsOrderedNode>>;
 
@@ -949,6 +957,7 @@ pub struct ResidentEtsOrderedTableSnapshot {
     table: TableId,
     generation: u64,
     version: ResidentEtsOrderedStoreVersion,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsOrderedTableSnapshot {
@@ -956,7 +965,9 @@ impl ResidentEtsOrderedTableSnapshot {
         &self,
         reuse: bool,
     ) -> Result<ResidentEtsOrderedTraversal, ResidentEtsOrderedRejection> {
-        let mut traversal = ResidentEtsOrderedTraversal::new(self.version.root.clone())?;
+        let mut traversal = with_ets_accounting(&self.accounting, || {
+            ResidentEtsOrderedTraversal::new(self.version.root.clone())
+        })?;
         if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
             let mut current = publication
                 .write()
@@ -1086,12 +1097,14 @@ impl ResidentEtsOrderedTableSnapshot {
                 table: self.table,
                 generation: self.generation,
                 route,
+                accounting: self.accounting.clone(),
             },
             ResidentEtsOrderedQueryStep::Missing(route) => {
                 ResidentEtsOrderedTableQueryStep::Missing {
                     table: self.table,
                     generation: self.generation,
                     route,
+                    accounting: self.accounting.clone(),
                 }
             }
             ResidentEtsOrderedQueryStep::Selected(_) => {
@@ -1186,12 +1199,14 @@ impl ResidentEtsOrderedTableSnapshot {
                 table: self.table,
                 generation: self.generation,
                 route,
+                accounting: self.accounting.clone(),
             },
             ResidentEtsOrderedQueryStep::Missing(route) => {
                 ResidentEtsOrderedTableQueryStep::Missing {
                     table: self.table,
                     generation: self.generation,
                     route,
+                    accounting: self.accounting.clone(),
                 }
             }
             ResidentEtsOrderedQueryStep::Selected(_) => {
@@ -1211,6 +1226,8 @@ pub enum ResidentEtsOrderedTableQueryStep {
         generation: u64,
         /// Callback-free comparison route.
         route: ResidentEtsOrderedQueryRoute,
+        /// Original table allocation account for retained route work.
+        accounting: Option<AccountingContext>,
     },
     /// The query is absent at this position.
     Missing {
@@ -1220,6 +1237,8 @@ pub enum ResidentEtsOrderedTableQueryStep {
         generation: u64,
         /// Callback-free missing position.
         route: ResidentEtsOrderedMissingRoute,
+        /// Original table allocation account for retained route work.
+        accounting: Option<AccountingContext>,
     },
     /// One arithmetic-equivalent key was selected.
     Selected {
@@ -1229,6 +1248,8 @@ pub enum ResidentEtsOrderedTableQueryStep {
         generation: u64,
         /// Callback-free selected position.
         route: ResidentEtsOrderedSelectedRoute,
+        /// Original table allocation account for retained route work.
+        accounting: Option<AccountingContext>,
     },
 }
 
@@ -1246,33 +1267,38 @@ impl ResidentEtsOrderedTableQueryStep {
             table,
             generation,
             route,
+            accounting,
         } = self
         else {
             return Ok(self);
         };
         let step =
-            route
-                .advance(relation)
-                .map_err(|failure| ResidentEtsOrderedTableRouteFailure {
+            with_ets_accounting(&accounting, || route.advance(relation)).map_err(|failure| {
+                ResidentEtsOrderedTableRouteFailure {
                     table,
                     generation,
                     failure,
-                })?;
+                    accounting: accounting.clone(),
+                }
+            })?;
         Ok(match step {
             ResidentEtsOrderedQueryStep::Next(route) => Self::Next {
                 table,
                 generation,
                 route,
+                accounting,
             },
             ResidentEtsOrderedQueryStep::Missing(route) => Self::Missing {
                 table,
                 generation,
                 route,
+                accounting,
             },
             ResidentEtsOrderedQueryStep::Selected(route) => Self::Selected {
                 table,
                 generation,
                 route,
+                accounting,
             },
         })
     }
@@ -1302,8 +1328,8 @@ impl ResidentEtsOrderedTableQueryStep {
                 table,
                 generation,
                 route,
-            } => route
-                .prepare_insert(key, objects)
+                accounting,
+            } => with_ets_accounting(&accounting, || route.prepare_insert(key, objects))
                 .map(|prepared| ResidentEtsOrderedTableMutation {
                     table,
                     base_generation: generation,
@@ -1313,13 +1339,14 @@ impl ResidentEtsOrderedTableQueryStep {
                     table,
                     base_generation: generation,
                     failure,
+                    accounting,
                 }),
             Self::Selected {
                 table,
                 generation,
                 route,
-            } => route
-                .prepare_replace(key, objects)
+                accounting,
+            } => with_ets_accounting(&accounting, || route.prepare_replace(key, objects))
                 .map(|prepared| ResidentEtsOrderedTableMutation {
                     table,
                     base_generation: generation,
@@ -1329,18 +1356,23 @@ impl ResidentEtsOrderedTableQueryStep {
                     table,
                     base_generation: generation,
                     failure,
+                    accounting,
                 }),
             step @ Self::Next { .. } => {
-                let (table, generation) = match &step {
+                let (table, generation, accounting) = match &step {
                     Self::Next {
-                        table, generation, ..
-                    } => (*table, *generation),
+                        table,
+                        generation,
+                        accounting,
+                        ..
+                    } => (*table, *generation, accounting.clone()),
                     _ => unreachable!(),
                 };
                 Err(ResidentEtsOrderedTablePrepareFailure {
                     table,
                     base_generation: generation,
                     failure: ordered_nonterminal_failure(step, key, objects),
+                    accounting,
                 })
             }
         }
@@ -1361,6 +1393,7 @@ impl ResidentEtsOrderedTableQueryStep {
             table,
             generation,
             route,
+            accounting,
         } = self
         else {
             return None;
@@ -1368,7 +1401,7 @@ impl ResidentEtsOrderedTableQueryStep {
         Some(ResidentEtsOrderedTableMutation {
             table,
             base_generation: generation,
-            prepared: route.prepare_remove(),
+            prepared: with_ets_accounting(&accounting, || route.prepare_remove()),
         })
     }
 }
@@ -1379,6 +1412,7 @@ pub struct ResidentEtsOrderedTableRouteFailure {
     table: TableId,
     generation: u64,
     failure: ResidentEtsOrderedRouteFailure,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsOrderedTableRouteFailure {
@@ -1395,6 +1429,7 @@ impl ResidentEtsOrderedTableRouteFailure {
                 table: self.table,
                 generation: self.generation,
                 route,
+                accounting: self.accounting,
             },
             rejection,
         )
@@ -1434,6 +1469,7 @@ pub struct ResidentEtsOrderedTablePrepareFailure {
     table: TableId,
     base_generation: u64,
     failure: ResidentEtsOrderedPrepareFailure,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsOrderedTablePrepareFailure {
@@ -1456,9 +1492,9 @@ impl ResidentEtsOrderedTablePrepareFailure {
             table,
             base_generation,
             failure,
+            accounting,
         } = self;
-        failure
-            .retry()
+        with_ets_accounting(&accounting, || failure.retry())
             .map(|prepared| ResidentEtsOrderedTableMutation {
                 table,
                 base_generation,
@@ -1468,6 +1504,7 @@ impl ResidentEtsOrderedTablePrepareFailure {
                 table,
                 base_generation,
                 failure,
+                accounting,
             })
     }
 }
@@ -1476,6 +1513,7 @@ impl ResidentEtsOrderedTablePrepareFailure {
 pub struct ResidentEtsOrderedTable {
     table: TableId,
     publication: Arc<RwLock<ResidentEtsOrderedPublication>>,
+    accounting: Option<AccountingContext>,
 }
 
 impl ResidentEtsOrderedTable {
@@ -1522,14 +1560,15 @@ impl ResidentEtsOrderedTable {
 
     /// Create one empty ordered table in an exact VM domain.
     pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
-        Self {
+        dreamvm_alloc::with_current_category(AllocationCategory::Ets, || Self {
             table,
+            accounting: dreamvm_alloc::capture_context(),
             publication: Arc::new(RwLock::new(ResidentEtsOrderedPublication {
                 generation: 0,
                 version: ResidentEtsOrderedStoreVersion::new(vm),
                 traversal: ResidentEtsOrderedTraversalSeat::Available(Vec::new()),
             })),
-        }
+        })
     }
 
     /// Retain one immutable publication snapshot.
@@ -1546,6 +1585,7 @@ impl ResidentEtsOrderedTable {
             table: self.table,
             generation: publication.generation,
             version: publication.version.clone(),
+            accounting: self.accounting.clone(),
         }
     }
 
@@ -1561,6 +1601,7 @@ impl ResidentEtsOrderedTable {
             table: self.table,
             generation: publication.generation,
             version: publication.version.clone(),
+            accounting: self.accounting.clone(),
         })
     }
 
@@ -2148,6 +2189,7 @@ mod tests {
             table: TableId(7),
             generation: 0,
             version: three,
+            accounting: None,
         };
         let collect = |reverse| {
             let mut cursor = snapshot.begin_objects(reverse).unwrap();
@@ -2174,6 +2216,7 @@ mod tests {
             table: TableId(8),
             generation: 0,
             version: two,
+            accounting: None,
         };
         let mut cursor = snapshot.begin_objects(true).unwrap();
         let mut sum = 0;
@@ -2194,6 +2237,7 @@ mod tests {
             table: TableId(9),
             generation: 0,
             version: three,
+            accounting: None,
         };
         let mut cursor = snapshot.begin_objects(true).unwrap();
         let mut visited = Vec::new();

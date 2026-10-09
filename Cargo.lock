@@ -1409,6 +1409,7 @@ dependencies = [
 name = "dreamvm-bif-inet"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",

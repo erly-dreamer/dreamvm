@@ -16234,8 +16234,8 @@ fn selected_init_stop_heart_source(
 ///
 /// The lexical producer resolves filesystem and code-server state into these
 /// host-owned values. The existing stateless-BIF transaction then reserves,
-/// builds, and publishes the selected term without admitting an owning Term or
-/// a process word into this DTO.
+/// builds, and publishes the selected term. This DTO retains only host-owned
+/// source values and never admits a process word.
 enum ResidentCompatibilityBuildAnswer {
     InitStop(Option<SelectedInitStopPublication>),
     Atom(erly_symbols::Atom),
@@ -63328,8 +63328,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 // Every selected resident code-service operation has an
                 // explicit typed admission above. Leave the remaining
-                // `code.beam` wrappers in control rather than borrowing the
-                // legacy owning-Term normalizer.
+                // `code.beam` wrappers in control for operations without a
+                // typed resident admission.
                 return None;
             }
         } else if module_name == "erlang" && func_name == "delete_module" && arity == 1 {

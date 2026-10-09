@@ -1465,6 +1465,8 @@ pub struct Scheduler {
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
+        let _accounting = self.env.vm_registries.memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::System).enter();
         fn retain_first_panic(
             result: std::thread::Result<()>,
             first: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -2217,6 +2219,7 @@ impl Scheduler {
 
         // Spawn a task-less local pid for runtime-owned ETS operations.
         let mut kernel = ProcessKernel::from_state(Arc::clone(&atom_table), state, 0);
+        kernel.set_vm_registries(Arc::clone(&vm_registries));
         let runtime_helper_pid = kernel.admit_runtime_helper();
 
         // Lower the DREAM-shipped support modules before VM construction, but
@@ -2238,7 +2241,9 @@ impl Scheduler {
         // (the workspace shipped a broken .beam fixture); fail-fast at
         // construction so the daemon / tests crash loud rather than silently
         // degrading at the first application:start.
-        let support_modules = controllers::fixtures::preload_dream_fixtures(&bif_table);
+        let support_modules = vm_registries.memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::Code)
+            .with_scope(|| controllers::fixtures::preload_dream_fixtures(&bif_table));
 
         // `ac_tab` is not pre-created by `Scheduler::new`. The real OTP
         // `application_controller.beam`
@@ -2405,7 +2410,6 @@ impl Scheduler {
             native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
 
-        kernel.set_vm_registries(Arc::clone(&env.vm_registries));
         kernel.set_selected_tracer_runtime(
             crate::selected_tracer_event::SelectedTracerEventContext::new(&env),
             SchedulerId::FIRST.0,
@@ -2600,10 +2604,10 @@ impl Scheduler {
         // A task-less local pid for runtime-owned operations. Spawn from the
         // shared generator so it is unique across the scheduler set.
         let mut kernel = ProcessKernel::from_state(atom_table, state, (id.get() - 1) as usize);
+        kernel.set_vm_registries(Arc::clone(&env.vm_registries));
         let runtime_helper_pid = kernel.admit_runtime_helper();
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
 
-        kernel.set_vm_registries(Arc::clone(&env.vm_registries));
         kernel.set_selected_tracer_runtime(
             crate::selected_tracer_event::SelectedTracerEventContext::new(&env),
             id.0,
@@ -3833,6 +3837,12 @@ impl Scheduler {
         &mut self,
         modules: Vec<Arc<DreamModule>>,
     ) -> Result<ModuleDispatchSnapshot, PortableModuleBatchActivationError> {
+        let _accounting = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::Code)
+            .enter();
         for (position, module) in modules.iter().enumerate() {
             if modules[..position]
                 .iter()
@@ -3960,6 +3970,12 @@ impl Scheduler {
         &mut self,
         modules: Vec<dreamvm_loader::ModuleRepr>,
     ) -> Result<ModuleDispatchSnapshot, PreloadedModuleBatchActivationError> {
+        let _accounting = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::Code)
+            .enter();
         let mut portable = Vec::new();
         portable
             .try_reserve_exact(modules.len())
@@ -4019,6 +4035,12 @@ impl Scheduler {
         &mut self,
         module: Arc<DreamModule>,
     ) -> Result<Arc<ActivatedExecutionModule>, PortableModuleBatchActivationError> {
+        let _accounting = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::Code)
+            .enter();
         let portable_name = module.module_name().clone();
         let snapshot = self.activate_portable_module_batch(vec![module])?;
         let name = self

@@ -11,6 +11,7 @@ default = []
 test-observability = []
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

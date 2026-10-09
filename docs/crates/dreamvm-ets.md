@@ -18,10 +18,11 @@ rename-index growth, fixation preparation, and clear-version preparation enter
 that same context even when the caller runs off the constructing scheduler.
 Table object graphs imported from another owner retain their original
 allocation origin; cloning or publishing a root does not charge the source
-again. Hash and ordered persistent mutation routes also allocate table backing
-outside these directory entry points and still need their original Ets context
-carried through the selected route holders. This cut does not certify complete
-ETS coverage or enable `erlang:memory/{0,1}`.
+again. Hash and ordered tables retain that Ets context in each snapshot,
+mutation route, and refusal receipt. A later off-slot preparation or retry
+charges only newly allocated persistent table nodes and owned metadata to the
+original table account. This cut does not certify complete ETS coverage or
+enable `erlang:memory/{0,1}`.
 
 ## Ownership
 

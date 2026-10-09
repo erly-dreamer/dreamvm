@@ -1609,7 +1609,12 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
             }
             _ => unreachable!("a prepared runtime seat validated its phase"),
         };
-        let body = ResidentBody::new(process, heap, execution);
+        let body = {
+            let _scope = seat
+                .store
+                .accounting_scope(dreamvm_alloc::AllocationCategory::Processes);
+            ResidentBody::new(process, heap, execution)
+        };
         let PreparedResidentSeat {
             store,
             #[cfg(test)]
@@ -1833,6 +1838,7 @@ impl ResidentRunQueueObserver {
 
 /// One scheduler's stable-slot resident and run-membership authority.
 pub(crate) struct ResidentStore {
+    accounting: Option<dreamvm_alloc::VmAccounting>,
     identity_domain: VmIdentityDomain,
     directory: Arc<PidDirectory>,
     home: usize,
@@ -1877,6 +1883,7 @@ impl ResidentStore {
     ) -> Self {
         assert!(directory.belongs_to_vm(&identity_domain));
         Self {
+            accounting: None,
             identity_domain,
             directory,
             home,
@@ -1913,6 +1920,20 @@ impl ResidentStore {
             #[cfg(all(test, feature = "test-observability"))]
             fail_next_beam_child_publication: false,
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_accounting(&mut self, accounting: dreamvm_alloc::VmAccounting) {
+        self.accounting = Some(accounting);
+    }
+
+    fn accounting_scope(
+        &self,
+        category: dreamvm_alloc::AllocationCategory,
+    ) -> Option<dreamvm_alloc::AccountingScopeGuard> {
+        self.accounting
+            .as_ref()
+            .map(|owner| owner.context(category).enter())
     }
 
     pub(crate) const fn home(&self) -> usize {
@@ -2488,6 +2509,7 @@ impl ResidentStore {
         }
         let defaults = state.spawn_defaults().get();
 
+        let process_scope = self.accounting_scope(dreamvm_alloc::AllocationCategory::Processes);
         let process = match Process::new_with_defaults_in_term_domain(
             state.identity_domain().clone(),
             pid.clone(),
@@ -2501,6 +2523,7 @@ impl ResidentStore {
                 return false;
             }
         };
+        drop(process_scope);
         let home = self.home();
         let Ok(reserved) = state.bind_fresh_runtime_process(process, reservation, home) else {
             return false;
@@ -2532,6 +2555,7 @@ impl ResidentStore {
         process_pid: &Pid,
         limited: bool,
     ) -> Result<PreparedResidentSeat<'_>, ResidentSeatError> {
+        let _scope = self.accounting_scope(dreamvm_alloc::AllocationCategory::System);
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
@@ -6290,6 +6314,7 @@ impl<'store> RunLease<'store> {
             }
         }
         let ResidentStore {
+            accounting,
             identity_domain,
             directory,
             home,
@@ -6325,6 +6350,7 @@ impl<'store> RunLease<'store> {
             #[cfg(all(test, feature = "test-observability"))]
             fail_next_beam_child_publication,
         } = self.store();
+        let _: &Option<dreamvm_alloc::VmAccounting> = accounting;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Arc<PidDirectory> = directory;
         let _: &usize = home;

@@ -59108,6 +59108,12 @@ impl ProcessKernel {
         &mut self,
         opts: SpawnOpts,
     ) -> Result<dreamvm_process::ReservedProcess, dreamvm_process::SpawnLimitError> {
+        #[cfg(feature = "beam")]
+        let _scope = self.vm_registries.as_ref().map(|vm| {
+            vm.memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::Processes)
+                .enter()
+        });
         self.state
             .reserve_direct_process(opts, self.residents.home())
     }
@@ -59123,6 +59129,12 @@ impl ProcessKernel {
         &mut self,
         opts: SpawnOpts,
     ) -> Result<dreamvm_process::ReservedProcess, dreamvm_process::SpawnLimitError> {
+        #[cfg(feature = "beam")]
+        let _scope = self.vm_registries.as_ref().map(|vm| {
+            vm.memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::Processes)
+                .enter()
+        });
         self.state
             .reserve_child_process(opts, self.residents.home())
     }
@@ -67769,8 +67781,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn admit_runtime_helper(&mut self) -> DreamPid {
         let reserved = self
-            .state
-            .reserve_direct_process(SpawnOpts::default(), self.residents.home())
+            .reserve_direct_process(SpawnOpts::default())
             .expect("runtime helper process admission");
         let (candidate, mut publication) = reserved
             .into_runtime_admission()
@@ -68785,7 +68796,28 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn process_accounting_context(&self) -> Option<dreamvm_alloc::AccountingContext> {
+        self.vm_registries.as_ref().map(|vm| {
+            vm.memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::Processes)
+        })
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn set_vm_registries(&mut self, registries: Arc<dreamvm_bif_erlang::VmRegistries>) {
+        assert!(
+            registries.belongs_to_vm(self.state.identity_domain()),
+            "registry attachment belongs to the resident VM"
+        );
+        if let Some(current) = &self.vm_registries {
+            assert!(
+                Arc::ptr_eq(current, &registries),
+                "registry attachment keeps the original VM owner"
+            );
+            return;
+        }
+        self.residents
+            .set_accounting(registries.memory_accounting.clone());
         self.vm_registries = Some(registries);
     }
 
@@ -90183,6 +90215,12 @@ impl ProcessKernel {
         &mut self,
         opts: SpawnOpts,
     ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        #[cfg(feature = "beam")]
+        let _scope = self.vm_registries.as_ref().map(|vm| {
+            vm.memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::Processes)
+                .enter()
+        });
         let reserved = self
             .state
             .reserve_direct_process(opts, self.residents.home())?;
