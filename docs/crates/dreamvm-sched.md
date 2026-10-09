@@ -141,11 +141,14 @@ cancellation proof requires normal close and physical caller removal. Pinned
 OTP owner exit also schedules In at integer zero before closed, without Out
 after Port death.
 
-Fresh small writable-construction completion installs canonical inline output
-under the complete original running-root inventory. Refusal retains the same
-completed source on its original holder and request. The scheduler restores
-all rewritten roots before destination publication and holder retirement; the
-phase-one resource admission and ordered put effects are never replayed.
+Fresh small writable-construction completion first installs canonical inline
+output through the existing nonmoving term-tail transaction. The plan owns its
+binary bytes and has no external root pins. A capacity miss retains that exact
+prepared plan for the complete original running-root inventory and ordinary
+moving builder. Refusal retains the same completed source on its original
+holder and request. The scheduler restores all rewritten roots before
+destination publication and holder retirement; phase-one resource admission
+and ordered put effects are never replayed.
 
 Ordinary OS, RAM and IP flat commands restore their exact prepared input to
 the same original Home FIFO request before RECEIVE. Its callback settles before

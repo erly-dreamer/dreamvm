@@ -30441,14 +30441,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(Failure::Allocation) => return RunningWritableConstructionPostAppend::Retry,
             Err(failure) => return RunningWritableConstructionPostAppend::Fatal(failure),
         };
+        let atom_table = self.context.state.arc_atom_table();
+        let pending = match heap_scope.try_term_tail_build(
+            self.context.state.term_domain_lease(),
+            plan,
+            Vec::new(),
+            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+        ) {
+            Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
+                let mut result = heap_scope.nil();
+                built.publish_into(&mut result);
+                return match task
+                    .interp
+                    .finish_fresh_inline_writable_construction(request, result)
+                {
+                    Ok(()) => RunningWritableConstructionPostAppend::Installed,
+                    Err(failure) => RunningWritableConstructionPostAppend::Fatal(failure),
+                };
+            }
+            Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending)) => pending,
+            Err(failure) => {
+                let retry = matches!(
+                    &failure,
+                    dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
+                        failure: BuildFailure::RootScratchAllocationFailure
+                            | BuildFailure::Plan(
+                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation
+                            ),
+                        ..
+                    } | dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
+                        rejection: dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                        ..
+                    }
+                );
+                if let Some(incident) = retire_selected_send_values(failure) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return RunningWritableConstructionPostAppend::Fatal(Failure::HeapInstall);
+                }
+                return if retry {
+                    RunningWritableConstructionPostAppend::Retry
+                } else {
+                    RunningWritableConstructionPostAppend::Fatal(Failure::HeapInstall)
+                };
+            }
+        };
         let x_extent = request.live();
         let y_extent = task.interp.initialized_y_root_extent();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let root_map = match root_plan.terminal_term_build_root_map() {
-            Ok(map) => map,
-            Err(_) => return RunningWritableConstructionPostAppend::Fatal(Failure::RootInventory),
-        };
-        let atom_table = self.context.state.arc_atom_table();
         let attempt = self.with_running_root_inventory(
             task,
             x_extent,
@@ -30456,11 +30495,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             root_plan,
             |term_lease, inventory| {
                 let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_term_build(
+                let prepared = heap_scope.prepare_term_tail_build_with_inventory(
                     term_lease,
-                    plan,
-                    root_map,
-                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    pending,
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -30470,15 +30507,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 let prepared = match prepared {
                     Ok(prepared) => prepared,
-                    Err(BuildFailure::RootScratchAllocationFailure)
-                    | Err(BuildFailure::Plan(
-                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
-                    )) => return Err(Failure::Allocation),
-                    Err(BuildFailure::Inventory(_)) => return Err(Failure::RootInventory),
-                    Err(
-                        BuildFailure::TermDomain(_) | BuildFailure::Pins(_) | BuildFailure::Plan(_),
-                    ) => {
-                        return Err(Failure::HeapInstall);
+                    Err((pending, failure)) => {
+                        let kind = match &failure {
+                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                BuildFailure::RootScratchAllocationFailure,
+                            ) => Failure::Allocation,
+                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                BuildFailure::Inventory(_),
+                            ) => Failure::RootInventory,
+                            _ => Failure::HeapInstall,
+                        };
+                        if let Some(incident) = retire_selected_send_values((pending, failure)) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            return Err(Failure::HeapInstall);
+                        }
+                        return Err(kind);
                     }
                 };
                 let retained_zero_roots = retained_zero_roots
