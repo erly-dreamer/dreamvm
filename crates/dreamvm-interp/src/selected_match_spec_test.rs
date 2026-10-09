@@ -1445,12 +1445,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             *primitive = None;
             return Ok(());
         }
+        // `take_selected_match_spec_detach` replaces the Detaching stage with
+        // AwaitingDetach while the completed session is owned by the running
+        // root inventory. Publication is still part of that same transaction.
         if !matches!(
             self.selected_match_spec_test
                 .as_ref()
                 .expect("validated holder")
                 .stage,
-            SelectedMatchSpecStage::Detaching(_)
+            SelectedMatchSpecStage::AwaitingDetach
         ) || cohort.len() != 2
         {
             return Err((SelectedMatchSpecSourceFailure::StaleRequest, cohort));
