@@ -1484,11 +1484,13 @@ mod tests {
         };
         assert_eq!(local_monitors.len(), 2);
         let sibling = rx2.drain();
-        let [DistEvent::NodeDownShard {
-            connection_epoch,
-            notify_node_observers,
-            ..
-        }] = sibling.as_slice()
+        let [
+            DistEvent::NodeDownShard {
+                connection_epoch,
+                notify_node_observers,
+                ..
+            },
+        ] = sibling.as_slice()
         else {
             panic!("shard 1 must receive one NodeDownShard")
         };

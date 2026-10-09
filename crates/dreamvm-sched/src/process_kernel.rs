@@ -9101,6 +9101,7 @@ pub(crate) enum SelectedInboundRelationshipPublication {
 }
 
 /// Binding of the original request to one exact live connection.
+#[cfg(feature = "beam")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectedDistSpawnConnectionBinding {

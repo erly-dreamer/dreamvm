@@ -91,6 +91,9 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
         .expect("accept_loop must accept the peer");
     assert_eq!(accepted, vec![NodeName::parse(PEER).unwrap()]);
     let mut peer_conn = peer_task.await.expect("initiator task");
+    let original_epoch = identity_domain
+        .connected_node_epoch(&erly_symbols::Atom::new(PEER))
+        .expect("the accepted peer has a published connection epoch");
 
     // A remote pid on the peer.
     let remote_pid = DreamPid::external(ErlPid::new(PEER.parse().unwrap(), 100, 0, 1));
@@ -151,6 +154,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
         node.poll_all(&tx).await.expect("poll_all must not error");
         while let Some(event) = rx.take_front() {
             if let DreamDistEvent::NodeDown {
+                connection_epoch,
                 node,
                 cause,
                 is_hidden,
@@ -159,6 +163,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
                 local_monitors,
             } = event
             {
+                assert_eq!(connection_epoch.as_ref(), Some(&original_epoch));
                 assert_eq!(node, NodeName::parse(PEER).unwrap());
                 assert_eq!(cause, DistInboxNodeDownCause::ConnectionClosed);
                 assert!(!is_hidden, "the published peer must remain visible");

@@ -162,6 +162,10 @@ impl TermScopeBackend for Arguments<'_> {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the move-only plan and exception source by value until resident installation without an extra allocation"
+)]
 enum PendingTerminal {
     Argument(usize),
     Build {
