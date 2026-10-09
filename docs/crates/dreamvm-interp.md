@@ -133,6 +133,12 @@ query as public `code:is_loaded/1`. This lets local calls within the real
 module-directory mirror. Nonatom keys accepted by the private OTP lookup
 return `false`; public wrapper guards retain their ordinary error behavior.
 
+Ordered ETS next/previous compares each retained tree-search candidate through
+the same inventoried semantic pair and import receipt. A yielded comparison
+keeps that exact pair. After search, physical neighbor edges each consume the
+existing bounded cursor turn; result-import refusal preserves the selected
+node and its original root until postlease retirement.
+
 ## Purpose
 
 `dreamvm-interp` executes lowered `DreamModule` instructions for one BEAM

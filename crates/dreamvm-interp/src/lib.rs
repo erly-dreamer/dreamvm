@@ -25362,17 +25362,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         if let ResidentEtsStage::RawStart { table } = &holder.stage {
-            let cursor = table
-                .begin_raw_keys(matches!(
-                    holder.operation,
-                    ResidentEtsOperation::RawLast
-                        | ResidentEtsOperation::RawPrevious
-                        | ResidentEtsOperation::PreviousLookup
-                ))
-                .map_err(|rejection| match rejection {
-                    ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
-                    ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
-                })?;
+            let reverse = matches!(
+                holder.operation,
+                ResidentEtsOperation::RawLast
+                    | ResidentEtsOperation::RawPrevious
+                    | ResidentEtsOperation::PreviousLookup
+            );
+            let cursor = if matches!(
+                holder.operation,
+                ResidentEtsOperation::RawNext
+                    | ResidentEtsOperation::RawPrevious
+                    | ResidentEtsOperation::NextLookup
+                    | ResidentEtsOperation::PreviousLookup
+            ) {
+                table.begin_raw_neighbor(reverse)
+            } else {
+                table.begin_raw_keys(reverse)
+            }
+            .map_err(|rejection| match rejection {
+                ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
+                ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
+            })?;
             let ordered = table.ordered().is_some();
             holder.stage = ResidentEtsStage::RawKeys {
                 cursor,
@@ -25565,6 +25575,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         *seen_anchor |= anchor_found;
+        Ok(())
+    }
+
+    fn advance_ets_raw_neighbor(
+        &mut self,
+        request: &ResidentEtsRequest,
+        owner: &ExecutionModuleDispatchBorrow,
+        order: core::cmp::Ordering,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request_geometry(request, request.owner.same_dispatch_owner(owner))?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::RawKeys { cursor, .. } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if holder.candidate_root.is_none() {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        cursor.advance_ordered_neighbor(order);
+        holder.candidate_root.take();
         Ok(())
     }
 
@@ -70262,6 +70291,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     let holder = self.process.resident_ets.as_ref().expect("checked holder");
                     let ResidentEtsStage::RawKeys {
+                        cursor,
                         ordered,
                         seen_anchor,
                         candidate_live,
@@ -70270,6 +70300,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     else {
                         unreachable!("the raw candidate stage was checked")
                     };
+                    let neighbor_ready = cursor.ordered_neighbor_ready();
+                    let needs_comparison = cursor.ordered_neighbor_needs_comparison();
                     let (ordered, seen_anchor, candidate_live) =
                         (*ordered, *seen_anchor, *candidate_live);
                     let anchor = holder.key_root.expect("raw next retains its X1 root");
@@ -70281,28 +70313,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     };
                     let ip = self.process.ip;
                     let mut fcalls = self.process.fcalls;
-                    let result = self.selected_semantic_pair_with_resident_operands(
-                        &Operand::Register(Register::X(1)),
-                        Some(anchor),
-                        &Operand::Register(Register::X(1)),
-                        Some(candidate),
-                        ip,
-                        &mut fcalls,
-                        purpose,
-                    );
+                    let result = if ordered && !needs_comparison {
+                        Ok(PreparedLexicalSemanticResult::Ordering(
+                            core::cmp::Ordering::Equal,
+                        ))
+                    } else {
+                        self.selected_semantic_pair_with_resident_operands(
+                            &Operand::Register(Register::X(1)),
+                            Some(anchor),
+                            &Operand::Register(Register::X(1)),
+                            Some(candidate),
+                            ip,
+                            &mut fcalls,
+                            purpose,
+                        )
+                    };
                     self.process.fcalls = fcalls;
+                    let mut navigation_order = None;
                     let (selected, anchor_found) = match result {
                         Ok(PreparedLexicalSemanticResult::Ordering(order)) if ordered => {
-                            let wanted = if matches!(
-                                operation,
-                                ResidentEtsOperation::RawPrevious
-                                    | ResidentEtsOperation::PreviousLookup
-                            ) {
-                                core::cmp::Ordering::Greater
-                            } else {
-                                core::cmp::Ordering::Less
-                            };
-                            (order == wanted, false)
+                            if !neighbor_ready {
+                                navigation_order = Some(order);
+                            }
+                            (neighbor_ready, false)
                         }
                         Ok(PreparedLexicalSemanticResult::Equality(equal)) if !ordered => {
                             (seen_anchor && !equal, equal)
@@ -70321,12 +70354,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     let issuing_owner = self.cur_module.owner().dispatch_borrow();
-                    let settled = if selected
+                    let settled = if let Some(order) = navigation_order {
+                        self.process
+                            .advance_ets_raw_neighbor(&request, &issuing_owner, order)
+                    } else if selected
                         && candidate_live
                         && matches!(
                             operation,
                             ResidentEtsOperation::NextLookup | ResidentEtsOperation::PreviousLookup
-                        ) {
+                        )
+                    {
                         self.process.select_ets_raw_lookup(&request, &issuing_owner)
                     } else if selected && candidate_live {
                         self.process.finish_ets_result_in_dispatch(

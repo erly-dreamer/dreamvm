@@ -55,7 +55,13 @@ through key comparison and object traversal. Their canonical stored key and
 complete object list come from the same bucket or ordered node. Hash tables
 share next/previous backend order; ordered tables use strict numeric term
 ordering and accept absent anchors. Destination refusal retries only the
-prepared import, and the cursor retires through the original postlease cohort.
+prepared import, and the cursor retires through the original postlease cohort. Ordered next/previous
+searches follow the retained AVL root with current semantic comparisons, then
+choose the physical subtree neighbor as OTP's `find_next` and `find_prev` do.
+They do not filter a sorted scan after internal identity ordering changes.
+The cursor retains the entire original root through postlease retirement.
+Two-child deletion replaces the node with its left-subtree maximum, matching
+OTP's `delsub` topology and existing safe AVL rotation decisions.
 
 `rename/2` changes the one current name in table metadata. The registry
 publishes a named-table index change under its existing directory locks,

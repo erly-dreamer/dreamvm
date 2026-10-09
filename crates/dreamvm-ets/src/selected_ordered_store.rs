@@ -355,6 +355,8 @@ pub struct ResidentEtsOrderedObjectCursor {
 // OTP find_next/find_prev search using the current comparator, then navigate
 // the retained physical subtree. Identity changes cannot re-sort that tree.
 pub(crate) struct ResidentEtsOrderedNeighborCursor {
+    // Hold every original subtree until the existing postlease cursor retirement.
+    _root: Link,
     current: Link,
     ancestor: Link,
     reverse: bool,
@@ -608,6 +610,7 @@ impl ResidentEtsOrderedStoreVersion {
 
     pub(crate) fn neighbor(&self, reverse: bool) -> ResidentEtsOrderedNeighborCursor {
         ResidentEtsOrderedNeighborCursor {
+            _root: self.root.clone(),
             current: self.root.clone(),
             ancestor: None,
             reverse,
@@ -1506,6 +1509,22 @@ mod tests {
         };
         let removed = selected.prepare_remove();
         assert_eq!(removed.version.key_count(), 2);
+        // OTP delsub replaces a two-child root with its physical predecessor.
+        // Retained identity ordering can change later, so topology is observable.
+        assert_eq!(
+            removed
+                .version
+                .root
+                .as_ref()
+                .unwrap()
+                .key
+                .as_portable_small(),
+            Some(1)
+        );
+        assert_eq!(
+            three.root.as_ref().unwrap().key.as_portable_small(),
+            Some(2)
+        );
         assert_eq!(three.key_count(), 3);
     }
 
