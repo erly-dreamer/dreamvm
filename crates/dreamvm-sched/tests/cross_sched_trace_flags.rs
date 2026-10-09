@@ -217,6 +217,11 @@ fn run_trace_fixture(
                     }
                     panic!("trace caller or peer {pid:?} raised {error:?}")
                 }
+                RunResult::TraceLifecycleWait => scheduler.park_for_io_public(1),
+                RunResult::Drained => {
+                    // A drained lane can still have an offloaded trap in flight.
+                    let _ = scheduler.park_for_pending_trap(1);
+                }
                 _ => {}
             }
         }

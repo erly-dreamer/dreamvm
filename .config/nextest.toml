@@ -103,6 +103,18 @@ threads-required = "num-test-threads"
 filter = 'test(application_crash_matrix_matches_otp)'
 threads-required = "num-test-threads"
 
+# The time/calendar differential compiles its original escript in the current
+# interpreter before emitting any result. A quiet test-profile capture spends
+# about 57.6s compiling and finishes in 58.8s under the unchanged 60s child
+# deadline. Reserve the pool so that bound measures this operation's progress
+# rather than CPU contention from unrelated subprocesses.
+# The Mnesia contention probe observes its original ten-second window: a
+# saturated run completes only part of the transactions, while the same probe
+# completes all of them alone. Keep that observation window and oracle intact.
+[[profile.default.overrides]]
+filter = 'test(time_calendar_os_diff_matches_otp) | test(dream_mnesia_contended_txn_multi_scheduler_matches_otp)'
+threads-required = "num-test-threads"
+
 [[profile.default.overrides]]
 filter = 'package(dreamvm-cli) | package(dreamvm) | package(dreamvm-acceptance)'
 test-group = 'cli-subprocesses'
