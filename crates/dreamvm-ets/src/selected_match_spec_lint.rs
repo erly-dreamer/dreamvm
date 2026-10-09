@@ -16,6 +16,10 @@ use dreamvm_term::{
     OwnedTerm, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
 };
+
+// Pinned OTP 29 erl_map.h MAP_SMALL_MAP_LIMIT. `dmc_map` visits only the
+// values of a flatmap, in reverse key-seat order.
+const OTP_FLATMAP_PAIR_LIMIT: usize = 32;
 use std::collections::HashMap;
 
 /// The dialect passed as the third argument of `erlang:match_spec_test/3`.
@@ -125,6 +129,12 @@ enum LintTask {
         base: usize,
         scope: SelectedTraceExpressionScope,
     },
+    CollectFlatMapValues {
+        edge: Option<u32>,
+        remaining_pairs: usize,
+        base: usize,
+        scope: SelectedTraceExpressionScope,
+    },
     EmitReverse {
         base: usize,
         scope: SelectedTraceExpressionScope,
@@ -155,6 +165,7 @@ pub struct SelectedMatchSpecLintWorkspace {
     reverse_children: Vec<SourceNodeId>,
     clauses: Vec<SourceNodeId>,
     outer_cursor: Option<SourceNodeId>,
+    outer_list_prechecked: bool,
     trace_head_cursor: Option<SourceNodeId>,
     trace_head_original: Option<SourceNodeId>,
     next_clause: usize,
@@ -179,6 +190,7 @@ impl SelectedMatchSpecLintWorkspace {
             reverse_children: Vec::new(),
             clauses: Vec::new(),
             outer_cursor: None,
+            outer_list_prechecked: false,
             trace_head_cursor: None,
             trace_head_original: None,
             next_clause: 0,
@@ -850,13 +862,24 @@ impl SelectedMatchSpecLintWorkspace {
                         self.tasks
                             .try_reserve(1)
                             .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
-                        self.tasks.push(LintTask::ExpressionChildren {
-                            edge: source.first_child,
-                            remaining: pair_count
-                                .checked_mul(2)
-                                .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?,
-                            scope,
-                        });
+                        if *pair_count <= OTP_FLATMAP_PAIR_LIMIT {
+                            // OTP `dmc_map` uses `dmc_array` for flatmap
+                            // values, last key seat first. Keys are literals.
+                            self.tasks.push(LintTask::CollectFlatMapValues {
+                                edge: source.first_child,
+                                remaining_pairs: *pair_count,
+                                base: self.reverse_children.len(),
+                                scope,
+                            });
+                        } else {
+                            self.tasks.push(LintTask::ExpressionChildren {
+                                edge: source.first_child,
+                                remaining: pair_count
+                                    .checked_mul(2)
+                                    .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?,
+                                scope,
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -912,6 +935,45 @@ impl SelectedMatchSpecLintWorkspace {
                 self.tasks.push(LintTask::CollectReverse {
                     edge: source_edge.next,
                     remaining: remaining - 1,
+                    base,
+                    scope,
+                });
+            }
+            LintTask::CollectFlatMapValues {
+                edge,
+                remaining_pairs,
+                base,
+                scope,
+            } => {
+                if remaining_pairs == 0 {
+                    self.tasks
+                        .try_reserve(1)
+                        .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                    self.tasks.push(LintTask::EmitReverse { base, scope });
+                    return Ok(());
+                }
+                let key_edge = self
+                    .index
+                    .edge(edge.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?)
+                    .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+                let value_edge = self
+                    .index
+                    .edge(
+                        key_edge
+                            .next
+                            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?,
+                    )
+                    .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+                self.tasks
+                    .try_reserve(1)
+                    .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                self.reverse_children
+                    .try_reserve(1)
+                    .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                self.reverse_children.push(value_edge.child);
+                self.tasks.push(LintTask::CollectFlatMapValues {
+                    edge: value_edge.next,
+                    remaining_pairs: remaining_pairs - 1,
                     base,
                     scope,
                 });
@@ -1064,6 +1126,24 @@ impl SelectedMatchSpecLintWorkspace {
                             .node(node)
                             .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
                             .kind;
+                        if !self.outer_list_prechecked {
+                            match kind {
+                                SourceNodeKind::Cons => {
+                                    let (_, tail) = self.index.two_children(node)?;
+                                    self.outer_cursor = Some(tail);
+                                }
+                                SourceNodeKind::Nil => {
+                                    self.outer_list_prechecked = true;
+                                    self.outer_cursor = self.index.root;
+                                }
+                                _ => {
+                                    self.push_error("Match programs are not in a proper list.")?;
+                                    self.phase = LintPhase::Diagnosing;
+                                }
+                            }
+                            charged += 1;
+                            continue;
+                        }
                         match kind {
                             SourceNodeKind::Cons => {
                                 let (clause, tail) = self.index.two_children(node)?;
@@ -1125,7 +1205,6 @@ impl SelectedMatchSpecLintWorkspace {
                         self.push_error("Match programs are not in a list.")?;
                         self.phase = LintPhase::Diagnosing;
                     }
-                    self.index.root = None;
                     charged += 1;
                 }
                 LintPhase::Diagnosing => {
@@ -1257,5 +1336,97 @@ mod tests {
             lint.bind_variable(label as u32).unwrap();
         }
         assert_eq!(lint.bound_count, MAX_SELECTED_TRACE_VARIABLES + 1);
+    }
+
+    #[test]
+    fn flatmap_lint_skips_literal_keys_and_visits_values_in_reverse() {
+        use dreamvm_term::OwnedTermBoundedVisitEvent as Visit;
+
+        let events = [
+            Visit::BeginMap { pair_count: 2 },
+            Visit::Atom(Atom::known("$9")),
+            Visit::Atom(Atom::known("$1")),
+            Visit::Atom(Atom::known("key")),
+            Visit::Atom(Atom::known("$2")),
+            Visit::End,
+        ];
+        let mut index = SourceIndexBuilder::new();
+        index
+            .reserve(SelectedTraceMatchCompileCapacity {
+                nodes: events.len(),
+                edges: events.len(),
+                frames: events.len(),
+                ..Default::default()
+            })
+            .unwrap();
+        for event in events {
+            index.process(&event).unwrap();
+        }
+        let root = index.root.unwrap();
+        let mut lint = SelectedMatchSpecLintWorkspace::new(
+            OwnedTerm::portable_nil(),
+            SelectedMatchSpecLintDialect::Table,
+        );
+        lint.index = index;
+        lint.tasks.push(LintTask::Expression(
+            root,
+            SelectedTraceExpressionScope::Body,
+        ));
+        while let Some(task) = lint.tasks.pop() {
+            lint.step(task).unwrap();
+        }
+        assert_eq!(
+            lint.diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.number)
+                .collect::<Vec<_>>(),
+            [Some(2), Some(1)]
+        );
+    }
+
+    #[test]
+    fn outer_proper_list_error_precedes_malformed_clause() {
+        use dreamvm_term::OwnedTermBoundedVisitEvent as Visit;
+
+        let events = [
+            Visit::BeginCons,
+            Visit::Atom(Atom::known("malformed_clause")),
+            Visit::Atom(Atom::known("improper_tail")),
+            Visit::End,
+        ];
+        let mut index = SourceIndexBuilder::new();
+        index
+            .reserve(SelectedTraceMatchCompileCapacity {
+                nodes: events.len(),
+                edges: events.len(),
+                frames: events.len(),
+                ..Default::default()
+            })
+            .unwrap();
+        for event in events {
+            index.process(&event).unwrap();
+        }
+        let mut lint = SelectedMatchSpecLintWorkspace::new(
+            OwnedTerm::portable_nil(),
+            SelectedMatchSpecLintDialect::Table,
+        );
+        lint.index = index;
+        lint.phase = LintPhase::Prechecking;
+        loop {
+            match lint.resume(1).unwrap() {
+                SelectedMatchSpecLintProgress::Pending { .. } => {}
+                SelectedMatchSpecLintProgress::Ready { report, .. } => {
+                    assert_eq!(report.diagnostics.len(), 1);
+                    assert_eq!(
+                        report.diagnostics[0].template,
+                        "Match programs are not in a proper list."
+                    );
+                    break;
+                }
+                SelectedMatchSpecLintProgress::NeedCapacity { required, .. } => {
+                    lint.reserve_capacity(required).unwrap();
+                }
+            }
+        }
     }
 }
