@@ -98204,7 +98204,7 @@ mod tests {
                 &[(small, small), (big, small), (atom, selected_value)],
                 CanonicalMapBuildBudget::new(
                     3,
-                    3,
+                    8,
                     100_000,
                     MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
                 ),
