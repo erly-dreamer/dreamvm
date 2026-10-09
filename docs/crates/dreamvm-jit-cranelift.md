@@ -61,6 +61,14 @@ return branch before joining the native-statepoint owner's repeated-parent
 component certificate. Its independent record verifier checks exact active
 root ordinals and semantic return coordinates; it supplies no term ownership,
 current-frame certificate or execution authority.
+Before-instruction compiler construction also validates actual current stores,
+reload loads and source metadata against the shared initialization authority.
+Its checked static debit receipt names the actual subtraction and exact source.
+Charged reload branches enter an after-debit poll block, preventing a second
+native debit. Original exception behavior and unexecuted actions stay with
+bytecode reconstruction; no exception result is fabricated. Runtime still must
+mint its one-use interpreter resume permit beside the real exit, exact binding
+and RunLease. No additional phase metadata or caller boolean is introduced.
 The draft has no persistent product, whole-function statepoint certificate, runtime root
 provider, binding or invocation surface. Independent validation of current and
 parent storage, typed resume integration, exact code bindings and the production

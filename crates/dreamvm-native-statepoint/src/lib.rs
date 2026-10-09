@@ -7,12 +7,15 @@
 //! The certificate is not native admission: it proves no runtime allocation,
 //! location lifetime, publication, lowering, binding, or machine-code fact.
 //! Live JIT and static AOT can eventually share this value contract, but no
-//! compiler path or admission consumer invokes it yet.
+//! whole-operation compiler path or admission consumer invokes it yet. The
+//! actual integer emitter separately consumes sealed initialization, parked-parent
+//! and before-instruction reconstruction authorities; those static certificates
+//! supply no runtime term, debit, binding or invocation permission.
 //!
 //! General result construction is intentionally impossible. One narrow shadow
 //! producer can populate only whole-instruction backend-dataflow roots, then
 //! must return the verifier's rejection while every later evidence family is
-//! absent. All other constructors remain test-only until real compiler
+//! absent. Whole-operation constructors remain test-only until real compiler
 //! allocation, synchronization, and policy authorities land. Hash maps and
 //! sets are lookup aids only; source order and supplied inventory order
 //! determine descriptor and blocker ordering.
@@ -24,8 +27,8 @@
 //! blocker inventory keeps one emergency slot and fallibly reserves before
 //! every growth; a failed growth closes the inventory with one typed blocker.
 
-// Production evidence constructors deliberately remain absent until their
-// compiler authorities land. The extracted precursor therefore retains data
+// Whole-operation evidence constructors remain absent until their compiler
+// authorities land. Integer reconstruction has narrow production consumers. The extracted precursor therefore retains data
 // and the bounded audit that are currently exercised only by focused tests.
 #![allow(dead_code)]
 
@@ -42,6 +45,12 @@ use dreamvm_ir::{
 };
 use thiserror::Error;
 
+mod integer_recursion_before_instruction;
+pub use integer_recursion_before_instruction::{
+    IntegerRecursionBeforeInstructionEmission, IntegerRecursionBeforeInstructionRejection,
+    IntegerRecursionBeforeInstructionSchema, IntegerRecursionBeforeInstructionSite,
+    IntegerRecursionInstructionDebit, verify_integer_recursion_before_instruction_schema,
+};
 mod integer_recursion_initialization;
 pub use integer_recursion_initialization::{
     InitializedIntegerWords, IntegerRecursionInitialization,

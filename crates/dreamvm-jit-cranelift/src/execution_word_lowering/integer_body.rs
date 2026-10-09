@@ -23,10 +23,12 @@ use dreamvm_ir::{
     InstructionSource, Label, Operand, Register,
 };
 use dreamvm_native_statepoint::{
+    IntegerRecursionBeforeInstructionEmission, IntegerRecursionBeforeInstructionRejection,
+    IntegerRecursionBeforeInstructionSchema, IntegerRecursionInitialization,
     IntegerRecursionParentRejection, IntegerRecursionParentSchema, StatepointInterruptRule,
     StatepointLocation, StatepointLocationMutability, StatepointReductionRule, StatepointValue,
     StatepointValueLocation, StatepointValueRepresentation, StaticResumePoint,
-    verify_integer_recursion_parent_schema,
+    verify_integer_recursion_before_instruction_schema, verify_integer_recursion_parent_schema,
 };
 use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT};
 
@@ -59,7 +61,9 @@ pub(crate) struct IntegerBodyPublication {
     pub(crate) reload: Vec<Register>,
     pub(crate) reload_block: Block,
     pub(crate) reload_loads: Vec<Inst>,
+    pub(crate) reload_branch: Inst,
     pub(crate) reduction: StatepointReductionRule,
+    pub(crate) resume_target: Block,
     pub(crate) interrupt: Option<StatepointInterruptRule>,
 }
 
@@ -110,6 +114,15 @@ pub(crate) struct IntegerBodyParentDispatch {
     pub(crate) target_block: Block,
 }
 
+/// Exact emitted debit before an unexecuted instruction. Native resume enters
+/// after this instruction, never charges it a second time, and polls again.
+pub(crate) struct IntegerBodyDebit {
+    pub(crate) source: InstructionSource,
+    pub(crate) amount: u32,
+    pub(crate) instruction: Inst,
+    pub(crate) after_debit: Block,
+}
+
 /// Shared invalid-input/invalid-coordinate exit. It reports scalar state only
 /// and is never evidence of complete materialization or a resumable activation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +139,8 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) parent_dispatches: Vec<IntegerBodyParentDispatch>,
     pub(crate) exits: Vec<IntegerBodyEmittedExit>,
     pub(crate) execution: Vec<CompilerExecutionIr>,
+    pub(crate) initialization: Vec<IntegerRecursionInitialization>,
+    pub(crate) debits: Vec<IntegerBodyDebit>,
     pub(crate) refusal: IntegerBodyRefusal,
     pub(crate) parent_record_bytes: i64,
     pub(crate) max_parent_records: i64,
@@ -142,6 +157,189 @@ impl IntegerBodyDraft {
             .flat_map(|execution| execution.instructions())
             .find(|node| node.source == source)
     }
+    /// Required compiler join of actual cold publication, generated reload and
+    /// subtraction instructions with exact current and parked-parent schemas.
+    pub(crate) fn before_instruction_schema(
+        &self,
+    ) -> Result<
+        IntegerRecursionBeforeInstructionSchema<'_>,
+        IntegerRecursionBeforeInstructionRejection,
+    > {
+        use IntegerRecursionBeforeInstructionRejection as Error;
+        let function = &self.context.func;
+        let mut emissions = Vec::new();
+        emissions
+            .try_reserve_exact(self.publications.len())
+            .map_err(|_| Error::Allocation)?;
+        for publication in &self.publications {
+            let mut found_exit = false;
+            let entry = function.layout.blocks().next().ok_or(Error::Publication)?;
+            let parameters = function.dfg.block_params(entry);
+            for exit in self.exits.iter().filter(|exit| {
+                exit.source == publication.source && exit.exit != IntegerBodyExit::Return
+            }) {
+                found_exit = true;
+                if exit.reload_block != Some(publication.reload_block)
+                    || exit.term_stores.len() != publication.values.len()
+                {
+                    return Err(Error::Publication);
+                }
+                for ((value, store), expected) in exit.term_stores.iter().zip(&publication.values) {
+                    let InstructionData::Store { args, offset, .. } = function.dfg.insts[*store]
+                    else {
+                        return Err(Error::Publication);
+                    };
+                    let (base, expected_offset) = match value.location {
+                        StatepointLocation::RunningXBank {
+                            index: index @ 0..=1,
+                        } => (parameters[0], i32::from(index) * 8),
+                        StatepointLocation::ActivationWordSpill {
+                            word: 0,
+                            representation: StatepointValueRepresentation::TermWord,
+                            mutability: StatepointLocationMutability::Writable,
+                        } => (parameters[1], 0),
+                        _ => return Err(Error::Publication),
+                    };
+                    if !is_any_selected_tagged_small(function, args[0]) {
+                        return Err(Error::Publication);
+                    }
+                    if value != expected
+                        || function.layout.inst_block(*store) != Some(exit.block)
+                        || args[1] != base
+                        || i32::from(offset) != expected_offset
+                    {
+                        return Err(Error::Publication);
+                    }
+                }
+                let initialized = self
+                    .initialization
+                    .iter()
+                    .find_map(|proof| proof.at(exit.source))
+                    .ok_or(Error::Binding)?;
+                let node = self.semantic_site(exit.source).ok_or(Error::Binding)?;
+                if matches!(node.reachability, InstructionReachability::Reachable(state) if state.frame == (FrameState::Open { slots: 1 }))
+                    && !initialized.contains(Register::Y(0))
+                {
+                    let word_proof = dreamvm_term::execution_word_proof();
+                    let sentinel = word_proof.execution_bits(word_proof.non_value());
+                    if !function.layout.block_insts(exit.block).any(|inst| matches!(function.dfg.insts[inst], InstructionData::Store { args, offset, .. }
+                        if args[1] == parameters[1] && i32::from(offset) == 0 && integer_constant(function, args[0]) == Some(sentinel))) {
+                        return Err(Error::Publication);
+                    }
+                }
+                for (expected_offset, store) in exit.scalar_stores {
+                    let InstructionData::Store { args, offset, .. } = function.dfg.insts[store]
+                    else {
+                        return Err(Error::Publication);
+                    };
+                    if function.layout.inst_block(store) != Some(exit.block)
+                        || args[1] != parameters[4]
+                        || i32::from(offset) != expected_offset
+                    {
+                        return Err(Error::Publication);
+                    }
+                    if expected_offset == METADATA_SOURCE
+                        && integer_constant(function, args[0])
+                            != Some(
+                                selector_for(exit.source.offset.index())
+                                    .map_err(|_| Error::Publication)?
+                                    as u64,
+                            )
+                    {
+                        return Err(Error::Publication);
+                    }
+                }
+            }
+            if !found_exit {
+                continue;
+            }
+            if publication.reload.len() != publication.reload_loads.len() {
+                return Err(Error::Publication);
+            }
+            for (register, load) in publication.reload.iter().zip(&publication.reload_loads) {
+                let InstructionData::Load {
+                    arg: base, offset, ..
+                } = function.dfg.insts[*load]
+                else {
+                    return Err(Error::Publication);
+                };
+                let expected = match register {
+                    Register::X(index @ 0..=1) => i32::from(*index) * 8,
+                    Register::Y(0) => 0,
+                    _ => return Err(Error::Publication),
+                };
+                let expected_base = match register {
+                    Register::X(_) => parameters[0],
+                    Register::Y(_) => parameters[1],
+                };
+                if i32::from(offset) != expected || base != expected_base {
+                    return Err(Error::Publication);
+                }
+            }
+            let InstructionData::Jump { destination, .. } =
+                &function.dfg.insts[publication.reload_branch]
+            else {
+                return Err(Error::Phase);
+            };
+            if destination.block(&function.dfg.value_lists) != publication.resume_target {
+                return Err(Error::Phase);
+            }
+            let debit = self
+                .debits
+                .iter()
+                .find(|debit| debit.source == publication.source);
+            let paid_reductions = match debit {
+                Some(debit) => {
+                    let args = function.dfg.inst_args(debit.instruction);
+                    if debit.amount == 0
+                        || args.len() != 2
+                        || function.dfg.insts[debit.instruction].opcode() != Opcode::Iadd
+                        || integer_constant(function, args[1])
+                            != Some((-i64::from(debit.amount)) as u64)
+                        || publication.resume_target != debit.after_debit
+                        || function.layout.inst_block(debit.instruction) == Some(debit.after_debit)
+                        || publication.reduction
+                            != StatepointReductionRule::ExactBefore(debit.amount)
+                    {
+                        return Err(Error::Phase);
+                    }
+                    Some(debit.amount)
+                }
+                None => {
+                    if publication.reduction != StatepointReductionRule::NoAdditionalCharge {
+                        return Err(Error::Phase);
+                    }
+                    None
+                }
+            };
+            emissions.push(IntegerRecursionBeforeInstructionEmission {
+                source: publication.source,
+                locations: &publication.values,
+                reload: &publication.reload,
+                paid_reductions,
+            });
+        }
+        if self
+            .exits
+            .iter()
+            .filter(|exit| exit.exit != IntegerBodyExit::Return)
+            .any(|exit| {
+                !emissions
+                    .iter()
+                    .any(|emission| emission.source == exit.source)
+            })
+        {
+            return Err(Error::Publication);
+        }
+        let parents = self.parent_schema().map_err(|_| Error::Binding)?;
+        verify_integer_recursion_before_instruction_schema(
+            &self.execution,
+            &self.initialization,
+            parents,
+            &emissions,
+        )
+    }
+
     /// Join actual emitted parent stores, loads and dispatch with the canonical
     /// repeated-record schema. This is a required compiler construction gate;
     /// it supplies no current-frame or whole-function statepoint certificate.
@@ -297,6 +495,7 @@ pub(crate) fn lower_integer_body(
     }
     let mut sites = BTreeMap::new();
     let mut executions = Vec::new();
+    let mut initializations = Vec::new();
     let mut parent_actions = BTreeMap::new();
     for member in members {
         let function = module
@@ -351,6 +550,10 @@ pub(crate) fn lower_integer_body(
                 }
             }
         }
+        initializations
+            .try_reserve(1)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
+        initializations.push(initialization.proof);
         executions.push(execution);
     }
     let mut publication_sources = BTreeSet::new();
@@ -435,6 +638,11 @@ pub(crate) fn lower_integer_body(
         .collect();
     let reload_blocks: BTreeMap<_, _> = publication_sources
         .iter()
+        .map(|&ip| (ip, builder.create_block()))
+        .collect();
+    let after_debit: BTreeMap<usize, Block> = publication_sources
+        .iter()
+        .filter(|ip| StandardCost::cost(&instructions[local_by_ip[ip]]) != 0)
         .map(|&ip| (ip, builder.create_block()))
         .collect();
     let variables = Variables {
@@ -553,7 +761,8 @@ pub(crate) fn lower_integer_body(
             )?);
             reload.push(register);
         }
-        builder.ins().jump(blocks[&ip], &[]);
+        let resume_target = after_debit.get(&ip).copied().unwrap_or(blocks[&ip]);
+        let reload_branch = builder.ins().jump(resume_target, &[]);
         publications.push(IntegerBodyPublication {
             source: site.source,
             resume: StaticResumePoint::Site(InstructionSite::instruction(site.source)),
@@ -561,6 +770,8 @@ pub(crate) fn lower_integer_body(
             reload,
             reload_block: block,
             reload_loads,
+            reload_branch,
+            resume_target,
             reduction: match StandardCost::cost(&instructions[local_by_ip[&ip]]) {
                 0 => StatepointReductionRule::NoAdditionalCharge,
                 cost => StatepointReductionRule::ExactBefore(cost),
@@ -572,6 +783,7 @@ pub(crate) fn lower_integer_body(
             .then_some(StatepointInterruptRule::PollBefore),
         });
     }
+    let mut debits = Vec::new();
     let mut parent_facts = Vec::new();
     let mut parent_restores = Vec::new();
     let mut parent_dispatches = Vec::new();
@@ -697,7 +909,23 @@ pub(crate) fn lower_integer_body(
                 jump_next(&mut builder, next)?;
             }
             Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => {
-                charge(&mut builder, &variables, instruction);
+                let cost = StandardCost::cost(instruction);
+                let debit = charge(&mut builder, &variables, instruction)
+                    .ok_or(RecursiveCallPublicationError::Semantic)?;
+                let after = *after_debit
+                    .get(&ip)
+                    .ok_or(RecursiveCallPublicationError::Semantic)?;
+                debits
+                    .try_reserve(1)
+                    .map_err(|_| RecursiveCallPublicationError::Storage)?;
+                debits.push(IntegerBodyDebit {
+                    source: site.source,
+                    amount: cost,
+                    instruction: debit,
+                    after_debit: after,
+                });
+                builder.ins().jump(after, &[]);
+                builder.switch_to_block(after);
                 poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
                 if matches!(instruction, Instruction::Call { .. }) {
                     if site.y_words != 1 || !site.initialized.contains(Register::Y(0)) {
@@ -766,7 +994,23 @@ pub(crate) fn lower_integer_body(
                 builder.ins().jump(destination, &[]);
             }
             Instruction::Return => {
-                charge(&mut builder, &variables, instruction);
+                let cost = StandardCost::cost(instruction);
+                let debit = charge(&mut builder, &variables, instruction)
+                    .ok_or(RecursiveCallPublicationError::Semantic)?;
+                let after = *after_debit
+                    .get(&ip)
+                    .ok_or(RecursiveCallPublicationError::Semantic)?;
+                debits
+                    .try_reserve(1)
+                    .map_err(|_| RecursiveCallPublicationError::Storage)?;
+                debits.push(IntegerBodyDebit {
+                    source: site.source,
+                    amount: cost,
+                    instruction: debit,
+                    after_debit: after,
+                });
+                builder.ins().jump(after, &[]);
+                builder.switch_to_block(after);
                 poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
                 let count = builder.use_var(variables.parent_count);
                 let has_parent = builder.ins().icmp_imm(IntCC::NotEqual, count, 0);
@@ -900,6 +1144,8 @@ pub(crate) fn lower_integer_body(
         parent_dispatches,
         exits: emitted_exits,
         execution: executions,
+        initialization: initializations,
+        debits,
         refusal: IntegerBodyRefusal {
             block: refused,
             scalar_stores: refusal_stores,
@@ -910,7 +1156,7 @@ pub(crate) fn lower_integer_body(
         current_y_words: 1,
     };
     draft
-        .parent_schema()
+        .before_instruction_schema()
         .map_err(|_| RecursiveCallPublicationError::Semantic)?;
     Ok(draft)
 }
@@ -926,6 +1172,23 @@ fn integer_constant(function: &cranelift_codegen::ir::Function, value: Value) ->
         } => Some(imm.bits() as u64),
         _ => None,
     }
+}
+
+fn is_any_selected_tagged_small(function: &cranelift_codegen::ir::Function, tagged: Value) -> bool {
+    let ValueDef::Result(tag_inst, _) = function.dfg.value_def(tagged) else {
+        return false;
+    };
+    let args = function.dfg.inst_args(tag_inst);
+    if args.len() != 2 {
+        return false;
+    }
+    let ValueDef::Result(shift_inst, _) = function.dfg.value_def(args[0]) else {
+        return false;
+    };
+    let shift_args = function.dfg.inst_args(shift_inst);
+    shift_args
+        .first()
+        .is_some_and(|scalar| is_selected_tagged_small(function, tagged, *scalar))
 }
 
 fn is_selected_tagged_small(
@@ -1224,13 +1487,20 @@ fn poll(
     Ok(())
 }
 
-fn charge(builder: &mut FunctionBuilder<'_>, variables: &Variables, instruction: &Instruction) {
+fn charge(
+    builder: &mut FunctionBuilder<'_>,
+    variables: &Variables,
+    instruction: &Instruction,
+) -> Option<Inst> {
     let cost = StandardCost::cost(instruction);
-    if cost != 0 {
-        let remaining = builder.use_var(variables.reductions);
-        let remaining = builder.ins().iadd_imm(remaining, -i64::from(cost));
-        builder.def_var(variables.reductions, remaining);
+    if cost == 0 {
+        return None;
     }
+    let remaining = builder.use_var(variables.reductions);
+    let remaining = builder.ins().iadd_imm(remaining, -i64::from(cost));
+    let debit = builder.func.dfg.value_def(remaining).unwrap_inst();
+    builder.def_var(variables.reductions, remaining);
+    Some(debit)
 }
 
 fn record_address(builder: &mut FunctionBuilder<'_>, base: Value, count: Value) -> Value {
@@ -1501,6 +1771,81 @@ mod tests {
         assert!(matches!(
             draft.parent_schema(),
             Err(IntegerRecursionParentRejection::Semantic)
+        ));
+    }
+
+    #[test]
+    fn real_fib_before_instruction_schema_preserves_paid_resume_and_roots() {
+        let draft = draft("fib", "fib");
+        let schema = draft
+            .before_instruction_schema()
+            .expect("actual cold current/parent certificate");
+        schema
+            .bind(&draft.execution)
+            .expect("exact semantic binding");
+        for exit in draft
+            .exits
+            .iter()
+            .filter(|exit| exit.exit != IntegerBodyExit::Return)
+        {
+            let site = schema
+                .verify_current_frame(exit.source, 2, 1)
+                .expect("actual source and bank extents");
+            let publication = draft
+                .publications
+                .iter()
+                .find(|publication| publication.source == exit.source)
+                .unwrap();
+            assert_eq!(site.roots(), publication.values);
+            assert_eq!(site.debit().source(), exit.source);
+            if let Some(debit) = draft
+                .debits
+                .iter()
+                .find(|debit| debit.source == exit.source)
+            {
+                assert_eq!(site.debit().paid_reductions(), Some(debit.amount));
+                assert_eq!(publication.resume_target, debit.after_debit);
+                assert_ne!(
+                    draft.context.func.layout.inst_block(debit.instruction),
+                    Some(debit.after_debit)
+                );
+            } else {
+                assert_eq!(site.debit().paid_reductions(), None);
+            }
+        }
+        assert!(matches!(
+            schema.verify_current_frame(draft.exits[0].source, 1, 1),
+            Err(IntegerRecursionBeforeInstructionRejection::Extent)
+        ));
+    }
+
+    #[test]
+    fn real_fib_before_instruction_schema_rejects_changed_actual_debit() {
+        let mut draft = draft("fib", "fib");
+        draft.debits[0].amount += 1;
+        assert!(matches!(
+            draft.before_instruction_schema(),
+            Err(IntegerRecursionBeforeInstructionRejection::Phase)
+        ));
+    }
+
+    #[test]
+    fn real_fib_before_instruction_schema_rejects_changed_actual_current_store() {
+        let mut draft = draft("fib", "fib");
+        let store = draft
+            .exits
+            .iter()
+            .find(|exit| exit.exit != IntegerBodyExit::Return)
+            .unwrap()
+            .term_stores[0]
+            .1;
+        let InstructionData::Store { offset, .. } = &mut draft.context.func.dfg.insts[store] else {
+            panic!("actual current store");
+        };
+        *offset = 8.into();
+        assert!(matches!(
+            draft.before_instruction_schema(),
+            Err(IntegerRecursionBeforeInstructionRejection::Publication)
         ));
     }
 

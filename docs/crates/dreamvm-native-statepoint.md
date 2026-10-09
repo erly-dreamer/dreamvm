@@ -78,6 +78,28 @@ before-instruction exits remain distinct from V1 operation descriptors: guard
 and overflow deoptimization re-executes original bytecode before its operation,
 so no exception result or completed action is fabricated.
 
+## Before-instruction integer reconstruction
+
+The actual integer emitter also consumes a transient before-instruction schema
+join. It verifies every reconstructible cold exit's current stores, reloads,
+source metadata and exact subtraction phase against actual CLIF before the
+native-statepoint producer joins those facts to the sealed initialization and
+parked-parent authorities. Current initialized X0/X1 and active Y0 are writable
+roots; uninitialized Y is a NonValue reconstruction slot, never a term root.
+The independent current-frame verifier requires exact source and bank extents.
+
+The original instruction has not executed. Exception construction and outgoing
+semantic actions stay deferred to original bytecode; no class, reason or trace
+result is invented. A checked static debit receipt belongs to that exact
+source. Charged native reload branches enter after the actual subtraction,
+then poll again; uncharged sources retain normal debit on original execution.
+The static receipt cannot skip interpreter debit: the runtime must join it to
+the real exit, exact binding lease and consumed RunLease to mint a one-use
+resume permit. Invalid entry refusal is scalar-only and uncharged. Completed
+returns have no before-instruction resume certificate. The new join does not
+reinterpret V1 whole-operation descriptors, select a persistent product or
+activate generated entry.
+
 ## Out of scope
 
 ### Out of domain
