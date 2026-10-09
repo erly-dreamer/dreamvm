@@ -1,9 +1,10 @@
 //! Detached persistent map for the currently portable root universe.
 //!
-//! This module is a private production precursor. It owns no process word and
-//! exposes no runtime facade. The store admits only portable immediates and
-//! sealed local Fragment roots for tuples, native records, dormant Fun values,
-//! cons cells, finite floats, canonical bignums, legacy resources, ordinary
+//! This module owns the current persistent-map semantic store. It owns no
+//! process word and exposes no runtime facade. The store admits portable
+//! immediates and sealed local Fragment roots for tuples, native records,
+//! dormant Fun values,
+//! cons cells, finite floats, canonical bignums, resources, ordinary
 //! VM-local and manifest-joined External identities, manifest-joined local
 //! MagicRef numeric shells, and validated binary or bit binary windows from one
 //! exact VM. Structurally sealed Fragment flat-map and
@@ -21,12 +22,14 @@ pub use owned_comparison::{
     OwnedTermValueProjectionProgress,
 };
 
+use allocator_api2::{boxed::Box as ControlBox, vec::Vec as ControlVec};
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
 use core::hash::BuildHasherDefault;
 use core::hash::{Hash, Hasher};
 use core::mem::{align_of, size_of, size_of_val};
+use dreamvm_alloc::{OriginAllocator, capture_allocator};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -93,7 +96,7 @@ impl FixedMapKeyState {
 /// Closed family inventory used by persistent-map admission.
 ///
 /// This enum carries no term or owner. Its exhaustive match keeps the admitted
-/// universe explicit without depending on the temporary legacy family bridge.
+/// universe explicit at the current semantic boundary.
 /// `MagicRef` names the real term family; the live manifest projection still
 /// rejects external identity provenance during complete semantic validation,
 /// before hashing, comparison, or publication. Flat-map and raw-HAMT pair
@@ -576,6 +579,80 @@ where
         Some(budget) => budget.reserve_table(table, additional, stage),
         None => reserve_semantic_table(table, additional, stage),
     }
+}
+
+fn reserve_schedule_vec_with_budget<T>(
+    values: &mut ScheduleVec<T>,
+    additional: usize,
+    exact: bool,
+    stage: &'static str,
+    budget: Option<&SemanticWorkspaceBudget>,
+) -> Result<(), PersistentMapRejection> {
+    let required = values
+        .len()
+        .checked_add(additional)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    if required <= values.capacity() {
+        return Ok(());
+    }
+    let old_capacity = values.capacity();
+    if let Some(budget) = budget {
+        let amortized_capacity = old_capacity
+            .checked_mul(2)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        budget.preflight_growth(
+            old_capacity,
+            required.max(amortized_capacity).max(4),
+            size_of::<T>(),
+        )?;
+    }
+    semantic_reserve_attempt(stage)?;
+    if exact {
+        values.try_reserve_exact(additional)
+    } else {
+        values.try_reserve(additional)
+    }
+    .map_err(|_| PersistentMapRejection::Storage { stage })?;
+    if let Some(budget) = budget {
+        budget.commit_growth(old_capacity, values.capacity(), size_of::<T>())?;
+    }
+    Ok(())
+}
+
+fn reserve_schedule_table_with_budget<K, V>(
+    table: &mut ScheduleTable<K, V>,
+    additional: usize,
+    stage: &'static str,
+    budget: Option<&SemanticWorkspaceBudget>,
+) -> Result<(), PersistentMapRejection>
+where
+    K: Eq + Hash,
+{
+    let required = table
+        .len()
+        .checked_add(additional)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    if required <= table.capacity() {
+        return Ok(());
+    }
+    let old_capacity = table.capacity();
+    if let Some(budget) = budget {
+        let authorized_capacity = required
+            .max(4)
+            .checked_next_power_of_two()
+            .and_then(|capacity| capacity.checked_mul(2))
+            .map(|capacity| capacity.max(old_capacity))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        budget.preflight_growth(old_capacity, authorized_capacity, size_of::<(K, V)>())?;
+    }
+    semantic_reserve_attempt(stage)?;
+    table
+        .try_reserve(additional)
+        .map_err(|_| PersistentMapRejection::Storage { stage })?;
+    if let Some(budget) = budget {
+        budget.commit_growth(old_capacity, table.capacity(), size_of::<(K, V)>())?;
+    }
+    Ok(())
 }
 
 /// One lexical known-payload authority for a prepared semantic operation.
@@ -3802,17 +3879,17 @@ pub(super) struct CanonicalFragmentMapScheduleReport {
 /// retains no Fragment, manifest, Store, lease, or payload owner.
 pub(super) struct CanonicalFragmentMapSchedule {
     identity: UniqueFragmentIdentity,
-    maps: Box<[ResolvedFragmentRoot]>,
-    map_indices: SemanticTable<ResolvedFragmentRoot, usize>,
-    orders: Box<[CanonicalFragmentMapOrder]>,
-    pair_indices: Box<[usize]>,
+    maps: ScheduleBox<ResolvedFragmentRoot>,
+    map_indices: ScheduleTable<ResolvedFragmentRoot, usize>,
+    orders: ScheduleBox<CanonicalFragmentMapOrder>,
+    pair_indices: ScheduleBox<usize>,
     /// OTP Flat-map order for physical import and nested loader comparisons.
     ///
     /// Ordinary map comparison, hashing, and enumeration continue to use
     /// `pair_indices`. Physical Flat descriptor copies use this sibling order,
     /// as do the virtual arrays observed by `beam_load_map_key_sort` fallback.
-    loader_pair_indices: Box<[usize]>,
-    postorder: Box<[usize]>,
+    loader_pair_indices: ScheduleBox<usize>,
+    postorder: ScheduleBox<usize>,
     report: CanonicalFragmentMapScheduleReport,
 }
 
@@ -4512,10 +4589,16 @@ struct FragmentOpaquePersistentMap {
 struct FragmentMapScheduleView<'plan> {
     identity: UniqueFragmentIdentity,
     maps: &'plan [ResolvedFragmentRoot],
-    map_indices: &'plan SemanticTable<ResolvedFragmentRoot, usize>,
+    map_indices: FragmentMapIndexView<'plan>,
     orders: &'plan [CanonicalFragmentMapOrder],
     pair_indices: &'plan [usize],
     loader_pair_indices: &'plan [usize],
+}
+
+#[derive(Clone, Copy)]
+enum FragmentMapIndexView<'plan> {
+    Canonical(&'plan ScheduleTable<ResolvedFragmentRoot, usize>),
+    Incremental(&'plan SemanticTable<ResolvedFragmentRoot, usize>),
 }
 
 impl<'plan> FragmentMapScheduleView<'plan> {
@@ -4523,7 +4606,7 @@ impl<'plan> FragmentMapScheduleView<'plan> {
         Self {
             identity: plan.identity,
             maps: &plan.maps,
-            map_indices: &plan.map_indices,
+            map_indices: FragmentMapIndexView::Canonical(&plan.map_indices),
             orders: &plan.orders,
             pair_indices: &plan.pair_indices,
             loader_pair_indices: &plan.loader_pair_indices,
@@ -4531,7 +4614,10 @@ impl<'plan> FragmentMapScheduleView<'plan> {
     }
 
     fn map_index(&self, object: ResolvedFragmentRoot) -> Option<usize> {
-        self.map_indices.get(&object).copied()
+        match self.map_indices {
+            FragmentMapIndexView::Canonical(indices) => indices.get(&object).copied(),
+            FragmentMapIndexView::Incremental(indices) => indices.get(&object).copied(),
+        }
     }
 
     fn order(&self, map: usize) -> Option<CanonicalFragmentMapOrder> {
@@ -8203,6 +8289,18 @@ fn semantic_compare(
 }
 
 type SemanticTable<K, V> = HashMap<K, V, BuildHasherDefault<MapKeyHasher64>>;
+
+// The canonical Fragment schedule retains only graph-control coordinates.
+// Its owner can outlive the preparation scope, so each buffer retains the
+// allocator captured at creation instead of consulting ambient context on drop.
+type ScheduleVec<T> = ControlVec<T, OriginAllocator>;
+type ScheduleBox<T> = ControlBox<[T], OriginAllocator>;
+type ScheduleTable<K, V> =
+    hashbrown::HashMap<K, V, BuildHasherDefault<MapKeyHasher64>, OriginAllocator>;
+
+fn new_schedule_table<K, V>(allocator: &OriginAllocator) -> ScheduleTable<K, V> {
+    hashbrown::HashMap::with_hasher_in(BuildHasherDefault::default(), allocator.clone())
+}
 
 /// Bound for the reusable semantic graph workspace only.
 ///
@@ -12693,8 +12791,8 @@ fn stable_sort_indices(
 }
 
 fn register_fragment_map(
-    maps: &mut Vec<ResolvedFragmentRoot>,
-    indices: &mut SemanticTable<ResolvedFragmentRoot, usize>,
+    maps: &mut ScheduleVec<ResolvedFragmentRoot>,
+    indices: &mut ScheduleTable<ResolvedFragmentRoot, usize>,
     object: ResolvedFragmentRoot,
     budget: Option<&SemanticWorkspaceBudget>,
 ) -> Result<usize, PersistentMapRejection> {
@@ -12707,8 +12805,8 @@ fn register_fragment_map(
     if let Some(index) = indices.get(&object).copied() {
         return Ok(index);
     }
-    reserve_semantic_vec_with_budget(maps, 1, false, "Fragment map semantic loci", budget)?;
-    reserve_semantic_table_with_budget(indices, 1, "Fragment map semantic locus index", budget)?;
+    reserve_schedule_vec_with_budget(maps, 1, false, "Fragment map semantic loci", budget)?;
+    reserve_schedule_table_with_budget(indices, 1, "Fragment map semantic locus index", budget)?;
     let index = maps.len();
     maps.push(object);
     indices.insert(object, index);
@@ -13218,7 +13316,7 @@ impl OwnedSemanticMapOrderBuilder {
         Ok(FragmentMapScheduleView {
             identity: edge.identity(),
             maps: &self.discovery.maps,
-            map_indices: &self.discovery.map_indices,
+            map_indices: FragmentMapIndexView::Incremental(&self.discovery.map_indices),
             orders: &self.orders,
             pair_indices: &self.pair_indices,
             loader_pair_indices: &self.loader_pair_indices,
@@ -17103,6 +17201,31 @@ fn finish_semantic_exact_box<T>(
     Ok(exact.into_boxed_slice())
 }
 
+fn finish_schedule_exact_box<T>(
+    values: ScheduleVec<T>,
+    stage: &'static str,
+    budget: Option<&SemanticWorkspaceBudget>,
+) -> Result<ScheduleBox<T>, PersistentMapRejection> {
+    if values.len() == values.capacity() {
+        return Ok(values.into_boxed_slice());
+    }
+    let expected = values.len();
+    let replaced_payload_bytes = values
+        .capacity()
+        .checked_mul(size_of::<T>())
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let mut exact = ScheduleVec::new_in(values.allocator().clone());
+    reserve_schedule_vec_with_budget(&mut exact, expected, true, stage, budget)?;
+    if exact.capacity() != expected {
+        return Err(PersistentMapRejection::Storage { stage });
+    }
+    exact.extend(values);
+    if let Some(budget) = budget {
+        budget.release_known_payload_bytes(replaced_payload_bytes)?;
+    }
+    Ok(exact.into_boxed_slice())
+}
+
 fn record_exact_box_peak<T>(
     len: usize,
     capacity: usize,
@@ -17153,7 +17276,7 @@ struct FragmentMapScheduleReportInputs {
 
 struct UnreportedCanonicalFragmentMapSchedule {
     plan: CanonicalFragmentMapSchedule,
-    opaque_maps: Vec<FragmentOpaquePersistentMap>,
+    opaque_maps: ScheduleVec<FragmentOpaquePersistentMap>,
     report: FragmentMapScheduleReportInputs,
 }
 
@@ -17326,21 +17449,21 @@ fn fragment_map_schedule_report(
         .and_then(|bytes| bytes.checked_add(postbox_transient_bytes))
         .ok_or(PersistentMapRejection::CounterOverflow)?;
     let simultaneous_peak_known_payload_bytes = prebox_peak.max(postbox_peak);
-    let prebox_control_inline_bytes = size_of::<Vec<ResolvedFragmentRoot>>()
-        + size_of::<SemanticTable<ResolvedFragmentRoot, usize>>()
-        + size_of::<SemanticTable<ResolvedFragmentRoot, NestedVisitState>>()
-        + size_of::<Vec<FragmentMapDiscoveryFrame>>()
-        + size_of::<Vec<usize>>()
-        + size_of::<Vec<CanonicalFragmentMapOrder>>()
-        + size_of::<Vec<usize>>()
-        + size_of::<Vec<usize>>()
-        + size_of::<Vec<FragmentOpaquePersistentMap>>();
+    let prebox_control_inline_bytes = size_of::<ScheduleVec<ResolvedFragmentRoot>>()
+        + size_of::<ScheduleTable<ResolvedFragmentRoot, usize>>()
+        + size_of::<ScheduleTable<ResolvedFragmentRoot, NestedVisitState>>()
+        + size_of::<ScheduleVec<FragmentMapDiscoveryFrame>>()
+        + size_of::<ScheduleVec<usize>>()
+        + size_of::<ScheduleVec<CanonicalFragmentMapOrder>>()
+        + size_of::<ScheduleVec<usize>>()
+        + size_of::<ScheduleVec<usize>>()
+        + size_of::<ScheduleVec<FragmentOpaquePersistentMap>>();
     let postbox_control_inline_bytes = size_of::<CanonicalFragmentMapSchedule>()
-        + size_of::<SemanticTable<ResolvedFragmentRoot, NestedVisitState>>()
-        + size_of::<Vec<FragmentMapDiscoveryFrame>>()
-        + size_of::<Vec<usize>>()
-        + size_of::<Vec<usize>>()
-        + size_of::<Vec<usize>>();
+        + size_of::<ScheduleTable<ResolvedFragmentRoot, NestedVisitState>>()
+        + size_of::<ScheduleVec<FragmentMapDiscoveryFrame>>()
+        + size_of::<ScheduleVec<usize>>()
+        + size_of::<ScheduleVec<usize>>()
+        + size_of::<ScheduleVec<usize>>();
     Ok(CanonicalFragmentMapScheduleReport {
         semantic_work: inputs.semantic_work,
         schedule_inline_bytes: size_of::<CanonicalFragmentMapSchedule>(),
@@ -17480,18 +17603,19 @@ fn build_unreported_canonical_fragment_map_schedule(
 ) -> Result<UnreportedCanonicalFragmentMapSchedule, PersistentMapRejection> {
     let planner_budget = budget;
     let backing = owner.fragment_backing()?;
-    let mut maps = Vec::new();
-    let mut map_indices = SemanticTable::default();
-    let mut visit_states = SemanticTable::default();
-    let mut dfs = Vec::<FragmentMapDiscoveryFrame>::new();
-    let mut postorder = Vec::new();
-    let mut opaque_maps = Vec::new();
+    let allocator = capture_allocator();
+    let mut maps = ScheduleVec::new_in(allocator.clone());
+    let mut map_indices = new_schedule_table(&allocator);
+    let mut visit_states = new_schedule_table(&allocator);
+    let mut dfs = ScheduleVec::<FragmentMapDiscoveryFrame>::new_in(allocator.clone());
+    let mut postorder = ScheduleVec::new_in(allocator.clone());
+    let mut opaque_maps = ScheduleVec::new_in(allocator.clone());
     let mut opaque_semantic_known_payload_bytes = 0usize;
     for &root in roots {
         if visit_states.get(&root).copied() == Some(NestedVisitState::Done) {
             continue;
         }
-        reserve_semantic_table_with_budget(
+        reserve_schedule_table_with_budget(
             &mut visit_states,
             1,
             "Fragment map discovery visits",
@@ -17504,7 +17628,7 @@ fn build_unreported_canonical_fragment_map_schedule(
         ) {
             if owner.is_opaque_persistent_map(root)? {
                 if capture_opaque_maps {
-                    reserve_semantic_vec_with_budget(
+                    reserve_schedule_vec_with_budget(
                         &mut opaque_maps,
                         1,
                         true,
@@ -17528,7 +17652,7 @@ fn build_unreported_canonical_fragment_map_schedule(
                 register_fragment_map(&mut maps, &mut map_indices, root, planner_budget)?;
             }
         }
-        reserve_semantic_vec_with_budget(
+        reserve_schedule_vec_with_budget(
             &mut dfs,
             1,
             false,
@@ -17550,7 +17674,7 @@ fn build_unreported_canonical_fragment_map_schedule(
                         let child = backing.resolve_reference(reference)?;
                         match visit_states.get(&child).copied() {
                             None => {
-                                reserve_semantic_table_with_budget(
+                                reserve_schedule_table_with_budget(
                                     &mut visit_states,
                                     1,
                                     "Fragment map discovery visits",
@@ -17563,7 +17687,7 @@ fn build_unreported_canonical_fragment_map_schedule(
                                 ) {
                                     if owner.is_opaque_persistent_map(child)? {
                                         if capture_opaque_maps {
-                                            reserve_semantic_vec_with_budget(
+                                            reserve_schedule_vec_with_budget(
                                                 &mut opaque_maps,
                                                 1,
                                                 true,
@@ -17601,7 +17725,7 @@ fn build_unreported_canonical_fragment_map_schedule(
                                         )?;
                                     }
                                 }
-                                reserve_semantic_vec_with_budget(
+                                reserve_schedule_vec_with_budget(
                                     &mut dfs,
                                     1,
                                     false,
@@ -17635,7 +17759,7 @@ fn build_unreported_canonical_fragment_map_schedule(
             dfs.pop();
             visit_states.insert(frame.object, NestedVisitState::Done);
             if let Some(map) = map_indices.get(&frame.object).copied() {
-                reserve_semantic_vec_with_budget(
+                reserve_schedule_vec_with_budget(
                     &mut postorder,
                     1,
                     false,
@@ -17648,8 +17772,8 @@ fn build_unreported_canonical_fragment_map_schedule(
     }
     let map_count = maps.len();
 
-    let mut orders = Vec::new();
-    reserve_semantic_vec_with_budget(
+    let mut orders = ScheduleVec::new_in(allocator.clone());
+    reserve_schedule_vec_with_budget(
         &mut orders,
         map_count,
         true,
@@ -17673,8 +17797,8 @@ fn build_unreported_canonical_fragment_map_schedule(
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         maximum_pair_count = maximum_pair_count.max(pair_count);
     }
-    let mut pair_indices = Vec::new();
-    reserve_semantic_vec_with_budget(
+    let mut pair_indices = ScheduleVec::new_in(allocator.clone());
+    reserve_schedule_vec_with_budget(
         &mut pair_indices,
         pair_total,
         true,
@@ -17682,8 +17806,8 @@ fn build_unreported_canonical_fragment_map_schedule(
         planner_budget,
     )?;
     pair_indices.resize(pair_total, 0);
-    let mut loader_pair_indices = Vec::new();
-    reserve_semantic_vec_with_budget(
+    let mut loader_pair_indices = ScheduleVec::new_in(allocator.clone());
+    reserve_schedule_vec_with_budget(
         &mut loader_pair_indices,
         pair_total,
         true,
@@ -17705,36 +17829,36 @@ fn build_unreported_canonical_fragment_map_schedule(
 
     let mut plan = CanonicalFragmentMapSchedule {
         identity: owner.fragment_identity(),
-        maps: finish_semantic_exact_box(maps, "Fragment map loci box", planner_budget)?,
+        maps: finish_schedule_exact_box(maps, "Fragment map loci box", planner_budget)?,
         map_indices,
-        orders: finish_semantic_exact_box(orders, "Fragment map order ranges box", planner_budget)?,
-        pair_indices: finish_semantic_exact_box(
+        orders: finish_schedule_exact_box(orders, "Fragment map order ranges box", planner_budget)?,
+        pair_indices: finish_schedule_exact_box(
             pair_indices,
             "Fragment map pair indices box",
             planner_budget,
         )?,
-        loader_pair_indices: finish_semantic_exact_box(
+        loader_pair_indices: finish_schedule_exact_box(
             loader_pair_indices,
             "Fragment loader map pair indices box",
             planner_budget,
         )?,
-        postorder: finish_semantic_exact_box(
+        postorder: finish_schedule_exact_box(
             postorder,
             "Fragment map postorder box",
             planner_budget,
         )?,
         report: CanonicalFragmentMapScheduleReport::default(),
     };
-    let mut current = Vec::new();
-    reserve_semantic_vec_with_budget(
+    let mut current = ScheduleVec::new_in(allocator.clone());
+    reserve_schedule_vec_with_budget(
         &mut current,
         maximum_pair_count,
         true,
         "Fragment map current order",
         planner_budget,
     )?;
-    let mut scratch = Vec::new();
-    reserve_semantic_vec_with_budget(
+    let mut scratch = ScheduleVec::new_in(allocator);
+    reserve_schedule_vec_with_budget(
         &mut scratch,
         maximum_pair_count,
         true,

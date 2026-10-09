@@ -46,9 +46,15 @@ new initialized tail words and record staging capture the current qualified
 destination context. All fitting tail constructors use that same storage route
 and the existing sole writer. Imported binary bytes, numeric payloads and
 escaping result-root cohorts keep their original owners and allocation routes.
-Nested descriptor payloads, semantic map schedules and final
+Nested descriptor payloads, unrelated semantic schedules and final
 B5/root owners retain their existing allocation routes. This adds no cache,
 value owner, runtime selector or memory-query certification.
+The canonical Fragment map schedule now captures one original allocator for
+its discovery tables, graph stack, order and sort scratch, and retained
+coordinate boxes. Its fixed hash semantics, checked semantic budget and
+complete traversal of non-map roots remain the same. Opaque Store payloads,
+imported roots and final Fragment owners retain their original allocation
+routes; the schedule does not certify the memory query.
 Incremental selected binary construction scopes its final byte reservation to
 Binary before retaining that same buffer through bounded copy and publication.
 Canonical atom-registry insertion scopes newly allocated text, entries, lookup
