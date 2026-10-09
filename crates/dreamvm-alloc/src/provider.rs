@@ -242,6 +242,45 @@ mod handles {
         }
     }
 
+    // SAFETY: every clone retains the same backend/origin. Exact-size blocks
+    // permit only their original layout; no larger usable extent is advertised.
+    // The default grow/shrink methods allocate before copying/freeing and leave
+    // the original unchanged on refusal, including changed alignment and zeroed
+    // growth. No final release consults TLS or reconstructs pointer provenance.
+    unsafe impl ApiAllocator for OriginAllocator {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            match self.provider {
+                Some(provider) => provider.allocate_direct(layout, self.origin.as_ref(), false),
+                None => match &self.origin {
+                    Some(origin) => origin.with_scope(|| Global.allocate(layout)),
+                    None => origin::host_scope(|| Global.allocate(layout)),
+                },
+            }
+        }
+
+        fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            match self.provider {
+                Some(provider) => provider.allocate_direct(layout, self.origin.as_ref(), true),
+                None => match &self.origin {
+                    Some(origin) => origin.with_scope(|| Global.allocate_zeroed(layout)),
+                    None => origin::host_scope(|| Global.allocate_zeroed(layout)),
+                },
+            }
+        }
+
+        unsafe fn deallocate(&self, pointer: NonNull<u8>, layout: Layout) {
+            // SAFETY: caller returns the original live block to the same cloned
+            // allocator with its fitting (here exact-size) layout.
+            unsafe {
+                match self.provider {
+                    Some(provider) => {
+                        provider.deallocate_direct(pointer, layout, self.origin.as_ref());
+                    }
+                    None => Global.deallocate(pointer, layout),
+                }
+            }
+        }
+    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -445,46 +484,6 @@ mod handles {
             assert_eq!(account.snapshot().live_bytes, values.capacity());
             drop(values);
             assert_eq!(account.snapshot().live_bytes, 0);
-        }
-    }
-
-    // SAFETY: every clone retains the same backend/origin. Exact-size blocks
-    // permit only their original layout; no larger usable extent is advertised.
-    // The default grow/shrink methods allocate before copying/freeing and leave
-    // the original unchanged on refusal, including changed alignment and zeroed
-    // growth. No final release consults TLS or reconstructs pointer provenance.
-    unsafe impl ApiAllocator for OriginAllocator {
-        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            match self.provider {
-                Some(provider) => provider.allocate_direct(layout, self.origin.as_ref(), false),
-                None => match &self.origin {
-                    Some(origin) => origin.with_scope(|| Global.allocate(layout)),
-                    None => origin::host_scope(|| Global.allocate(layout)),
-                },
-            }
-        }
-
-        fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            match self.provider {
-                Some(provider) => provider.allocate_direct(layout, self.origin.as_ref(), true),
-                None => match &self.origin {
-                    Some(origin) => origin.with_scope(|| Global.allocate_zeroed(layout)),
-                    None => origin::host_scope(|| Global.allocate_zeroed(layout)),
-                },
-            }
-        }
-
-        unsafe fn deallocate(&self, pointer: NonNull<u8>, layout: Layout) {
-            // SAFETY: caller returns the original live block to the same cloned
-            // allocator with its fitting (here exact-size) layout.
-            unsafe {
-                match self.provider {
-                    Some(provider) => {
-                        provider.deallocate_direct(pointer, layout, self.origin.as_ref());
-                    }
-                    None => Global.deallocate(pointer, layout),
-                }
-            }
         }
     }
 }

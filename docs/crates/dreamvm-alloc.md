@@ -130,8 +130,11 @@ allocator-aware buffers retain that provider and their original origin; its
 sealed forwarding entry points use the same backend and counters without an
 index entry. Opaque allocations keep the existing index. Final release needs
 no TLS, and before publication handles delegate to ordinary Global. The
-extension has no runtime consumer until its allocation, refusal, lifetime and
-strict-provenance qualification closes. It establishes no CPU benefit.
+extension passes isolated Clippy, the actual wrapped and unwrapped allocator
+laws, and pinned strict-provenance Miri, including exact-layout resize, refusal,
+cross-thread final release and TLS teardown. Its qualification feature can now
+be retired before safe private-buffer integration. It establishes no CPU
+benefit or ordinary memory-query support.
 
 The ordinary CLI must install the qualified provider around its actual chosen
 backend, obtain the real global observation probe, and certify complete
