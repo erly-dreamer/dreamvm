@@ -35680,6 +35680,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         {
                             return Err(ResidentStatelessBifFailure::Dispatch);
                         }
+                        if is_cookie_distribution_error && value.is_some() {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        }
                         let is_crypto_nif = matches!(
                             spec,
                             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
@@ -35734,10 +35737,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3, false),
                         };
                         let mut selected = Vec::new();
+                        let selected_args = if is_cookie_distribution_error {
+                            0
+                        } else {
+                            entry_arity as usize
+                        };
                         selected
-                            .try_reserve_exact(entry_arity as usize + usize::from(value.is_some()))
+                            .try_reserve_exact(selected_args + usize::from(value.is_some()))
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        for index in 0..entry_arity as usize {
+                        for index in 0..selected_args {
                             selected.push(
                                 task.interp.pin_resident_stateless_bif_argument(
                                     target, heap_scope, index,
@@ -35761,12 +35769,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let arity = entry_arity as usize;
                         let plan =
                             PreparedTermBuildPlan::build(selected.len(), move |builder, roots| {
-                                let mut args = builder.nil()?;
-                                for ordinal in (0..arity).rev() {
-                                    let argument =
-                                        selected_existing_build_root(builder, roots, ordinal)?;
-                                    args = builder.cons(argument, args)?;
-                                }
+                                let args = if is_cookie_distribution_error {
+                                    None
+                                } else {
+                                    let mut args = builder.nil()?;
+                                    for ordinal in (0..arity).rev() {
+                                        let argument =
+                                            selected_existing_build_root(builder, roots, ordinal)?;
+                                        args = builder.cons(argument, args)?;
+                                    }
+                                    Some(args)
+                                };
                                 let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
                                 let built_reason = if is_nif_error {
                                     selected_existing_build_root(builder, roots, 0)?
@@ -35826,7 +35839,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     let frame = builder.tuple(&[module, function, arity, location])?;
                                     builder.tuple(&[built_reason, frame])?
                                 } else if is_exit || is_crypto_nif || is_socket_invalid {
-                                    builder.tuple(&[built_reason, module, function, args])?
+                                    builder.tuple(&[
+                                        built_reason,
+                                        module,
+                                        function,
+                                        args.expect("non-cookie exception has argument roles"),
+                                    ])?
                                 } else {
                                     let error_module =
                                         builder.atom(erly_symbols::Atom::known(error_info_module))?;
@@ -35851,7 +35869,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             builder.atom(erly_symbols::Atom::known("module"))?;
                                         builder.singleton_map(key, error_module)?
                                     };
-                                    builder.tuple(&[built_reason, module, function, args, error_info])?
+                                    builder.tuple(&[
+                                        built_reason,
+                                        module,
+                                        function,
+                                        args.expect("non-cookie exception has argument roles"),
+                                        error_info,
+                                    ])?
                                 };
                                 builder.select_result(roles)
                             })
