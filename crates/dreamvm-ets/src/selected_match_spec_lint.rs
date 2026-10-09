@@ -1532,6 +1532,16 @@ mod tests {
             Err(SelectedMatchSpecDiagnosticNodeRejection::InvalidNode)
         ));
         let mut cursor = report.diagnostic_node_cursor(0).unwrap();
+        // Opening retains the source without allocating traversal scratch.
+        // Its first capacity request consumes no node or work budget.
+        assert!(matches!(
+            cursor.resume(1).unwrap(),
+            SelectedMatchSpecDiagnosticNodeProgress::NeedCapacity {
+                work_charged: 0,
+                required: 1,
+            }
+        ));
+        cursor.reserve_capacity(1).unwrap();
         match cursor.resume(1).unwrap() {
             SelectedMatchSpecDiagnosticNodeProgress::Ready {
                 work_charged,
