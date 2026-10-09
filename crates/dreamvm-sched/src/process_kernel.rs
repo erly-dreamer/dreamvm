@@ -62417,6 +62417,17 @@ impl ProcessKernel {
                 ))
             })
             .flatten();
+        let diagnose = std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() && {
+            static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+        };
+        if diagnose {
+            eprintln!(
+                "R5_RPC down_qualification target={target:?} request={ref_:?} origin={:?} wire={from:?}",
+                origin.as_ref().map(|(origin, _)| origin)
+            );
+        }
+
         let Some((origin, tagged)) = origin else {
             return SelectedInboundMonitorExitPublication::Settled {
                 retirement_incident: false,
@@ -62441,7 +62452,19 @@ impl ProcessKernel {
                 };
             }
         };
-        self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged)
+        let outcome =
+            self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged);
+        if diagnose {
+            let disposition = match &outcome {
+                SelectedInboundMonitorExitPublication::Settled { .. } => "settled",
+                SelectedInboundMonitorExitPublication::Retry => "retry",
+                SelectedInboundMonitorExitPublication::Fatal { .. } => "fatal",
+            };
+            eprintln!(
+                "R5_RPC down_publication target={target:?} request={ref_:?} outcome={disposition}"
+            );
+        }
+        outcome
     }
 
     /// Complete one monitor that was still waiting for distribution
