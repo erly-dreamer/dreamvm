@@ -11492,7 +11492,7 @@ fn install_pending_birth_terminal_token(
             root_plan,
         );
         let mut zero = None;
-        let installer = heap_scope.prepare_guarded_owned_term_term_build(
+        let installer = match heap_scope.prepare_guarded_owned_term_term_build(
             term_lease,
             &mut owned,
             &mut plan,
@@ -11503,9 +11503,9 @@ fn install_pending_birth_terminal_token(
                 zero = Some(zero_roots);
                 Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             },
-        );
-        let Ok(installer) = installer else {
-            return false;
+        ) {
+            Ok(installer) => installer,
+            Err(_) => return false,
         };
         let Ok(commit) = installer.install_recoverable() else {
             return false;
@@ -65402,7 +65402,7 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let mut retained_zero_roots = None;
-                let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                let installer = match heap_scope.prepare_guarded_owned_term_term_build(
                     term_lease,
                     &mut owned,
                     &mut plan,
@@ -65413,8 +65413,7 @@ impl ProcessKernel {
                         retained_zero_roots = Some(zero_roots);
                         Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                     },
-                );
-                let installer = match installer {
+                ) {
                     Ok(installer) => installer,
                     Err(
                         PreparationFailure::Inventory(_)
@@ -66320,22 +66319,25 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_fragment_root_install(term_lease, |admission| {
-                    let inventory = inventory.admit(admission).map_err(|_| ())?;
-                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                    retained_zero_roots = Some(zero_roots);
-                    Ok::<_, ()>(roots)
-                });
-                let prepared = match prepared {
-                    Ok(prepared) => prepared,
-                    Err(PreparationFailure::Inventory(_)) => {
-                        return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
-                    }
-                    Err(
-                        PreparationFailure::TermDomain(_)
-                        | PreparationFailure::RootScratchAllocationFailure,
-                    ) => return Err(ResumeFailure::new(ResumeFailureKind::Install, false)),
-                };
+                let prepared =
+                    match heap_scope.prepare_fragment_root_install(term_lease, |admission| {
+                        let inventory = inventory.admit(admission).map_err(|_| ())?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok::<_, ()>(roots)
+                    }) {
+                        Ok(prepared) => prepared,
+                        Err(PreparationFailure::Inventory(_)) => {
+                            return Err(ResumeFailure::new(
+                                ResumeFailureKind::RootInventory,
+                                false,
+                            ));
+                        }
+                        Err(
+                            PreparationFailure::TermDomain(_)
+                            | PreparationFailure::RootScratchAllocationFailure,
+                        ) => return Err(ResumeFailure::new(ResumeFailureKind::Install, false)),
+                    };
                 let retained_zero_roots = retained_zero_roots
                     .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
                 let (built, commit) = prepared
@@ -66455,7 +66457,7 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+                let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
                     term_lease,
                     owned,
                     plan,
@@ -66466,8 +66468,7 @@ impl ProcessKernel {
                         retained_zero_roots = Some(zero_roots);
                         Ok::<_, ()>(roots)
                     },
-                );
-                let prepared = match prepared {
+                ) {
                     Ok(prepared) => prepared,
                     Err(PreparationFailure::Inventory(_)) => {
                         return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
@@ -66975,7 +66976,7 @@ impl ProcessKernel {
             );
             let inventory = RunningRootInventory::new(scope, root_plan);
             let mut retained_zero_roots = None;
-            let prepared = heap_scope.prepare_term_build(
+            let prepared = match heap_scope.prepare_term_build(
                 term_lease,
                 plan,
                 root_map,
@@ -66986,8 +66987,7 @@ impl ProcessKernel {
                     retained_zero_roots = Some(zero_roots);
                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
-            );
-            let prepared = match prepared {
+            ) {
                 Ok(prepared) => prepared,
                 Err(PreparationFailure::Inventory(_)) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
@@ -67231,7 +67231,7 @@ impl ProcessKernel {
             );
             let inventory = RunningRootInventory::new(scope, root_plan);
             let mut retained_zero_roots = None;
-            let prepared = heap_scope.prepare_term_build(
+            let prepared = match heap_scope.prepare_term_build(
                 term_lease,
                 plan,
                 root_map,
@@ -67242,8 +67242,7 @@ impl ProcessKernel {
                     retained_zero_roots = Some(zero_roots);
                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
-            );
-            let prepared = match prepared {
+            ) {
                 Ok(prepared) => prepared,
                 Err(PreparationFailure::Inventory(_)) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
@@ -67375,7 +67374,7 @@ impl ProcessKernel {
             );
             let inventory = RunningRootInventory::new(scope, root_plan);
             let mut retained_zero_roots = None;
-            let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+            let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
                 term_lease,
                 owned,
                 plan,
@@ -67386,8 +67385,7 @@ impl ProcessKernel {
                     retained_zero_roots = Some(zero_roots);
                     Ok::<_, ()>(roots)
                 },
-            );
-            let prepared = match prepared {
+            ) {
                 Ok(prepared) => prepared,
                 Err(PreparationFailure::Inventory(_)) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
@@ -67502,7 +67500,7 @@ impl ProcessKernel {
             let mut outputs = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
             let term_count = metadata.term_count();
             let mut retained_zero_roots = None;
-            let prepared = heap_scope.prepare_same_vm_owned_term_cohort_install(
+            let prepared = match heap_scope.prepare_same_vm_owned_term_cohort_install(
                 term_lease,
                 terms,
                 |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
@@ -67513,8 +67511,7 @@ impl ProcessKernel {
                     retained_zero_roots = Some(zero_roots);
                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
-            );
-            let prepared = match prepared {
+            ) {
                 Ok(prepared) => prepared,
                 Err(PreparationFailure::OwnedTerm(
                     dreamvm_term::OwnedTermCohortPreparationRejection::AtomResolution(_),
@@ -86489,7 +86486,7 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, plan);
                 let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+                let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
                     term_lease,
                     vec![source],
                     import_plan,
@@ -86500,8 +86497,7 @@ impl ProcessKernel {
                         retained_zero_roots = Some(zero_roots);
                         Ok::<_, ()>(roots)
                     },
-                );
-                let prepared = match prepared {
+                ) {
                     Ok(prepared) => prepared,
                     Err(ImportPreparationFailure::Inventory(_))
                     | Err(ImportPreparationFailure::Build(_))
@@ -86647,7 +86643,7 @@ impl ProcessKernel {
                     );
                     let inventory = RunningRootInventory::new(scope, plan);
                     let mut retained_zero_roots = None;
-                    let prepared = heap_scope.prepare_term_build_with_pins(
+                    let prepared = match heap_scope.prepare_term_build_with_pins(
                         term_lease,
                         build_plan,
                         pins,
@@ -86658,8 +86654,7 @@ impl ProcessKernel {
                             retained_zero_roots = Some(zero_roots);
                             Ok::<_, ()>(roots)
                         },
-                    );
-                    let prepared = match prepared {
+                    ) {
                         Ok(prepared) => prepared,
                         Err(BuildPreparationFailure::Inventory(_))
                         | Err(BuildPreparationFailure::TermDomain(_))
@@ -86794,7 +86789,7 @@ impl ProcessKernel {
                     RootScope::split_rust_host(process, authorities, native_owner.reborrow());
                 let inventory = RustHostRootInventory::new(scope, plan);
                 let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+                let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
                     term_lease,
                     vec![source],
                     import_plan,
@@ -86805,8 +86800,7 @@ impl ProcessKernel {
                         retained_zero_roots = Some(zero_roots);
                         Ok::<_, ()>(roots)
                     },
-                );
-                let prepared = match prepared {
+                ) {
                     Ok(prepared) => prepared,
                     Err(ImportPreparationFailure::Inventory(_))
                     | Err(ImportPreparationFailure::Build(_))
@@ -86950,7 +86944,7 @@ impl ProcessKernel {
                     );
                     let inventory = RustHostRootInventory::new(scope, plan);
                     let mut retained_zero_roots = None;
-                    let prepared = heap_scope.prepare_term_build_with_pins(
+                    let prepared = match heap_scope.prepare_term_build_with_pins(
                         term_lease,
                         build_plan,
                         pins,
@@ -86961,8 +86955,7 @@ impl ProcessKernel {
                             retained_zero_roots = Some(zero_roots);
                             Ok::<_, ()>(roots)
                         },
-                    );
-                    let prepared = match prepared {
+                    ) {
                         Ok(prepared) => prepared,
                         Err(BuildPreparationFailure::Inventory(_))
                         | Err(BuildPreparationFailure::TermDomain(_))
@@ -87122,7 +87115,7 @@ impl ProcessKernel {
                         );
                         let inventory = RunningRootInventory::new(roots, plan);
                         let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+                        let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
                             term_lease,
                             vec![source],
                             import_plan,
@@ -87134,8 +87127,7 @@ impl ProcessKernel {
                                 retained_zero_roots = Some(zero_roots);
                                 Ok::<_, ()>(roots)
                             },
-                        );
-                        let prepared = match prepared {
+                        ) {
                             Ok(prepared) => prepared,
                             Err(
                                 ImportPreparationFailure::Inventory(_)
@@ -87249,7 +87241,7 @@ impl ProcessKernel {
                     );
                     let inventory = RunningRootInventory::new(roots, plan);
                     let mut retained_zero_roots = None;
-                    let prepared = heap_scope.prepare_term_build_with_pins(
+                    let prepared = match heap_scope.prepare_term_build_with_pins(
                         term_lease,
                         build_plan,
                         pins,
@@ -87260,8 +87252,7 @@ impl ProcessKernel {
                             retained_zero_roots = Some(zero_roots);
                             Ok::<_, ()>(roots)
                         },
-                    );
-                    let prepared = match prepared {
+                    ) {
                         Ok(prepared) => prepared,
                         Err(
                             BuildPreparationFailure::Inventory(_)
@@ -88573,7 +88564,7 @@ impl ProcessKernel {
             );
             let inventory = RunningRootInventory::new(scope, root_plan);
             let mut retained_zero_roots = None;
-            let installer = heap_scope.prepare_guarded_owned_term_term_build(
+            let installer = match heap_scope.prepare_guarded_owned_term_term_build(
                 term_lease,
                 &mut owned,
                 &mut plan,
@@ -88584,8 +88575,7 @@ impl ProcessKernel {
                     retained_zero_roots = Some(zero_roots);
                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
-            );
-            let installer = match installer {
+            ) {
                 Ok(installer) => installer,
                 Err(
                     PreparationFailure::Inventory(_)

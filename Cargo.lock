@@ -1850,6 +1850,8 @@ dependencies = [
 name = "dreamvm-gc"
 version = "0.8.0-dev"
 dependencies = [
+ "allocator-api2",
+ "dreamvm-alloc",
  "dreamvm-term",
  "erly-etf",
  "erly-symbols",
@@ -2350,6 +2352,7 @@ dependencies = [
 name = "dreamvm-sched"
 version = "0.8.0-dev"
 dependencies = [
+ "allocator-api2",
  "arc-swap",
  "core_affinity",
  "criterion",
