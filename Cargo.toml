@@ -5,6 +5,8 @@
 resolver = "3"
 members = [
     "crates/xtask",
+    # Isolated default-off allocation-origin provider qualification (ADR 0052).
+    "crates/dreamvm-alloc",
     "crates/dreamvm-term",
     "crates/dreamvm-atom-table",
     "crates/dreamvm-error",

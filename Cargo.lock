@@ -1221,6 +1221,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-alloc"
+version = "0.8.0-dev"
+
+[[package]]
 name = "dreamvm-atom-table"
 version = "0.8.0-dev"
 dependencies = [

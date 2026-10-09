@@ -94,6 +94,52 @@ jobs:
         run: mise exec -- just preflight
         working-directory: ${{ github.workspace }}
 
+  # ADR 0052 qualifies one inactive allocator-origin kernel. No runtime or
+  # facade enables this direct feature, and qualification is not selection.
+  allocation-origin-qualification:
+    name: allocation-origin qualification (dreamvm-alloc)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out dreamvm
+        uses: actions/checkout@v4
+
+      - name: Check out erly as sibling path dep
+        run: |
+          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
+            echo "ERROR: repository variable ERLY_REPO_URL is not set."
+            exit 1
+          fi
+          git clone --depth 1 \
+            "${{ vars.ERLY_REPO_URL }}" \
+            "${{ github.workspace }}/../erly"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pinned Rust nightly and Miri
+        uses: dtolnay/rust-toolchain@nightly-2026-01-19
+        with:
+          components: miri
+
+      - name: Check isolated provider, layout properties and refusal
+        run: |
+          cargo +stable clippy -p dreamvm-alloc --all-targets -- -D warnings
+          cargo +stable clippy -p dreamvm-alloc --all-targets \
+            --features allocation-origin-qualification -- -D warnings
+          cargo +stable test -p dreamvm-alloc --lib \
+            --features allocation-origin-qualification
+        working-directory: ${{ github.workspace }}
+
+      - name: Miri provenance, refusal and final-release conservation
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          cargo +nightly-2026-01-19 miri test -p dreamvm-alloc --lib \
+            --features allocation-origin-qualification
+        working-directory: ${{ github.workspace }}
+
   # ADR 0049 selects the ordinary B5 allocation kernel. This lane exercises
   # its ownership, Fragment, persistent-root, and strict-provenance proofs.
   region-set-b5-evidence:

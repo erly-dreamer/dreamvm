@@ -1,0 +1,19 @@
+[package]
+name = "dreamvm-alloc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+description = "Inactive qualification of allocation-origin observation"
+
+[features]
+default = []
+allocation-origin-qualification = []
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

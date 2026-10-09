@@ -2475,6 +2475,7 @@ fn cmd_check_rustler_oracle() -> Result<(), String> {
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 4: foundation crates above erly.
+        ("dreamvm-alloc", 4),
         ("dreamvm-term", 4),
         ("dreamvm-loader", 4),
         // Layer 5: subsystems built on dreamvm-term.

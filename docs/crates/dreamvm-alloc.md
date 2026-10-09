@@ -1,6 +1,6 @@
 # dreamvm-alloc
 
-Layer: 0 (no internal runtime dependencies).
+Layer: 4 (foundation above erly, with no internal runtime dependencies).
 
 ## Purpose
 
@@ -16,6 +16,12 @@ memory-query cut are open. The default crate exposes no allocation observer.
 The direct, default-off `allocation-origin-qualification` feature exposes only
 the candidate and its proof surface. No facade forwarding or runtime consumer
 may enable it before selection.
+
+The candidate header retains a dynamic atomic account through an `Arc` handle.
+Account metadata originates in Host scope. Header release consumes its handle
+exactly once, without consulting thread-local scope state. There is no global
+account registry or arbitrary callback. This is observer metadata, not a new
+owner of the allocated runtime value.
 
 One private `provider.rs` contains the audited raw allocation wrapper. All
 other code is safe. Preserve the original requested layout and record the
