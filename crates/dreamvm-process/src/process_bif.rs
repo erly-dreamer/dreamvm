@@ -2903,12 +2903,21 @@ mod selected_spawn_abandon_tests {
             .identity_domain()
             .mint_ref([20, 0, 0])
             .expect("unknown reference is local");
+        let peer_node = erly_symbols::NodeName::parse("peer@host").expect("peer name");
+        // A sent request retains the exact original physical connection epoch.
+        let connection = table
+            .identity_domain()
+            .prepare_node_entry(peer_node.as_atom().clone())
+            .expect("peer node entry")
+            .commit_pending()
+            .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+            .expect("peer connection");
         assert!(table.record_dist_spawn_reply_state(
             &requester,
             request_ref.clone(),
             crate::DistSpawnReplyState {
-                peer_node: erly_symbols::NodeName::parse("peer@host").expect("peer name"),
-                connection_epoch: None,
+                peer_node,
+                connection_epoch: Some(connection.epoch()),
                 reply_tag: dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
                     "spawn_reply",
                 )),
