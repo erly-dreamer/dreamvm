@@ -38,7 +38,9 @@ fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm
     ])
     .expect("portable parked receiver atoms");
     let module_locus = atom_image.locus_of(module.atom()).expect("module locus");
-    let function_locus = atom_image.locus_of(function.atom()).expect("function locus");
+    let function_locus = atom_image
+        .locus_of(function.atom())
+        .expect("function locus");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::LoopRec {
@@ -106,17 +108,20 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
     let mut schedulers = set.into_schedulers();
     let mut receiver = schedulers.remove(0);
     let mut sender = schedulers.remove(0);
-    let pid = spawn_parked_receiver(&mut receiver, suffix);
-    let sender_pid = spawn_parked_receiver(&mut sender, &format!("{suffix}_sender"));
-
-    fault_inject::arm(point, 8_192);
-    let start = Arc::new(Barrier::new(2));
+    // Resident admission and execution stay on each Store's original thread.
+    let start = Arc::new(Barrier::new(3));
+    let (receiver_ready_tx, receiver_ready_rx) = channel();
+    let (sender_ready_tx, sender_ready_rx) = channel();
     let (publication_tx, publication_rx) = channel();
     let receiver_start = Arc::clone(&start);
-    let expected_pid = pid.clone();
+    let receiver_suffix = suffix.to_owned();
     let receiver_thread = std::thread::Builder::new()
         .name(format!("pinned-fault-receiver-{suffix}"))
         .spawn(move || {
+            let expected_pid = spawn_parked_receiver(&mut receiver, &receiver_suffix);
+            receiver_ready_tx
+                .send(expected_pid.clone())
+                .expect("retain receiver admission lane");
             receiver_start.wait();
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut publication_complete = false;
@@ -145,11 +150,18 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
         })
         .expect("spawn receiver scheduler thread");
 
+    let target = receiver_ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receiver admission completes on its original worker");
     let sender_start = Arc::clone(&start);
-    let target = pid.clone();
+    let sender_suffix = format!("{suffix}_sender");
     let sender_thread = std::thread::Builder::new()
         .name(format!("pinned-fault-sender-{suffix}"))
         .spawn(move || {
+            let sender_pid = spawn_parked_receiver(&mut sender, &sender_suffix);
+            sender_ready_tx
+                .send(())
+                .expect("retain sender admission lane");
             sender_start.wait();
             sender
                 .host_op_sender()
@@ -180,6 +192,13 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
                 .expect("the receiver retains its publication completion lane");
         })
         .expect("spawn sender scheduler thread");
+
+    sender_ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sender admission completes on its original worker");
+    // Arm only after both original residents have parked, before publication.
+    fault_inject::arm(point, 8_192);
+    start.wait();
 
     sender_thread
         .join()
