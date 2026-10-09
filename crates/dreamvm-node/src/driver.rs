@@ -1094,6 +1094,21 @@ impl SelectedDistSpawnHead {
                 options,
                 arguments,
             } => {
+                if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+                    static EVENTS: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        eprintln!(
+                            "R5_RPC spawn_out peer={:?} request={:?} from={:?} mfa={:?}:{:?}/{}",
+                            identity.peer,
+                            identity.request_id,
+                            identity.from,
+                            identity.module,
+                            identity.function,
+                            identity.arity
+                        );
+                    }
+                }
                 let term_budget = match node.selected_dist_spawn_request_term_budget(
                     &identity.peer,
                     &identity.request_id,
@@ -1612,7 +1627,19 @@ impl SelectedDistSpawnReplyHead {
                     || Ok::<(), core::convert::Infallible>(()),
                 );
                 match commit {
-                    Ok(()) => SelectedDistSpawnReplyStage::Installed { peer },
+                    Ok(()) => {
+                        if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+                            static EVENTS: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                                eprintln!(
+                                    "R5_RPC reply_installed peer={:?} request={:?} child={:?} monitor={} requester={:?}",
+                                    peer, request_ref, entry.result, entry.monitor_setup, requester
+                                );
+                            }
+                        }
+                        SelectedDistSpawnReplyStage::Installed { peer }
+                    },
                     Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::NoConnection {
                         frame,
                         ..

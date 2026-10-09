@@ -1207,6 +1207,17 @@ pub(crate) fn prepare_dist_event_for_recipient(
             ref_,
             reason,
         } => {
+            if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+                static EVENTS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    eprintln!(
+                        "R5_RPC down_in from={:?} to={:?} request={:?}",
+                        from, to, ref_
+                    );
+                }
+            }
+
             let from = match from {
                 MonitorTarget::Pid(p) => DistMonitorObject::Pid(admitted_external_pid(
                     p.clone(),
@@ -1391,6 +1402,16 @@ pub(crate) fn prepare_dist_event_for_recipient(
             options,
             ..
         } => {
+            if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+                static EVENTS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    eprintln!(
+                        "R5_RPC spawn_in request={:?} from={:?} mfa={:?}:{:?}/{}",
+                        request_id, from, module, function, arity
+                    );
+                }
+            }
             let request_id = admitted_external_ref(
                 request_id.clone(),
                 identity_domain,

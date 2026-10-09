@@ -4028,6 +4028,12 @@ impl DreamNode {
         reason: OwnedTerm,
         trace_token: Option<OwnedSeqTraceToken>,
     ) -> Result<ReverseExitPeerFailures, NodeCoordError> {
+        if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+            static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                eprintln!("R5_RPC exit_fanout pid={:?} peers={}", pid, self.pool.len());
+            }
+        }
         let reason_etf = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
         let generation = trace_token
             .as_ref()
