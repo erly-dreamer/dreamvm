@@ -875,7 +875,7 @@ impl Vm {
             .context(dreamvm_alloc::AllocationCategory::Code)
             .enter();
         let module_repr = dreamvm_loader::load_beam(path)?;
-        let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
+        let dream_module = dreamvm_ir::lower(&module_repr, &*self.bif_table)?;
         // Intern the module name to get the AtomIndex key. The name comes from
         // a loaded `.beam`; a cap/length failure here is a typed error, never
         // a VM panic (resilience.md `unwrap` discipline).
@@ -905,7 +905,7 @@ impl Vm {
             .context(dreamvm_alloc::AllocationCategory::Code)
             .enter();
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
-        let dream_module = dreamvm_ir::lower(&module_repr, &self.bif_table)?;
+        let dream_module = dreamvm_ir::lower(&module_repr, &*self.bif_table)?;
         let name_idx = self.seed.atom_table.intern(module_repr.name.as_str())?;
         self.seed
             .modules
