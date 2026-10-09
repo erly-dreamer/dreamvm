@@ -4028,7 +4028,7 @@ impl DreamNode {
         reason: OwnedTerm,
         trace_token: Option<OwnedSeqTraceToken>,
     ) -> Result<ReverseExitPeerFailures, NodeCoordError> {
-        if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
+        if !self.pool.is_empty() && std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
             static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 eprintln!("R5_RPC exit_fanout pid={:?} peers={}", pid, self.pool.len());
