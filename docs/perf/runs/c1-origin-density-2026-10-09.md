@@ -1,4 +1,4 @@
-# Ordinary allocation-provider density check
+# Ordinary allocation-provider density qualification
 
 The existing guarded process-density harness runs the committed
 `spawn_idle.beam` on the ordinary default dev CLI and pinned OTP 29.0.5.
@@ -21,13 +21,59 @@ material population-proportional increase, not a new startup floor.
 
 The first 100,000-worker DREAM attempt stops when the next bounded increment
 projects child RSS at 8192.7 MiB, above the unchanged 8192 MiB cap. It supplies
-no completed population estimate. The campaign remains failed and cannot
+no completed population estimate. That campaign fails and cannot
 authorize the C1 resource gate. No guard, oracle or cap is relaxed.
 
-The next diagnosis must distinguish live runtime blocks, observer-index
-retention and allocator retention. The current observations do not identify
-which mechanism causes the increase. They do not establish an exact peak,
-shrink ratio or general backlog envelope.
+## Correction and completed qualification
+
+Source and executable inspection identifies an inline optional match-spec
+control owner in every process, including idle workers with no active
+match-spec operation. Its complete cold state now uses fallible lazy boxed
+storage. Admission reserves before generation advancement or publication;
+failure preserves the original source, roots and trace state. Root visitation,
+stage transitions and final retirement retain the same owner contract.
+
+Affected interpreter and CLI tests, including original real-BEAM match-spec
+and Dialyzer fixtures, pass after the correction. Interpreter clippy and
+workspace formatting also pass. The earlier full serialized preflight passes
+all required stages; these affected checks qualify the subsequent private
+storage correction without repeating unaffected suites.
+
+The first corrected campaign supplies a valid 10,000-worker DREAM observation
+of 70.702 KiB/worker, but its large leg is invalidated by host memory pressure
+(full PSI fraction 0.017410 exceeds 0.010000). It supplies no accepted
+100,000-worker estimate. Scoped `POSIX_FADV_DONTNEED` advice on compiled
+dependency files reclaims cache pages before the retry, without deleting build
+files or dropping the global cache. Source, executable and guards stay fixed.
+
+The retry completes every adjacent matched pair. All child observations pass
+readiness, single-scheduler topology, exact process conservation, memory,
+pressure, swap and cleanup checks; all matched blocks pass their whole-block
+health checks. Source and executable identities are unchanged throughout,
+and the worktree remains clean during measurement. Raw evidence remains
+outside Git.
+
+| Workers | Repetition | Runtime order | DREAM PSS KiB/worker | OTP PSS KiB/worker |
+| ---: | ---: | --- | ---: | ---: |
+| 10,000 | 1 | dream, otp | 72.47640 | 2.81120 |
+| 100,000 | 1 | otp, dream | 71.94036 | 2.59536 |
+| 10,000 | 2 | otp, dream | 72.65680 | 2.81120 |
+| 100,000 | 2 | dream, otp | 71.99920 | 2.59524 |
+| 10,000 | 3 | dream, otp | 72.67240 | 2.81000 |
+| 100,000 | 3 | otp, dream | 72.00048 | 2.59524 |
+
+RSS and PSS marginals agree in each pair. DREAM medians are 72.65680 and
+71.99920 KiB/worker at the small and large populations, respectively. These
+remain above the preceding campaign's 64.63080 and 64.06696 KiB/worker and
+well above OTP. No comparative memory-performance claim follows.
+
+The completed ordinary-product campaign closes the unchanged 8 GiB physical
+population cap. Existing integrated ownership and lifetime laws separately
+cover conservative simultaneous allocation, finite backlog release, live-root
+decrease without backing growth, and final release after owner death.
+Together they qualify the file 02 resource boundary. This does not establish
+exact instantaneous RSS peaks, comparative shrink ratios or general backlog
+policy; further policy work remains governed by ADR 0051.
 
 ## Replay
 

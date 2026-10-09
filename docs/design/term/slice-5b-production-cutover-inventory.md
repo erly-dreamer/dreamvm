@@ -1,14 +1,14 @@
 # Slice 5b production cutover inventory
 
-Status: ordinary C1 defaults are switched; integrated validation and file 02
-acceptance remain open.
+Status: file 02 accepted. Ordinary C1 defaults use the sole selected term,
+heap and root authority on the production C3 resident base.
 
 ADRs 0049 and 0051 select one coallocated B5 owner and the safe production
 collector. The incompatible owning-term implementation, migration selector,
 rejected B4 implementation, and attachment precursor are deleted. Repository
-history retains the comparison. This inventory describes the current authority
-and its closure obligations; it does not declare the integrated candidate
-accepted.
+history retains the comparison. This inventory records the accepted authority
+and the ownership, refusal, lifetime and resource contracts its consumers must
+continue to preserve.
 
 ## Outcome
 
@@ -185,10 +185,10 @@ The following work remains outside file 02 acceptance:
 None permits an old carrier, alternate root mint, attachment arm, or unconverted
 durable boundary in the ordinary product.
 
-## Authority-switch dependencies
+## Accepted authority contracts
 
-The source switch is complete. Integrated acceptance remains open until the
-current candidate satisfies the following unique obligations:
+The source switch and file 02 validation are complete. The ordinary composition
+preserves these contracts:
 
 1. Exact-domain, owner, publication, and three-clock validation; stale and
    foreign refusal; source-preserving movement and rollback.
@@ -200,13 +200,38 @@ current candidate satisfies the following unique obligations:
    close, owner death, failed installation, and hostile payload destruction.
 5. Real pinned-OTP behavior for execution, signals, mailbox priority, BIF
    errors, ETF, cross-VM transfer, and public Rust boundaries.
-6. Current heap-only density and complete retained-memory accounting, including
-   major/full collection peak and shrink, descriptors, maps, Fragments,
-   backlogs, recipes, manifests, and post-owner-death floors.
+6. Current heap-only density satisfies the unchanged guarded process-population
+   cap. Retained-memory conservation includes exact physical B5 source and
+   candidate extents, conservative simultaneous-space bounds, descriptors,
+   maps, Fragments, finite shared backlogs, recipes, manifests, live-root
+   decrease without backing growth and final release after owner death.
+   Requested-block attribution does not replace physical cap or lifetime proof.
 7. Deletion and feature-graph proof: one runtime authority, no compatibility
    root shim, no old carrier or collector, and generated entry still rejected.
-8. The affected checks, integrated gate, workspace nextest, and final serialized
-   preflight required by the working loop.
+8. Affected ownership and pinned-OTP checks, integrated gate, workspace nextest
+   and serialized preflight validate the authority composition. Subsequent
+   affected interpreter, CLI and lint checks and fresh guarded density qualify
+   the complete cold match-spec owner correction, retaining unaffected
+   preflight evidence.
 
-Historical lower proofs remain in the migration design and experiment records;
-they do not substitute for validation of the assembled ordinary product.
+The selected scheduler inbox lifetime laws preserve the same admitted source
+and candidate through collection preparation, commit and original-source
+retirement. Their gross-allocation overlap bound is conservative, not an exact
+instantaneous peak or RSS observation. Finite shared-binary backlog and nested
+map/manifest laws retain detached output after scheduler death and require
+all scope-born allocation to balance after its final release. Live-root shrink
+must not grow requested backing; ordinary full collection keeps its admitted
+reserve rather than promising a comparative compaction ratio.
+
+The fresh ordinary-product campaign uses the existing guarded density harness
+at 10,000 and 100,000 workers with the unchanged 8 GiB cap and validation guards.
+The [current density report](../../perf/runs/c1-origin-density-2026-10-09.md)
+records that qualification. Historical lower proofs remain in the migration
+design and experiment records; they do not substitute for the assembled
+ordinary product's physical cap and ownership evidence.
+
+Exact RSS peaks, general comparative backlog envelopes, shrink ratios and
+further placement or allocation policy are unclaimed and separately governed
+under ADR 0051. They do not defer a missing owner, weaken a concrete resource
+cap or permit duplicate charge or incomplete final release. File 02 stops at
+this boundary; the later work above remains separate.

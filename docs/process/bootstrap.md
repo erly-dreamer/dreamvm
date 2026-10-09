@@ -50,13 +50,23 @@ the reasoning and boundaries in more detail.
 the backlog or crate scope documents own unfinished work. Do not reconstruct a
 session log in the plan.
 
-The active file 02 closeout is C1 work on the production C3 resident base. The
-selected process heap and root inventory are now wired into ordinary runtime
-defaults. Close the remaining holder and terminal gaps, delete the replaced
-owning-term, collector, callback, selector, and fallback authority, then
-validate the integrated result. The default switch alone does not accept C1.
-Stop before file 03 `ProcessHome`, later resident movement, or C5 native
-execution.
+File 02 is accepted at the C1 authority and deletion boundary on the
+production C3 resident base. Ordinary execution uses the sole B5 process heap,
+complete root inventory, canonical Fragment transfer, resident and RunLease
+contracts. The replaced owning-term, collector, callback, selector, and
+fallback authorities are deleted. Integrated gate, workspace tests and
+serialized preflight validate the authority composition and its pinned-OTP
+behavior. Subsequent affected
+interpreter, CLI, lint and density checks qualify the complete match-spec
+owner cold-storage correction; acceptance reuses the unaffected preflight
+evidence.
+
+Ordinary CLI run and daemon accounts use the qualified global allocation
+provider and original-owner contexts. `erlang:memory` reports live requested
+blocks without double-charging shared imports. Independent embedded runtimes
+remain unsupported unless actual global observation and complete adapter
+contexts are certified. File 02 stops here; file 03 `ProcessHome`, later
+resident movement, C2 policy and C5 native execution remain separate work.
 
 ## Environment
 

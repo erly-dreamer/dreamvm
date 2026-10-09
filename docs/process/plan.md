@@ -17,7 +17,7 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
-### Rust and BEAM process convergence - selected, parked behind file 02
+### Rust and BEAM process convergence - awaiting ProcessHome and native execution
 
 ADR 0045 selects ordinary MFA and fun invocation from a live native process as
 an execution-mode transition of that same process. Rust and BEAM therefore
@@ -27,10 +27,11 @@ remain different operations.
 
 Production still routes native apply through fresh transient processes, and
 async and thread homes still use `TaskBridge` as a second message owner. That
-later convergence will consume C1 after its closeout and the already-production
-C3 base, plus file 03 `ProcessHome` and C5 work. It is not part of the file 02
-closeout and must not reopen C1 or pull parent publication, native homes, or
-generated execution into the default heap and root switch. Public guides
+later convergence consumes accepted C1 and the production C3 base, while its
+own file 03 `ProcessHome` and C5 activation gates remain open. It is outside
+the accepted file 02 boundary and must not reopen C1 or fold parent publication,
+native homes or generated execution into the completed heap and root cut.
+Public guides
 continue to describe current helper behavior until its own activation and
 bridge-deletion gates pass. See the
 [process-convergence plan](../plans/rust-beam-process-convergence.md) and its
@@ -119,54 +120,45 @@ before quiet-host baselines, and keeps AOT private as a deterministic
 inspection surface shared with JIT. See the
 [OTP performance gap closure plan](../plans/otp-performance-gap-closure.md).
 
-### Runtime architecture ceiling removal - active C1 closeout
+### Runtime architecture ceiling removal - file 02 accepted
 
-The remaining file 02 work is a C1 closeout, not another prototype program.
-C3's resident authority is already in production: scheduler-local
-`ResidentStore`, exact `RunLease`, membership, terminal removal, and selected
-`ArrivalIngress` own their live boundaries. Owner-granted movement,
-restamping, consuming transfer, and balancing policy are later work and do not
-belong to this closeout.
+File 02 closes C1 on the production C3 resident base. Scheduler-local
+`ResidentStore`, exact `RunLease`, membership, terminal removal and selected
+`ArrivalIngress` own their boundaries. The sole B5 `ProcessHeap`, opaque
+`ExecutionWord`, complete scheduler `RootInventory`, destination-owned build
+and collection transactions and canonical Fragment transfer are ordinary
+runtime and facade defaults.
 
-C1's selected composition has the chosen B5 `ProcessHeap`, opaque
-`ExecutionWord` roots, complete scheduler `RootInventory`,
-destination-owned build and collection transactions, and canonical Fragment
-transfer. The selected composition is now wired into ordinary runtime and
-facade defaults. The incompatible owning-`Term`, `OffHeapTerm`, old collector,
-and temporary migration feature are removed. Remaining terminal and build
-joins and integrated validation must pass before file 02 can be accepted.
+Complete producer-holder-consumer cuts preserve unrestricted graphs, exact
+roots and manifests, source-preserving refusal, once-only retirement and
+pinned-OTP effects. The incompatible owning-term collector and carriers,
+migration selectors, replaced callback and fallback authorities and legacy
+generated product admission are deleted. Generated execution stays disabled;
+a rejection-only product tag does not retain an execution backend.
 
-Finish C1 through direct, complete producer-holder-consumer cuts. Acceptance
-must cover every reachable durable process value and root, including
-unrestricted graphs and the production map adapter, remaining Resource and Fun
-holders, binary and literal transfer, native and trap completion, messages,
-signals, distribution, timers, ETS, persistent terms, I/O, ports, sockets,
-configuration, tracing, registries, loader and code-server state, and public
-egress. Each cut removes the default callback, carrier, adapter, or fallback it
-replaces. Existing selected verticals are evidence for that switch, not
-separate completion arcs.
+The selected allocation provider meets its hard CPU activation bound. Ordinary
+CLI run and daemon construction certify their original accounts after actual
+global-provider observation. Captured contexts preserve the allocating owner
+through asynchronous work, sharing and final release. `erlang:memory` exposes
+live requested blocks and exact category totals, without imported-backing
+recharge or fabricated free-pool estimates. Unobserved embedding remains
+unsupported. The [observability guide](../guides/observability.md) describes
+the public contract; ADR 0052 and the owning scopes retain the accounting proof.
 
-The accepted result keeps the safe C1 heap and root authority as the runtime
-and facade default, deletes the incompatible old collector and owning-term
-carriers, disables the legacy generated product, and removes migration
-selectors and scaffolding that no longer protect a unique risk. A stale product
-tag may remain only to reject old artifacts. Repository history supplies
-rollback; no shadow authority or compatibility backend survives the switch.
+Affected real-BEAM fixtures and pinned-OTP differentials, foundation ownership,
+refusal and concurrency laws, the integrated gate, workspace nextest and the
+serialized preflight validate the authority composition. Subsequent affected
+interpreter, CLI and lint checks and the fresh guarded density campaign qualify
+the complete cold match-spec owner correction, with unaffected preflight
+evidence retained. Repository history supplies rollback;
+no shadow runtime authority survives acceptance.
 
-Use targeted semantic tests while assembling the authority cut. Commit useful
-branch checkpoints promptly even when they are incomplete or carry a
-known red. When the checkpoints compose an integrated candidate, run the
-relevant real BEAM fixtures and pinned-OTP differentials, then batch `just gate`
-and workspace nextest. Run one serialized `just preflight` before accepting the
-file 02 switch and deletion series. Prefer those proofs and the compiler over
-new source inventories or status machinery.
-
-File 03 `ProcessHome`, broader Rust-to-BEAM interop, later C3 movement, C2
-attachment and policy optimization, and C5 native execution are explicitly
-outside this closeout. Stop file 02 after the default authority, deletion, and
-validation gates are complete. The
+Stop file 02. File 03 `ProcessHome`, broader Rust-to-BEAM process convergence,
+later C3 movement, C2 attachment and policy optimization and C5 native execution
+remain separately governed. The
 [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
-owns the durable representation and ownership contracts.
+retains those broader contracts and gates. File 02 acceptance does not accept
+its later structural-convergence checkpoint.
 
 ### OTP parity closure - active
 
