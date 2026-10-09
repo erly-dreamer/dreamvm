@@ -92,7 +92,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     assert_eq!(accepted, vec![NodeName::parse(PEER).unwrap()]);
     let mut peer_conn = peer_task.await.expect("initiator task");
     let original_epoch = identity_domain
-        .connected_node_epoch(&erly_symbols::Atom::new(PEER))
+        .connected_node_epoch(&erly_symbols::Atom::known(PEER))
         .expect("the accepted peer has a published connection epoch");
 
     // A remote pid on the peer.
