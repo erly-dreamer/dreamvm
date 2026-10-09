@@ -6,9 +6,14 @@ the listener seat. Only completed sources enter the existing delivery FIFO.
 The original listener reservation also retains restoration capacity while its
 completed operation occupies that FIFO. Caller Closing wakes the existing
 Home delivery fanout; exact generation requalification selects cancellation
-without making an unwoken live accept runnable. Listener close withdraws its
-completed FIFO sources back into the original cohort, rolls back unpublished
-children, and retires their sources outside publication guards.
+without making an unwoken live accept runnable. Each accepted operation reserves
+its eventual result in the same delivery FIFO. Listener close preserves already
+completed results and publishes closed for still-pending living callers, as
+inet_drv tcp_close_check does. Close preparation admits host-source retirement
+storage before canonical withdrawal; dormant futures retire outside publication
+guards. Caller Closing instead cancels the original operation without a result.
+Preparation refusals return the original plan, lifecycle and admission sources
+through the existing selected retirement carrier after the table loan ends.
 
 
 Home RAM command preparation releases its table loan before observer activation.

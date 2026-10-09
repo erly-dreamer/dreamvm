@@ -117,6 +117,7 @@ pub struct PreparedPortClose<'table> {
     links: Vec<DreamPid>,
     deliver_closed: bool,
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+    accept_sources: Vec<ClassicAsyncAcceptState>,
 }
 
 /// Allocation-complete authority for one selected port monitor target half.
@@ -196,6 +197,7 @@ pub struct PendingClassicAsyncAccept {
     delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     runtime: tokio::runtime::Handle,
     state: ClassicAsyncAcceptState,
+    completion_credit: Option<PendingPortDeliveryCredit>,
     wake: Arc<ClassicAsyncAcceptWake>,
 }
 
@@ -245,6 +247,7 @@ impl PendingClassicAsyncAccept {
         plan: dreamvm_bif_inet::ClassicBirthPlan,
         notify: Arc<Notify>,
         lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        completion_credit: PendingPortDeliveryCredit,
     ) -> Self {
         let caller = admission.owner.clone();
         let route = plan.registry().clone();
@@ -263,6 +266,7 @@ impl PendingClassicAsyncAccept {
             delivery: None,
             runtime,
             state: ClassicAsyncAcceptState::Pending(future),
+            completion_credit: Some(completion_credit),
             wake: Arc::new(ClassicAsyncAcceptWake {
                 nominated: std::sync::atomic::AtomicBool::new(true),
                 notify,
@@ -499,6 +503,7 @@ impl PendingClassicAsyncAccept {
             delivery,
             runtime,
             state,
+            completion_credit,
             listener,
             caller,
             directory,
@@ -507,6 +512,10 @@ impl PendingClassicAsyncAccept {
             wake,
         } = self;
         let mut first = None;
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(completion_credit))),
+        );
         PortTable::retain_first_incident(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery))),
@@ -1191,7 +1200,7 @@ pub struct PreparedPortUnlink<'table> {
     profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
-// Capacity for one original Connected obligation across its target wait.
+// Capacity for one original port delivery obligation across its target wait.
 // This is storage credit in the existing delivery FIFO, not live membership.
 struct PendingPortDeliveryCredit {
     reserved: Arc<AtomicUsize>,
@@ -1208,7 +1217,7 @@ impl PendingPortDeliveryCredit {
         let previous = self.reserved.fetch_sub(1, Ordering::AcqRel);
         assert!(
             previous > 0,
-            "one Connected consumes one admitted queue credit"
+            "one delivery consumes one admitted queue credit"
         );
     }
 }
@@ -1219,7 +1228,7 @@ impl Drop for PendingPortDeliveryCredit {
             let previous = self.reserved.fetch_sub(1, Ordering::AcqRel);
             assert!(
                 previous > 0,
-                "one canceled Connected releases one queue credit"
+                "one canceled delivery releases one queue credit"
             );
         }
     }
@@ -3042,6 +3051,7 @@ struct ClassicAcceptPreparation {
     operation: Option<PendingClassicAsyncAccept>,
     directory: Option<Arc<dreamvm_process::PidDirectory>>,
     handle: Option<tokio::runtime::Handle>,
+    completion_credit: Option<PendingPortDeliveryCredit>,
 }
 impl ClassicAcceptPreparation {
     fn retire(self) -> std::thread::Result<()> {
@@ -3053,6 +3063,7 @@ impl ClassicAcceptPreparation {
             operation,
             directory,
             handle,
+            completion_credit,
         } = self;
         let mut first = None;
         if let Some(operation) = operation {
@@ -3074,6 +3085,7 @@ impl ClassicAcceptPreparation {
         retire!(slot);
         retire!(directory);
         retire!(handle);
+        retire!(completion_credit);
         first.map_or(Ok(()), Err)
     }
 }
@@ -3083,7 +3095,7 @@ impl ClassicAcceptPreparation {
 // box after canonical membership has already been removed.
 #[allow(clippy::large_enum_variant)]
 enum SelectedPortDriverRetirement {
-    ClassicAccepts(ClassicListenerAccepts),
+    ClassicAccepts(ClassicListenerAccepts, Vec<ClassicAsyncAcceptState>),
     ClassicAcceptPreparation(ClassicAcceptPreparation),
     Os(Port),
     Ram(RamFilePort),
@@ -3098,8 +3110,14 @@ impl SelectedPortDriverRetirement {
     fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::ClassicAcceptPreparation(source) => source.retire(),
-            Self::ClassicAccepts(accepts) => {
+            Self::ClassicAccepts(accepts, sources) => {
                 let mut first = None;
+                for source in sources {
+                    PortTable::retain_first_incident(
+                        &mut first,
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                    );
+                }
                 for operation in accepts.operations {
                     PortTable::retain_first_incident(&mut first, operation.retire());
                 }
@@ -3659,8 +3677,10 @@ impl PreparedPortClose<'_> {
             links: _,
             deliver_closed,
             profile_activity,
+            accept_sources,
         } = self;
-        let mut closed = table.commit_prepared_port_close(port, owner, handle, reason);
+        let mut closed =
+            table.commit_prepared_port_close(port, owner, handle, reason, accept_sources);
         closed.observer_activity = Some(profile_activity);
         closed.callbacks_pending = true;
         if deliver_closed {
@@ -5381,6 +5401,71 @@ impl PortTable {
         &self.data_notify
     }
 
+    fn prepare_classic_accept_close_sources(
+        &self,
+        key: u64,
+    ) -> Result<Vec<ClassicAsyncAcceptState>, PortIdentityError> {
+        let mut sources = Vec::new();
+        if let Some(ClassicPortSeat::Live { accepts, .. }) = self.classic_ports.get(&key) {
+            sources
+                .try_reserve_exact(accepts.operations.len())
+                .map_err(|_| PortIdentityError::Storage)?;
+        }
+        Ok(sources)
+    }
+
+    // OTP tcp_close_check replies closed only to still-pending accepts. Already
+    // completed delivery sources keep their original result and FIFO position.
+    fn close_classic_accept_operations(
+        &mut self,
+        listener: &DreamPort,
+        accepts: &mut ClassicListenerAccepts,
+        sources: &mut Vec<ClassicAsyncAcceptState>,
+    ) {
+        let mut index = 0;
+        while index < accepts.operations.len() {
+            if !accepts.operations[index].caller_is_live() {
+                accepts.operations[index]
+                    .rollback(self)
+                    .expect("closing caller cancels original child");
+                index += 1;
+                continue;
+            }
+            let mut operation = accepts.operations.remove(index);
+            if matches!(&operation.state, ClassicAsyncAcceptState::Pending(_)) {
+                assert!(
+                    sources.len() < sources.capacity(),
+                    "original close source capacity"
+                );
+                sources.push(std::mem::replace(
+                    &mut operation.state,
+                    ClassicAsyncAcceptState::Ready(Err(
+                        dreamvm_bif_inet::ClassicBirthFailure::Error(erly_symbols::Atom::known(
+                            "closed",
+                        )),
+                    )),
+                ));
+            }
+            if matches!(operation.ready(), Some(Err(_))) {
+                operation
+                    .rollback(self)
+                    .expect("closed accept rolls back original child");
+            }
+            accepts.reserved.fetch_add(1, Ordering::AcqRel);
+            let work = PreparedClassicAsyncAcceptWork {
+                slot: PreparedClassicAsyncAcceptSlot {
+                    table: Arc::clone(&self.data_notify),
+                    listener: listener.clone(),
+                    reference: operation.reference,
+                    reserved: Arc::clone(&accepts.reserved),
+                },
+                operation,
+            };
+            self.stage_classic_async_accept_ready(work)
+                .unwrap_or_else(|_| unreachable!("original completion credit admits close reply"));
+        }
+    }
+
     /// Admit INET_REQ_ACCEPT on the exact original listener before any host poll.
     /// The complete byte response, operation seat and child admission precede effect.
     #[doc(hidden)]
@@ -5467,6 +5552,14 @@ impl PortTable {
                     })?
                     .ok_or(Error::Badarg)?,
             );
+            self.reserve_pending_port_delivery_capacity(1)
+                .map_err(|_| Error::SystemLimit)?;
+            self.pending_port_delivery_credits
+                .fetch_add(1, Ordering::AcqRel);
+            sources.completion_credit = Some(PendingPortDeliveryCredit {
+                reserved: Arc::clone(&self.pending_port_delivery_credits),
+                armed: true,
+            });
             sources.admission = Some(
                 self.prepare_classic_port_admission(
                     caller.clone(),
@@ -5509,6 +5602,10 @@ impl PortTable {
                 sources.plan.take().expect("original plan"),
                 Arc::clone(&self.data_notify),
                 sources.lifecycle.take(),
+                sources
+                    .completion_credit
+                    .take()
+                    .expect("original completion credit"),
             );
             match self.install_classic_async_accept(
                 sources.slot.take().expect("original slot"),
@@ -5676,15 +5773,22 @@ impl PortTable {
     )]
     pub fn stage_classic_async_accept_ready(
         &mut self,
-        work: PreparedClassicAsyncAcceptWork,
+        mut work: PreparedClassicAsyncAcceptWork,
     ) -> Result<(), PreparedClassicAsyncAcceptWork> {
         assert!(
             work.operation.ready().is_some(),
             "only completed accepts enter delivery FIFO"
         );
-        if self.reserve_pending_port_delivery_capacity(1).is_err() {
-            return Err(work);
-        }
+        let credit = work
+            .operation
+            .completion_credit
+            .take()
+            .expect("accepted operation retains original completion credit");
+        credit.consume(self);
+        assert!(
+            self.pending_port_deliveries.len() < self.pending_port_deliveries.capacity(),
+            "accept completion uses original FIFO capacity"
+        );
         self.pending_port_deliveries
             .push_back(SelectedPortDeliveryEntry::AsyncAccept(work));
         self.data_notify.notify_one();
@@ -5716,34 +5820,6 @@ impl PortTable {
         assert!(self.pending_port_deliveries.len() < self.pending_port_deliveries.capacity());
         self.pending_port_deliveries
             .push_front(SelectedPortDeliveryEntry::AsyncAccept(work));
-    }
-
-    fn withdraw_classic_async_accept_deliveries(
-        &mut self,
-        listener: &DreamPort,
-        accepts: &mut ClassicListenerAccepts,
-    ) {
-        let mut index = 0;
-        while index < self.pending_port_deliveries.len() {
-            let matches = matches!(&self.pending_port_deliveries[index],
-                SelectedPortDeliveryEntry::AsyncAccept(work) if &work.operation.listener == listener);
-            if !matches {
-                index += 1;
-                continue;
-            }
-            let SelectedPortDeliveryEntry::AsyncAccept(work) = self
-                .pending_port_deliveries
-                .remove(index)
-                .expect("same completed source")
-            else {
-                unreachable!()
-            };
-            let PreparedClassicAsyncAcceptWork { slot, operation } = work;
-            assert!(Arc::ptr_eq(&slot.reserved, &accepts.reserved));
-            assert!(accepts.operations.len() < accepts.operations.capacity());
-            accepts.operations.push(operation);
-            drop(slot);
-        }
     }
 
     /// Bind the selected source clock before any port worker is admitted.
@@ -6773,6 +6849,7 @@ impl PortTable {
         } else {
             return Ok(None);
         };
+        let accept_sources = self.prepare_classic_accept_close_sources(id)?;
         let links = self.id_gen.selected_port_links(id)?;
         let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
@@ -6787,6 +6864,7 @@ impl PortTable {
             links,
             deliver_closed: false,
             profile_activity,
+            accept_sources,
         }))
     }
 
@@ -6805,6 +6883,7 @@ impl PortTable {
         if &owner != connected {
             return Ok(None);
         }
+        let accept_sources = self.prepare_classic_accept_close_sources(id)?;
         let links = self.id_gen.selected_port_links(id)?;
         let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
@@ -6820,6 +6899,7 @@ impl PortTable {
             links,
             deliver_closed: true,
             profile_activity,
+            accept_sources,
         }))
     }
 
@@ -7855,6 +7935,7 @@ impl PortTable {
         prepared_owner: DreamPid,
         _handle: &tokio::runtime::Handle,
         reason: &OwnedTerm,
+        mut accept_sources: Vec<ClassicAsyncAcceptState>,
     ) -> SelectedClosedPort {
         let port_id = self
             .require_local_port(&port_identity)
@@ -7872,17 +7953,15 @@ impl PortTable {
             else {
                 unreachable!("selected classic close retains a live seat");
             };
-            self.withdraw_classic_async_accept_deliveries(&port, &mut accepts);
-            for operation in &mut accepts.operations {
-                operation
-                    .rollback(self)
-                    .expect("listener close retains each original child seat");
-            }
+            self.close_classic_accept_operations(&port, &mut accepts, &mut accept_sources);
             let live_close_observer =
                 self.drain_monitors_to_downs_canonical(port_id, &port, reason);
             let close_incident = None;
             return SelectedClosedPort {
-                driver_retirement: Some(SelectedPortDriverRetirement::ClassicAccepts(accepts)),
+                driver_retirement: Some(SelectedPortDriverRetirement::ClassicAccepts(
+                    accepts,
+                    accept_sources,
+                )),
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -8047,7 +8126,8 @@ impl PortTable {
     }
 
     /// Withdraw the exact original shutdown seat and its Live row without
-    /// observer callbacks, resource closure, DOWN publication or allocation.
+    /// observer callbacks, resource closure or DOWN publication. Pending accept
+    /// source retirement storage is admitted before canonical withdrawal.
     /// The caller retains its trace guard from preadmission through withdrawal.
     ///
     /// # Errors
@@ -8061,6 +8141,7 @@ impl PortTable {
         port: &DreamPort,
     ) -> Result<SelectedPortShutdown, PortIdentityError> {
         let key = self.require_local_port(port)?;
+        let mut accept_sources = self.prepare_classic_accept_close_sources(key)?;
         let mut closed = SelectedPortShutdown {
             callbacks_pending: true,
             live_close_observer: None,
@@ -8111,14 +8192,11 @@ impl PortTable {
             else {
                 unreachable!("same original classic seat");
             };
-            self.withdraw_classic_async_accept_deliveries(port, &mut accepts);
-            for operation in &mut accepts.operations {
-                operation
-                    .rollback(self)
-                    .expect("shutdown retains each original async child seat");
-            }
-            closed.sources.driver_retirement =
-                Some(SelectedPortDriverRetirement::ClassicAccepts(accepts));
+            self.close_classic_accept_operations(port, &mut accepts, &mut accept_sources);
+            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::ClassicAccepts(
+                accepts,
+                accept_sources,
+            ));
             closed.sources.classic_resource = Some(resource);
         }
         closed.sources.port_data = self.port_data.remove(&key);
