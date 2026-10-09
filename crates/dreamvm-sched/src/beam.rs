@@ -15465,6 +15465,244 @@ mod tests {
             })
             .unwrap();
     }
+
+    /// An ordinary close retains only the relationships of its original
+    /// connection. A later connection may close before the scheduler reaches
+    /// the first node-down FIFO head, even when both use the same node name and
+    /// Erlang creation. OTP `erts_do_net_exits` walks the dying connection's
+    /// relationship tables, not every current relationship for that name.
+    #[test]
+    fn ordinary_nodedown_does_not_retire_later_connection_relationships() {
+        use dreamvm_term::VmNodeVisibility;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let node = erly_symbols::NodeName::parse("reconnected@host").unwrap();
+        let domain = sched.vm_identity_domain().clone();
+        let old_remote = DreamPid::external(ErlPid::new(node.as_atom().clone(), 100_001, 0, 39));
+        let later_remote = DreamPid::external(ErlPid::new(node.as_atom().clone(), 100_002, 0, 39));
+        let old_linker = sched.test_admit_resident(SpawnOpts::default());
+        let old_watcher = sched.test_admit_resident(SpawnOpts::default());
+        let later_linker = sched.test_admit_resident(SpawnOpts::default());
+        let later_watcher = sched.test_admit_resident(SpawnOpts::default());
+        let old_ref = make_local_ref(&sched, 301);
+        let later_ref = make_local_ref(&sched, 302);
+
+        let old_connection = domain
+            .prepare_node_entry(node.as_atom().clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(39, VmNodeVisibility::Visible)
+            .unwrap();
+        let old_epoch = old_connection.epoch();
+        sched
+            .test_with_resident_mut_preserving_membership(&old_linker, |process| {
+                process.flags.trap_exit = true;
+                process.try_reserve_selected_process_link().unwrap();
+                process.commit_selected_process_link(old_remote.clone());
+            })
+            .unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&old_watcher, |process| {
+                process
+                    .try_reserve_selected_process_monitor_origin()
+                    .unwrap();
+                process.commit_selected_process_monitor_origin(old_ref.clone(), old_remote.clone());
+            })
+            .unwrap();
+
+        // Source publication precedes every later relationship admission.
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: Some(old_epoch.clone()),
+            connection_replaced: false,
+            is_hidden: false,
+            node: node.clone(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            notify_node_observers: true,
+            link_pairs: vec![(old_linker.clone(), old_remote.clone())],
+            local_monitors: vec![(
+                dreamvm_resources::DistMonitorRecipient::Process(old_watcher.clone()),
+                old_ref.clone(),
+                dreamvm_resources::DistMonitorObject::Pid(old_remote.clone()),
+            )],
+        });
+        drop(old_connection);
+
+        let later_connection = domain
+            .prepare_node_entry(node.as_atom().clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(39, VmNodeVisibility::Visible)
+            .unwrap();
+        let later_epoch = later_connection.epoch();
+        assert_ne!(old_epoch, later_epoch);
+        sched
+            .test_with_resident_mut_preserving_membership(&later_linker, |process| {
+                process.flags.trap_exit = true;
+                process.try_reserve_selected_process_link().unwrap();
+                process.commit_selected_process_link(later_remote.clone());
+            })
+            .unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&later_watcher, |process| {
+                process
+                    .try_reserve_selected_process_monitor_origin()
+                    .unwrap();
+                process.commit_selected_process_monitor_origin(
+                    later_ref.clone(),
+                    later_remote.clone(),
+                );
+            })
+            .unwrap();
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: Some(later_epoch.clone()),
+            connection_replaced: false,
+            is_hidden: false,
+            node: node.clone(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            notify_node_observers: true,
+            link_pairs: vec![(later_linker.clone(), later_remote.clone())],
+            local_monitors: vec![(
+                dreamvm_resources::DistMonitorRecipient::Process(later_watcher.clone()),
+                later_ref.clone(),
+                dreamvm_resources::DistMonitorObject::Pid(later_remote.clone()),
+            )],
+        });
+        drop(later_connection);
+        assert_eq!(domain.connected_node_epoch(node.as_atom()), None);
+
+        // Each run_one withdraws at most one FIFO head. Stop after the old
+        // head completes, before the later head is admitted for settlement.
+        let mut old_head_completed = false;
+        for _ in 0..32 {
+            let _ = sched.run_one();
+            assert_eq!(
+                sched.test_with_resident(&later_linker, |process| {
+                    process.selected_process_link_state(&later_remote)
+                }),
+                Some((true, false)),
+                "old node-down retired a later connection's link"
+            );
+            sched
+                .test_with_resident(&later_watcher, |process| {
+                    assert!(
+                        process
+                            .rare_opt()
+                            .unwrap()
+                            .monitors_out
+                            .contains_key(&later_ref)
+                    );
+                })
+                .unwrap();
+            assert!(
+                sched
+                    .test_take_mailbox_message(&later_linker)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                sched
+                    .test_take_mailbox_message(&later_watcher)
+                    .unwrap()
+                    .is_none()
+            );
+            if sched.io.pending_selected_nodedown.is_none() {
+                let next = sched
+                    .io
+                    .dist_inbox_rx
+                    .take_front()
+                    .expect("later close stays queued");
+                assert!(matches!(
+                    &next,
+                    DistEvent::NodeDown {
+                        connection_epoch: Some(epoch),
+                        ..
+                    } if epoch == &later_epoch
+                ));
+                sched.io.dist_inbox_rx.restore_front(next);
+                old_head_completed = true;
+                break;
+            }
+        }
+        assert!(
+            old_head_completed,
+            "old node-down did not finish its bounded fan-out"
+        );
+        let old_exit = sched
+            .test_take_mailbox_message(&old_linker)
+            .unwrap()
+            .unwrap();
+        let old_down = sched
+            .test_take_mailbox_message(&old_watcher)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(dreamvm_etf::owned_to_etf(old_exit).unwrap(), erly_etf::Term::Tuple(ref fields) if fields == &vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                erly_etf::Term::Pid(old_remote.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
+            ])
+        );
+        assert!(
+            matches!(dreamvm_etf::owned_to_etf(old_down).unwrap(), erly_etf::Term::Tuple(ref fields) if fields == &vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(old_ref.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Pid(old_remote.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
+            ])
+        );
+
+        settle_selected_dist_fixture_inputs(&mut sched);
+        let later_exit = sched
+            .test_take_mailbox_message(&later_linker)
+            .unwrap()
+            .unwrap();
+        let later_down = sched
+            .test_take_mailbox_message(&later_watcher)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(dreamvm_etf::owned_to_etf(later_exit).unwrap(), erly_etf::Term::Tuple(ref fields) if fields == &vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                erly_etf::Term::Pid(later_remote.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
+            ])
+        );
+        assert!(
+            matches!(dreamvm_etf::owned_to_etf(later_down).unwrap(), erly_etf::Term::Tuple(ref fields) if fields == &vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(later_ref.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Pid(later_remote.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
+            ])
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&old_linker)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&old_watcher)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&later_linker)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&later_watcher)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn replacement_cleanup_retires_monitors_without_notifying_node_observers() {
         use std::sync::{Arc, Mutex};
