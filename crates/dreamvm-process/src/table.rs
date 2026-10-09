@@ -273,10 +273,10 @@ pub enum DistSpawnOutcome {
 /// Field semantics mirror OTP `erl_crash.dump` "Process Information" per OTP's
 /// `print_process_info` (the writer that emits `=proc:<pid>` sections in OTP's
 /// text-format dump). The
-/// `spawned_as` field maps to OTP's "Spawned as" line; `reductions` to
-/// "Reductions"; `stack_heap_words` to "Stack+heap" (the combined word
-/// count of both heap generations, equivalent to OTP's
-/// `ERTS_PROC_AN_PH_MAX_AREA`).
+/// `spawned_as` maps to OTP's "Spawned as" line and `reductions` to
+/// "Reductions". `stack_heap_words` reports B5 live heap words under the
+/// crashdump's "Stack+heap" field; DREAM accounts for its interpreter stack
+/// separately, so this is not OTP's allocated-area measure.
 #[derive(Debug, Clone)]
 pub struct ProcessSnapshot {
     /// The PID formatted as `<N.N.N>`.
@@ -300,15 +300,10 @@ pub struct ProcessSnapshot {
     ///
     /// OTP: "Reductions" in `erl_crash.dump`.
     pub reductions: u64,
-    /// Combined young + old heap word count at snapshot time.
-    ///
-    /// `heap.young_len() + heap.old_len()` in machine words (each `Term`
-    /// is one word). Does not account for the stack (DREAM has no separate
-    /// stack segment; the call stack lives in the interpreter frame, not on
-    /// the heap).
-    ///
-    /// OTP: "Stack+heap" in `erl_crash.dump` which is `erts_proc_an_ph_max_area`
-    /// over both heap areas (young + old).
+    /// Live B5 heap words across the young and old generations at snapshot
+    /// time. This excludes the interpreter stack; the crashdump emits the
+    /// value under OTP's "Stack+heap" field without claiming identical
+    /// allocated-area accounting.
     pub stack_heap_words: u64,
 }
 
@@ -16100,10 +16095,8 @@ impl ProcessTable {
                 .as_ref()
                 .map(|(m, f, a)| format!("{}:{}/{}", m.atom().as_str(), f.atom().as_str(), a));
 
-            // young_len() + old_len() are O(1) Vec::len() reads -- safe at
-            // snapshot time even if a GC is in flight (single-threaded at
-            // v0.6; the snapshot always runs from the same thread that owns
-            // the heap).
+            // The table reads the selected heap's scalar observation from
+            // its owning process seat; no legacy Vec-backed term is inspected.
 
             let stack_heap_words = self
                 .processes

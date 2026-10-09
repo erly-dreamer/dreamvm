@@ -8,7 +8,7 @@
 //!
 //! - `pid`: provenance-bearing identity via `dreamvm_term::Pid`.
 //! - `parent`: the spawning process; `None` for the first process.
-//! - `heap`: per-process generational heap from `dreamvm-gc`.
+//! - The generational heap is seated beside this nonheap lifecycle record.
 //! - `inbox`: arrival-ordered messages and typed process signals.
 //! - `links`: bidirectional local and distributed links.
 //! - `monitors_out`: monitors *this process* placed on other processes.
@@ -815,10 +815,7 @@ impl std::fmt::Debug for DebugFuture {
 /// defaults to `undefined`; admission saves the target's request-position
 /// status, while lexical self-inspection instead preserves OTP's `running`
 /// observation across the trap transport. Caller ingress alone completes the
-/// typed wait. The default heap retains its existing local or raw
-/// cross-scheduler request and reply-cell transport.
-///
-/// In both configurations this layer-6 holder keeps the request discoverable
+/// typed wait. This layer-6 holder keeps the request discoverable
 /// until the layer-7 target service either prepares the complete result or
 /// owner exit selects the dead-target fallback.
 #[derive(Debug)]
@@ -1982,19 +1979,12 @@ pub struct ProcessFlags {
     /// OTP: set by the `process_flag_2` `am_error_handler` arm.
     pub error_handler: Option<AtomIndex>,
 
-    /// `process_flag(max_heap_size, Size)`: maximum total heap in words.
+    /// `process_flag(max_heap_size, Size)`: configured heap limit in BEAM words.
     ///
-    /// When the GC determines that the total live heap (young + old) after
-    /// collection exceeds this limit, it kills the process with reason
-    /// `{max_heap_size, #{size => Limit, kill => true, error_logger => true}}`.
-    ///
-    /// `None` means "no limit" (default).
-    ///
-    /// OTP: `max_heap_size` on the process control block, enforced by
-    /// `need_fullsweep` and `erts_garbage_collect`. BEAM's `process_flag/2`
-    /// `am_max_heap_size` arm parses the value as either an integer or a map
-    /// `#{ size => N, kill => bool, error_logger => bool }`. DREAM accepts the
-    /// integer form; the map form is deferred (no consumer).
+    /// The selected collector applies this limit with the configured kill
+    /// and error-logging policy. `None` means "no limit" (default). Selected
+    /// `process_flag/2` accepts both the integer form and OTP's option map
+    /// with `size`, `kill`, `error_logger`, and `include_shared_binaries`.
     pub max_heap_size: Option<usize>,
 
     /// Whether to kill the process when `max_heap_size` is exceeded.
@@ -2037,16 +2027,11 @@ pub struct ProcessFlags {
 
     /// `process_flag(message_queue_data, Mode)` -- mailbox storage policy.
     ///
-    /// `on_heap` (default): messages counted against `max_heap_size`.
-    /// `off_heap`: messages stored off the process heap, not counted against
-    /// `max_heap_size`. Used by throughput-optimised processes (e.g.
-    /// `logger_olp`) to avoid GC pressure from large mailboxes.
-    ///
-    /// DREAM's single-heap model stores messages in `Mailbox` (a Vec-backed
-    /// FIFO), so there is no structural difference between on-heap and
-    /// off-heap storage. The flag is stored for honest read-back and for
-    /// the `max_heap_size` enforcement: when `on_heap`, mailbox length is
-    /// counted toward the heap limit; when `off_heap`, it is not.
+    /// `on_heap` (default): mailbox words contribute to `max_heap_size`.
+    /// `off_heap`: the collector excludes the exact mailbox contribution
+    /// from that limit. The selected B5 mailbox keeps heap-owned message
+    /// roots in either mode; the flag does not create a second physical
+    /// message owner.
     ///
     /// OTP source: `erl_process.h` `F_OFF_HEAP_MSGQ` flag;
     /// `bif.c::process_flag_2` `am_message_queue_data` arm.
@@ -4628,8 +4613,8 @@ pub struct Process {
 
 /// One private process admission before its physical owner seat publishes.
 ///
-/// The migration build keeps the heap beside the nonheap lifecycle record so
-/// active execution can lend disjoint term and lifecycle capabilities. This
+/// Admission keeps the heap beside the nonheap lifecycle record so active
+/// execution can lend disjoint term and lifecycle capabilities. This
 /// move-only value exists only between construction and a standalone table or
 /// scheduler resident transaction.
 #[doc(hidden)]
@@ -9506,17 +9491,10 @@ impl Process {
         Ok(prepared.complete(batch))
     }
 
-    /// Whether a message delivered to this process right now is stored in an
-    /// off-heap fragment rather than the young `Region` -- i.e. this process is
-    /// in `message_queue_data => off_heap` mode AND the copying collector is
-    /// live. This is exactly the residency
-    /// [`Process::copy_message_home`] gives the term, so it is the marker the
-    /// inbox records per message for the GC-rootset exclusion
-    /// ([`Inbox::visit_roots_mut`]).
-    ///
-    /// Under the snapshot collector there is no moving young region,
-    /// so every message is `Box`/pool-RAII regardless of the flag; the marker is
-    /// forced `false` there to keep the rootset byte-identical.
+    /// Whether a newly delivered message uses an attached off-heap fragment.
+    /// The production B5 mailbox uses heap-owned entries, so this remains
+    /// `false` even when `message_queue_data` requests off-heap accounting.
+    /// Attachment requires its own complete selected ownership cut.
     #[inline]
     fn message_stored_off_heap(&self) -> bool {
         false

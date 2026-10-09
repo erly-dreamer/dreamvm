@@ -744,9 +744,8 @@ fn selected_gc_trace_info(
     }
 }
 
-/// Clears the snapshot collector's process-local heap-cap state at slot exit.
-///
-/// The arena collector gets the same restoration from `ProcessArenaGuard`.
+/// Clears the selected collector's process-local allocation-pressure cap at
+/// slot exit.
 struct SnapshotAllocPressureGuard;
 
 impl Drop for SnapshotAllocPressureGuard {
@@ -8549,41 +8548,10 @@ impl Scheduler {
                 // can read it and drive the exit cascade with reason `killed`.
                 let mut max_heap_killed = false;
 
-                // Detach a terminating slot's escaping value off-heap before the slot-boundary
-                // collection runs. A normal return (`Ok(value)`) or an uncaught
-                // exception (`Err(Exception)`) has already word-copied its term out of
-                // `x_regs[0]` into `result` (with arena terms, cons `Clone` is a word copy
-                // that SHARES the arena cells). The GC below relocates / bulk-reclaims
-                // those young cells -- `x_regs[0]` is a root and gets rewritten, but the
-                // separate `result` word-copy is NOT a root, so its shared pointers
-                // would dangle into freed from-space (the exact UAF the differential
-                // surfaced: the exit arm's off-heap copy then reads a forwarded /
-                // reclaimed cell and aborts). Copying `result`'s term into the
-                // heap-independent off-heap form here -- ahead of the GC, while the
-                // cells are still live -- makes it survivable; the GC may then run as
-                // usual (preserving `max_heap_size` enforcement + GC accounting in
-                // lockstep). The exit arms below re-detach idempotently (off-heap copy
-                // of an already-off-heap term is a no-op-shaped deep copy).
-
                 {
-                    // Collect live register values as roots. x_regs and y_stack are the
-                    // interpreter's register file and frame stack. C BEAM passes only the
-                    // `live`-tagged subset (the `live` operand from the next bytecode op;
-                    // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
-                    // DREAM's GC-bearing opcodes (gc_bif{1,2,3}, allocate,
-                    // allocate_heap, test_heap)
-                    // record `live` into `ProcessImpl::gc_live_hint` via
-                    // `record_gc_live`; the GC drain here consumes that hint via
-                    // `take_gc_live_hint` and slices `x_regs[..x_end]` via
-                    // `crate::gc_x_root_extent`. When the hint is None (fresh process,
-                    // slot of non-GC-bearing ops, post-exception unwind), the helper
-                    // falls back to the conservative full 1024-slot scan.
-                    // Did this slot end on a reduction-exhaustion yield? Only then is
-                    // `task.interp.ip` the resume op whose live-X bound is sound (the
-                    // OTP context-switch invariant -- see `resume_live_x_extent`). A
-                    // terminal return / park / trap leaves the register file in a state
-                    // the resume-op bound does not describe, so those take the
-                    // conservative full scan. Flip-OFF ignores this entirely.
+                    // The moving collector traces the full allocated X and Y
+                    // register banks at this slot boundary. Opcode live hints
+                    // alone do not qualify roots in every suspended state.
 
                     let (x_root_extent, y_gc_extent): (usize, usize) =
                         if let Some(PendingPostDispatchGcState::BeforeCollection {
@@ -8626,9 +8594,8 @@ impl Scheduler {
                             // correctness primitive; it returns only behind a sound,
                             // independently verified live-X source. `live_hint` is still
                             // drained for state hygiene but
-                            // not used as the bound with either copying collector.
+                            // not used as the bound with the moving collector.
                             //
-                            // The snapshot collector keeps the recorded-hint model below.
 
                             let effective_hint: Option<u16> = {
                                 let _ = live_hint;
@@ -8682,8 +8649,7 @@ impl Scheduler {
                             // Conservatively keeping a latent-but-dead cell alive (a minor
                             // memory over-approximation, like the X-register full-file
                             // scan) is correct against a silent UAF. This pairs with not
-                            // truncating y_stack under the copying collectors below. The
-                            // snapshot collector keeps the original extent.
+                            // truncating y_stack under the moving collector below.
 
                             let extent = y_capacity;
                             let y_gc_extent = extent.min(y_capacity);
@@ -9356,22 +9322,10 @@ impl Scheduler {
                         selected_schedule_out_retained.set(true);
                     }
 
-                    // Truncate y_stack latent slots: anything above y_gc_extent is
-                    // now unreachable (no active catch frame can restore y_top above
-                    // it) and was not a GC root, so dropping it here is safe.
-                    // This converts the "max-seen" memory characteristic to
-                    // "current" for processes that grow the Y-stack once then
-                    // shrink.  The y_stack.len() >= y_top invariant is preserved
-                    // because y_gc_extent >= y_top by construction.
-                    //
-                    // Do not truncate under the arena collector.
-                    // `y_gc_extent == y_stack.len()` (the full stack is rooted, since a
-                    // latent slot above `y_top` can hold a live cell a later return /
-                    // catch brings back), so the latent slots are
-                    // GC roots and must not be dropped. Truncating a rooted slot would
-                    // discard a live cell the trace just relocated. The "max-seen ->
-                    // current" shrink optimisation is unavailable with arena collection (a minor
-                    // memory over-approximation, paired with the full-stack rooting).
+                    // The moving collector roots the full allocated Y bank.
+                    // Suspended caller and catch frames can reactivate latent
+                    // slots, so `y_gc_extent` equals the current stack length;
+                    // the truncation below preserves all those roots.
 
                     {
                         task.interp.truncate_suspended_y_roots(y_gc_extent);

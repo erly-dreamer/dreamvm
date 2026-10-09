@@ -18907,10 +18907,10 @@ pub const X_REG_INITIAL: usize = 16;
 ///   the compiler's at-this-program-point live annotation, which is exactly the
 ///   number OTP's `garbage_collect` is handed when GC fires AT that op.
 ///
-/// Returns `None` when the opcode has no compiler-supplied bound. The snapshot
-/// collector may use this hint; the arena collector deliberately roots the full
-/// allocated X bank because a prior resume-op approximation omitted live values
-/// at some suspension points.
+/// Returns `None` when the opcode has no compiler-supplied bound. This helper
+/// describes bytecode operands; the production moving collector roots the full
+/// allocated X bank at slot boundaries because a resume-op bound can omit live
+/// values at suspension points.
 #[inline]
 pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
     let x_index_plus_one = |r: &Register| match r {
@@ -55606,9 +55606,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // saved and `Yielded` returned -- so the scheduler's slot-boundary
             // GC fires immediately with a sound rootset and bounds the young
             // gen. `young_alloc_pressure()` reads a thread-local bool (a single
-            // `Cell::get`), and under the snapshot collector it is always false
-            // (cons does not bump the arena there), so the default build pays
-            // one predictable, always-false branch per reduction boundary.
+            // `Cell::get`). The selected term owner raises it when the
+            // running young generation crosses its soft cap.
             if self.preemptible
                 && P::ALLOW_PREEMPTION
                 && (P::YieldStrategy::should_yield(fcalls)
@@ -86972,13 +86971,10 @@ mod tests {
     // -----------------------------------------------------------------------
     // resume_live_x_extent: the precise exact-rootset bound from the resume op
     //
-    // This is the OTP `p->arity`-at-context-switch model (design 9.10.1 /
-    // 9.11.15). The slot-boundary GC, under the copying-collector flip, narrows
-    // the X-register rootset to exactly the registers the NEXT op (the resume
-    // op at a reduction-exhaustion yield) reads. These tests pin the bound for
-    // each op shape; the end-to-end soundness under real GC pressure is the
-    // `cargo test -p dreamvm --features unsafe-arena` differential (54/54,
-    // poison-clean).
+    // This helper records the OTP `p->arity` operand model for each op shape.
+    // The production slot-boundary collector does not narrow roots to this
+    // hint: suspension can retain live X registers outside the next op's
+    // apparent bound, so it traces the full allocated register bank.
     // -----------------------------------------------------------------------
 
     #[test]

@@ -44,8 +44,8 @@
 //!
 //! The library is pure glue: it owns argument parsing and process-level
 //! composition and forwards VM work to the runtime crates. It declares no
-//! unsafe code of its own; the unsafe arena, JIT, and global-allocator
-//! features forward to their owning crates. `alloc-mimalloc` and
+//! unsafe code of its own; the optional JIT and global-allocator features
+//! forward to their owning crates. `alloc-mimalloc` and
 //! `alloc-jemalloc` are mutually exclusive global-allocator choices, and
 //! enabling both is a compile error.
 
