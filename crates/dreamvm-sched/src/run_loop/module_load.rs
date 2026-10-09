@@ -1085,12 +1085,20 @@ mod tests {
         let query_environment = Arc::clone(&scheduler.env);
         let (kernel, mut slot) = scheduler.split_beam_slot_driver();
         let driven = kernel
-            .drive_next_beam(&query_environment.dist_buf_busy_limit, |scope| {
-                let (task, _heap_scope, active) = scope.into_parts();
-                assert_eq!(active.process().pid, target);
-                slot.apply_autoload_completion(&active, task, &target);
-                assert!(task.interp.failed_autoload.is_none());
-            })
+            .drive_next_beam(
+                query_environment
+                    .vm_registries
+                    .online_schedulers
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .max(1),
+                &query_environment.dist_buf_busy_limit,
+                |scope| {
+                    let (task, _heap_scope, active) = scope.into_parts();
+                    assert_eq!(active.process().pid, target);
+                    slot.apply_autoload_completion(&active, task, &target);
+                    assert!(task.interp.failed_autoload.is_none());
+                },
+            )
             .expect("the Store remains coherent");
         assert!(driven.is_some());
         assert_eq!(

@@ -3341,6 +3341,12 @@ impl Scheduler {
     ) -> Result<ReservedBeamProcess<'placement>, DirectSpawnError> {
         use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
 
+        if opts.scheduler_binding.is_some_and(|binding| {
+            binding.get() > scheduler_count
+                || binding.get() != kernel.state().resident_home().unwrap_or(0) + 1
+        }) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
         let EntryPoint { function, args } = entry;
         let argument_count = args.len();
         let arity = u32::try_from(argument_count).map_err(|_| DirectSpawnError::ArityOverflow {
@@ -4038,7 +4044,11 @@ impl Scheduler {
         // publishing a stale `Drained` snapshot to a runtime owner that may
         // park until a distant timer. An Immediate halt deliberately keeps
         // process dispatch disabled even when the drain seats a child.
-        if process_dispatch_allowed && self.kernel.has_runnable_resident() {
+        if process_dispatch_allowed
+            && self
+                .kernel
+                .has_online_runnable_resident(self.online_scheduler_count())
+        {
             return None;
         }
         // A capacity release can race the slot-entry recovery attempt. Re-read
@@ -9993,8 +10003,14 @@ impl Scheduler {
                 (slot_result, post_effect)
             };
             let process_scope = process_accounting.enter();
+            let online_count = query_environment
+                .vm_registries
+                .online_schedulers
+                .load(Ordering::Relaxed)
+                .max(1);
             let driven = match &resuming_slot {
                 Some(state) => kernel.drive_same_beam_slot(
+                    online_count,
                     &state.0,
                     state.1,
                     &restore_origin,
@@ -10003,12 +10019,14 @@ impl Scheduler {
                     halt_cleanup,
                 ),
                 None if trace_lifecycle_progress => kernel.drive_trace_lifecycle_beam_slot(
+                    online_count,
                     &restore_origin,
                     &query_environment.dist_buf_busy_limit,
                     run_slice,
                     halt_cleanup,
                 ),
                 None => kernel.drive_next_beam_slot(
+                    online_count,
                     &restore_origin,
                     &query_environment.dist_buf_busy_limit,
                     run_slice,

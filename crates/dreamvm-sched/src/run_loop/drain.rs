@@ -653,6 +653,7 @@ fn selected_inbound_dist_spawn_options(
         link: options.link,
         monitor: options.monitor,
         spawn_opts: SpawnOpts {
+            scheduler_binding: options.scheduler.and_then(core::num::NonZeroUsize::new),
             min_heap_size: options.min_heap_size,
             priority: options.priority.map(|priority| match priority {
                 Priority::Max => ProcessPriority::Max,

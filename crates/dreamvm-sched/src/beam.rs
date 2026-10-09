@@ -3641,12 +3641,15 @@ impl Scheduler {
 
     /// Whether this scheduler has any runnable process on its run queue.
     ///
-    /// The public view of the Store's run-lane membership. In the selected
+    /// The public view of eligible Store run-lane membership. Bound processes
+    /// whose scheduler is offline remain queued but cannot start a slice. In the selected
     /// profile it also remains true while bounded native continuation or
     /// HostOp-cutoff work owns the next scheduler turn.
     pub fn has_runnable_work(&self) -> bool {
-        let runnable =
-            self.kernel.has_runnable_resident() || self.has_runnable_on_load_terminal_effect();
+        let runnable = self
+            .kernel
+            .has_online_runnable_resident(self.online_scheduler_count())
+            || self.has_runnable_on_load_terminal_effect();
 
         runnable || self.selected_native_continuation_pending()
     }

@@ -37755,10 +37755,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
-        request: dreamvm_process::SelectedLocalSpawnRequest,
+        mut request: dreamvm_process::SelectedLocalSpawnRequest,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        // Preserve only the authored binding. Ordinary home selection remains
+        // placement policy, and scheduler zero explicitly means unbound.
+        request.opts.scheduler_binding = request.scheduler.and_then(core::num::NonZeroUsize::new);
         let home = self
             .context
             .state
@@ -58652,10 +58655,12 @@ impl ProcessKernel {
     #[cfg(all(feature = "beam", test))]
     pub(crate) fn drive_next_beam<R>(
         &mut self,
+        online_count: usize,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            online_count,
             None,
             false,
             &Cell::new(false),
@@ -58668,12 +58673,14 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn drive_next_beam_slot<R>(
         &mut self,
+        online_count: usize,
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            online_count,
             None,
             false,
             restore_origin,
@@ -58687,12 +58694,14 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn drive_trace_lifecycle_beam_slot<R>(
         &mut self,
+        online_count: usize,
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            online_count,
             None,
             true,
             restore_origin,
@@ -58708,6 +58717,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn drive_same_beam_slot<R>(
         &mut self,
+        online_count: usize,
         pid: &DreamPid,
         address: crate::resident_store::ResidentAddress,
         restore_origin: &Cell<bool>,
@@ -58716,6 +58726,7 @@ impl ProcessKernel {
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            online_count,
             Some((pid, address)),
             false,
             restore_origin,
@@ -58728,6 +58739,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     fn drive_selected_beam<R>(
         &mut self,
+        online_count: usize,
         exact: Option<(&DreamPid, crate::resident_store::ResidentAddress)>,
         trace_lifecycle_progress: bool,
         restore_origin: &Cell<bool>,
@@ -58808,10 +58820,21 @@ impl ProcessKernel {
                 residents.lease_pid(pid)?
             }
             None if trace_lifecycle_progress => residents.dequeue_trace_lifecycle_progress()?,
-            None => residents.dequeue()?,
+            None => residents.dequeue_online(online_count)?,
         }) else {
             return Ok(None);
         };
+        // Exact restoration finishes the already-open slot's cleanup and
+        // settlement receipts. Binding suspension starts at the next slot.
+        if exact.is_none()
+            && lease
+                .process()
+                .scheduler_binding()
+                .is_some_and(|home| home > online_count)
+        {
+            lease.restore_origin()?;
+            return Ok(None);
+        }
         if exact.is_some()
             && (!lease.origin_is_queued()
                 || !matches!(
@@ -59218,6 +59241,12 @@ impl ProcessKernel {
         &mut self,
         opts: SpawnOpts,
     ) -> Result<dreamvm_process::ReservedProcess, dreamvm_process::SpawnLimitError> {
+        if opts
+            .scheduler_binding
+            .is_some_and(|binding| binding.get() != self.residents.home() + 1)
+        {
+            return Err(dreamvm_process::SpawnLimitError);
+        }
         #[cfg(feature = "beam")]
         let _scope = self.vm_registries.as_ref().map(|vm| {
             vm.memory_accounting
@@ -59239,6 +59268,12 @@ impl ProcessKernel {
         &mut self,
         opts: SpawnOpts,
     ) -> Result<dreamvm_process::ReservedProcess, dreamvm_process::SpawnLimitError> {
+        if opts
+            .scheduler_binding
+            .is_some_and(|binding| binding.get() != self.residents.home() + 1)
+        {
+            return Err(dreamvm_process::SpawnLimitError);
+        }
         #[cfg(feature = "beam")]
         let _scope = self.vm_registries.as_ref().map(|vm| {
             vm.memory_accounting
@@ -76735,7 +76770,7 @@ impl ProcessKernel {
             .observe(caller)
             .unwrap()
             .expect("same original owner");
-        let driven = self.drive_selected_beam(Some((caller, address)), false, &Cell::new(false), &limit, |scope| {
+        let driven = self.drive_selected_beam(usize::MAX, Some((caller, address)), false, &Cell::new(false), &limit, |scope| {
             let (task, mut heap, mut resident) = scope.into_parts();
             assert_eq!(&resident.process().pid, caller);
             let (x, y) = task.interp.suspended_execution_root_extents();
@@ -88188,8 +88223,8 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn has_runnable_resident(&self) -> bool {
-        self.residents.has_queued()
+    pub(crate) fn has_online_runnable_resident(&self, online_count: usize) -> bool {
+        self.residents.has_online_queued(online_count)
     }
 
     #[cfg(any(test, feature = "beam"))]
@@ -90388,6 +90423,18 @@ impl ProcessKernel {
         &mut self,
         opts: SpawnOpts,
     ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        #[cfg(feature = "beam")]
+        let scheduler_count = self.vm_registries.as_ref().map_or(1, |vm| {
+            vm.total_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        #[cfg(not(feature = "beam"))]
+        let scheduler_count = 1;
+        if opts.scheduler_binding.is_some_and(|binding| {
+            binding.get() > scheduler_count || binding.get() != self.residents.home() + 1
+        }) {
+            return Err(dreamvm_process::SpawnLimitError);
+        }
         #[cfg(feature = "beam")]
         let _scope = self.vm_registries.as_ref().map(|vm| {
             vm.memory_accounting
@@ -94697,6 +94744,83 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn exact_slot_restoration_finishes_before_offline_binding_suspends() {
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let primary = crate::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs)
+            .expect("qualified test VM clock");
+        let mut schedulers =
+            crate::SchedulerSet::build_with_online(primary, 2, 2).into_schedulers();
+        let scheduler = &mut schedulers[1];
+        let environment = scheduler.arc_environment();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "fairness_spawn_burst",
+        ))
+        .expect("parse committed spin fixture");
+        let module = dreamvm_ir::lower(&beam, environment.bifs.bif_table.as_ref())
+            .expect("lower spin fixture");
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate spin fixture");
+        let function = scheduler.atom_table().intern("child").unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[])
+            .expect("prepare bound spin entry");
+        let pid = scheduler.spawn_activated_module(
+            module,
+            entry,
+            SpawnOpts {
+                scheduler_binding: core::num::NonZeroUsize::new(2),
+                ..SpawnOpts::default()
+            },
+        );
+        scheduler
+            .kernel
+            .drive_next_beam_slot(
+                2,
+                &Cell::new(true),
+                &environment.dist_buf_busy_limit,
+                |_scope| (),
+                |_, _, _| {},
+            )
+            .expect("withdraw the original slot for cleanup")
+            .expect("the online bound resident is eligible");
+        let address = scheduler.kernel.residents.observe(&pid).unwrap().unwrap();
+        let restored = scheduler
+            .kernel
+            .drive_same_beam_slot(
+                1,
+                &pid,
+                address,
+                &Cell::new(true),
+                &environment.dist_buf_busy_limit,
+                |_scope| true,
+                |_, _, _| {},
+            )
+            .expect("restore exact open slot")
+            .expect("offline binding cannot erase open settlement");
+        assert!(restored.value);
+        let next = scheduler
+            .kernel
+            .drive_next_beam_slot(
+                1,
+                &Cell::new(false),
+                &environment.dist_buf_busy_limit,
+                |_scope| panic!("an offline binding cannot start another slot"),
+                |_, _, _| {},
+            )
+            .expect("retain suspended bound queue membership");
+        assert!(next.is_none());
+        environment
+            .vm_registries
+            .online_schedulers
+            .store(1, Ordering::Relaxed);
+        assert!(!scheduler.has_runnable_work());
+        assert!(matches!(scheduler.run_one(), crate::RunResult::Drained));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn selected_active_halt_scope_panic_closes_before_resuming_original_incident() {
         let outcome = std::thread::Builder::new()
             .name("active-halt-unwind".into())
@@ -94730,6 +94854,7 @@ mod tests {
                 let cleaned = Cell::new(false);
                 let original = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = scheduler.kernel.drive_next_beam_slot(
+                        usize::MAX,
                         &Cell::new(false),
                         &environment.dist_buf_busy_limit,
                         |scope| {

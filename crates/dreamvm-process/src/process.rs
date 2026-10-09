@@ -2444,6 +2444,14 @@ impl ProcessPriority {
 /// child directly in its corresponding run-queue lane.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOpts {
+    /// Explicit scheduler binding using BEAM's one-based scheduler ID.
+    ///
+    /// `None` permits ordinary placement. This is a binding request, not the
+    /// scheduler home selected for an unbound process.
+    /// Direct Rust scheduler admission accepts only its own scheduler ID.
+    /// A bound BEAM process waits while that scheduler is offline.
+    pub scheduler_binding: Option<core::num::NonZeroUsize>,
+
     /// Override the initial heap capacity in BEAM words. Defaults to
     /// `INITIAL_HEAP_SIZE` (233 words, BEAM default).
     pub min_heap_size: Option<usize>,
@@ -4390,6 +4398,9 @@ pub struct Process {
     /// The spawning process's canonical PID. `None` for the root process.
     pub parent: Option<Pid>,
 
+    /// Explicit one-based scheduler binding retained through owner changes.
+    scheduler_binding: Option<core::num::NonZeroUsize>,
+
     /// Per-process unified inbound queue: messages AND non-high-priority
     /// signals in one arrival-ordered deque (BEAM selective-receive semantics
     /// over the message entries), plus the separate high-priority kill queue.
@@ -4887,6 +4898,15 @@ impl PreparedResidentSeqTraceExit {
 }
 
 impl Process {
+    /// Return the explicit one-based scheduler binding, if any.
+    ///
+    /// Ordinary placement never creates a binding. A bound process may
+    /// resume BEAM execution only while its requested scheduler is online.
+    #[must_use]
+    pub fn scheduler_binding(&self) -> Option<usize> {
+        self.scheduler_binding.map(core::num::NonZeroUsize::get)
+    }
+
     /// Install the sole selected owner claim for this resident generation.
     #[doc(hidden)]
     pub fn install_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim) -> bool {
@@ -6978,6 +6998,7 @@ impl Process {
                 pid,
                 identity_domain: identity_domain.clone(),
                 parent: None,
+                scheduler_binding: opts.scheduler_binding,
 
                 inbox: Inbox::new(),
 

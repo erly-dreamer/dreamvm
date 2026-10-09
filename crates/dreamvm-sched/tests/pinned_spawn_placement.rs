@@ -94,6 +94,11 @@ fn assert_spawn_burst_placement(online: usize) {
     let mut departing_child = None;
     for (home, child) in &children {
         let owner = &schedulers[*home];
+        assert_eq!(
+            owner.test_with_resident(child, |process| process.scheduler_binding()),
+            Some(None),
+            "ordinary child placement does not create an explicit binding"
+        );
         assert!(
             owner.test_contains_resident(child),
             "the admission scheduler remains the child's physical owner"
@@ -157,4 +162,66 @@ fn one_scheduler_admission_needs_no_placement_override() {
     scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
     let _ = scheduler.run_one();
     assert!(scheduler.migration_override().is_empty());
+}
+
+#[test]
+fn real_beam_entries_retain_only_explicit_scheduler_binding() {
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let (module, run) = spawn_burst_module(&scheduler);
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate committed spawn fixture");
+    let spawn = |scheduler: &mut Scheduler, scheduler_binding| {
+        let entry = scheduler
+            .prepare_selected_direct_entry(run.clone(), &[Term::SmallInteger(0)])
+            .expect("prepare actual BEAM entry");
+        scheduler.spawn_activated_module(
+            Arc::clone(&module),
+            entry,
+            SpawnOpts {
+                scheduler_binding,
+                ..SpawnOpts::default()
+            },
+        )
+    };
+    let ordinary = spawn(&mut scheduler, None);
+    let bound = spawn(&mut scheduler, core::num::NonZeroUsize::new(1));
+    assert_eq!(
+        scheduler.test_with_resident(&ordinary, |process| process.scheduler_binding()),
+        Some(None)
+    );
+    assert_eq!(
+        scheduler.test_with_resident(&bound, |process| process.scheduler_binding()),
+        Some(Some(1))
+    );
+}
+
+#[test]
+fn direct_beam_admission_rejects_a_sibling_binding_without_publication() {
+    let primary =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let mut schedulers = SchedulerSet::build_with_online(primary, 2, 2).into_schedulers();
+    let scheduler = &mut schedulers[0];
+    let (module, run) = spawn_burst_module(scheduler);
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate committed spawn fixture");
+    let entry = scheduler
+        .prepare_selected_direct_entry(run, &[Term::SmallInteger(0)])
+        .expect("prepare actual BEAM entry");
+    let before = scheduler.test_resident_count();
+    assert!(
+        scheduler
+            .try_spawn_activated_module(
+                module,
+                entry,
+                SpawnOpts {
+                    scheduler_binding: core::num::NonZeroUsize::new(2),
+                    ..SpawnOpts::default()
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(scheduler.test_resident_count(), before);
 }
