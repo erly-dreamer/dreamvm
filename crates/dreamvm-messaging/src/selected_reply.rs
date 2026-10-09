@@ -361,6 +361,10 @@ impl Drop for SelectedNodeReplySource {
 /// Scheduler-local attempt to seal one selected semantic Node reply.
 #[doc(hidden)]
 #[must_use = "a selected node reply preparation must be settled"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "reply preparation transfers its retained recipe without another allocation"
+)]
 pub enum SelectedNodeReplyPreparation {
     /// The sole thread-bound build recipe is ready for resident settlement.
     Ready {

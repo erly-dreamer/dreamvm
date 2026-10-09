@@ -8590,6 +8590,10 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
 
 /// Owned post-call work produced by exactly one selected body invocation.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "post-call settlement transfers its retained terminal without another allocation"
+)]
 pub enum ResidentStatelessBifInvocation {
     /// The optional provider was absent before any terminal or effect.
     NotHandled,
@@ -16905,6 +16909,10 @@ impl ResidentDataConstructionAnswer {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "binary match preparation transfers its retained plan without another allocation"
+)]
 enum PreparedResidentBinaryMatchPlan {
     Matched(dreamvm_term::PreparedTermBuildCohortPlan),
     Mismatch,

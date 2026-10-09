@@ -64,6 +64,10 @@ enum Frame {
     },
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "literal completion transfers its retained plan without another allocation"
+)]
 pub(super) enum Progress {
     Pending {
         work_charged: usize,

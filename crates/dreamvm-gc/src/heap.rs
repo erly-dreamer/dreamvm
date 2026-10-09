@@ -1502,6 +1502,10 @@ pub enum OffVmOwnedTermBuildFailure<ResolveError> {
 /// A retry carries the exact role vector and unconsumed plan. A fatal result
 /// follows the private owner swap, so replay would duplicate that transition.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "failure returns the unconsumed plan without allocating"
+)]
 pub enum OffVmRecoverableOwnedTermBuildFailure {
     /// The private build rejected before publication.
     Retry {
@@ -1542,6 +1546,10 @@ impl<ResolveError> OffVmOwnedTermBuildFailure<ResolveError> {
 /// remaining variants follow the sole resident-owner swap and are fatal
 /// settlement failures; retry would replay a committed heap transition.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "failure returns the unconsumed plan without allocating"
+)]
 pub enum ProcessRecoverableOwnedTermBuildFailure {
     /// Destination installation rejected before publication.
     Install {
@@ -7324,6 +7332,10 @@ pub enum ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError> 
 
 /// Preparation failure for a callback-complete rootless term build.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inventory refusal returns the unconsumed plan without allocating"
+)]
 pub enum ProcessRegionRootlessTermBuildPreparationFailure<InventoryError, ResolveError> {
     /// The term lease no longer names the exact destination owner.
     TermDomain(TermDomainClockRejection),

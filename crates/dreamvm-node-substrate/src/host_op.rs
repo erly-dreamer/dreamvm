@@ -787,6 +787,10 @@ impl core::fmt::Debug for SelectedHostSendSource {
 /// Scheduler-local preparation result for one selected host send.
 #[doc(hidden)]
 #[must_use = "a selected host send preparation must be settled"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "host send preparation transfers its retained plan without another allocation"
+)]
 pub enum SelectedHostSendPreparation {
     /// The complete destination-local build plan is ready.
     Ready {
