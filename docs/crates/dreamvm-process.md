@@ -1,5 +1,15 @@
 # dreamvm-process
 
+Prepared user-message acceptance can couple an allocation-complete original
+source publication before arrival visibility. Routed admission retains the
+original ingress guard through that callback. Owner-local admission checks the
+exact resident claim, prepared storage and arrival frontiers before the same
+callback and infallible append. Refusal conserves the original message and
+batch storage. The callback must not allocate, retire owners or unwind after
+publishing effects. Closing seals the ingress before subsequent owner cleanup
+snapshots shared Port links.
+
+
 A selected distribution-send admission captures the canonical connected
 connection ID before publication and carries it through the original outbox
 source. An originally cold admission carries no connected ID and retains its

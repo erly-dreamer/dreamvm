@@ -1,5 +1,16 @@
 # `dreamvm-port`
 
+Canonical INET_REQ_ACCEPT operations retain the original listener, descriptor-local
+u16 reference, full caller generation, child Port admission and host future in
+the listener seat. Only completed sources enter the existing delivery FIFO.
+The original listener reservation also retains restoration capacity while its
+completed operation occupies that FIFO. Caller Closing wakes the existing
+Home delivery fanout; exact generation requalification selects cancellation
+without making an unwoken live accept runnable. Listener close withdraws its
+completed FIFO sources back into the original cohort, rolls back unpublished
+children, and retires their sources outside publication guards.
+
+
 Home RAM command preparation releases its table loan before observer activation.
 The same admitted callback retains its original command, reply and accounting
 credits; its body mutates only the qualified installed RAM seat. Observer

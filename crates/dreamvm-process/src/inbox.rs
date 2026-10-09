@@ -9497,6 +9497,56 @@ impl ArrivalOwnerClaim {
         owner
     }
 
+    pub(crate) fn can_append_owner_local(
+        &self,
+        target: &dreamvm_term::Pid,
+        batch: &PreparedOwnerLocalArrivalBatch,
+    ) -> bool {
+        let ArrivalOwnerClaimKind::OwnerLocal {
+            target: owner_target,
+            state,
+        } = self.storage.0[0]
+            .as_ref()
+            .expect("an owner claim retains its purpose")
+        else {
+            return false;
+        };
+        if owner_target != target || state.closed {
+            return false;
+        }
+        assert!(matches!(state.wake, ArrivalWakeState::OwnerClaimed(_)));
+        assert!(
+            state
+                .accepted
+                .checked_add(u64::try_from(batch.batch.len()).expect("arrival batch fits u64"))
+                .is_some(),
+            "arrival accepted frontier exhausted"
+        );
+        assert!(
+            state.messages.checked_add(batch.messages).is_some(),
+            "message count overflowed"
+        );
+        assert!(
+            state.signals.checked_add(batch.signals).is_some(),
+            "signal count overflowed"
+        );
+        assert!(
+            state
+                .high_priority_signals
+                .checked_add(batch.high_priority_signals)
+                .is_some(),
+            "high-priority signal count overflowed"
+        );
+        assert!(
+            state
+                .system_task_requests
+                .checked_add(batch.system_task_requests)
+                .is_some(),
+            "system-task request count overflowed"
+        );
+        true
+    }
+
     pub(crate) fn append_owner_local(
         &mut self,
         target: &dreamvm_term::Pid,
@@ -9906,6 +9956,23 @@ impl PreparedOwnerLocalArrivalBatch {
             "one Link has no additional arrival entries"
         );
         PreparedResidentSignalBatch {
+            entry: Some(entry),
+            batch: self.batch,
+        }
+    }
+
+    pub(crate) fn into_single_message(mut self) -> PreparedResidentMessageBatch {
+        assert_eq!(
+            (self.messages, self.signals, self.system_task_requests),
+            (1, 0, 0)
+        );
+        let entry = self
+            .batch
+            .pop_prepared()
+            .expect("one message retains one entry");
+        assert!(self.batch.is_empty());
+        assert!(matches!(&entry, StagedEntry::ResidentMessage(_)));
+        PreparedResidentMessageBatch {
             entry: Some(entry),
             batch: self.batch,
         }
@@ -10585,6 +10652,25 @@ pub(crate) struct PreparedResidentSystemTaskReplyCommit<'producer> {
 }
 
 impl PreparedResidentSystemTaskReplyCommit<'_> {
+    /// Recover the original user message before arrival publication.
+    /// The ingress guard is released before its source is returned.
+    pub(crate) fn into_uncommitted_message(mut self) -> PreparedResidentMessageBatch {
+        drop(self.staged.take());
+        let mut batch = self
+            .batch
+            .take()
+            .expect("an uncommitted message retains its batch");
+        let entry = batch
+            .pop_prepared()
+            .expect("one message retains one reserved entry");
+        assert!(batch.is_empty(), "one message has no additional entries");
+        assert!(matches!(&entry, StagedEntry::ResidentMessage(_)));
+        PreparedResidentMessageBatch {
+            entry: Some(entry),
+            batch,
+        }
+    }
+
     pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
         let batch = self.batch.take()?;
         let Some(staged) = self.staged.as_mut() else {
@@ -11636,27 +11722,60 @@ impl ArrivalIngress {
         self: &Arc<Self>,
         prepared: PreparedResidentMessageBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
-        let batch = match prepared.try_into_batch() {
-            Ok(batch) => batch,
-            Err(prepared) => {
-                drop(prepared);
-                return None;
-            }
-        };
+        self.begin_prepared_resident_message_commit_recover(prepared)
+            .ok()
+    }
+
+    /// Refusal retains the exact source and its reserved batch storage.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal conserves the original unpublished message"
+    )]
+    pub(crate) fn begin_prepared_resident_message_commit_recover(
+        self: &Arc<Self>,
+        prepared: PreparedResidentMessageBatch,
+    ) -> Result<PreparedResidentSystemTaskReplyCommit<'_>, PreparedResidentMessageBatch> {
+        let batch = prepared.try_into_batch()?;
         let guard = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            drop(guard);
-            drop(batch);
-            return None;
-        }
-        Some(PreparedResidentSystemTaskReplyCommit {
+        let commit = PreparedResidentSystemTaskReplyCommit {
             producer: self,
             staged: Some(guard),
             batch: Some(batch),
-        })
+        };
+        if commit
+            .staged
+            .as_ref()
+            .expect("the original ingress guard is held")
+            .closed
+        {
+            return Err(commit.into_uncommitted_message());
+        }
+        let staged = commit
+            .staged
+            .as_ref()
+            .expect("the original ingress guard is held");
+        staged
+            .accepted
+            .checked_add(1)
+            .expect("arrival accepted frontier exhausted");
+        staged
+            .messages
+            .checked_add(1)
+            .expect("message count overflowed");
+        if staged.accepted == staged.observed
+            && staged.batch.is_none()
+            && matches!(staged.wake, ArrivalWakeState::Quiet(_))
+        {
+            staged
+                .wake
+                .generation()
+                .checked_add(1)
+                .expect("arrival wake generation exhausted");
+        }
+        Ok(commit)
     }
 
     /// Admit one allocation-complete call trace with its paired wake.

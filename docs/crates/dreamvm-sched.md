@@ -1,5 +1,17 @@
 # dreamvm-sched
 
+The original Port Home serves prim_inet async accept control without a
+provider-TLS lookup. It admits the response, listener operation, canonical
+child Port and derived empty locator before polling the captured host runtime.
+Completion builds the identity-only inet_async payload through the selected
+off-VM term owner. The original routed or owner-local arrival acceptance
+rechecks the caller generation and commits Live membership, its original link,
+weak locator and future-Port trace defaults before mailbox visibility. Refusal
+retains the same Ready source; accepted reader activation and source retirement
+follow outside all publication guards. OTP driver_create_port uses create_port
+for defaults and links, without the open_port-specific trace_port_open call.
+
+
 A committed system collection retains its original reply cohort until delivery
 preparation succeeds. General service completes those replies under the parked
 task's same resident lease and complete root inventory when no collection

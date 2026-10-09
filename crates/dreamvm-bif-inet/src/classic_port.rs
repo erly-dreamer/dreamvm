@@ -220,6 +220,64 @@ impl ClassicPortResource {
         std::sync::Arc::clone(&self.deliveries)
     }
 
+    /// Prepare accept using this original typed listener and its captured VM routes.
+    /// No derived registry or executing-provider TLS is used for the Home callback.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the original host plan and original monitor route remain distinct"
+    )]
+    pub fn prepare_async_accept(
+        &self,
+        caller: &Pid,
+        timeout: Option<u64>,
+        handle: tokio::runtime::Handle,
+    ) -> Result<
+        (
+            crate::ClassicBirthPlan,
+            std::sync::Arc<crate::monitor::InetMonitorRegistry>,
+        ),
+        crate::ClassicBirthFailure,
+    > {
+        if caller.local_parts(&self.identity_domain).is_none() {
+            return Err(crate::ClassicBirthFailure::Raise(
+                dreamvm_bif_traits::ExceptionSpec::Badarg,
+            ));
+        }
+        let ClassicResource::Listener(resource) = &self.resource else {
+            return Err(crate::ClassicBirthFailure::Error(
+                erly_symbols::Atom::known("einval"),
+            ));
+        };
+        let crate::ClassicBirthRegistry::Tcp(registry) = &self.route else {
+            unreachable!("a TCP listener retains its original TCP route");
+        };
+        let accounting = resource
+            .with_value(|state| state.io_accounting())
+            .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
+        let family = match self.backend_module() {
+            Some("inet6_tcp") => crate::ClassicTcpFamily::Inet6,
+            Some("local_tcp") => crate::ClassicTcpFamily::Local,
+            _ => crate::ClassicTcpFamily::Inet,
+        };
+        let context = crate::ClassicBirthContext {
+            owner: Some(caller.clone()),
+            activity: None,
+            identity: None,
+            accounting,
+            deliveries: std::sync::Arc::clone(&self.deliveries),
+            handle,
+        };
+        let plan = crate::ClassicBirthPlan::tcp_accept(
+            &self.as_resource_ref(),
+            timeout,
+            context,
+            std::sync::Arc::clone(registry),
+            Some(family),
+        )?;
+        Ok((plan, std::sync::Arc::clone(&self.monitors)))
+    }
+
     /// Borrow the captured original UDP delivery route before callback admission.
     #[doc(hidden)]
     pub fn datagram_delivery_route(

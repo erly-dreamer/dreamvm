@@ -180,6 +180,470 @@ pub struct PreparedPortOpenCommit<'table> {
     slot_credit: Option<SelectedPortOpenSlotCredit>,
 }
 
+/// The original listener accept source before its canonical result is published.
+/// This holder owns no mailbox terms; its pending child seat remains unpublished.
+#[doc(hidden)]
+#[must_use = "an async accept must publish or roll back its original admission"]
+pub struct PendingClassicAsyncAccept {
+    listener: DreamPort,
+    reference: u16,
+    caller: DreamPid,
+    directory: Arc<dreamvm_process::PidDirectory>,
+    generation: dreamvm_process::DirectoryGeneration,
+    admission: PreparedClassicPortAdmission,
+    route: dreamvm_bif_inet::ClassicBirthRegistry,
+    lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    runtime: tokio::runtime::Handle,
+    state: ClassicAsyncAcceptState,
+    wake: Arc<ClassicAsyncAcceptWake>,
+}
+
+enum ClassicAsyncAcceptState {
+    Pending(
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            dreamvm_bif_inet::PreparedClassicBirth,
+                            dreamvm_bif_inet::ClassicBirthFailure,
+                        >,
+                    > + Send,
+            >,
+        >,
+    ),
+    Ready(Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>),
+}
+
+// The wake carries readiness only. The operation retains the sole socket and
+// admission sources, even when several host wakes coalesce.
+struct ClassicAsyncAcceptWake {
+    nominated: std::sync::atomic::AtomicBool,
+    notify: Arc<Notify>,
+}
+
+impl std::task::Wake for ClassicAsyncAcceptWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.nominated.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+impl PendingClassicAsyncAccept {
+    /// Bind the already admitted child seat and unpolled original host plan.
+    /// Call outside table and resident loans; constructing the future performs
+    /// no accept. A rejected binding returns both original sources unchanged.
+    ///
+    /// # Errors
+    /// Returns the original admission and plan when the caller no longer has
+    /// an exact live generation in this VM.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original move-only accept custody without allocation"
+    )]
+    pub fn bind(
+        listener: DreamPort,
+        reference: u16,
+        directory: Arc<dreamvm_process::PidDirectory>,
+        admission: PreparedClassicPortAdmission,
+        plan: dreamvm_bif_inet::ClassicBirthPlan,
+        notify: Arc<Notify>,
+        lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    ) -> Result<
+        Self,
+        (
+            PreparedClassicPortAdmission,
+            dreamvm_bif_inet::ClassicBirthPlan,
+        ),
+    > {
+        if !directory.belongs_to_vm(plan.context().deliveries().identity_domain())
+            || !Arc::ptr_eq(plan.context().deliveries(), &admission.deliveries)
+            || plan.context().owner() != Some(&admission.owner)
+            || listener
+                .local_parts(plan.context().deliveries().identity_domain())
+                .is_none()
+        {
+            return Err((admission, plan));
+        }
+        let caller = admission.owner.clone();
+        let Some(generation) = directory.directory_generation(&caller) else {
+            return Err((admission, plan));
+        };
+        let route = plan.registry().clone();
+        let runtime = plan.context().runtime_handle().clone();
+        let future =
+            Box::pin(plan.start(admission.port.clone(), admission.activity_source.clone()));
+        Ok(Self {
+            listener,
+            reference,
+            caller,
+            directory,
+            generation,
+            admission,
+            route,
+            lifecycle,
+            delivery: None,
+            runtime,
+            state: ClassicAsyncAcceptState::Pending(future),
+            wake: Arc::new(ClassicAsyncAcceptWake {
+                nominated: std::sync::atomic::AtomicBool::new(true),
+                notify,
+            }),
+        })
+    }
+
+    /// Observe the original caller generation without local residency guesses.
+    /// Closing and Dead do not publish a live generation; Moving retains it.
+    /// This read grants no publication authority for a completed child.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn caller_is_live(&self) -> bool {
+        self.directory.directory_generation(&self.caller) == Some(self.generation)
+    }
+
+    /// Observe whether the exact pending source has an unconsumed host wake.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_nominated(&self) -> bool {
+        matches!(self.state, ClassicAsyncAcceptState::Ready(_))
+            || self.wake.nominated.load(Ordering::Acquire)
+    }
+
+    /// Poll the same original host future after table and resident loans end.
+    /// A pending source stays outside the completed-delivery FIFO.
+    #[doc(hidden)]
+    pub fn poll_host(&mut self) -> std::task::Poll<()> {
+        let ClassicAsyncAcceptState::Pending(future) = &mut self.state else {
+            return std::task::Poll::Ready(());
+        };
+        if !self.wake.nominated.swap(false, Ordering::AcqRel) {
+            return std::task::Poll::Pending;
+        }
+        let _runtime = self.runtime.enter();
+        let waker = std::task::Waker::from(Arc::clone(&self.wake));
+        let mut context = std::task::Context::from_waker(&waker);
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(result) => {
+                self.state = ClassicAsyncAcceptState::Ready(result);
+                std::task::Poll::Ready(())
+            }
+        }
+    }
+
+    /// Borrow the original reference and listener for inet_async publication.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn destination(&self) -> (&DreamPid, &DreamPort, u16) {
+        (&self.caller, &self.listener, self.reference)
+    }
+
+    /// Borrow the dormant host completion without withdrawing its admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ready(
+        &self,
+    ) -> Option<
+        &Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>,
+    > {
+        match &self.state {
+            ClassicAsyncAcceptState::Pending(_) => None,
+            ClassicAsyncAcceptState::Ready(result) => Some(result),
+        }
+    }
+
+    /// Prepare dormant backing qualification before original arrival admission.
+    #[doc(hidden)]
+    pub fn prepare_ready(&mut self, table: &PortTable) -> Result<(), PortIdentityError> {
+        if let Some(Ok(prepared)) = self.ready() {
+            let resource = prepared.resource().clone();
+            let backend = prepared.backend_override();
+            table.prepare_classic_port_resource(
+                &mut self.admission,
+                &resource,
+                &self.route,
+                backend,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Borrow the exact completed inet_async scalar result.
+    #[doc(hidden)]
+    pub fn result_identity(&self) -> Option<Result<&DreamPort, erly_symbols::Atom>> {
+        match self.ready()? {
+            Ok(_) => Some(Ok(self.admission.port())),
+            Err(dreamvm_bif_inet::ClassicBirthFailure::Error(reason)) => Some(Err(reason.clone())),
+            Err(dreamvm_bif_inet::ClassicBirthFailure::Raise(_)) => {
+                unreachable!(
+                    "an admitted listener accept has only socket success or errno completion"
+                )
+            }
+        }
+    }
+
+    /// Keep one exact prepared arrival through capacity and lifecycle refusal.
+    #[doc(hidden)]
+    pub fn delivery_mut(&mut self) -> &mut Option<dreamvm_process::PreparedResidentSignalDelivery> {
+        &mut self.delivery
+    }
+
+    /// Commit the original Live Port and locator before its message becomes visible.
+    /// Caller generation is rechecked inside the original arrival acceptance guard.
+    #[doc(hidden)]
+    pub fn commit_ready_with(
+        &mut self,
+        table: &mut PortTable,
+        mut trace: Option<(
+            &mut dreamvm_trace::registry::SessionMap,
+            &mut dreamvm_trace::registry::PreparedSelectedPortTraceBirth,
+        )>,
+        accept: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    ) -> bool {
+        if !self.caller_is_live() {
+            return false;
+        }
+        if matches!(self.ready(), Some(Err(_))) {
+            let directory = &self.directory;
+            let caller = &self.caller;
+            let generation = self.generation;
+            let mut commit = || directory.directory_generation(caller) == Some(generation);
+            return match self.lifecycle.as_ref() {
+                Some(permit) => permit
+                    .with_publication(|| accept(&mut commit))
+                    .unwrap_or(false),
+                None => accept(&mut commit),
+            };
+        }
+        let locator = match table.prepared_classic_port_locator(&self.admission) {
+            Ok(locator) => locator,
+            Err(_) => return false,
+        };
+        let port = self.admission.port().clone();
+        let domain = self.admission.identity_domain().clone();
+        let route = self.route.clone();
+        route
+            .with_prepared_classic_locator_publication(&port, &domain, |weak| {
+                let mut weak = Some(weak);
+                let mut locator = Some(locator);
+                let directory = &self.directory;
+                let caller = &self.caller;
+                let generation = self.generation;
+                let admission = &mut self.admission;
+                let mut commit = || {
+                    if directory.directory_generation(caller) != Some(generation) {
+                        return false;
+                    }
+                    let published = match trace.as_mut() {
+                        Some((sessions, birth)) => table
+                            .commit_prepared_classic_port_admission_with_trace(
+                                admission, sessions, birth,
+                            ),
+                        None => table.commit_prepared_classic_port_admission(admission),
+                    };
+                    if published.is_err() {
+                        return false;
+                    }
+                    weak.take()
+                        .expect("original empty locator credit")
+                        .commit(locator.take().expect("original staged locator"));
+                    true
+                };
+                match self.lifecycle.as_ref() {
+                    Some(permit) => permit
+                        .with_publication(|| accept(&mut commit))
+                        .unwrap_or(false),
+                    None => accept(&mut commit),
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    /// Activate the accepted original reader after every publication guard is released.
+    #[doc(hidden)]
+    pub fn activate_ready(&mut self) {
+        if matches!(&self.state, ClassicAsyncAcceptState::Ready(Ok(_))) {
+            let state = std::mem::replace(
+                &mut self.state,
+                ClassicAsyncAcceptState::Ready(Err(dreamvm_bif_inet::ClassicBirthFailure::Error(
+                    erly_symbols::Atom::known("closed"),
+                ))),
+            );
+            if let ClassicAsyncAcceptState::Ready(Ok(prepared)) = state {
+                prepared.activate();
+            }
+        }
+    }
+
+    /// Roll back at the original Home before independently retiring sources.
+    /// The consumer must retain this same holder when rollback is refused.
+    ///
+    /// # Errors
+    /// Returns the existing exact-table qualification failure unchanged.
+    #[doc(hidden)]
+    pub fn rollback(&mut self, table: &mut PortTable) -> Result<(), PortIdentityError> {
+        if self.admission.is_pending() {
+            table.rollback_classic_port_admission(&mut self.admission)?;
+            match &self.route {
+                dreamvm_bif_inet::ClassicBirthRegistry::Tcp(route) => {
+                    let empty = route.remove_classic_locator(
+                        self.admission.port(),
+                        self.admission.identity_domain(),
+                    );
+                    assert!(
+                        empty.is_none(),
+                        "an unpublished accept locator has no Live source"
+                    );
+                }
+                _ => unreachable!("listener accepts retain TCP registry"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Retire the rolled-back host source and admission outside all loans.
+    ///
+    /// # Errors
+    /// Returns the first independently contained source retirement incident.
+    ///
+    /// # Panics
+    /// Panics if the original child seat has not been rolled back or published.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        assert!(
+            !self.admission.is_pending(),
+            "async accept retains exact rollback custody"
+        );
+        let Self {
+            admission,
+            route,
+            lifecycle,
+            delivery,
+            runtime,
+            state,
+            listener,
+            caller,
+            directory,
+            generation: _,
+            reference: _,
+            wake,
+        } = self;
+        let mut first = None;
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(runtime))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(lifecycle))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(route))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(admission))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(listener))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(caller))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(directory))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(wake))),
+        );
+        first.map_or(Ok(()), Err)
+    }
+}
+
+#[derive(Default)]
+struct ClassicListenerAccepts {
+    next_reference: u16,
+    operations: Vec<PendingClassicAsyncAccept>,
+    reserved: Arc<AtomicUsize>,
+}
+
+/// One reserved seat in the original listener operation cohort.
+#[doc(hidden)]
+#[must_use = "retain the original accept seat until install or cancellation"]
+pub struct PreparedClassicAsyncAcceptSlot {
+    table: Arc<Notify>,
+    listener: DreamPort,
+    reference: u16,
+    reserved: Arc<AtomicUsize>,
+}
+
+impl Drop for PreparedClassicAsyncAcceptSlot {
+    fn drop(&mut self) {
+        let before = self.reserved.fetch_sub(1, Ordering::AcqRel);
+        assert!(
+            before != 0,
+            "an async accept releases its original seat once"
+        );
+    }
+}
+
+impl PreparedClassicAsyncAcceptSlot {
+    /// The original descriptor-local unsigned 16-bit reference.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn reference(&self) -> u16 {
+        self.reference
+    }
+}
+
+/// The same operation detached only for offloan host polling.
+#[doc(hidden)]
+#[must_use = "restore the original accept or roll back its child admission"]
+pub struct PreparedClassicAsyncAcceptWork {
+    slot: PreparedClassicAsyncAcceptSlot,
+    operation: PendingClassicAsyncAccept,
+}
+
+impl PreparedClassicAsyncAcceptWork {
+    /// Borrow the original operation without transferring its child seat.
+    #[doc(hidden)]
+    pub fn operation_mut(&mut self) -> &mut PendingClassicAsyncAccept {
+        &mut self.operation
+    }
+
+    /// Retire the rolled-back original source outside table and resident loans.
+    ///
+    /// # Errors
+    /// Returns the first independently contained source retirement incident.
+    ///
+    /// # Panics
+    /// Panics if the exact child seat still needs rollback.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        let Self { slot, operation } = self;
+        drop(slot);
+        operation.retire()
+    }
+}
+
 /// Reserved storage for a classic socket before its host effect.
 /// This is not a live port until the exact caller publishes its result.
 enum ClassicPortSeat {
@@ -190,6 +654,7 @@ enum ClassicPortSeat {
     Live {
         port: DreamPort,
         resource: dreamvm_bif_inet::ClassicPortResource,
+        accepts: ClassicListenerAccepts,
     },
 }
 
@@ -202,6 +667,7 @@ enum ClassicPortSeat {
 #[doc(hidden)]
 #[must_use = "classic admission must commit or roll back at its exact table"]
 pub struct PreparedClassicPortAdmission {
+    accepts: Option<ClassicListenerAccepts>,
     table_identity: Arc<Notify>,
     key: u64,
     port: DreamPort,
@@ -248,6 +714,7 @@ impl PreparedClassicPortAdmission {
             "classic source retirement follows exact commit or rollback"
         );
         let Self {
+            accepts,
             table_identity,
             key: _,
             port,
@@ -278,6 +745,7 @@ impl PreparedClassicPortAdmission {
                 }
             };
         }
+        retire!(accepts);
         retire!(staged_resource);
         retire!(staged_backend_data);
         retire!(retired_backend_data);
@@ -824,13 +1292,13 @@ impl PreparedPortConnectedDelivery {
         assert!(table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity());
         table
             .pending_port_deliveries
-            .push_back(SelectedPortDelivery {
+            .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                 port,
                 owner,
                 binary_mode: false,
                 owner_linked: false,
                 message: PortMessage::Connected,
-            });
+            }));
     }
 
     /// Retire the unchanged acknowledgement and credit after restoring loans.
@@ -1045,13 +1513,13 @@ impl PreparedPortConnect {
             );
             table
                 .pending_port_deliveries
-                .push_back(SelectedPortDelivery {
+                .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                     port: self.port.clone(),
                     owner: self.old_owner.clone(),
                     binary_mode: false,
                     owner_linked: false,
                     message: PortMessage::Connected,
-                });
+                }));
             self.deliver_connected = false;
         }
         profiled
@@ -1255,13 +1723,13 @@ impl PreparedPortConnect {
             );
             table
                 .pending_port_deliveries
-                .push_back(SelectedPortDelivery {
+                .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                     port,
                     owner: old_owner,
                     binary_mode: false,
                     owner_linked: false,
                     message: PortMessage::Connected,
-                });
+                }));
         }
         Ok(SelectedPortConnectCommit {
             linked,
@@ -2594,6 +3062,7 @@ pub struct SelectedPortRetirement {
 // box after canonical membership has already been removed.
 #[allow(clippy::large_enum_variant)]
 enum SelectedPortDriverRetirement {
+    ClassicAccepts(ClassicListenerAccepts),
     Os(Port),
     Ram(RamFilePort),
     Inet(InetDriverPort),
@@ -2606,6 +3075,13 @@ enum SelectedPortDriverRetirement {
 impl SelectedPortDriverRetirement {
     fn retire(self) -> std::thread::Result<()> {
         match self {
+            Self::ClassicAccepts(accepts) => {
+                let mut first = None;
+                for operation in accepts.operations {
+                    PortTable::retain_first_incident(&mut first, operation.retire());
+                }
+                first.map_or(Ok(()), Err)
+            }
             Self::RefusedCommandStart(source) => source.retire(),
             Self::DormantCommand(source) => source.retire(),
             Self::IpCommandFrame(frame) => {
@@ -3036,7 +3512,9 @@ impl PreparedPortClosedDelivery {
     pub fn commit(self, table: &mut PortTable) {
         self.credit.consume(table);
         assert!(table.pending_port_deliveries.len() < table.pending_port_deliveries.capacity());
-        table.pending_port_deliveries.push_back(self.delivery);
+        table
+            .pending_port_deliveries
+            .push_back(SelectedPortDeliveryEntry::Driver(self.delivery));
     }
 
     /// Retire the original delivery outside table and trace loans.
@@ -3154,13 +3632,13 @@ impl PreparedPortClose<'_> {
             );
             table
                 .pending_port_deliveries
-                .push_back(SelectedPortDelivery {
+                .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                     port: closed.port.clone(),
                     owner: closed.owner.clone(),
                     binary_mode: false,
                     owner_linked: false,
                     message: PortMessage::Closed,
-                });
+                }));
         }
         closed
     }
@@ -3309,7 +3787,7 @@ pub struct PortTable {
     pending_monitor_downs: VecDeque<PortMonitorDown>,
     pending_monitor_down_credits: Arc<AtomicUsize>,
     /// Selected host-owned deliveries staged before destination construction.
-    pending_port_deliveries: VecDeque<SelectedPortDelivery>,
+    pending_port_deliveries: VecDeque<SelectedPortDeliveryEntry>,
     /// Outstanding original Connected capacity, never pending live membership.
     pending_port_delivery_credits: Arc<AtomicUsize>,
     /// Selected unit-test fault at the exact reserve-before-close boundary.
@@ -3667,6 +4145,26 @@ pub struct GuardedPortMonitorDowns<'table> {
 /// One selected host-owned port delivery awaiting destination publication.
 #[doc(hidden)]
 #[must_use = "a committed port-delivery source must retire under containment"]
+enum SelectedPortDeliveryEntry {
+    Driver(SelectedPortDelivery),
+    AsyncAccept(PreparedClassicAsyncAcceptWork),
+}
+impl SelectedPortDeliveryEntry {
+    fn driver(&self) -> Option<&SelectedPortDelivery> {
+        match self {
+            Self::Driver(value) => Some(value),
+            Self::AsyncAccept(_) => None,
+        }
+    }
+    fn driver_mut(&mut self) -> Option<&mut SelectedPortDelivery> {
+        match self {
+            Self::Driver(value) => Some(value),
+            Self::AsyncAccept(_) => None,
+        }
+    }
+}
+
+/// One prepared driver message retained by the original Port delivery FIFO.
 pub struct SelectedPortDelivery {
     port: DreamPort,
     owner: DreamPid,
@@ -3864,13 +4362,16 @@ impl GuardedPortDeliveries<'_> {
     /// Inspect the exact FIFO front without withdrawing its bytes or identity.
     #[must_use]
     pub fn front(&self) -> Option<&SelectedPortDelivery> {
-        self.table.pending_port_deliveries.front()
+        self.table
+            .pending_port_deliveries
+            .front()
+            .and_then(SelectedPortDeliveryEntry::driver)
     }
 
     /// Commit the exact front after its destination publication is prepared.
     #[must_use = "the committed source must retire under containment"]
     pub fn commit_front(&mut self) -> Option<SelectedPortDelivery> {
-        self.table.pending_port_deliveries.pop_front()
+        self.table.take_selected_port_delivery_front()
     }
 
     /// Commit one natural-exit front and remove its terminated port.
@@ -3891,7 +4392,7 @@ impl GuardedPortDeliveries<'_> {
     pub fn commit_natural_exit_front(
         &mut self,
     ) -> Result<Option<(SelectedPortDelivery, SelectedPortRemoval)>, PortIdentityError> {
-        let Some(front) = self.table.pending_port_deliveries.front() else {
+        let Some(front) = self.table.selected_port_delivery_front() else {
             return Ok(None);
         };
         if !matches!(front.message, PortMessage::Exit) {
@@ -3901,8 +4402,7 @@ impl GuardedPortDeliveries<'_> {
         let removal = self.table.remove_port(&port)?;
         let delivery = self
             .table
-            .pending_port_deliveries
-            .pop_front()
+            .take_selected_port_delivery_front()
             .expect("one prepared natural-exit front remains installed");
         Ok(Some((delivery, removal)))
     }
@@ -4255,7 +4755,7 @@ impl PortTable {
         }
 
         for (slot, seat) in &self.classic_ports {
-            let ClassicPortSeat::Live { port, resource } = seat else {
+            let ClassicPortSeat::Live { port, resource, .. } = seat else {
                 continue;
             };
             let Some(owner) = resource.owner() else {
@@ -4421,6 +4921,7 @@ impl PortTable {
             },
         );
         Ok(PreparedClassicPortAdmission {
+            accepts: Some(ClassicListenerAccepts::default()),
             activity_source,
             birth_activity,
             table_identity: Arc::clone(&self.data_notify),
@@ -4594,6 +5095,10 @@ impl PortTable {
             ClassicPortSeat::Live {
                 port: port.clone(),
                 resource,
+                accepts: admission
+                    .accepts
+                    .take()
+                    .expect("classic publication retains its admitted accept seat"),
             },
         );
         inherit();
@@ -4627,6 +5132,7 @@ impl PortTable {
             Some(ClassicPortSeat::Live {
                 port: current,
                 resource,
+                ..
             }) if current == port => resource
                 .prepare_output_subscriptions(caller, data)
                 .map(Some)
@@ -4735,6 +5241,7 @@ impl PortTable {
             Some(ClassicPortSeat::Live {
                 port: current,
                 resource,
+                ..
             }) if current == port => {
                 Some(resource.downgrade(current.clone(), self.identity_domain.clone()))
             }
@@ -4835,6 +5342,344 @@ impl PortTable {
     /// immediately rather than waiting for the next 1 ms poll tick.
     pub fn data_notify(&self) -> &Arc<Notify> {
         &self.data_notify
+    }
+
+    /// Admit INET_REQ_ACCEPT on the exact original listener before any host poll.
+    /// The complete byte response, operation seat and child admission precede effect.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the original response and accepted operation remain separate sources"
+    )]
+    pub fn prepare_classic_async_accept(
+        &mut self,
+        listener: &DreamPort,
+        caller: &DreamPid,
+        data: &[u8],
+        directory: Arc<dreamvm_process::PidDirectory>,
+        handle: tokio::runtime::Handle,
+    ) -> Result<Option<Vec<u8>>, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self
+            .require_local_port(listener)
+            .map_err(|_| Error::Badarg)?;
+        let Some(ClassicPortSeat::Live { port, resource, .. }) = self.classic_ports.get(&key)
+        else {
+            return Ok(None);
+        };
+        if port != listener {
+            return Err(Error::Badarg);
+        }
+        if data.len() != 4 {
+            return Err(Error::Badarg);
+        }
+        let mut reply = Vec::new();
+        reply.try_reserve_exact(3).map_err(|_| Error::SystemLimit)?;
+        let raw_timeout = u32::from_be_bytes(data.try_into().expect("validated timeout bytes"));
+        let timeout = (raw_timeout != u32::MAX).then_some(u64::from(raw_timeout));
+        let (plan, monitors) = match resource.prepare_async_accept(caller, timeout, handle) {
+            Ok(prepared) => prepared,
+            Err(dreamvm_bif_inet::ClassicBirthFailure::Error(reason)) => {
+                let name = reason.as_str();
+                reply
+                    .try_reserve(name.len().saturating_add(1))
+                    .map_err(|_| Error::SystemLimit)?;
+                reply.push(0);
+                reply.extend_from_slice(name.as_bytes());
+                return Ok(Some(reply));
+            }
+            Err(_) => return Err(Error::Badarg),
+        };
+        let lifecycle = directory
+            .try_admit_lifecycle()
+            .map_err(|error| match error {
+                dreamvm_process::PidReserveError::Lifecycle(
+                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                ) => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?;
+        let slot = self
+            .reserve_classic_async_accept_slot(listener)
+            .map_err(|error| match error {
+                PortIdentityError::Storage => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?
+            .ok_or(Error::Badarg)?;
+        let mut admission = self
+            .prepare_classic_port_admission(
+                caller.clone(),
+                monitors,
+                Arc::clone(plan.context().deliveries()),
+            )
+            .map_err(|error| match error {
+                crate::ResidentPortOpenError::SystemLimit => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?;
+        let weak = match plan.registry() {
+            dreamvm_bif_inet::ClassicBirthRegistry::Tcp(route) => {
+                route.prepare_classic_locator(admission.port().clone(), admission.identity_domain())
+            }
+            _ => unreachable!("original listener TCP route"),
+        };
+        if weak.is_err() {
+            self.rollback_classic_port_admission(&mut admission)
+                .expect("original child rollback");
+            let _ = admission.retire();
+            return Err(Error::SystemLimit);
+        }
+        let route = plan.registry().clone();
+        let reference = slot.reference;
+        let operation = match PendingClassicAsyncAccept::bind(
+            listener.clone(),
+            reference,
+            directory,
+            admission,
+            plan,
+            Arc::clone(&self.data_notify),
+            lifecycle,
+        ) {
+            Ok(operation) => operation,
+            Err((original, plan)) => {
+                admission = original;
+                if let dreamvm_bif_inet::ClassicBirthRegistry::Tcp(route) = &route {
+                    let empty =
+                        route.remove_classic_locator(admission.port(), admission.identity_domain());
+                    assert!(empty.is_none(), "unpublished locator has no Live source");
+                }
+                self.rollback_classic_port_admission(&mut admission)
+                    .expect("same original child admission");
+                // Binding refusal precedes host polling and retains independent sources.
+                let _ = admission.retire();
+                drop(plan);
+                return Err(Error::Badarg);
+            }
+        };
+        match self.install_classic_async_accept(slot, operation) {
+            Ok(()) => {}
+            Err((slot, mut operation)) => {
+                operation
+                    .rollback(self)
+                    .expect("same original child admission");
+                let _ = operation.retire();
+                drop(slot);
+                return Err(Error::Badarg);
+            }
+        }
+        reply.push(1);
+        reply.extend_from_slice(&reference.to_be_bytes());
+        Ok(Some(reply))
+    }
+
+    /// Reserve operation storage before the child admission or host accept.
+    ///
+    /// # Errors
+    /// Returns identity or storage refusal without a host effect.
+    #[doc(hidden)]
+    pub fn reserve_classic_async_accept_slot(
+        &mut self,
+        listener: &DreamPort,
+    ) -> Result<Option<PreparedClassicAsyncAcceptSlot>, PortIdentityError> {
+        let key = self.require_local_port(listener)?;
+        let Some(ClassicPortSeat::Live { port, accepts, .. }) = self.classic_ports.get_mut(&key)
+        else {
+            return Ok(None);
+        };
+        if port != listener {
+            return Ok(None);
+        }
+        let additional = accepts
+            .reserved
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or(PortIdentityError::Storage)?;
+        accepts
+            .operations
+            .try_reserve(additional)
+            .map_err(|_| PortIdentityError::Storage)?;
+        let reference = accepts.next_reference;
+        // OTP inet_drv.c NEW_ASYNC_ID is descriptor-local op_ref++ & 0xffff.
+        accepts.next_reference = accepts.next_reference.wrapping_add(1);
+        accepts.reserved.fetch_add(1, Ordering::AcqRel);
+        Ok(Some(PreparedClassicAsyncAcceptSlot {
+            table: Arc::clone(&self.data_notify),
+            listener: listener.clone(),
+            reference,
+            reserved: Arc::clone(&accepts.reserved),
+        }))
+    }
+
+    /// Install an unpolled original accept only after its control return commits.
+    /// Refusal returns both original sources; the child admission still needs rollback.
+    ///
+    /// # Errors
+    /// Returns original custody when the exact listener reservation no longer qualifies.
+    ///
+    /// # Panics
+    /// Panics if original reserved operation capacity has disappeared.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original move-only accept custody without allocation"
+    )]
+    pub fn install_classic_async_accept(
+        &mut self,
+        slot: PreparedClassicAsyncAcceptSlot,
+        operation: PendingClassicAsyncAccept,
+    ) -> Result<(), (PreparedClassicAsyncAcceptSlot, PendingClassicAsyncAccept)> {
+        if !Arc::ptr_eq(&slot.table, &self.data_notify)
+            || slot.listener != operation.listener
+            || slot.reference != operation.reference
+        {
+            return Err((slot, operation));
+        }
+        let Some(key) = slot.listener.local_parts(&self.identity_domain) else {
+            return Err((slot, operation));
+        };
+        let Some(ClassicPortSeat::Live { port, accepts, .. }) = self.classic_ports.get_mut(&key)
+        else {
+            return Err((slot, operation));
+        };
+        if port != &slot.listener || !Arc::ptr_eq(&accepts.reserved, &slot.reserved) {
+            return Err((slot, operation));
+        }
+        assert!(
+            accepts.operations.len() < accepts.operations.capacity(),
+            "accept retains its original operation capacity"
+        );
+        let nominated = operation.is_nominated();
+        accepts.operations.push(operation);
+        drop(slot);
+        if nominated {
+            self.data_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Detach one nominated original source for polling outside table loans.
+    /// A dead caller also selects its source for exact cancellation.
+    #[doc(hidden)]
+    pub fn take_classic_async_accept_work(&mut self) -> Option<PreparedClassicAsyncAcceptWork> {
+        for seat in self.classic_ports.values_mut() {
+            let ClassicPortSeat::Live { port, accepts, .. } = seat else {
+                continue;
+            };
+            let Some(index) = accepts
+                .operations
+                .iter()
+                .position(|operation| operation.is_nominated() || !operation.caller_is_live())
+            else {
+                continue;
+            };
+            let operation = accepts.operations.remove(index);
+            accepts.reserved.fetch_add(1, Ordering::AcqRel);
+            return Some(PreparedClassicAsyncAcceptWork {
+                slot: PreparedClassicAsyncAcceptSlot {
+                    table: Arc::clone(&self.data_notify),
+                    listener: port.clone(),
+                    reference: operation.reference,
+                    reserved: Arc::clone(&accepts.reserved),
+                },
+                operation,
+            });
+        }
+        None
+    }
+
+    /// Restore the same source after a pending host poll or refused completion.
+    ///
+    /// # Errors
+    /// Returns the original work if its listener has closed.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original move-only accept custody without allocation"
+    )]
+    pub fn restore_classic_async_accept_work(
+        &mut self,
+        work: PreparedClassicAsyncAcceptWork,
+    ) -> Result<(), PreparedClassicAsyncAcceptWork> {
+        let PreparedClassicAsyncAcceptWork { slot, operation } = work;
+        self.install_classic_async_accept(slot, operation)
+            .map_err(|(slot, operation)| PreparedClassicAsyncAcceptWork { slot, operation })
+    }
+
+    /// Stage only a completed original accept in the existing delivery FIFO.
+    /// Capacity refusal leaves the same Ready source and child admission intact.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves original accepted host custody"
+    )]
+    pub fn stage_classic_async_accept_ready(
+        &mut self,
+        work: PreparedClassicAsyncAcceptWork,
+    ) -> Result<(), PreparedClassicAsyncAcceptWork> {
+        assert!(
+            work.operation.ready().is_some(),
+            "only completed accepts enter delivery FIFO"
+        );
+        if self.reserve_pending_port_delivery_capacity(1).is_err() {
+            return Err(work);
+        }
+        self.pending_port_deliveries
+            .push_back(SelectedPortDeliveryEntry::AsyncAccept(work));
+        self.data_notify.notify_one();
+        Ok(())
+    }
+
+    /// Borrow the same completed source at the original delivery FIFO front.
+    #[doc(hidden)]
+    pub fn classic_async_accept_front(&self) -> Option<&PendingClassicAsyncAccept> {
+        match self.pending_port_deliveries.front()? {
+            SelectedPortDeliveryEntry::AsyncAccept(work) => Some(&work.operation),
+            _ => None,
+        }
+    }
+
+    /// Withdraw the completed source only for its guarded publication attempt.
+    #[doc(hidden)]
+    pub fn take_classic_async_accept_front(&mut self) -> Option<PreparedClassicAsyncAcceptWork> {
+        self.classic_async_accept_front()?;
+        match self.pending_port_deliveries.pop_front()? {
+            SelectedPortDeliveryEntry::AsyncAccept(work) => Some(work),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Restore exact completed front after prepublication refusal.
+    #[doc(hidden)]
+    pub fn restore_classic_async_accept_front(&mut self, work: PreparedClassicAsyncAcceptWork) {
+        assert!(self.pending_port_deliveries.len() < self.pending_port_deliveries.capacity());
+        self.pending_port_deliveries
+            .push_front(SelectedPortDeliveryEntry::AsyncAccept(work));
+    }
+
+    fn withdraw_classic_async_accept_deliveries(
+        &mut self,
+        listener: &DreamPort,
+        accepts: &mut ClassicListenerAccepts,
+    ) {
+        let mut index = 0;
+        while index < self.pending_port_deliveries.len() {
+            let matches = matches!(&self.pending_port_deliveries[index],
+                SelectedPortDeliveryEntry::AsyncAccept(work) if &work.operation.listener == listener);
+            if !matches {
+                index += 1;
+                continue;
+            }
+            let SelectedPortDeliveryEntry::AsyncAccept(work) = self
+                .pending_port_deliveries
+                .remove(index)
+                .expect("same completed source")
+            else {
+                unreachable!()
+            };
+            let PreparedClassicAsyncAcceptWork { slot, operation } = work;
+            assert!(Arc::ptr_eq(&slot.reserved, &accepts.reserved));
+            assert!(accepts.operations.len() < accepts.operations.capacity());
+            accepts.operations.push(operation);
+            drop(slot);
+        }
     }
 
     /// Bind the selected source clock before any port worker is admitted.
@@ -5405,19 +6250,21 @@ impl PortTable {
         let mut retained = false;
         for (id, (tracer, port, owner, _)) in &mut self.ip_tracers {
             if self.pending_port_deliveries.iter().any(|delivery| {
-                delivery.port == *port && matches!(delivery.message, PortMessage::Exit)
+                delivery.driver().is_some_and(|delivery| {
+                    delivery.port == *port && matches!(delivery.message, PortMessage::Exit)
+                })
             }) {
                 continue;
             }
             if tracer.flush().is_err() {
                 self.pending_port_deliveries
-                    .push_back(SelectedPortDelivery {
+                    .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                         port: port.clone(),
                         owner: owner.clone(),
                         binary_mode: false,
                         owner_linked: self.id_gen.selected_port_linked_to(*id, owner),
                         message: PortMessage::Exit,
-                    });
+                    }));
                 retained = true;
             }
         }
@@ -5778,7 +6625,7 @@ impl PortTable {
                 os_pid: None,
             }));
         }
-        if let Some(ClassicPortSeat::Live { port, resource }) = self.classic_ports.get(&id) {
+        if let Some(ClassicPortSeat::Live { port, resource, .. }) = self.classic_ports.get(&id) {
             let Some(snapshot) = resource.info_snapshot() else {
                 return Ok(None);
             };
@@ -6446,6 +7293,7 @@ impl PortTable {
             Some(ClassicPortSeat::Live {
                 port: current,
                 resource,
+                ..
             }) if current == port => resource
                 .prepare_control_shutdown(operation, data, self.home)
                 .map_err(|()| crate::ResidentPortControlError::SystemLimit),
@@ -6474,6 +7322,7 @@ impl PortTable {
             Some(ClassicPortSeat::Live {
                 port: current,
                 resource,
+                ..
             }) if current == port => resource
                 .prepare_control_setopts(operation, data)
                 .map_err(|()| crate::ResidentPortControlError::SystemLimit),
@@ -6503,6 +7352,7 @@ impl PortTable {
             Some(ClassicPortSeat::Live {
                 port: current,
                 resource,
+                ..
             }) if current == port => resource
                 .prepare_control_query(operation, data)
                 .map_err(|()| crate::ResidentPortControlError::SystemLimit),
@@ -6950,16 +7800,25 @@ impl PortTable {
             self.classic_ports.get(&port_id),
             Some(ClassicPortSeat::Live { .. })
         ) {
-            let Some(ClassicPortSeat::Live { port, resource }) =
-                self.classic_ports.remove(&port_id)
+            let Some(ClassicPortSeat::Live {
+                port,
+                resource,
+                mut accepts,
+            }) = self.classic_ports.remove(&port_id)
             else {
                 unreachable!("selected classic close retains a live seat");
             };
+            self.withdraw_classic_async_accept_deliveries(&port, &mut accepts);
+            for operation in &mut accepts.operations {
+                operation
+                    .rollback(self)
+                    .expect("listener close retains each original child seat");
+            }
             let live_close_observer =
                 self.drain_monitors_to_downs_canonical(port_id, &port, reason);
             let close_incident = None;
             return SelectedClosedPort {
-                driver_retirement: None,
+                driver_retirement: Some(SelectedPortDriverRetirement::ClassicAccepts(accepts)),
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -7114,7 +7973,7 @@ impl PortTable {
             return Ok(Some(port.clone()));
         }
         Ok(self.classic_ports.values().find_map(|seat| match seat {
-            ClassicPortSeat::Live { port, resource }
+            ClassicPortSeat::Live { port, resource, .. }
                 if owner.is_none_or(|owner| resource.owner().as_ref() == Some(owner)) =>
             {
                 Some(port.clone())
@@ -7180,10 +8039,22 @@ impl PortTable {
                 panic!("shutdown retains the same original Live seat");
             };
             assert_eq!(actual, port, "shutdown retains the exact full Port");
-            let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.remove(&key)
+            let Some(ClassicPortSeat::Live {
+                resource,
+                mut accepts,
+                ..
+            }) = self.classic_ports.remove(&key)
             else {
                 unreachable!("same original classic seat");
             };
+            self.withdraw_classic_async_accept_deliveries(port, &mut accepts);
+            for operation in &mut accepts.operations {
+                operation
+                    .rollback(self)
+                    .expect("shutdown retains each original async child seat");
+            }
+            closed.sources.driver_retirement =
+                Some(SelectedPortDriverRetirement::ClassicAccepts(accepts));
             closed.sources.classic_resource = Some(resource);
         }
         closed.sources.port_data = self.port_data.remove(&key);
@@ -7442,7 +8313,7 @@ impl PortTable {
                     );
                 }
                 self.pending_port_deliveries
-                    .push_back(SelectedPortDelivery {
+                    .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                         port: port.id.clone(),
                         owner: port.owner_pid.clone(),
                         binary_mode: port.binary_mode,
@@ -7450,7 +8321,7 @@ impl PortTable {
                             .id_gen
                             .selected_port_linked_to(*port_id, &port.owner_pid),
                         message,
-                    });
+                    }));
                 staged += 1;
             }
             subtract_pending_messages(&self.pending_messages, staged);
@@ -7462,13 +8333,13 @@ impl PortTable {
                 let bytes = reply.head.len() + reply.binary_tail.as_ref().map_or(0, Vec::len);
                 self.io_accounting.record_input(bytes);
                 self.pending_port_deliveries
-                    .push_back(SelectedPortDelivery {
+                    .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                         port: port.clone(),
                         owner: owner.clone(),
                         binary_mode: ram.binary_mode,
                         owner_linked: self.id_gen.selected_port_linked_to(*port_id, owner),
                         message: PortMessage::RamReply(reply),
-                    });
+                    }));
             }
             subtract_pending_messages(&self.pending_messages, reply_count);
         }
@@ -7502,13 +8373,14 @@ impl PortTable {
     /// Prepare the original FIFO front without withdrawing it on refusal.
     #[doc(hidden)]
     pub fn prepare_selected_read_episode_front(&mut self) -> Result<bool, PortIdentityError> {
-        let Some(front) = self.pending_port_deliveries.front() else {
+        let Some(front) = self.selected_port_delivery_front() else {
             return Ok(false);
         };
         let id = self.require_local_port(&front.port)?;
         let front = self
             .pending_port_deliveries
             .front_mut()
+            .and_then(SelectedPortDeliveryEntry::driver_mut)
             .expect("same original read front");
         let Some(port) = self.ports.get_mut(&id) else {
             return Ok(false);
@@ -7537,20 +8409,30 @@ impl PortTable {
     #[doc(hidden)]
     #[must_use]
     pub fn selected_port_delivery_front(&self) -> Option<&SelectedPortDelivery> {
-        self.pending_port_deliveries.front()
+        self.pending_port_deliveries
+            .front()
+            .and_then(SelectedPortDeliveryEntry::driver)
     }
 
     /// Borrow only the original callback source for admitted progress.
     #[doc(hidden)]
     pub fn selected_port_delivery_front_mut(&mut self) -> Option<&mut SelectedPortDelivery> {
-        self.pending_port_deliveries.front_mut()
+        self.pending_port_deliveries
+            .front_mut()
+            .and_then(SelectedPortDeliveryEntry::driver_mut)
     }
 
     /// Withdraw the same front after its destination publication is accepted.
     #[doc(hidden)]
     #[must_use]
     pub fn take_selected_port_delivery_front(&mut self) -> Option<SelectedPortDelivery> {
-        self.pending_port_deliveries.pop_front()
+        if self.selected_port_delivery_front().is_none() {
+            return None;
+        }
+        match self.pending_port_deliveries.pop_front()? {
+            SelectedPortDeliveryEntry::Driver(value) => Some(value),
+            _ => unreachable!(),
+        }
     }
 
     /// Canonically remove the exact installed natural-exit front.
@@ -8293,9 +9175,15 @@ impl PortTable {
     /// Whether any port message is queued for owner delivery.
     #[inline]
     pub fn has_pending_messages(&self) -> bool {
-        self.pending_messages.load(Ordering::Relaxed) != 0 || {
-            !self.pending_port_deliveries.is_empty()
-        }
+        self.pending_messages.load(Ordering::Relaxed) != 0
+            || !self.pending_port_deliveries.is_empty()
+            || self.classic_ports.values().any(|seat| match seat {
+                ClassicPortSeat::Pending { .. } => false,
+                ClassicPortSeat::Live { accepts, .. } => accepts
+                    .operations
+                    .iter()
+                    .any(|operation| operation.is_nominated() || !operation.caller_is_live()),
+            })
     }
 }
 

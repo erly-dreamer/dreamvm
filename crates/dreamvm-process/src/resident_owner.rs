@@ -142,6 +142,16 @@ pub trait ResidentOwner {
         storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
     ) -> std::thread::Result<crate::OwnerLocalArrivalCommit>;
 
+    /// Couple source publication to the original allocation-complete local arrival.
+    /// The callback must be allocation-free and must not unwind after publishing effects.
+    fn commit_prepared_owner_local_arrival_with(
+        &mut self,
+        prepared: Self::PreparedOwnerLocalArrival,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce() -> bool,
+    ) -> std::thread::Result<crate::OwnerLocalArrivalCommit>;
+
     fn commit_owner_local_arrival(
         &mut self,
         target: &Pid,

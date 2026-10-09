@@ -5191,6 +5191,24 @@ impl Scheduler {
                 crate::host_attachment::retire_panic_contained(payload);
             }
         }
+        if operation == 0x03f1_a31a {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return Ok((terminal(Err(Error::Badarg), false), None));
+            };
+            let prepared = self.io.port_table.prepare_classic_async_accept(
+                port,
+                caller,
+                &data,
+                self.kernel.state().pid_directory_handle(),
+                handle,
+            );
+            match prepared {
+                Ok(Some(reply)) => return Ok((terminal(Ok(reply), false), None)),
+                Ok(None) => {}
+                Err(Error::SystemLimit) => return Err(data),
+                Err(error) => return Ok((terminal(Err(error), false), None)),
+            }
+        }
         if operation == 0x03f1_a318 {
             let prepared = match self
                 .io
@@ -14147,6 +14165,48 @@ impl Scheduler {
             }
         }
 
+        // Pending accepts live in their listener operation seats, not in the
+        // completed delivery FIFO. Only this original source is detached while
+        // the host future is polled outside the table loan. A Closing caller
+        // selects cancellation even when its host future has not been woken.
+        if !self.kernel.selected_host_op_cutoff_active()
+            && let Some(mut work) = self.io.port_table.take_classic_async_accept_work()
+        {
+            if !work.operation_mut().caller_is_live() {
+                work.operation_mut()
+                    .rollback(&mut self.io.port_table)
+                    .expect("caller close rolls back the exact async child admission");
+                if let Err(incident) = work.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            } else {
+                let progress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work.operation_mut().poll_host()
+                }));
+                // Only a completed source enters the original delivery FIFO.
+                // A pending host future returns to its exact listener seat.
+                let restored = if work.operation_mut().ready().is_some() {
+                    self.io
+                        .port_table
+                        .stage_classic_async_accept_ready(work)
+                        .or_else(|work| self.io.port_table.restore_classic_async_accept_work(work))
+                } else {
+                    self.io.port_table.restore_classic_async_accept_work(work)
+                };
+                if let Err(mut work) = restored {
+                    work.operation_mut()
+                        .rollback(&mut self.io.port_table)
+                        .expect("exact child rollback after listener withdrawal");
+                    if let Err(incident) = work.retire() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                if let Err(incident) = progress {
+                    std::panic::resume_unwind(incident);
+                }
+            }
+        }
+
         // Port deliveries stay in the original table FIFO through source
         // preparation. No table guard crosses destination publication or Drop.
         if self.io.port_table.has_pending_messages()
@@ -14155,6 +14215,57 @@ impl Scheduler {
             loop {
                 if self.kernel.selected_host_op_cutoff_active() {
                     break;
+                }
+                if self.io.port_table.classic_async_accept_front().is_some() {
+                    let mut work = self
+                        .io
+                        .port_table
+                        .take_classic_async_accept_front()
+                        .expect("same completed async source");
+                    if !work.operation_mut().caller_is_live() {
+                        work.operation_mut()
+                            .rollback(&mut self.io.port_table)
+                            .expect("exact canceled async child");
+                        if let Err(incident) = work.retire() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        continue;
+                    }
+                    let failure = matches!(work.operation_mut().ready(), Some(Err(_)));
+                    if failure {
+                        work.operation_mut()
+                            .rollback(&mut self.io.port_table)
+                            .expect("failed accept keeps original child rollback");
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.kernel.publish_classic_async_accept(
+                            &mut self.io.port_table,
+                            work.operation_mut(),
+                        )
+                    }));
+                    match result {
+                        Ok(true) => {
+                            let activation =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    work.operation_mut().activate_ready()
+                                }));
+                            let retirement = work.retire();
+                            for incident in
+                                [activation.err(), retirement.err()].into_iter().flatten()
+                            {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            continue;
+                        }
+                        Ok(false) => {
+                            self.io.port_table.restore_classic_async_accept_front(work);
+                            break;
+                        }
+                        Err(incident) => {
+                            self.io.port_table.restore_classic_async_accept_front(work);
+                            std::panic::resume_unwind(incident);
+                        }
+                    }
                 }
                 let Some(front) = self.io.port_table.selected_port_delivery_front() else {
                     break;

@@ -1,5 +1,12 @@
 # `dreamvm-bif-inet`
 
+The classic async accept callback borrows the original typed listener, TCP
+route and VM delivery/monitor routes. It captures the original caller and host
+runtime explicitly at Port Home admission, so no derived resource lookup or
+executing BIF TLS supplies listener authority. Timeout and completion retain
+the existing classic accept plan and dormant socket activation.
+
+
 Canonical classic weak publication borrows the already reserved empty slot.
 Its original registry lock and VM qualification precede the lifecycle loan;
 commit only moves the staged weak locator into that slot. Cancellation uses

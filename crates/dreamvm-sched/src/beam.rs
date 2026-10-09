@@ -2330,9 +2330,14 @@ impl Scheduler {
             Arc::new(move |pid| live_set.contains(pid))
         });
         live_set.register_close_observer({
+            let classic_wake = env.socket_delivery_registry.waker();
             let sockets = Arc::downgrade(&env.prim_socket_registry);
             let vm_registries = Arc::downgrade(&env.vm_registries);
             Arc::new(move |pid| {
+                // The canonical Closing publication precedes this callback.
+                // Existing Home wakes let pending classic accepts qualify that
+                // exact caller generation without inventing a process monitor.
+                classic_wake.wake();
                 if let Some(sockets) = sockets.upgrade() {
                     sockets.close_owned_by(pid);
                 }

@@ -6821,6 +6821,40 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         }))
     }
 
+    fn commit_prepared_owner_local_arrival_with(
+        &mut self,
+        prepared: crate::resident_store::PreparedPendingResident,
+        batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce() -> bool,
+    ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = Some(batch);
+            let accepted = match self.write_exact_process_by_status(prepared.address(), |process| {
+                process.commit_owner_local_arrival_prepared_with(
+                    batch.take().expect("one exact prepared local arrival"),
+                    storage,
+                    publish,
+                )
+            }) {
+                Ok(Ok(_)) => true,
+                Ok(Err(rejected)) => {
+                    batch = Some(rejected);
+                    false
+                }
+                Err(_) => false,
+            };
+            if accepted {
+                self.residents.commit_pending(prepared);
+                dreamvm_process::OwnerLocalArrivalCommit::Accepted
+            } else {
+                dreamvm_process::OwnerLocalArrivalCommit::Rejected(
+                    batch.expect("a refused prepared arrival retains its original batch"),
+                )
+            }
+        }))
+    }
+
     fn commit_owner_local_arrival(
         &mut self,
         target: &DreamPid,
@@ -63501,6 +63535,173 @@ impl ProcessKernel {
             crate::host_attachment::retire_panic_contained(incident);
         }
         Ok(())
+    }
+
+    /// Publish one original async accept under its destination acceptance guard.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_classic_async_accept(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        operation: &mut dreamvm_port::PendingClassicAsyncAccept,
+    ) -> bool {
+        if operation.prepare_ready(table).is_err() {
+            return false;
+        }
+        if operation.delivery_mut().is_none() {
+            let (caller, listener, reference) = operation.destination();
+            let caller = caller.clone();
+            let listener = listener.clone();
+            let result = match operation.result_identity() {
+                Some(Ok(port)) => Ok(port.clone()),
+                Some(Err(reason)) => Err(reason),
+                None => return false,
+            };
+            let from = dreamvm_resources::SelectedMessageFrom::Port(listener.clone());
+            let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let tag = builder.atom(erly_symbols::Atom::known("inet_async"))?;
+                let listener = builder.port(listener)?;
+                let reference = builder.small(i64::from(reference))?;
+                let result = match result {
+                    Ok(port) => {
+                        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                        let port = builder.port(port)?;
+                        builder.tuple(&[ok, port])?
+                    }
+                    Err(reason) => {
+                        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                        let reason = builder.atom(reason)?;
+                        builder.tuple(&[error, reason])?
+                    }
+                };
+                let result = builder.tuple(&[tag, listener, reference, result])?;
+                builder.select_result(result)
+            }) {
+                Ok(plan) => plan,
+                Err(_) => return false,
+            };
+            let Some(route) = self
+                .state
+                .prepare_resident_delivery_route(&caller)
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            let (payload, retirement_incident) =
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    self.state.term_domain_lease(),
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok(value) => value,
+                    Err(_) => return false,
+                };
+            if retirement_incident {
+                tracing::error!(target: "dreamvm_sched::generated_message", "async accept payload build contained owner retirement panic");
+            }
+            let message =
+                match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+                    payload, from,
+                ) {
+                    Ok(message) => message,
+                    Err(payload) => {
+                        if let Some(incident) = retire_selected_send_values(payload) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return false;
+                    }
+                };
+            let delivery = match route.prepare_user_message_recover(message) {
+                Ok(delivery) => delivery,
+                Err((route, message)) => {
+                    for incident in [
+                        retire_selected_send_values(route),
+                        retire_selected_send_values(message),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return false;
+                }
+            };
+            *operation.delivery_mut() = Some(delivery);
+        }
+        let vm = self.vm_registries.as_ref().map(Arc::clone);
+        let mut sessions = vm.as_ref().map(|vm| {
+            vm.trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let mut birth = None;
+        if let Some(Ok(port)) = operation.result_identity()
+            && sessions
+                .as_ref()
+                .is_some_and(|sessions| sessions.has_selected_new_port_trace())
+        {
+            let domain = table.identity_domain();
+            let identity =
+                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, domain)
+                    .expect("original pending async child belongs to the Home VM");
+            birth = match sessions
+                .as_mut()
+                .expect("same trace guard")
+                .prepare_selected_port_trace_birth(identity, domain)
+            {
+                Ok(birth) => Some(birth),
+                Err(_) => return false,
+            };
+        }
+        let mut delivery = operation.delivery_mut().take();
+        let mut effect_committed = false;
+        let mut incident = None;
+        let trace = match (sessions.as_mut(), birth.as_mut()) {
+            (Some(sessions), Some(birth)) => Some((&mut **sessions, birth)),
+            _ => None,
+        };
+        let accepted = operation.commit_ready_with(table, trace, |commit| {
+            let result = self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_message_delivery_with(
+                    owner,
+                    delivery.take().expect("same original async message"),
+                    || {
+                        let accepted = commit();
+                        effect_committed = accepted;
+                        accepted
+                    },
+                )
+            });
+            match result {
+                Ok(Ok(accepted)) => accepted,
+                Ok(Err(original)) => {
+                    delivery = Some(original);
+                    false
+                }
+                Err(panic) => {
+                    incident = Some(panic);
+                    effect_committed
+                }
+            }
+        });
+        drop(sessions);
+        if let Some(birth) = birth {
+            if let Err(panic) = birth.retire() {
+                if incident.is_none() {
+                    incident = Some(panic);
+                } else {
+                    crate::host_attachment::retire_panic_contained(panic);
+                }
+            }
+        }
+        *operation.delivery_mut() = delivery;
+        if let Some(incident) = incident {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        accepted
     }
 
     /// Publish one already-prepared rootless build into an exact mailbox.

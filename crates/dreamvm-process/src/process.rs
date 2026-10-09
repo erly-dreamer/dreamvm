@@ -4968,6 +4968,43 @@ impl Process {
         Ok(true)
     }
 
+    /// Couple an infallible prepared source publication to original local arrival acceptance.
+    /// The callback runs only after exact claim and frontier qualification, before visibility.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original unpublished arrival"
+    )]
+    pub fn commit_owner_local_arrival_prepared_with(
+        &mut self,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        prepared: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce() -> bool,
+    ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
+        if matches!(
+            self.status,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+        ) {
+            return Err(batch);
+        }
+        if let Some(owner) = self.arrival_owner.as_ref() {
+            if !owner.can_append_owner_local(&self.pid, &batch) {
+                return Err(batch);
+            }
+        } else {
+            assert!(
+                prepared.is_some(),
+                "a fresh local arrival retains prepared storage"
+            );
+        }
+        if !publish() {
+            return Err(batch);
+        }
+        Ok(self
+            .commit_owner_local_arrival_prepared(batch, prepared)
+            .unwrap_or_else(|_| panic!("a qualified local claim accepts without further refusal")))
+    }
+
     /// Take the exact arrival claim into the current `RunLease` transaction.
     #[doc(hidden)]
     pub fn take_arrival_owner_claim(&mut self) -> Option<crate::ArrivalOwnerClaim> {

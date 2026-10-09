@@ -61,6 +61,14 @@ impl ClassicBirthContext {
         &self.handle
     }
 
+    /// Borrow the caller captured by the original host birth plan.
+    /// This observation supplies no process lifecycle or publication authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn owner(&self) -> Option<&Pid> {
+        self.owner.as_ref()
+    }
+
     /// Borrow the exact delivery route used by this birth and its later reader.
     #[must_use]
     pub fn deliveries(&self) -> &Arc<SocketDeliveryRegistry> {
