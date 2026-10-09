@@ -1565,8 +1565,8 @@ pub enum SelectedEtsSystemInfoQuery {
 /// Lexical arguments and the underlying [`ResidentOps`] share the slot's one
 /// `ProcessTermContext` lender. The provider surface exposes only heapless
 /// identity and typed effect capabilities, so a body cannot recover a process
-/// word, raw heap, or owning term carrier. Later root-bearing effects join this
-/// boundary through closed staged recipes.
+/// word or raw heap. Later root-bearing effects join this boundary through
+/// closed staged recipes.
 #[allow(
     clippy::type_complexity,
     reason = "the borrowed callbacks retain the exact selected provider signatures and resident lifetime"

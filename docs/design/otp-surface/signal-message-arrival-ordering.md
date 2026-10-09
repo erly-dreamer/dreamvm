@@ -22,9 +22,10 @@ arrival time.
 
 Two priority mechanisms deliberately refine ordinary arrival order:
 
-- a direct untrappable `kill` uses a separate high-priority signal lane and can
-  preempt queued traffic; and
-- EEP-76 priority messages occupy a FIFO prefix ahead of ordinary messages.
+- a pending direct untrappable `kill` vetoes bytecode and trap resumption,
+  while earlier signal effects settle in their arrival order; and
+- EEP-76 priority messages occupy a separate FIFO lane scanned before ordinary
+  messages.
 
 These are explicit BEAM semantics. Other control signals do not gain priority
 merely because they are signals.
@@ -57,23 +58,22 @@ enqueue, incoming-signal handling, `convert_to_msg`, and priority-message paths.
 
 - a `VecDeque<InboxEntry>` containing messages and ordinary signals in arrival
   order;
-- a small queue for high-priority direct-kill signals;
-- a positional prefix count for EEP-76 priority messages;
-- the selective-receive save pointer;
+- a separate `VecDeque<InboxEntry>` for EEP-76 priority messages;
+- selective-receive save pointers for both message lanes;
 - cached message and signal counts;
 - a signal scan floor for avoiding repeated scans of a long message prefix;
   and
 - an optional stable `InboxProducer` for cross-scheduler delivery.
 
-`InboxEntry::Message` carries the term, its sequence-trace token, and its
-message-queue residency. `InboxEntry::Signal` boxes the rarer, larger variant so
-the message-dominated element remains compact. Keeping the token beside its
+`InboxEntry::Message` carries an `ExecutionWord`, its resident sequence-trace
+token, and its publication epoch. `InboxEntry::Signal` boxes the rarer, larger
+variant so the message-dominated element remains compact. Keeping the token beside its
 message avoids a parallel positional queue that could drift during insertion or
 removal.
 
-The interpreter drains high-priority signals first. It then takes ordinary
-signals from their positions in the shared deque. A trapping exit or subscribed
-monitor-down becomes a message through `convert_signal_in_place`; link,
+The owner takes signals from their original positions in the shared deque.
+A pending direct kill prevents execution while earlier signal effects settle.
+A trapping exit or subscribed monitor-down becomes a message through `convert_signal_in_place`; link,
 monitor, demonitor, group-leader, and similar effects discard the occupied slot
 after applying their state change.
 
@@ -87,10 +87,9 @@ Every removal before the save pointer shifts the pointer back. An in-place
 conversion does not change the slot count. This preserves the meaning of the
 already-scanned prefix when a signal is drained between receive attempts.
 
-A newly inserted EEP-76 priority message can land before the saved position.
-The inbox resets the save pointer to that insertion point so the active receive
-cannot miss it. Rechecking previously rejected ordinary messages is safe because
-the match result for those terms has not changed.
+The EEP-76 priority lane has its own save pointer. A newly published priority
+message resets that lane's scan so the active receive cannot miss it. Priority
+messages are scanned before the ordinary lane.
 
 Native fixed-shape selective receive uses a separate watermark plus a monotone
 removal counter. If an earlier removal may have shifted the watermark, the next
@@ -115,27 +114,25 @@ entry. Otherwise an earlier cross-scheduler send could be overtaken by a later
 resident send immediately after migration.
 
 Priority intent is carried explicitly while an entry is staged. At ingest,
-ordinary messages and signals append to the shared order, priority messages
-enter the priority prefix, and direct kill enters the high-priority signal
-queue.
+ordinary messages and all signals append to the shared arrival order. Priority
+messages enter the separate priority-message lane.
 
 ## Term ownership and garbage collection
 
-An on-heap message in the inbox is part of the receiver's GC root set. A message
-delivered while `message_queue_data` is `off_heap` owns heap-independent
-storage and is excluded from that root set. Residency is recorded per message,
-so switching the process flag cannot orphan messages delivered under the old
-mode.
+Every accepted message payload, live sequence-trace label, and term-bearing
+signal slot is a word in the receiver's `ProcessHeap` and participates in its
+complete root inventory. The `message_queue_data` flag remains observable
+process state; it does not select a second resident storage authority.
 
-Signal payloads that cross a scheduler boundary use detached staged forms. The
-owning scheduler materializes process-local values only after taking the staged
-entry. Adding a new signal payload therefore requires updating both the staged
-representation and its detach/materialize conversion; copying the raw `Term`
-across threads is not safe under the moving collector.
+Cross-owner staging retains move-only detached owners or destination-build
+recipes until the owning scheduler prepares and publishes the resident entry.
+A new signal payload must join both its staged publication contract and its
+resident root enumeration. A bare `ExecutionWord` has no ownership and cannot
+carry a value across heaps.
 
-`Inbox::visit_roots_mut` is part of the collector contract. Queue refactors must
-prove that every on-heap message remains reachable and every off-heap entry
-remains independent.
+`Inbox::visit_roots_mut` visits the resident words in both message lanes and in
+signals. Queue refactors must preserve this complete enumeration as well as
+exact retirement of unconsumed staged owners.
 
 ## Performance constraints
 
@@ -167,14 +164,12 @@ Supporting coverage includes:
   across collection; and
 - migration and cross-scheduler stress tests for stable staged delivery.
 
-Run the process tests in both collector modes when changing the entry layout or
-term ownership:
+Run the affected tests in the ordinary runtime composition when changing entry
+layout or term ownership:
 
 ```bash
-cargo test -p dreamvm-process
-cargo test -p dreamvm-process --features unsafe-arena
-cargo test -p dreamvm-sched --test signal_message_arrival_order
-cargo test -p dreamvm-sched --test inbox_signal_gc_rootset
+cargo nextest run -p dreamvm-process
+cargo nextest run -p dreamvm-sched -E 'binary(signal_message_arrival_order) | binary(inbox_signal_gc_rootset)'
 ```
 
 The permanent rule is small: ordinary messages and signals share one arrival

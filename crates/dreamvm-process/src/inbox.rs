@@ -5,12 +5,12 @@
 //! message, it is converted at its original queue position. Sequence-trace
 //! tokens travel in the same [`InboxEntry::Message`] as their message.
 //!
-//! Direct kill signals have higher priority in OTP, so they use a small
-//! separate queue that is drained first. Message terms stored in the receiving
-//! process heap are exposed through [`Inbox::visit_roots_mut`] for copying GC.
-//! Under the migration kernel, accepted signal terms are resident words in the
-//! same root inventory. Cross-owner staged signals instead retain move-only
-//! detached owners until destination installation.
+//! A pending direct kill prevents bytecode and trap resumption, but stays at
+//! its original signal position behind earlier relationship effects. The
+//! separate priority lane contains EEP-76 messages. Resident message and
+//! signal words are exposed through [`Inbox::visit_roots_mut`] for copying GC.
+//! Cross-owner staged signals retain move-only detached owners until
+//! destination installation.
 
 use std::collections::VecDeque;
 
@@ -8167,11 +8167,9 @@ const fn inbox_signal_root_kind(kind: SignalExecutionRootKind) -> InboxRootKind 
 
 /// Proof that one inbox traversal classified every message holder slot.
 ///
-/// Only [`Inbox::visit_roots_mut`] can mint this token. The selected visitor
-/// enumerates every resident payload and live label. The legacy visitor also
-/// distinguishes detached message fragments and signals from arena roots, so
-/// neither collector can claim an empty category without consulting the owning
-/// inbox.
+/// Only [`Inbox::visit_roots_mut`] can mint this token. That visitor enumerates
+/// resident payloads, live labels, and signal roots in both message lanes. It
+/// verifies the complete root count before collection uses this proof.
 #[doc(hidden)]
 pub struct InboxFragmentRootAuthority {
     _private: (),
@@ -8186,15 +8184,11 @@ impl InboxFragmentRootAuthority {
 /// One element of cross-owner arrival staging.
 ///
 /// Distinct from [`InboxEntry`] (the inner arrival-ordered deque element)
-/// because the staging buffer must remember one extra bit the deque tracks
-/// POSITIONALLY: whether a cross-scheduler message is an EEP-76 *priority*
-/// message. In the inner deque priority is a positional prefix
-/// (`Inbox::prio_count`) with no per-entry tag, so [`InboxEntry::Message`]
-/// carries no priority field and the message hot path stays untouched. A staged
-/// message, by contrast, has not yet entered the deque, so it carries its
-/// priority *intent* here. The owning scheduler consumes that intent during
-/// resident publication, after which the positional prefix is authoritative
-/// again.
+/// because the staging buffer must remember whether a cross-scheduler message
+/// requests EEP-76 priority. The inbox stores accepted priority messages in
+/// `priority_messages` and ordinary messages in `entries`, with no per-entry
+/// priority tag. A staged message has not entered either lane, so it carries
+/// its priority intent until the owning scheduler publishes it.
 ///
 /// The overwhelming common case (`stage_message`, an ordinary cross-scheduler
 /// send) sets `priority: false`; only an `erlang:send(PrioAlias, Msg,
@@ -11950,8 +11944,8 @@ impl ArrivalIngress {
 // Inbox
 // ---------------------------------------------------------------------------
 
-/// The unified per-process inbound queue: arrival-ordered messages + signals,
-/// plus the separate high-priority kill queue.
+/// The per-process inbound queue: arrival-ordered messages and signals, plus
+/// the separate EEP-76 priority-message lane.
 ///
 /// The message-facing API (`push_message`, `try_receive`, `peek_current`,
 /// `advance_save`, `consume_current`, `reset_save`, `peek_all`, `sweep`, ...)
@@ -11991,16 +11985,14 @@ pub struct Inbox {
     /// Packing both values into the former message-count word keeps the hot
     /// process layout unchanged. The collector uses the O(1) root half to
     /// reserve a large default on-heap mailbox in one allocation. Residency is
-    /// counted per message, so a large off-heap mailbox does not cause an
-    /// equally large empty reservation.
+    /// counted from accepted resident message words and labels in either
+    /// mailbox mode.
     message_counts: InboxMessageCounts,
-    /// Cached count of pending signals across BOTH the high-priority queue and
-    /// the `InboxEntry::Signal` entries in `entries`. Mirrors the packed
-    /// message count
-    /// so `signal_len` / `signal_is_empty` -- polled every scheduler slot --
-    /// stay O(1) instead of scanning the whole deque. Every signal
-    /// enqueue/dequeue updates it; a debug reconciliation against the O(n) scan
-    /// (`scan_signal_len`) guards against a missed update.
+    /// Cached count of `InboxEntry::Signal` entries in `entries`. Mirrors the
+    /// packed message count so `signal_len` and `signal_is_empty` stay O(1)
+    /// instead of scanning the whole deque every scheduler slot. Every signal
+    /// enqueue and dequeue updates it; a debug reconciliation against the O(n)
+    /// scan (`scan_signal_len`) guards against a missed update.
     signal_count: usize,
     /// Signal scan floor: `entries[..signal_floor]` contains NO
     /// [`InboxEntry::Signal`] -- a monotone lower bound the signal scanners
@@ -14607,10 +14599,10 @@ impl Inbox {
 
     /// Visit every resident message word and live sequential-trace label.
     ///
-    /// The migration mailbox has no detached or `off_heap` inner arm. Every
-    /// message contributes one payload slot and a live token contributes one
-    /// additional label slot. The callback is higher-ranked at the caller and
-    /// no word reference can be retained beyond the enumeration.
+    /// Every resident message contributes one payload slot and a live token
+    /// contributes one additional label slot. Signals contribute their live
+    /// execution roots. The callback is higher-ranked at the caller and no
+    /// word reference can be retained beyond the enumeration.
     ///
     /// # Panics
     ///
@@ -14876,9 +14868,8 @@ impl Inbox {
 
     /// Enqueue every signal in original arrival order, including direct kill.
     /// A kill prevents execution but cannot overtake earlier relationship
-    /// effects from its sender. Does NOT detach the signal's terms; detach is the
-    /// caller's responsibility (`Process::push_signal`), matching the prior
-    /// `SignalQueue::push`.
+    /// effects from its sender. This method does not transform the signal's
+    /// payload; the caller prepares it before enqueue.
     pub fn push_signal(&mut self, signal: Signal) {
         self.entries.push_back(InboxEntry::Signal(Box::new(signal)));
         self.signal_count += 1;
@@ -14940,9 +14931,8 @@ impl Inbox {
         );
     }
 
-    /// Dequeue the next signal in drain order: the high-priority queue first,
-    /// then the FIRST signal entry in arrival order from the deque. Returns
-    /// `None` when no signal is pending.
+    /// Dequeue the first signal in arrival order. Returns `None` when no
+    /// signal is pending.
     ///
     /// Removing the signal from its arrival slot preserves the relative order
     /// of the surrounding messages and remaining signals.

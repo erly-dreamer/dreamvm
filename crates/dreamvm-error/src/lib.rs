@@ -5112,10 +5112,10 @@ impl PreparedDeferredMessageBuild {
 /// Process-owned builder for a mailbox message that cannot be constructed in
 /// one bounded scheduler turn.
 ///
-/// Implementations retain raw input plus any partially-built terms. Every
-/// retained process-heap term must be exposed as a mutable root so a collection
-/// between slices can relocate it; independently-owned off-heap terms are not
-/// roots. Builders are intentionally not `Send`;
+/// Implementations retain source-free input and may retain partially built
+/// process words. Every retained process word must be exposed as a mutable
+/// root so a collection between slices can relocate it; detached owned values
+/// are not process GC roots. Builders are intentionally not `Send`;
 /// lifecycle state pins the process to its scheduler until all builders finish.
 #[doc(hidden)]
 pub trait DeferredMessageBuilder: 'static {

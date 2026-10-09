@@ -7,7 +7,7 @@
 //! So `member(1, [1.0])` and `member(1.0, [1])` are both `false`. The
 //! `non_immed_key` branch is a performance shortcut (immediate keys need only
 //! pointer equality); it does not change the result. The resident continuation
-//! requests exact equality from its owning term scope.
+//! requests exact equality from the process-owned term scope.
 //!
 //! The key family (`keyfind/3`, `keysearch/3`, `keymember/3`) compares the key
 //! with BEAM `==` (numeric coercion): OTP uses `CMP_EQ`, so those use

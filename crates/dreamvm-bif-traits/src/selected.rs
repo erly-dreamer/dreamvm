@@ -1212,9 +1212,9 @@ pub enum TermNumber {
 
 /// One exact evaluated stateless-BIF argument cohort.
 ///
-/// This facade retains no owning term array. It projects values lazily through
-/// the destination's complete-root holder and may be copied for cost
-/// evaluation without duplicating a root.
+/// This facade retains only the branded lexical scope. It projects values
+/// lazily through the destination's complete-root holder and may be copied
+/// for cost evaluation without duplicating a root.
 #[derive(Clone, Copy)]
 pub struct BifArgs<'call> {
     scope: TermScope<'call>,
@@ -2900,8 +2900,8 @@ pub fn resolve_bif_cost_for_pole(
 
 /// Selected stateless BIF registration.
 ///
-/// Process, environment, and dirty callbacks use separate inventories and do
-/// not carry a legacy owning-term function-pointer variant here.
+/// Process, environment, and dirty callbacks use separate inventories. This
+/// registration carries only the selected lexical function pointer.
 #[derive(Clone, Copy)]
 pub struct BifRegistration {
     /// BEAM module.
@@ -3441,7 +3441,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_argument_cohort_has_no_owning_term_array() {
+    fn empty_argument_cohort_uses_lexical_scope() {
         let brand = NativeCallBrand::new();
         let backend = EmptyArgs;
         let scope = TermScope::from_backend(&brand, &backend);
@@ -4251,7 +4251,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_source_has_no_owning_term_callback_surface() {
+    fn selected_source_exposes_only_lexical_callbacks() {
         let source = include_str!("selected.rs");
         let off_heap = ["OffHeap", "Term"].concat();
         let owning_slice = ["&[", "Term", "]"].concat();

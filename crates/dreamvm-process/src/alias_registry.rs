@@ -9,7 +9,7 @@
 //! Most aliases target a [`dreamvm_term::Pid`] and follow BEAM's `erlang:alias/0,1` and
 //! `[alias|Ref]` semantics. The native boundary also uses one-shot channel
 //! aliases to route an off-VM `call` or `eval` reply. Resolving a channel alias
-//! consumes it and hands an off-heap term to [`CompletionSender`]. Channel
+//! consumes it and hands an [`OwnedTerm`] to [`CompletionSender`]. Channel
 //! aliases are not visible to BEAM code, so they do not change ordinary alias
 //! behavior.
 

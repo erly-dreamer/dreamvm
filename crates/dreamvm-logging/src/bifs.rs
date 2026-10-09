@@ -23,9 +23,9 @@ pub fn set_warning_map(mode: WarningMapMode) {
 /// Forward one allowed OTP logger event into DREAM's host backend.
 ///
 /// The first-party `dreamvm_log_handler` passes `term_to_binary(LogEvent)` so
-/// this native entry never borrows resident map storage or reconstructs an
-/// owning term. An undecodable or malformed private payload is ignored, as
-/// malformed event maps were in the previous bridge.
+/// this native entry never borrows resident map storage. An undecodable or
+/// malformed private payload is ignored, as malformed event maps were in the
+/// previous bridge.
 ///
 /// stability: internal
 #[dreamvm_bif_macro::bif(

@@ -10,7 +10,7 @@ use crate::{LocalPidDomain, NifCallTermDocument};
 /// Atom admission failure in a resource callback.
 ///
 /// Both UTF-8 and Latin-1 admission failures become `system_limit` at the
-/// Rustler boundary, as they did in the owning-term callback environment.
+/// Rustler boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NifResourceAtomAdmissionFailure {
     /// The VM cannot admit another atom or the supplied name is invalid.
