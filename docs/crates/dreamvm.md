@@ -212,6 +212,13 @@ process messaging, OTP behaviors, code loading, and error paths. Focused unit
 tests may construct lower-level state when they are checking an invariant that
 does not require bytecode.
 
+The memory-query differential executes one pinned-OTP fixture under both C BEAM
+and a scheduler whose test executable installs the observing System allocator.
+It certifies only that scheduler's completed test adapter, then checks the
+ordered categories, same-snapshot relationships, long list traversal, and
+error frames. It compares structural results rather than VM-dependent byte
+counts. Ordinary VM construction does not certify allocator coverage.
+
 Five integration tests (`phase5_phoenix_boot`, `phase6_3_liveview_mount`,
 `phase6_endpoint_bind`, `phase6_endpoint_bind_https`,
 `session_cookie_round_trip`) boot the acceptance Phoenix app from
