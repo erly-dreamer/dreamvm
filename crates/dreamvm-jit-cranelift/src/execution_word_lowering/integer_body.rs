@@ -10,14 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{AbiParam, Block, Inst, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::{CostModel, StandardCost};
 use dreamvm_ir::{
-    ControlFlowEdgeKind, DreamModule, ExecutionAction, FrameState, FunctionIr, Instruction,
-    InstructionReachability, InstructionSite, InstructionSource, Label, Operand, Register,
+    CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, ExecutionAction, ExecutionInstruction,
+    FrameState, FunctionIr, Instruction, InstructionReachability, InstructionSite,
+    InstructionSource, Label, Operand, Register,
 };
 use dreamvm_native_statepoint::{
     StatepointInterruptRule, StatepointLocation, StatepointLocationMutability,
@@ -53,6 +54,8 @@ pub(crate) struct IntegerBodyPublication {
     pub(crate) resume: StaticResumePoint,
     pub(crate) values: Vec<StatepointValueLocation>,
     pub(crate) reload: Vec<Register>,
+    pub(crate) reload_block: Block,
+    pub(crate) reload_loads: Vec<Inst>,
     pub(crate) reduction: StatepointReductionRule,
     pub(crate) interrupt: Option<StatepointInterruptRule>,
 }
@@ -63,14 +66,78 @@ pub(crate) struct IntegerBodyParent {
     pub(crate) action: ExecutionAction,
     pub(crate) saved_y: Register,
     pub(crate) record_words: u32,
+    pub(crate) push_block: Block,
+    pub(crate) term_store: Inst,
+    pub(crate) coordinate_store: Inst,
+    pub(crate) continuation_block: Block,
+}
+
+/// One publication actually emitted, including its physical store instructions.
+/// Cold exits precede the source operation. Final returns have completed it
+/// and deliberately have no reload arm or semantic resume coordinate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntegerBodyEmittedExit {
+    pub(crate) source: InstructionSource,
+    pub(crate) block: Block,
+    pub(crate) exit: IntegerBodyExit,
+    pub(crate) reload_block: Option<Block>,
+    pub(crate) term_stores: Vec<(StatepointValueLocation, Inst)>,
+    pub(crate) scalar_stores: [(i32, Inst); 4],
+}
+
+/// Actual loads that pop a parked parent. Their record layout is shared by
+/// every push, while its semantic continuation comes from that push's action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntegerBodyParentRestore {
+    pub(crate) source: InstructionSource,
+    pub(crate) block: Block,
+    pub(crate) term_load: Inst,
+    pub(crate) coordinate_load: Inst,
+    pub(crate) dispatch_block: Block,
+}
+
+/// Actual branch joining a stored call-return coordinate to its semantic
+/// target. This inventory makes the parent reload's dispatch independently
+/// inspectable, rather than merely naming a plausible continuation block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntegerBodyParentDispatch {
+    pub(crate) action: ExecutionAction,
+    pub(crate) branch: Inst,
+    pub(crate) target_block: Block,
+}
+
+/// Shared invalid-input/invalid-coordinate exit. It reports scalar state only
+/// and is never evidence of complete materialization or a resumable activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntegerBodyRefusal {
+    pub(crate) block: Block,
+    pub(crate) scalar_stores: [(i32, Inst); 4],
 }
 
 pub(crate) struct IntegerBodyDraft {
     pub(crate) context: Context,
     pub(crate) publications: Vec<IntegerBodyPublication>,
     pub(crate) parents: Vec<IntegerBodyParent>,
+    pub(crate) parent_restores: Vec<IntegerBodyParentRestore>,
+    pub(crate) parent_dispatches: Vec<IntegerBodyParentDispatch>,
+    pub(crate) exits: Vec<IntegerBodyEmittedExit>,
+    pub(crate) execution: Vec<CompilerExecutionIr>,
+    pub(crate) refusal: IntegerBodyRefusal,
+    pub(crate) parent_record_bytes: i64,
+    pub(crate) max_parent_records: i64,
     pub(crate) running_x_words: u32,
     pub(crate) current_y_words: u32,
+}
+
+impl IntegerBodyDraft {
+    /// Exact source inventory for the emitted fact. Statepoints, actions and
+    /// effects remain their owned IR meanings, including unresolved outcomes.
+    pub(crate) fn semantic_site(&self, source: InstructionSource) -> Option<&ExecutionInstruction> {
+        self.execution
+            .iter()
+            .flat_map(|execution| execution.instructions())
+            .find(|node| node.source == source)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +189,7 @@ pub(crate) fn lower_integer_body(
         return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
     }
     let mut sites = BTreeMap::new();
+    let mut executions = Vec::new();
     let mut parent_actions = BTreeMap::new();
     for member in members {
         let function = module
@@ -137,6 +205,9 @@ pub(crate) fn lower_integer_body(
             .map_err(|_| RecursiveCallPublicationError::Semantic)?;
         let initialization = initialized_function_words(module, function, &facts)?;
         let execution = facts.compiler_execution_ir();
+        executions
+            .try_reserve(1)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
         for (local, node) in execution.instructions().iter().enumerate() {
             let Some(initialized) = initialization.states[local] else {
                 continue;
@@ -173,6 +244,7 @@ pub(crate) fn lower_integer_body(
                 }
             }
         }
+        executions.push(execution);
     }
     let mut publication_sources = BTreeSet::new();
     let mut local_by_ip = BTreeMap::new();
@@ -354,6 +426,10 @@ pub(crate) fn lower_integer_body(
         let site = sites[&ip];
         let values = published_values(site);
         let mut reload = Vec::new();
+        let mut reload_loads = Vec::new();
+        reload_loads
+            .try_reserve_exact(values.len())
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
         reload
             .try_reserve_exact(values.len())
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -361,7 +437,13 @@ pub(crate) fn lower_integer_body(
             let StatepointValue::TermRegister(register) = value.value else {
                 unreachable!()
             };
-            load_small(&mut builder, &variables, register, inputs, refused)?;
+            reload_loads.push(load_small(
+                &mut builder,
+                &variables,
+                register,
+                inputs,
+                refused,
+            )?);
             reload.push(register);
         }
         builder.ins().jump(blocks[&ip], &[]);
@@ -370,6 +452,8 @@ pub(crate) fn lower_integer_body(
             resume: StaticResumePoint::Site(InstructionSite::instruction(site.source)),
             values,
             reload,
+            reload_block: block,
+            reload_loads,
             reduction: match StandardCost::cost(&instructions[local_by_ip[&ip]]) {
                 0 => StatepointReductionRule::NoAdditionalCharge,
                 cost => StatepointReductionRule::ExactBefore(cost),
@@ -382,6 +466,9 @@ pub(crate) fn lower_integer_body(
         });
     }
     let mut parent_facts = Vec::new();
+    let mut parent_restores = Vec::new();
+    let mut parent_dispatches = Vec::new();
+    let mut emitted_exits = Vec::new();
     parent_facts
         .try_reserve_exact(parent_actions.len())
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -525,7 +612,7 @@ pub(crate) fn lower_integer_body(
                     let address = record_address(&mut builder, inputs.parents, count);
                     let saved = builder.use_var(variables.y);
                     let saved = tag_small(&mut builder, saved);
-                    builder.ins().store(MemFlagsData::new(), saved, address, 0);
+                    let term_store = builder.ins().store(MemFlagsData::new(), saved, address, 0);
                     let action = parent_actions
                         .get(&ip)
                         .ok_or(RecursiveCallPublicationError::Semantic)?;
@@ -536,15 +623,25 @@ pub(crate) fn lower_integer_body(
                         return Err(RecursiveCallPublicationError::Semantic);
                     }
                     let coordinate = builder.ins().iconst(I64, selector_for(next_ip)?);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::new(), coordinate, address, 8);
+                    let coordinate_store =
+                        builder
+                            .ins()
+                            .store(MemFlagsData::new(), coordinate, address, 8);
                     let count = builder.ins().iadd_imm(count, 1);
                     builder.def_var(variables.parent_count, count);
+                    parent_facts
+                        .try_reserve(1)
+                        .map_err(|_| RecursiveCallPublicationError::Storage)?;
                     parent_facts.push(IntegerBodyParent {
                         action: action.clone(),
                         saved_y: Register::Y(0),
                         record_words: 2,
+                        push_block: builder.current_block().expect("parent push block"),
+                        term_store,
+                        coordinate_store,
+                        continuation_block: *blocks
+                            .get(&next_ip)
+                            .ok_or(RecursiveCallPublicationError::Semantic)?,
                     });
                 } else if site.y_words != 0 {
                     return Err(RecursiveCallPublicationError::TailFrame);
@@ -569,7 +666,18 @@ pub(crate) fn lower_integer_body(
                 let done = builder.create_block();
                 builder.ins().brif(has_parent, restore, &[], done, &[]);
                 builder.switch_to_block(done);
-                publish(&mut builder, site, &variables, inputs)?;
+                let (term_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
+                emitted_exits
+                    .try_reserve(1)
+                    .map_err(|_| RecursiveCallPublicationError::Storage)?;
+                emitted_exits.push(IntegerBodyEmittedExit {
+                    source: site.source,
+                    block: done,
+                    exit: IntegerBodyExit::Return,
+                    reload_block: None,
+                    term_stores,
+                    scalar_stores,
+                });
                 let status = builder.ins().iconst(I32, IntegerBodyExit::Return as i64);
                 builder.ins().return_(&[status]);
                 builder.switch_to_block(restore);
@@ -577,9 +685,21 @@ pub(crate) fn lower_integer_body(
                 builder.def_var(variables.parent_count, count);
                 let address = record_address(&mut builder, inputs.parents, count);
                 let saved = builder.ins().load(I64, MemFlagsData::new(), address, 0);
+                let term_load = builder.func.dfg.value_def(saved).unwrap_inst();
                 let saved = builder.ins().sshr_imm(saved, i64::from(TAG_SHIFT));
                 builder.def_var(variables.y, saved);
                 let coordinate = builder.ins().load(I64, MemFlagsData::new(), address, 8);
+                let coordinate_load = builder.func.dfg.value_def(coordinate).unwrap_inst();
+                parent_restores
+                    .try_reserve(1)
+                    .map_err(|_| RecursiveCallPublicationError::Storage)?;
+                parent_restores.push(IntegerBodyParentRestore {
+                    source: site.source,
+                    block: restore,
+                    term_load,
+                    coordinate_load,
+                    dispatch_block: return_dispatch,
+                });
                 let zero = builder.ins().iconst(I64, 0);
                 builder.def_var(variables.x[1], zero);
                 builder.ins().jump(return_dispatch, &[coordinate.into()]);
@@ -606,15 +726,18 @@ pub(crate) fn lower_integer_body(
         let matches = builder
             .ins()
             .icmp_imm(IntCC::Equal, coordinate, selector_for(target_ip)?);
-        builder.ins().brif(
-            matches,
-            *blocks
-                .get(&target_ip)
-                .ok_or(RecursiveCallPublicationError::Semantic)?,
-            &[],
-            next,
-            &[],
-        );
+        let target_block = *blocks
+            .get(&target_ip)
+            .ok_or(RecursiveCallPublicationError::Semantic)?;
+        let branch = builder.ins().brif(matches, target_block, &[], next, &[]);
+        parent_dispatches
+            .try_reserve(1)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
+        parent_dispatches.push(IntegerBodyParentDispatch {
+            action: action.clone(),
+            branch,
+            target_block,
+        });
         builder.switch_to_block(next);
     }
     builder.ins().jump(refused, &[]);
@@ -624,21 +747,38 @@ pub(crate) fn lower_integer_body(
     let remaining = builder.use_var(variables.reductions);
     let count = builder.use_var(variables.parent_count);
     let source = builder.ins().iconst(I64, selector_for(entry_ip)?);
-    for (value, offset) in [
+    let refusal_fields = [
         (remaining, METADATA_REDUCTIONS),
         (inputs.observed, METADATA_INTERRUPT),
         (source, METADATA_SOURCE),
         (count, METADATA_PARENT_COUNT),
-    ] {
-        builder
+    ];
+    let refusal_stores = refusal_fields.map(|(value, offset)| {
+        let store = builder
             .ins()
             .store(MemFlagsData::new(), value, inputs.metadata, offset);
-    }
+        (offset, store)
+    });
     let status = builder.ins().iconst(I32, IntegerBodyExit::Refused as i64);
     builder.ins().return_(&[status]);
     for (block, site, exit) in pending_exits {
         builder.switch_to_block(block);
-        publish(&mut builder, site, &variables, inputs)?;
+        let (term_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
+        emitted_exits
+            .try_reserve(1)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
+        emitted_exits.push(IntegerBodyEmittedExit {
+            source: site.source,
+            block,
+            exit,
+            reload_block: Some(
+                *reload_blocks
+                    .get(&site.source.offset.index())
+                    .ok_or(RecursiveCallPublicationError::Semantic)?,
+            ),
+            term_stores,
+            scalar_stores,
+        });
         let status = builder.ins().iconst(I32, exit as i64);
         builder.ins().return_(&[status]);
     }
@@ -648,6 +788,16 @@ pub(crate) fn lower_integer_body(
         context,
         publications,
         parents: parent_facts,
+        parent_restores,
+        parent_dispatches,
+        exits: emitted_exits,
+        execution: executions,
+        refusal: IntegerBodyRefusal {
+            block: refused,
+            scalar_stores: refusal_stores,
+        },
+        parent_record_bytes: CONTINUATION_RECORD_BYTES,
+        max_parent_records: MAX_CONTINUATION_RECORDS,
         running_x_words: 2,
         current_y_words: 1,
     })
@@ -762,13 +912,14 @@ fn load_small(
     register: Register,
     inputs: Inputs,
     refused: Block,
-) -> Result<(), RecursiveCallPublicationError> {
+) -> Result<Inst, RecursiveCallPublicationError> {
     let (base, offset) = match register {
         Register::X(index @ 0..=1) => (inputs.x, i32::from(index) * 8),
         Register::Y(0) => (inputs.y, 0),
         _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
     };
     let word = builder.ins().load(I64, MemFlagsData::new(), base, offset);
+    let load = builder.func.dfg.value_def(word).unwrap_inst();
     let tag = builder.ins().band_imm(word, TAG_MASK as i64);
     let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
     let accepted = builder.create_block();
@@ -776,7 +927,7 @@ fn load_small(
     builder.switch_to_block(accepted);
     let value = builder.ins().sshr_imm(word, i64::from(TAG_SHIFT));
     builder.def_var(register_variable(variables, register)?, value);
-    Ok(())
+    Ok(load)
 }
 
 fn published_values(site: Site) -> Vec<StatepointValueLocation> {
@@ -805,7 +956,12 @@ fn publish(
     site: Site,
     variables: &Variables,
     inputs: Inputs,
-) -> Result<(), RecursiveCallPublicationError> {
+) -> Result<(Vec<(StatepointValueLocation, Inst)>, [(i32, Inst); 4]), RecursiveCallPublicationError>
+{
+    let mut term_stores = Vec::new();
+    term_stores
+        .try_reserve_exact(3)
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
     for value in published_values(site) {
         let StatepointValue::TermRegister(register) = value.value else {
             unreachable!()
@@ -816,7 +972,8 @@ fn publish(
             Register::X(index) => (inputs.x, i32::from(index) * 8),
             Register::Y(_) => (inputs.y, 0),
         };
-        builder.ins().store(MemFlagsData::new(), word, base, offset);
+        let store = builder.ins().store(MemFlagsData::new(), word, base, offset);
+        term_stores.push((value, store));
     }
     // Dead X cells become canonical nil; an uninitialized active Y cell stays
     // explicitly NonValue and is absent from the emitted term inventory.
@@ -842,17 +999,19 @@ fn publish(
     let source = builder
         .ins()
         .iconst(I64, selector_for(site.source.offset.index())?);
-    for (value, offset) in [
+    let fields = [
         (remaining, METADATA_REDUCTIONS),
         (inputs.observed, METADATA_INTERRUPT),
         (source, METADATA_SOURCE),
         (count, METADATA_PARENT_COUNT),
-    ] {
-        builder
+    ];
+    let scalar_stores = fields.map(|(value, offset)| {
+        let store = builder
             .ins()
             .store(MemFlagsData::new(), value, inputs.metadata, offset);
-    }
-    Ok(())
+        (offset, store)
+    });
+    Ok((term_stores, scalar_stores))
 }
 
 fn exit_block(
@@ -1022,6 +1181,106 @@ mod tests {
         assert!(!opcodes.contains(&Opcode::Call));
         assert_eq!(draft.running_x_words, 2);
         assert_eq!(draft.current_y_words, 1);
+    }
+
+    #[test]
+    fn real_fib_exit_and_parent_facts_name_actual_emission() {
+        let draft = draft("fib", "fib");
+        let function = &draft.context.func;
+        let mut exit_blocks = BTreeSet::new();
+        for exit in &draft.exits {
+            assert!(exit_blocks.insert(exit.block));
+            let node = draft
+                .semantic_site(exit.source)
+                .expect("exact retained semantic source");
+            let publication = draft
+                .publications
+                .iter()
+                .find(|site| site.source == node.source)
+                .expect("source has a generated reload inventory");
+            let stored: Vec<_> = exit.term_stores.iter().map(|(value, _)| *value).collect();
+            assert_eq!(stored, publication.values);
+            assert_eq!(
+                exit.scalar_stores.map(|(offset, _)| offset),
+                [
+                    METADATA_REDUCTIONS,
+                    METADATA_INTERRUPT,
+                    METADATA_SOURCE,
+                    METADATA_PARENT_COUNT
+                ]
+            );
+            for inst in exit
+                .term_stores
+                .iter()
+                .map(|(_, inst)| inst)
+                .chain(exit.scalar_stores.iter().map(|(_, inst)| inst))
+            {
+                assert_eq!(function.dfg.insts[*inst].opcode(), Opcode::Store);
+                assert_eq!(function.layout.inst_block(*inst), Some(exit.block));
+            }
+            if exit.exit == IntegerBodyExit::Return {
+                assert_eq!(exit.reload_block, None);
+            } else {
+                assert_eq!(exit.reload_block, Some(publication.reload_block));
+            }
+        }
+        exit_blocks.insert(draft.refusal.block);
+        for block in function.layout.blocks() {
+            if function
+                .layout
+                .block_insts(block)
+                .any(|inst| function.dfg.insts[inst].opcode() == Opcode::Return)
+            {
+                assert!(
+                    exit_blocks.contains(&block),
+                    "every actual return has an emitted exit fact"
+                );
+            }
+        }
+        for publication in &draft.publications {
+            assert_eq!(publication.reload.len(), publication.reload_loads.len());
+            for inst in &publication.reload_loads {
+                assert_eq!(function.dfg.insts[*inst].opcode(), Opcode::Load);
+            }
+        }
+        for parent in &draft.parents {
+            assert!(
+                draft
+                    .semantic_site(parent.action.source.source())
+                    .expect("exact parent semantic source")
+                    .actions()
+                    .contains(&parent.action)
+            );
+            assert_eq!(
+                function.layout.inst_block(parent.term_store),
+                Some(parent.push_block)
+            );
+            assert_eq!(
+                function.layout.inst_block(parent.coordinate_store),
+                Some(parent.push_block)
+            );
+            for inst in [parent.term_store, parent.coordinate_store] {
+                assert_eq!(function.dfg.insts[inst].opcode(), Opcode::Store);
+            }
+        }
+        assert_eq!(draft.parent_dispatches.len(), draft.parents.len());
+        for parent in &draft.parents {
+            let dispatch = draft
+                .parent_dispatches
+                .iter()
+                .find(|dispatch| dispatch.action == parent.action)
+                .expect("stored coordinate has exact emitted semantic dispatch");
+            assert_eq!(dispatch.target_block, parent.continuation_block);
+            assert_eq!(function.dfg.insts[dispatch.branch].opcode(), Opcode::Brif);
+        }
+        assert!(!draft.parent_restores.is_empty());
+        for restore in &draft.parent_restores {
+            for inst in [restore.term_load, restore.coordinate_load] {
+                assert_eq!(function.dfg.insts[inst].opcode(), Opcode::Load);
+                assert_eq!(function.layout.inst_block(inst), Some(restore.block));
+            }
+        }
+        assert_eq!(draft.parent_record_bytes, 16);
     }
 
     #[test]

@@ -48,7 +48,14 @@ publish tagged current words only on exits. Non-tail calls store the saved Y
 word and exact semantic call-return coordinate in bounded parent records.
 Generated reload arms consume the same current words described by per-site
 emitter facts. Internal backward branches without a recursive poll refuse.
-Real fib and tail-chain fixtures exercise CLIF verification and object emission.
+Each emitted cold exit and completed return retains its actual CLIF term and
+scalar store instructions. Reload facts retain actual loads; parent facts
+retain pushes, pops, and the exact emitted call-return dispatch branch. The
+complete owned execution IR for each fused member preserves semantic action,
+effect, and logical statepoint inventories alongside those physical facts.
+The shared invalid-input refusal is separately recorded as scalar-only and
+supplies no reconstruction proof. Real fib and tail-chain fixtures exercise
+CLIF verification, complete emitted-exit accounting, and object emission.
 The draft has no persistent product, statepoint certificate, runtime root
 provider, binding or invocation surface. Independent validation of current and
 parent storage, typed resume integration, exact code bindings and the production
