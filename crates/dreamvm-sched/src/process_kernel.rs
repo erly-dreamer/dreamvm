@@ -82845,7 +82845,7 @@ impl ProcessKernel {
                     return ResidentSignalFoldSliceOutcome::Retry;
                 };
                 let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_term_build(
+                let (prepared, preparation_failed) = match heap_scope.prepare_term_build(
                     term_lease,
                     plan,
                     root_map,
@@ -82862,15 +82862,24 @@ impl ProcessKernel {
                         retained_zero_roots = Some(zero);
                         Ok::<_, ()>(roots)
                     },
-                );
-                let Ok(prepared) = prepared else {
+                ) {
+                    Ok(prepared) => (Some(prepared), false),
+                    Err(_) => (None, true),
+                };
+                if preparation_failed {
+                    // End the complete root loan before cancelling the reservation.
+                    drop(prepared);
+                    #[allow(clippy::drop_non_drop)]
+                    drop(retained_zero_roots);
                     let _ = process.cancel_resident_signal_fold_publication(
                         publication
                             .take()
                             .expect("one fold retains its reservation"),
                     );
                     return ResidentSignalFoldSliceOutcome::Retry;
-                };
+                }
+                let prepared =
+                    prepared.expect("successful native fold preparation retains its builder");
                 let Some(retained_zero_roots) = retained_zero_roots else {
                     unreachable!("a prepared native fold admits its complete inventory")
                 };
