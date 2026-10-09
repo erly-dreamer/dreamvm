@@ -18129,7 +18129,6 @@ mod resident_locality_tests {
                 false,
                 false,
                 true,
-                &[],
                 Some(&epoch),
             )
             .unwrap();
@@ -18161,15 +18160,7 @@ mod resident_locality_tests {
             .unwrap();
         let cause = dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed;
         let pending = scheduler
-            .prepare_selected_nodedown_fanout(
-                node.clone(),
-                cause,
-                false,
-                false,
-                true,
-                &[],
-                None,
-            )
+            .prepare_selected_nodedown_fanout(node.clone(), cause, false, false, true, None)
             .unwrap();
         scheduler.io.pending_selected_nodedown = Some(pending);
         scheduler

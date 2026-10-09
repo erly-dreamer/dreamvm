@@ -14127,7 +14127,10 @@ mod tests {
                     )
                 }),
                 dreamvm_node_substrate::SendDest::RemotePid(DreamPid::external(ErlPid::new(
-                    peer, 9, 0, 0,
+                    peer.clone(),
+                    9,
+                    0,
+                    0,
                 ))),
                 selected_test_off_vm_call_source(90),
             )
@@ -14147,10 +14150,14 @@ mod tests {
         };
         assert_eq!(pending.ref_, ref_);
         assert_eq!(pending.target.node_atom(), peer);
-        assert!(sched.dist_outbox().complete_channel_alias_server_down_owned(
-            &pending.ref_,
-            OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
-        ));
+        assert!(
+            sched
+                .dist_outbox()
+                .complete_channel_alias_server_down_owned(
+                    &pending.ref_,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
+                )
+        );
 
         let noconnection = erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"));
         assert_eq!(
