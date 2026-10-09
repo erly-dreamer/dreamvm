@@ -2,8 +2,10 @@
 
 This page records the latest maintained performance baseline. Ratios are DREAM
 divided by OTP, so lower is better, unless a table labels a throughput ratio
-as OTP divided by DREAM. Measurements compare the default release build with
-OTP 29.0.1 at matched scheduler settings.
+as OTP divided by DREAM. Measurements compare the release defaults at the
+time of capture with OTP 29.0.1 at matched scheduler settings. They predate
+the C1 heap and root cutover and its disabled legacy generated execution;
+they do not characterize the current runtime composition.
 
 The latest complete baseline is
 [v0.8-full-baseline-2026-08-02.md](runs/v0.8-full-baseline-2026-08-02.md).

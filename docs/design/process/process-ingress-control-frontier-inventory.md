@@ -55,8 +55,8 @@ claim, with no shared ingress or notice. Nested response carriers prepare a
 transferable destination route, while ordinary immediate delivery retains its
 exact-owner optimization. Close and scheduler shutdown consume or seal the
 claim, drain or purpose-retire accepted work, and reject late admission. The
-default runtime retains its legacy producer and delivery wake behind the
-opposite feature boundary.
+legacy producer and delivery wake were deleted with the selected production
+cut.
 
 Exit, halt, construction rollback, and owner shutdown use composite terminal
 selection and close. Shutdown recovers an unwind-abandoned body, attempts every
@@ -384,8 +384,7 @@ per-PID authority; the non-PID owner remains separate.
   typed notice per nonquiet wake generation. N=1 leaves the route and ingress
   absent and uses the process's owner-local claim. `begin_migration` refuses an
   installed ingress under the same state lock until movement owns restamping
-  and a consuming transfer fence. The legacy producer route remains
-  default-only.
+  and a consuming transfer fence. The legacy producer route is retired.
 - **VM and density risk:** one-scheduler VMs retain the stable lifecycle cell but
   allocate no producer route and do not construct the inbox facade.
   Multi-scheduler storage remains sparse and VM-local; segmentation, sharding,
@@ -604,8 +603,8 @@ per-PID authority; the non-PID owner remains separate.
   installs the routed claim or restamps and reposts it. Transferable
   system-task, liveness, and introspection response routes remain valid when
   completion occurs on a different owner. Receiver shutdown returns its typed
-  notices for classification rather than dropping them. Raw scheduler control
-  remains distinct, and default delivery records remain cfg-isolated.
+  notices for classification rather than dropping them. Scheduler-only
+  control remains distinct from the selected PID-delivery lane.
 - **VM and density risk:** N=1 retains no sibling channels or reply-route maps.
   Per-request cells remain cold and bounded; no reply cell or channel handle is
   embedded in every resident.
@@ -766,9 +765,9 @@ per-PID authority; the non-PID owner remains separate.
 - **Bridge or deletion:** whole-scheduler factories, direct supervisor
   seating, parallel BEAM and native reap paths, the second unrestricted link
   callback, and `SpawnChildLease` are deleted. The transaction exposes no
-  selector, shadow backend, or stateful compatibility adapter. Broader raw
-  substrate-query routing and the boxed-resident storage owner remain separate
-  open C3 boundaries.
+  selector, shadow backend, or stateful compatibility adapter. The selected
+  substrate-query route and boxed-resident owner now complete those production
+  joins; owner-granted live movement remains separate work.
 - **VM and density risk:** request, builder, initialization, reply, and cleanup
   state exist only while a host child is being created. No permanent host-spawn
   word enters ordinary process residents.
@@ -1147,16 +1146,12 @@ per-PID authority; the non-PID owner remains separate.
   dequeue. It never mutates a still-queued resident.
   Applied-quiescence compares source generations only after routed consequences
   are visible.
-- **Bridge or deletion:** selected production has removed
-  `ProcessBifCtx::{wakeups, signal_wakeups}`, both scheduler scratch buffers,
-  and their raw drains in favor of the resident `Action` authority. The
-  default runtime retains those vectors and cfg-isolated take/restore helpers.
-  Delete its `pending_wakeups`, `CrossSchedSignal::Wake`, stolen-token repair,
-  and duplicate status-plus-membership transitions only after one default wake
-  operation is authoritative. Fold
-  `resume_after_timeout`, `sync_task_priority`, and `set_process_priority` into
-  lease-scoped continuation and queue-policy operations over the joined
-  resident. Retain notifies as hints only.
+- **Bridge or deletion:** selected production removed the raw interpreter
+  wake vectors, scheduler scratch buffers and drains, and duplicate queue
+  authority in favor of resident `Action`. The pre-cut default vectors and
+  cfg-isolated take/restore helpers are historical. Timeout and priority
+  consequences operate through the resident lease; notifications remain hints
+  only.
 - **Cut result:** selected accepted and observed frontiers now live in the
   ingress or owner-local batch, and the process-held claim plus resident
   `Action` is the one owner-side drain authority. Publication becomes visible
@@ -1684,25 +1679,17 @@ and native-code emission unsafe are owned by their separate inventories.
 
 | Seam | Gate | Current safety claim | C3 disposition |
 | --- | --- | --- | --- |
-| `unsafe impl Send for Scheduler` in `crates/dreamvm-sched/src/beam.rs` | Always compiled, locally allowed under crate-level `deny` | The complete scheduler moves `ProcessKernel`, `ResidentStore`, boxed tasks and their raw heap terms, I/O, ports, and attachments as one exclusive graph before the Store claims its home thread; it is not `Sync`. A claimed live graph never moves again. | Retained with the joined ownership graph and move-before-first-run tripwire. A fully drained empty fixture may return only after its owner thread joins. It grants no independent resident movement. |
-| `unsafe impl Send for ProcessKernel` in `crates/dreamvm-sched/src/process_kernel.rs` | Always compiled, locally allowed | The complete kernel moves its Store, raw term roots, and exact host and fiber attachment registries once before the Store claims its home thread; it is not `Sync`. | Retained for the complete graph only. Native owners cannot move independently or become a parallel resident owner. |
+| `unsafe impl Send for Scheduler` in `crates/dreamvm-sched/src/beam.rs` | Always compiled, locally allowed under crate-level `deny` | The complete scheduler moves `ProcessKernel`, `ResidentStore`, boxed tasks and their selected term roots, I/O, ports, and attachments as one exclusive graph before the Store claims its home thread; it is not `Sync`. A claimed live graph never moves again. | Retained with the joined ownership graph and move-before-first-run tripwire. A fully drained empty fixture may return only after its owner thread joins. It grants no independent resident movement. |
+| `unsafe impl Send for ProcessKernel` in `crates/dreamvm-sched/src/process_kernel.rs` | Always compiled, locally allowed | The complete kernel moves its Store, selected term roots, and exact host and fiber attachment registries once before the Store claims its home thread; it is not `Sync`. | Retained for the complete graph only. Native owners cannot move independently or become a parallel resident owner. |
 | `unsafe impl Send for FiberFuture` in `crates/dreamvm-fiber/src/future.rs` | Always compiled, locally allowed | The complete unclaimed scheduler may move before first run. Store home claim then keeps fiber boot, poll, close, and drop on the final scheduler thread. | Retain only for the external fiber stack owner, with the same thread-pin proof. It never grants resident mutation or migration. |
-| Arena resident construction and result installation in `dreamvm-process` and `dreamvm-sched` | `unsafe-arena` | Local annotations call process-arena allocation or install already-resident results while the scheduler owns the process graph. | C3 exposes resident collection only under exact `RunLease` root authority. C1 replacement evidence remains fresh and separate. |
-
-The relevant feature boundaries are:
-
-- `dreamvm-process/unsafe-arena` and `dreamvm-sched/unsafe-arena`, off by
-  default in those internal crates and subject to ADR 0009;
-- `dreamvm-process/term-heap-kernel-migration` and
-  `dreamvm-sched/term-heap-kernel-migration`, the temporary whole-stack term
-  vertical rather than a per-process mode;
-- `dreamvm-sched/balancing-tournament`, a direct-crate shadow only; the
-  completed PID-layout and run-transfer tournament kernels are deleted while
-  their durable reports remain;
-- `dreamvm-sched/unsafe-jit`, which does not restore the deleted raw
-  fast-resume or quiet-state probes; and
-- `fault-inject` and `test-observability`, which compile race hooks or counters
-  out of ordinary production builds.
+The legacy arena construction and result-installation row was retired with
+C1. `dreamvm-process/unsafe-arena`, `dreamvm-sched/unsafe-arena`, and the
+`term-heap-kernel-migration` selector no longer exist. Production uses B5
+`ProcessHeap` and exact `RunLease` roots. The completed PID-layout and
+run-transfer tournament kernels are also deleted; their reports remain as
+historical evidence. The remaining `unsafe-jit` option does not restore raw
+fast-resume or quiet-state probes. `fault-inject` and `test-observability`
+compile race hooks and counters out of ordinary production builds.
 
 ## Cut status and remaining work
 

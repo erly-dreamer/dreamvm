@@ -113,12 +113,12 @@ is better). The v0.7 JIT levers now have rows here (`mutual` / `tailchain` /
 `ring`.
 
 ```bash
-# Measure the DEFAULT (unsafe-jit is default-ON in the shipped binary, ADR 0024).
+# Measure the current default build. Legacy generated execution is disabled.
 REPS=11 scripts/perf-throughput.sh
 
-# For the JIT-vs-no-JIT contribution, also measure the opt-out build:
+# For an explicit embedded-bundle build without other default features:
 cargo build --release -p dreamvm-cli \
-  --no-default-features --features unsafe-arena,embedded-otp,embedded-elixir
+  --no-default-features --features embedded-otp,embedded-elixir
 DREAM_BIN=<that-binary> REPS=11 scripts/perf-throughput.sh
 ```
 

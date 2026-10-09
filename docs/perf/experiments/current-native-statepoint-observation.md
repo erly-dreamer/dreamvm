@@ -341,8 +341,6 @@ Run the focused control with:
 ```console
 cargo test -p dreamvm-jit-cranelift --lib \
   statepoint::liveness::tests
-cargo test -p dreamvm-jit-cranelift --lib --no-default-features \
-  --features term-heap-kernel-migration statepoint::liveness::tests
 cargo test -p dreamvm-jit-cranelift --test code_observation \
   --features test-observability,unsafe-jit
 cargo test -p dreamvm-jit-cranelift --test native_boundary_observability \

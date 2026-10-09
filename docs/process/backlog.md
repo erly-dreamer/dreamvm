@@ -796,21 +796,11 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
-- **Test binaries that run the safe collector arm cannot be timed against
-  shipped-arm numbers.** Attributing the ~46s `compile:forms/2` in
-  `crates/dreamvm-host-runtime/tests/embedded_application_boot.rs` found that the
-  same compile takes 293ms in the shipped release build, and that almost all of
-  the difference is `unsafe-arena`: with the JIT off on both sides, dropping the
-  arena costs 56x instructions and 30x task-clock on this workload, because a
-  safe-arm `Term::clone` deep-copies where an arena clone shares and a compiler
-  passes large nested terms between every pass. `dreamvm-host-runtime`'s default
-  feature set is `["beam"]`, so every one of its test binaries measures the safe
-  arm. Nothing is broken; what is missing is that no crate's scope doc says which
-  arm its tests measure, so the next person sizing a budget or reading a timing
-  in one of those crates has no way to know the shipped number is fifty times
-  smaller. The attribution and its counters are in
-  `docs/perf/runs/erlang-compile-forms-attribution-2026-08-19.md`; the compile
-  itself needed no fix and got none.
+The historical compiler attribution in
+`docs/perf/runs/erlang-compile-forms-attribution-2026-08-19.md` compares the
+retired arena and snapshot collectors. It does not describe current test
+features or justify budgets for the sole B5 collector. Current measurements
+must identify the actual build profile and workload.
 
 - **One test still declares more sequential budget than its cap allows, and it
   wants a look rather than a number.** `session_cookie_round_trip_returns_200`
@@ -1040,23 +1030,6 @@ flake means the isolation is incomplete.
   in one process. That difference is worth remembering generally -- a
   shared-mutable-state bug in a test binary is invisible to the nextest path
   that preflight uses.
-- Normalise atom filenames in the `file:*` delegating intercept, then stop
-  accepting bare atoms as `prim_file` paths. OTP's `prim_file` refuses an atom
-  filename outright (`erts/emulator/beam/erl_unicode.c:2641-2646`, "Prim file
-  explicitly does not allow atoms"), while `file.erl` accepts one and
-  normalises it through `file_name_1/2` (`lib/kernel/src/file.erl:2984-2995`)
-  before `prim_file` ever sees it. DREAM's interpreter aliases `file:read_file/1`
-  and its siblings straight onto the `prim_file` BIFs
-  (`dreamvm-interp/src/lib.rs`, the `delegate(bif_table, ...)` arms), so that
-  normalisation never runs. `dreamvm-bif-file`'s path decoder therefore accepts
-  a bare atom to keep `file:read_file(foo)` working, which leaves
-  `prim_file:read_file(foo)` reading a file where C BEAM returns
-  `{error, badarg}`. Removing the arm alone trades a divergence on an internal
-  ERTS module for one on the documented public API. Fix the intercept first:
-  apply `file_name_1/2`'s normalisation in the `file:*` alias path, then drop
-  the `ReprView::Atom` arm from `path_bytes`. Guard with both directions --
-  `prim_file:read_file(foo)` must become `{error, badarg}` and
-  `file:read_file(foo)` must keep reading the file named `"foo"`.
 - Assert each oracle runner dispatches every committed row, so a misspelled
   or renamed `oracle_tag` cannot hide. The fail-fast half is already in place:
   every tag-dispatch runner (`dreamvm-bif-maps`, `dreamvm-code-server`,

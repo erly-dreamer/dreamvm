@@ -559,8 +559,9 @@ drop on normal completion or panic. The arena family and public handle are
 `!Send` and `!Sync`, preserving `dreamvm_term::Term`'s scheduler-local
 contract. Direct normal Term arguments clone the owning raw argument and move
 that clone into the arena; dirty calls move already-detached argv into a fresh
-worker arena. Production `unsafe-arena` builds preserve shared compound
-backing, while the safe fallback may rebuild compound values. Generated normal
+worker arena. In that retired implementation, `unsafe-arena` builds preserve
+shared compound backing, while the safe fallback may rebuild compound values.
+Generated normal
 and dirty paths use an Env pole even without a source `Env`, promote one direct
 return, and catch body/completion panic as `nif_panicked`. No `unsafe` or
 raw-pointer ownership step is involved. No supported shim API creates an

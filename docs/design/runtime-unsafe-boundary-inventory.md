@@ -2,9 +2,10 @@
 
 Status: Selected by the
 [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md),
-with the C0 inventory closed. Exact native product and static catalog
-classification are active, while the replacement unsafe owners in this ledger
-are not implemented.
+with the C0 inventory closed. Its retired term and arena records describe the
+pre-cut boundary; the audited B5 `RegionSetOwner` is the production foundation,
+and C3 uses the production `RunLease`. Native product and static catalog rows
+remain separate replacement boundaries.
 
 ADR 0049 supersedes this inventory's RegionSet tournament disposition.
 Coallocated B5 is the sole selected 64-bit foundation representation in
@@ -17,21 +18,21 @@ ADR 0050 fixes the native rows below. The code server owns generation
 lifecycle and each exact module/literal owner. One VM-local
 `NativeCodeService` owns the bounded text store and capability-keyed binding
 directory and mints `BindingOpen` only from an exact code-server capability.
-Active activations and suspended continuations own `CodeBindingLease`. The
-current legacy product remains executable until Slice 5b deletes every
-production admission and creates an interpreter-only era. Only after C1,
-completed C3 with production `RunLease`, and minimum C5 may the narrow new
-default-off product open. Any row below that assigns generation or literal
+Active activations and suspended continuations own `CodeBindingLease`.
+Legacy generated execution is disabled after the C1 default switch. A new
+native product still needs its own admission and evidence gate after file 02
+acceptance and minimum C5. The C3 resident authority is already production. Any row below that assigns generation or literal
 ownership to a binding, extends the legacy bridge until P4, or converts every
 route is superseded by this split.
 
-This is the C0 ledger for unsafe runtime seams that C1, C3, C4, and C5 must
-delete or recertify. Its pre-cutover records retain historical source evidence
-and deletion obligations, not permission to add unsafe code. U01-U04 and
-U06-U08 describe retired owning-term and arena seams; their source paths and
-feature defaults are historical. Current selected foundation authority is
-recorded in U05B and the owning term, GC, process, and scheduler scopes. Current measurements, Miri runs, and accepted ADRs do not certify a
-replacement operation. Every replacement performance-unsafe path must pass
+This C0 ledger records unsafe seams assigned to C1, C3, C4, and C5. C1 and
+the production C3 cut have retired their owning-term and arena seams; C4 and
+C5 retain their separately named obligations. U01-U05 and U06-U08 preserve
+pre-cut source evidence, gates, and deletion conditions as history, not as
+current features or permission to add unsafe code. U05B and the owning term,
+GC, process, and scheduler scopes describe the selected foundation. Historical
+measurements, Miri runs, and accepted ADRs do not certify a new operation.
+Every replacement performance-unsafe path must pass
 [ADR 0009](../decisions/0009-feature-gated-unsafe-performance.md) afresh before
 production adoption.
 
@@ -51,8 +52,10 @@ This ledger deliberately does not repeat normal safe entry routes:
   materialization, invocation, and statepoint replacement seams.
 
 Together, this ledger and its integrated companions close the broader C0
-inventory row. Implementation, evidence, deletion, and production-adoption
-gates remain open.
+inventory row. Remaining native, statepoint, and movement gates are described
+by their own records. B5 and C3 own ordinary production paths; the integrated
+C1 default-switch and deletion acceptance remains open until validation is
+green.
 
 Necessary OS and library FFI unsafe governed by
 [ADR 0021](../decisions/0021-necessary-ffi-unsafe-carve-out.md) is outside
@@ -95,18 +98,18 @@ separate process and OS sandbox would be required for hostile workloads.
 
 Flags: `UNGATED`.
 
-- Current operation and invariant: `tagged` reconstructs strict-provenance raw
+- At C0 audit, operation and invariant: `tagged` reconstructs raw
   boxed and cons pointers from tagged words, creates references, mutates cells,
   and reconstructs `Box`, `Rc`, or `Arc` ownership for take, drop, and clone.
   Every caller must supply a correctly tagged, aligned, live word with the
   ownership mode expected by the selected representation.
-- Current gate and default: `dreamvm-term` defaults to no features. Its
+- Gate at C0 audit: `dreamvm-term` defaults to no features. Its
   `tagged` module has a local `allow(unsafe_code)` in every build, so the kernel
   has no per-crate off switch.
-- Present owner and evidence: `dreamvm-term` owns the representation under ADR
+- Owner and evidence at C0 audit: `dreamvm-term` owns the representation under ADR
   0013. The module safety contracts, Miri runs, and tagged-word tests certify
   the current owning `Term` implementation only.
-- Selected future owner or capability: ADR 0041 selects private `ExecutionWord`
+- Selected successor: ADR 0041 selects private `ExecutionWord`
   storage and owner-scoped `RegionSet` projection. `RegionSet`, not a word or
   public handle, must prove the allocation is live before deriving a pointer.
 - Fresh evidence required: provenance tests, invalid-word rejection, complete
@@ -131,19 +134,19 @@ Flags: `UNGATED`.
 
 Flags: `UNGATED`, `INVERTED-GATE`.
 
-- Current operation and invariant: the default non-arena cons path allocates
+- At C0 audit, operation and invariant: the non-arena cons path allocates
   from raw slab slots, threads an intrusive free list through uninitialized
   storage, and sends remote frees through process-global slab metadata.
   `SlabStore` and `Shared` assert `Send` and `Sync`; the live-count and
   `remote_free` protocol must keep a slab alive until its last cross-thread
   cell is released.
-- Current gate and default: `safe-cons-box` opts out to `Box`. When neither
+- Gate at C0 audit: `safe-cons-box` opts out to `Box`. When neither
   `safe-cons-box` nor `unsafe-arena` is selected, `cons_pool` is compiled by
   default. There is no positively named unsafe feature for this kernel.
-- Present owner and evidence: `dreamvm-term` owns it. ADR 0009 records the
+- Owner and evidence at C0 audit: `dreamvm-term` owns it. ADR 0009 records the
   safe-box comparator, sieve result, Miri coverage, and the repaired
   cross-thread teardown UAF for this exact pool.
-- Selected future owner or capability: ADR 0041 and C1 select the flat-region
+- Selected successor: ADR 0041 and C1 select the flat-region
   `RegionSet` heap and explicit external-owner descriptors. The old cons pool
   has no authority in the completed execution-word design.
 - Fresh evidence required: the replacement allocator and collector need their
@@ -169,16 +172,16 @@ Flags: `UNGATED`, `INVERTED-GATE`.
 
 Flags: `UNGATED`.
 
-- Current operation and invariant: `OffHeapTerm` has unconditional unsafe
+- At C0 audit, operation and invariant: `OffHeapTerm` has unconditional unsafe
   `Send` and `Sync` implementations. They rely on recursive detachment having
   removed process-region pointers and thread-local `Rc` ownership before the
   value crosses threads.
-- Current gate and default: there is no feature gate. The type and unsafe
+- Gate at C0 audit: there is no feature gate. The type and unsafe
   implementations compile in the default `dreamvm-term` build.
-- Present owner and evidence: `dreamvm-term::off_heap` owns the private field
+- Owner and evidence at C0 audit: `dreamvm-term::off_heap` owns the private field
   and documents construction through detachment. There is no separate ADR 0009
   performance certification for these unsafe implementations.
-- Selected future owner or capability: ADR 0041 selects `Fragment` and
+- Selected successor: ADR 0041 selects `Fragment` and
   `DetachedTerm`, with exact manifests and explicit external leases. The term
   holder inventory owns their normal safe routes.
 - Fresh evidence required: prove manifest completeness, no process-region or
@@ -201,20 +204,20 @@ Flags: `UNGATED`.
 
 Flags: `GATED`.
 
-- Current operation and invariant: `Arena::for_region` creates a build view
+- At C0 audit, operation and invariant: `Arena::for_region` creates a build view
   over a raw region, `enter_current_arena` publishes a raw region pointer in
   thread-local state, and `arena_kernel` performs bump allocation, tagged-word
   reconstruction, boxed interior-slot visits, forwarding, and raw cons access.
   Exclusive region ownership, live allocation extents, correct pointer tags,
   and guard-scoped TLS installation must all hold.
-- Current gate and default: `dreamvm-term/unsafe-arena` is off in the term
+- Gate at C0 audit: `dreamvm-term/unsafe-arena` is off in the term
   crate's direct default and mutually exclusive with
   `term-heap-kernel-migration`. Higher-level shipped feature sets currently
   enable the legacy arena.
-- Present owner and evidence: `dreamvm-term` owns the kernel under ADRs 0009
+- Owner and evidence at C0 audit: `dreamvm-term` owns the kernel under ADRs 0009
   and 0013. Existing tests and arena evidence apply to this bit-48-era region
   and TLS protocol only.
-- Selected future owner or capability: ADR 0041 selects `RegionSet`, flat
+- Selected successor: ADR 0041 selects `RegionSet`, flat
   regions, and non-cloneable execution and collection authority. C1 selects
   `RootInventory` as the only complete root adapter.
 - Fresh evidence required: the replacement arena needs an ADR 0009 safe
@@ -236,45 +239,20 @@ Flags: `GATED`.
   `crates/dreamvm-term/src/lib.rs` (`unsafe-arena` cfg and feature conflict),
   and `crates/dreamvm-term/Cargo.toml`.
 
-### U05: execution-word address candidate and future projection
+### Retired U05: execution-word address proof precursor
 
-Flags: `PLANNED`, `FEATURE-OPEN`.
-
-- Current operation and invariant: the private `ExecutionWord` proof facade
-  preserves a `NonNull` address as a structural direct-word candidate;
-  decoding checks tags, null, alignment, widths, owner slots, and offsets. It
-  deliberately does not derive provenance or dereference the candidate. The
-  GC proof backend exercises schema and owner extents without becoming
-  production projection.
-- Current gate and default: `dreamvm-term/term-heap-kernel-migration` is off by
-  default and cannot coexist with `unsafe-arena`. The current implementation is
-  safe Rust. No production projection feature has been selected.
-- Present owner and evidence: the private `dreamvm-term::execution_word`
-  module owns the schema; `dreamvm-gc::execution_word_proof` owns
-  rejection-only proof exercises. ADR 0041 explicitly withholds production
-  authority from these probes.
-- Selected future owner or capability: `ExecutionWord` plus the owning
-  `RegionSet` must validate allocation kind, live extent, generation, and
-  external-owner descriptor before projection. The exact owner is selected;
-  the final unsafe feature and kernel shape remain open.
-- Fresh evidence required: exhaustive encode/decode and invalid-word tests,
-  strict-provenance projection proof, moving-root rewrite, external-owner
-  exhaustion, multi-VM rejection, and a density packet are required. Any
-  performance-unsafe direct projection needs fresh ADR 0009 evidence against
-  the safe backend.
-- Deletion or recertification condition: the proof feature remains
-  non-production until C1 binds the selected private word to one owner-scoped
-  projection capability. Delete direct address candidates that cannot be
-  validated by that capability.
-- Trust, multi-VM, and density risk: alignment and shape are not liveness.
-  Treating a candidate as a pointer before owner validation would permit
-  cross-VM or stale-generation UB. A VM-global address registry is forbidden;
-  projection must stay O(1) without per-word ownership inflation.
-- Exact source evidence: `crates/dreamvm-term/src/execution_word.rs`
-  (`ExecutionWord::direct`, `direct_address`, `from_raw`, and `decode`),
-  `crates/dreamvm-term/src/lib.rs` (feature conflict),
-  `crates/dreamvm-term/Cargo.toml` (`term-heap-kernel-migration`), and
-  `crates/dreamvm-gc/src/execution_word_proof.rs`.
+The private `ExecutionWord` proof facade and GC rejection backend originally
+validated structural direct-word candidates without deriving provenance or
+dereferencing them. At C0, `term-heap-kernel-migration` selected this safe
+proof while production still used owning `Term`; no unsafe production
+projection was authorized by that proof. ADR 0049 selected the owner-scoped B5
+projection in U05B. The migration feature and the `unsafe-arena` selector are
+absent from production. A candidate address alone still grants no liveness:
+B5 validates allocation kind, extent, generation, and owner before projection.
+The historical facade and proof source remain in
+`crates/dreamvm-term/src/execution_word.rs` and
+`crates/dreamvm-gc/src/execution_word_proof.rs`; neither is another runtime
+storage authority.
 
 ### Retired U05A: shadow tagged-pointer address resolver
 
@@ -289,9 +267,9 @@ ADR 0009 evidence rather than reviving this shadow resolver.
 
 ### U05B: selected RegionSet storage kernel
 
-Flags: `GATED`, `PLANNED`.
+Status: selected audited production foundation.
 
-- Current operation and invariant: the selected B5 precursor performs checked
+- Current operation and invariant: the B5 kernel performs checked
   coallocated layout, partial initialization, projection from allocation
   provenance, stopped relocation, root and interior rewriting, rollback, and
   exact retirement inside one private module. Its safe nonrecursive Fragment
@@ -330,9 +308,9 @@ Flags: `GATED`, `PLANNED`.
   frozen Writable, and Repacked storage without adding raw authority. No
   raw pointer, address integer, layout handle, draft, projection, or access
   authority escapes the module. The doc-hidden owner alone may move by value.
-- Current gate and default: `term-heap-kernel-migration` compiles the inactive
-  precursor. It rejects the legacy `unsafe-arena` and owning native ABI and has
-  no `ProcessHeap`, collector, mailbox, facade, or public SDK constructor.
+- Production gate and default: B5 is the direct `dreamvm-term` authority and
+  ordinary runtime default. The migration and legacy arena selectors are
+  deleted; there is no representation selector or shadow physical owner.
 - Present owner and evidence: `dreamvm-term` owns the B5 module. Its sole
   canonical-foundation `unsafe impl Send` certifies only `RegionSetOwner`.
   Exhaustive compiler assertions close every admitted in-allocation record and
@@ -347,15 +325,13 @@ Flags: `GATED`, `PLANNED`.
   moving it preserves the allocation address and transfers its sole retirement
   authority. It admits no representation feature, selector, safe physical peer,
   shadow owner, or independently movable raw handle.
-- Fresh evidence required: production still needs unrestricted valid-graph and
-  deferred-family closure, collection, cross-owner transfer, complete
-  binary-vheap policy, current-main density, allocator usable size,
-  representative workloads, pinned-OTP differentials, and the complete
-  heap-only Slice 5b cut. Attachment remains independent optional 5c work.
-- Deletion or recertification condition: Slice 5b embeds the same selected
-  owner directly, removes the migration-only dead-code posture, and proves the
-  complete holder and collector boundary. It does not preserve a precursor or
-  alternate representation beside production.
+- Fresh evidence required: a new swappable unsafe algorithm needs its own
+  ADR 0009 proof. Future movement or attachment work must preserve exact roots,
+  owner qualification, external leases, density, and pinned-OTP behavior; it
+  cannot revive the deleted representation selector.
+- Deletion or recertification condition: the owning-term and migration-only
+  paths are deleted. Recertify a changed audited projection only against its
+  actual B5 owner and complete collector boundary.
 - Trust, multi-VM, and density risk: a structurally valid address is not live
   provenance. Partial initialization, stale owner, scope, or slot clocks,
   foreign domains, stopped relocation, allocation rounding, and simultaneous
@@ -366,23 +342,23 @@ Flags: `GATED`, `PLANNED`.
 
 ## Collection, process residency, and execution handoff
 
-### U06: legacy unsafe-arena collector and heap adapter
+### Retired U06: legacy unsafe-arena collector and heap adapter
 
 Flags: `GATED`.
 
-- Current operation and invariant: the Cheney collector follows raw `ConsPtr`
+- At C0 audit, operation and invariant: the collector follows raw `ConsPtr`
   cells, installs forwarding words, reconstructs `Term` from raw words, visits
   boxed interior slots, rewrites mutable roots, and reclaims dead payloads.
   `ProcessHeap::young_arena` and `install_arena` expose the term arena and TLS
   guard. Collection requires an exclusive heap, complete mutable roots, valid
   object layouts, and no unreported raw holder.
-- Current gate and default: `dreamvm-gc/unsafe-arena` is off in the GC crate's
+- Gate at C0 audit: `dreamvm-gc/unsafe-arena` is off in the GC crate's
   direct default and enabled by the shipped higher-level arena feature.
-- Present owner and evidence: `dreamvm-gc` owns collection and heap accounting;
+- Owner at C0 audit: `dreamvm-gc` owns collection and heap accounting;
   `dreamvm-term` owns raw layouts. ADR 0009 records the current feature posture,
   while the GC scope notes that the old arena still owes a complete measured
   production case.
-- Selected future owner or capability: ADR 0041 selects one `RootInventory`,
+- Selected successor: ADR 0041 selects one `RootInventory`,
   one safe algorithmic collector, and a representation-identical measured
   arena collector over `RegionSet`.
 - Fresh evidence required: the safe backend must establish correctness first.
@@ -404,21 +380,21 @@ Flags: `GATED`.
   `gc_minor_arena`, and `gc_major_arena`), and
   `crates/dreamvm-gc/Cargo.toml`.
 
-### U07: process message homing into the receiver arena
+### Retired U07: process message homing into the receiver arena
 
 Flags: `GATED`.
 
-- Current operation and invariant: `Process::copy_message_home` obtains the
+- At C0 audit, operation and invariant: `Process::copy_message_home` obtains the
   receiver's unsafe young arena and deep-copies an incoming term. The receiver
   heap must be exclusively owned and parked, and every nested non-immediate
   value must be copied or retained under the correct home.
-- Current gate and default: the production unsafe call is compiled under
+- Gate at C0 audit: the production unsafe call is compiled under
   `dreamvm-process/unsafe-arena`; the process crate's direct default is off,
   while the shipped higher-level arena feature enables it.
-- Present owner and evidence: `dreamvm-process` owns receiver homing and
+- Owner at C0 audit: `dreamvm-process` owns receiver homing and
   `dreamvm-gc` owns the arena capability. Existing mailbox and transfer tests
   certify the current `Term` copy route only.
-- Selected future owner or capability: ADR 0041 as amended by ADR 0049 selects
+- Selected successor: ADR 0041 as amended by ADR 0049 selects
   queue entries of exactly `Heap(ExecutionWord)` for Slice 5b, with a
   parked-receiver `TermBuilder` for copy-home. Slice 5c may later open
   `AttachedFragment(AttachedFragmentRoot)` after its independent evidence.
@@ -440,22 +416,22 @@ Flags: `GATED`.
   (`Process::copy_message_home`), `crates/dreamvm-process/src/lib.rs`
   (`unsafe-arena` cfg), and `crates/dreamvm-process/Cargo.toml`.
 
-### U08: scheduler arena installation and trap-result homing
+### Retired U08: scheduler arena installation and trap-result homing
 
 Flags: `GATED`.
 
-- Current operation and invariant: scheduler run, root-inventory, process
+- At C0 audit, operation and invariant: scheduler run, root-inventory, process
   kernel, deferred, trap, and fiber paths install `ProcessHeap`'s arena in TLS;
   trap completion also copies values through `young_arena`. Every guard must
   drop before the resident yields, migrates, closes, or changes owner, and the
   process root set must remain complete for the entire installation.
-- Current gate and default: these adapters are under
+- Gate at C0 audit: these adapters are under
   `dreamvm-sched/unsafe-arena`. The scheduler crate's direct default is off;
   the shipped higher-level arena feature enables them.
-- Present owner and evidence: `dreamvm-sched` owns execution sequencing,
+- Owner at C0 audit: `dreamvm-sched` owns execution sequencing,
   `dreamvm-gc` owns heap installation, and `dreamvm-term` owns TLS. Current
   slot, trap, fiber, and GC tests cover the legacy path.
-- Selected future owner or capability: C1 selects the `RootInventory` adapter;
+- Selected successor: C1 selects the `RootInventory` adapter;
   C3 selects `RunLease` as the sole execution grant. An arena capability must
   be minted within that lease, never by ambient worker TLS alone.
 - Fresh evidence required: the replacement arena packet from U06 plus exact
@@ -482,7 +458,7 @@ Flags: `UNGATED`.
 - Current operation and invariant: `ProcessKernel` and `Scheduler` each have an
   unconditional unsafe `Send`. Their soundness relies on moving the complete
   unclaimed ownership graph to one final owner without concurrent access. That
-  graph includes `ResidentStore`, boxed BEAM tasks and raw term roots, process
+  graph includes `ResidentStore`, boxed BEAM tasks, selected term roots, process
   state, I/O, ports, and exact host and fiber attachments. The first run claims
   Store home; a live claimed graph never moves again. Neither assertion grants
   `Sync`.

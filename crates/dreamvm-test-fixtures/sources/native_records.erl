@@ -133,7 +133,7 @@ err_badrecord_update(Sel) ->
 
 %% --- GC stress: build many records under heap pressure, then verify every
 %% field survived intact. The allocation of N records plus the intermediate
-%% lists drives the (moving, under `unsafe-arena`) collector, which must trace
+%% lists drives the production moving collector, which must trace
 %% each record's field values; a mistraced field shows up as a mismatch here.
 gc_stress(N) ->
     L = [#point{x=I, y=I * I} || I <- lists:seq(1, N)],
