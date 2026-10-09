@@ -638,21 +638,20 @@ impl ExecutionWord {
     }
 }
 
-/// Explicit authority for the feature-gated execution-word proof.
+/// Encoding and classification capability for the current execution word.
 ///
-/// This zero-sized facade is the only exported minting and raw-classification
-/// surface. It exists so migration proofs in `dreamvm-gc` and `dreamvm-sched`
-/// can exercise owner validation without making raw constructors methods on
-/// [`ExecutionWord`], [`FragmentStorageWord`], or [`ObjectStorageWord`]. The
-/// migration feature cannot coexist with the current process arena or owning
-/// native ABI, and no production holder accepts any proof word.
+/// This zero-sized, thread-bound facade is the only exported minting and
+/// raw-classification surface. The B5 RegionSet and process heap own storage,
+/// roots, and liveness. Current storage uses these checked encodings; proof
+/// tests exercise the same rules without acquiring heap ownership. A word
+/// alone grants no authority to dereference an address or borrow a Fragment.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ExecutionWordProof {
     _thread_bound: PhantomData<Rc<()>>,
 }
 
-/// Claim the non-production execution-word proof facade.
+/// Obtain the execution-word encoding and classification facade.
 ///
 /// The returned authority is thread-bound and carries no process, heap,
 /// Fragment backing, segment-directory, seal, descriptor, or owner-table
@@ -666,7 +665,7 @@ pub const fn execution_word_proof() -> ExecutionWordProof {
 }
 
 impl ExecutionWordProof {
-    /// Mint a proof-only signed i61 immediate.
+    /// Mint a checked signed i61 immediate.
     ///
     /// # Errors
     ///
@@ -676,7 +675,7 @@ impl ExecutionWordProof {
         ExecutionWord::small(value)
     }
 
-    /// Mint a proof-only canonical atom index.
+    /// Mint a checked canonical atom index.
     ///
     /// # Errors
     ///
@@ -686,19 +685,19 @@ impl ExecutionWordProof {
         ExecutionWord::atom(index)
     }
 
-    /// Mint the proof-only nil encoding.
+    /// Mint the canonical nil encoding.
     #[must_use]
     pub const fn nil(&self) -> ExecutionWord {
         ExecutionWord::nil()
     }
 
-    /// Mint the proof-only interpreter non-value encoding.
+    /// Mint the interpreter-private non-value encoding.
     #[must_use]
     pub const fn non_value(&self) -> ExecutionWord {
         ExecutionWord::non_value()
     }
 
-    /// Mint a proof-only direct address candidate.
+    /// Mint a checked direct address candidate.
     ///
     /// # Errors
     ///
@@ -711,7 +710,7 @@ impl ExecutionWordProof {
         ExecutionWord::direct(pointer, kind)
     }
 
-    /// Mint a proof-only external owner-relative reference.
+    /// Mint a checked external owner-relative reference.
     ///
     /// # Errors
     ///
@@ -734,7 +733,7 @@ impl ExecutionWordProof {
         ExecutionWord::decode_raw(raw)
     }
 
-    /// Classify an already validated proof word.
+    /// Classify an already validated execution word.
     ///
     /// # Errors
     ///
@@ -746,7 +745,7 @@ impl ExecutionWordProof {
         word.decode()
     }
 
-    /// Classify a proof word at a BEAM-visible boundary.
+    /// Classify an execution word at a BEAM-visible boundary.
     ///
     /// # Errors
     ///
@@ -758,25 +757,25 @@ impl ExecutionWordProof {
         word.decode_public()
     }
 
-    /// Read proof bits for storage and comparison inside a shadow backend.
+    /// Read raw execution bits for structural proof checks.
     #[must_use]
     pub const fn execution_bits(&self, word: ExecutionWord) -> u64 {
         word.raw()
     }
 
-    /// Retain arbitrary object-storage bits for proof-only classification.
+    /// Retain arbitrary object-storage bits for classification tests.
     #[must_use]
     pub const fn object_word(&self, raw: u64) -> ObjectStorageWord {
         ObjectStorageWord::from_raw(raw)
     }
 
-    /// Store one proof execution word in a proof object field.
+    /// Store one execution word in an object field.
     #[must_use]
     pub const fn execution_storage(&self, word: ExecutionWord) -> ObjectStorageWord {
         ObjectStorageWord::execution(word)
     }
 
-    /// Mint one `object-header-v1` proof word.
+    /// Mint one `object-header-v1` storage word.
     ///
     /// # Errors
     ///
@@ -790,7 +789,7 @@ impl ExecutionWordProof {
         ObjectStorageWord::header(kind, payload_words)
     }
 
-    /// Mint one collector-private forwarding proof word.
+    /// Mint one collector-private forwarding storage word.
     ///
     /// # Errors
     ///
@@ -815,13 +814,13 @@ impl ExecutionWordProof {
         ObjectStorageWord::free()
     }
 
-    /// Read proof object-storage bits.
+    /// Read object-storage bits for structural checks.
     #[must_use]
     pub const fn object_bits(&self, word: ObjectStorageWord) -> u64 {
         word.raw()
     }
 
-    /// Classify a heap-private proof control word.
+    /// Classify a heap-private control word.
     ///
     /// # Errors
     ///
@@ -833,7 +832,7 @@ impl ExecutionWordProof {
         word.decode_control()
     }
 
-    /// Classify a proof object field as one execution word.
+    /// Classify an object field as one execution word.
     ///
     /// # Errors
     ///

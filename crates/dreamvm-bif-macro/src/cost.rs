@@ -70,10 +70,9 @@ impl CostExpr {
 
     /// Lower against the selected lexical argument facade.
     ///
-    /// The selected callback receives one `BifArgs` cohort rather than an
-    /// owning `Term` parameter per BEAM argument. Only the dynamic length leaf
-    /// changes representation; arithmetic and constant paths retain their
-    /// authored meaning.
+    /// The callback receives one `BifArgs` cohort of call-scoped argument
+    /// views. The dynamic length leaf reads those views; arithmetic and
+    /// constant paths retain their authored meaning.
     pub(crate) fn to_selected_token_stream(&self, arity: usize) -> syn::Result<TokenStream2> {
         self.lower_selected(arity)
     }

@@ -2,7 +2,7 @@
 //!
 //! A stateless `#[bif]` body receives a call-bounded [`NativeCall`] and
 //! [`BifArgs`]. Each [`TermRef`] lends one value through the destination's
-//! scoped owner; it cannot escape the call or become an owning `Term`.
+//! scoped owner; it cannot escape the call or acquire independent heap ownership.
 //! Process effects, traps, and publication remain in their owning runtime
 //! layers. This crate supplies only the lexical projection and descriptor
 //! vocabulary used by the canonical BIF macro.
