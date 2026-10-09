@@ -114,6 +114,22 @@ caller and index variants. A reusable planning workspace requires its complete c
 source-lifetime, refusal and retained-capacity contract before implementation.
 Certification follows the complete qualified production join.
 
+An allocator handle carried by private planning containers is not a qualified
+replacement for this boundary. `allocator-api2::Global` still forwards through
+the installed observer and its address index. `System` bypasses that observer;
+directly charging those buffers would require a new coordinated accounting
+contract, not an unobserved second ledger. Nested descriptor payloads and
+escaping standard-library owners also prevent a partial container migration
+from proving complete accounting. Do not open that implementation as another
+variant of the rejected installation.
+
+The ordinary CLI must install the qualified provider around its actual chosen
+backend, obtain the real global observation probe, and certify complete
+contexts on the original account supplied during VM construction. Its daemon
+future polling, cancellation and successful runtime teardown retain that same
+account. These context joins do not qualify provider CPU cost or authorize
+certification before installation and complete coverage.
+
 ## Non-goals
 
 - A second heap, root, value or process owner.
