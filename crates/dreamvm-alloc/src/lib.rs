@@ -20,5 +20,4 @@ pub use accounting::{
 pub use origin::{AccountingScopeGuard, Origin, OriginAccount, OriginSnapshot};
 pub use provider::Allocator;
 
-#[cfg(feature = "origin-handles-qualification")]
 pub use provider::{OriginAllocator, capture_allocator};

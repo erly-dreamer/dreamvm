@@ -196,6 +196,11 @@ strict-provenance Miri on the same kernel. Delete a rejected extension; remove
 the qualification feature only after those safety requirements close. This
 does not reopen object headers, allocator arenas or a second backend.
 
+The bounded handle seam passes these isolated allocator laws and pinned
+strict-provenance Miri, including the actual unwrapped-global refusal case.
+Retire its direct qualification feature and select it for safe private-buffer
+integration. Global installation and CPU qualification remain open.
+
 After safety qualification, a complete private planning-buffer producer and
 consumer may use these handles. Preserve all nested and escaping owners;
 buffers that retain their standard allocator remain indexed. This is not a

@@ -87,7 +87,6 @@ pub struct GlobalObservation {
     _private: (),
 }
 impl GlobalObservation {
-    #[cfg(feature = "origin-handles-qualification")]
     pub(crate) fn proved_provider() -> Self {
         Self { _private: () }
     }

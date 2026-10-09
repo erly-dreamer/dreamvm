@@ -123,8 +123,7 @@ escaping standard-library owners also prevent a partial container migration
 from proving complete accounting. Do not open that implementation as another
 variant of the rejected installation.
 
-ADR 0052 now qualifies a distinct provider-owned handle seam behind the direct
-default-off `origin-handles-qualification` feature. A real global probe must
+ADR 0052 selects the qualified provider-owned handle seam. A real global probe must
 bind its immutable handle to the exact installed provider instance. Private
 allocator-aware buffers retain that provider and their original origin; its
 sealed forwarding entry points use the same backend and counters without an
@@ -132,8 +131,8 @@ index entry. Opaque allocations keep the existing index. Final release needs
 no TLS, and before publication handles delegate to ordinary Global. The
 extension passes isolated Clippy, the actual wrapped and unwrapped allocator
 laws, and pinned strict-provenance Miri, including exact-layout resize, refusal,
-cross-thread final release and TLS teardown. Its qualification feature can now
-be retired before safe private-buffer integration. It establishes no CPU
+cross-thread final release and TLS teardown. Its direct qualification feature
+is retired for safe private-buffer integration. It establishes no CPU
 benefit or ordinary memory-query support.
 
 The ordinary CLI must install the qualified provider around its actual chosen

@@ -1,5 +1,4 @@
 //! Verify allocator handles against an executable with an unwrapped Global.
-#![cfg(feature = "origin-handles-qualification")]
 
 use allocator_api2::vec::Vec;
 use dreamvm_alloc::{Allocator, GlobalObservation, OriginAccount, capture_allocator};

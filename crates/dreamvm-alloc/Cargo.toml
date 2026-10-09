@@ -16,7 +16,6 @@ missing_panics_doc = "warn"
 
 [features]
 default = []
-origin-handles-qualification = []
 
 [dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["allocator-api2"] }

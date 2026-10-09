@@ -168,7 +168,6 @@ pub(crate) fn account_weak(account: &OriginAccount) -> std::sync::Weak<Account> 
     Arc::downgrade(&account.0)
 }
 
-#[cfg(any(test, feature = "origin-handles-qualification"))]
 pub(crate) fn same_account(left: &Origin, right: &Origin) -> bool {
     Arc::ptr_eq(&left.0, &right.0)
 }

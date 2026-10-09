@@ -93,7 +93,6 @@ impl Index {
             .map(|entry| entry.origin.clone())
     }
 
-    #[cfg(feature = "origin-handles-qualification")]
     pub(crate) fn observes(&self, address: usize, origin: &Origin, bytes: usize) -> bool {
         self.shard(address).get(&address).is_some_and(|entry| {
             entry.bytes == bytes && origin::same_account(&entry.origin, origin)

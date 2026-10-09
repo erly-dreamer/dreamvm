@@ -105,7 +105,6 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
     }
 }
 
-#[cfg(feature = "origin-handles-qualification")]
 mod handles {
     use super::*;
     use allocator_api2::alloc::{AllocError, Allocator as ApiAllocator, Global};
@@ -488,7 +487,6 @@ mod handles {
     }
 }
 
-#[cfg(feature = "origin-handles-qualification")]
 pub use handles::{OriginAllocator, capture_allocator};
 
 #[cfg(test)]
