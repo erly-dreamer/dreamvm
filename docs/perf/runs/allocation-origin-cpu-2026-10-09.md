@@ -305,3 +305,28 @@ the private installation feature. The handle seam and safe graph-control
 custody do not qualify ordinary installation; memory support remains closed.
 Further integration needs a complete remaining control-buffer boundary before
 another comparison, rather than another isolated caller or index variant.
+
+## Complete prepared-build control custody
+
+The complete private builder, prepared plan, destination staging and tail
+writer now retain provider-owned allocator handles. Imported payloads and
+escaping B5/root owners preserve their existing custody. All affected term
+and GC tests and strict production lints pass; independent review finds no
+source-backed custody or refusal defect.
+
+The same committed-source matched release protocol probes the actual global
+provider around jemalloc before VM construction. Every execution returns
+`1562`. Raw output and binaries remain outside Git.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User task-clock | 2793.02 ms | 3009.43 ms | 7.75% |
+| User cycles | 14,032,319,426 | 15,150,469,277 | 7.97% |
+| User instructions | 28,866,161,224 | 31,314,914,917 | 8.48% |
+
+Each measured pair exceeds the unchanged five percent limit. The baseline
+also increases relative to the preceding executable, so a smaller relative
+overhead is not evidence of an isolated execution-time improvement. Delete
+the private installation feature. Keep ordinary memory activation closed.
+Further work needs evidence for a complete remaining ownership boundary,
+rather than another caller or index variant or repeated qualification packet.

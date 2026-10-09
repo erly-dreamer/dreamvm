@@ -135,8 +135,9 @@ cross-thread final release and TLS teardown. Its direct qualification feature
 is retired for safe private-buffer integration. It establishes no CPU
 benefit or ordinary memory-query support.
 
-The complete private Fragment graph-control consumer retains these handles,
-but its matched installation still fails the unchanged CPU bound. Its private
+The complete private Fragment graph-control and prepared-build control
+consumers retain these handles, but their matched installation still fails
+the unchanged CPU bound. Its private
 CLI installation feature is deleted. Keep the same provider and exact origin
 contract while resolving a complete remaining control-buffer boundary; do not
 infer activation from the seam's safety qualification.
