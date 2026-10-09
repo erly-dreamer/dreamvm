@@ -71,6 +71,10 @@ dispatch owner. It resolves both original inputs before destination publication
 and uses the existing bounded nonmoving Cons transaction. A miss installs the
 canonical stateless holder before any inventory or relocation; success resumes
 the same inner slot without that holder or a terminal replay.
+Ordinary tuple fitting uses the same slot and the existing general nonmoving
+term-tail transaction. It preserves source-before-destination ordering and
+retires an unpublished capacity-miss candidate before admitting the canonical
+full-inventory holder with the same operation nonce.
 
 Clock finalization prepares its original prior-state return and every persistent
 CHANGE destination before offset publication. The canonical cohort generation

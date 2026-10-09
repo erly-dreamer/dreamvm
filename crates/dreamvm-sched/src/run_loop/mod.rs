@@ -7470,7 +7470,8 @@ impl Scheduler {
                             }
                             Err(
                                 error @ (InterpError::StatelessBifDispatchRequested { .. }
-                                | InterpError::PutListConstructionRequested { .. }),
+                                | InterpError::PutListConstructionRequested { .. }
+                                | InterpError::PutTupleConstructionRequested { .. }),
                             ) => {
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
@@ -7484,6 +7485,26 @@ impl Scheduler {
                                     }
                                     InterpError::PutListConstructionRequested { request } => {
                                         match active_kernel.settle_running_put_list(
+                                            task,
+                                            &mut heap_scope,
+                                            request,
+                                        ) {
+                                            Ok(None) => continue,
+                                            Ok(Some(request)) => request,
+                                            Err(error) => {
+                                                break (
+                                                    Err(error),
+                                                    slot.take_default_message_wakes(),
+                                                    slot.take_default_signal_wakes(),
+                                                    std::mem::take(slot.deleted_modules_scratch),
+                                                    iteration_elapsed
+                                                        .map(|_| operand_materialization_elapsed),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    InterpError::PutTupleConstructionRequested { request } => {
+                                        match active_kernel.settle_running_put_tuple(
                                             task,
                                             &mut heap_scope,
                                             request,

@@ -2561,6 +2561,14 @@ pub enum InterpError {
         request: ResidentPutListRequest,
     },
 
+    /// Source-free ordinary tuple construction at the same withdrawn slot.
+    #[doc(hidden)]
+    #[error("put_tuple requires fitting resident construction")]
+    PutTupleConstructionRequested {
+        /// Original opcode coordinates, with no copied execution roots.
+        request: ResidentPutTupleRequest,
+    },
+
     /// One selected process BIF has completed its lexical invocation.
     ///
     /// The scheduler consumes the already validated terminal and optional
@@ -7564,6 +7572,16 @@ pub struct ResidentPutListRequest {
     resume_ip: usize,
     destination: Register,
     operands: [ResidentPutListOperand; 2],
+}
+
+/// Source-free original PutTuple coordinates for same-slot settlement.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ResidentPutTupleRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    destination: Register,
+    arity: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31286,6 +31304,160 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             owner.shared(),
             [head, tail].into_iter(),
             ResidentDataConstructionAnswer::Cons,
+            None,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
+            Err(error) => Err(error),
+            Ok(()) => Err(ResidentStatelessBifFailure::StaleRequest.into()),
+        }
+    }
+
+    /// Complete a fitting original tuple, or promote into its canonical holder.
+    ///
+    /// The saved opcode owner and original registers retain every input. A tail
+    /// miss retires only its nonowning coordinates and prepared scalar recipe
+    /// before canonical admission; no moving installation precedes promotion.
+    ///
+    /// # Errors
+    /// Rejects stale coordinates, invalid sources, or canonical preparation.
+    #[doc(hidden)]
+    pub fn settle_running_put_tuple(
+        &mut self,
+        request: ResidentPutTupleRequest,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+        mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+        if self.next_resident_stateless_bif_generation != Some(request.generation)
+            || self.ip != request.resume_ip
+            || self.resident_stateless_bif.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let instruction = owner
+            .module()
+            .instructions
+            .get(request.resume_ip)
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let Instruction::PutTuple { dst, elements } = instruction else {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        };
+        if *dst != request.destination || elements.len() != request.arity {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
+        let cost = P::CostModel::cost(instruction);
+        let fitting = owner.activated_module().belongs_to_vm(identity_domain)
+            && !elements.iter().any(|operand| {
+                matches!(operand, Operand::Literal(value) if matches!(**value, ModuleValue::Image(_)))
+            });
+        let mut pins = Vec::new();
+        for operand in elements.iter().filter(|_| fitting) {
+            if let Operand::Register(register) = operand {
+                let word = self.resident_process_word(*register)?;
+                pins.try_reserve(1)
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                let pin = heap
+                    .with_term_ref(word, |value| value.pin())
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                pins.push(pin);
+            }
+        }
+        if fitting {
+            // Preserve canonical register-source, destination, then literal
+            // preparation order, including a destination aliased with an input.
+            let destination = self
+                .reserve_operand_destination(request.destination)
+                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+            let owner = self
+                .dispatch_module
+                .as_ref()
+                .expect("validated original module");
+            let Instruction::PutTuple { elements, .. } =
+                &owner.module().instructions[request.resume_ip]
+            else {
+                unreachable!("validated PutTuple opcode");
+            };
+            let plan = PreparedTermBuildPlan::build(pins.len(), |builder, roots| {
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(elements.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                let mut pin_ordinal = 0;
+                for operand in elements {
+                    let field = match operand {
+                        Operand::Register(_) => {
+                            let root = roots
+                                .get(pin_ordinal)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                            pin_ordinal += 1;
+                            builder.existing(root)?
+                        }
+                        Operand::Literal(value) => match **value {
+                            ModuleValue::Small(value) => builder.small(value)?,
+                            ModuleValue::Atom(index) => builder.atom(
+                                owner
+                                    .activated_module()
+                                    .atom(index)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                                    .atom()
+                                    .clone(),
+                            )?,
+                            ModuleValue::Nil => builder.nil()?,
+                            ModuleValue::Image(_) => {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                        },
+                    };
+                    fields.push(field);
+                }
+                let value = builder.tuple(&fields)?;
+                builder.select_result(value)
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            match heap
+                .try_term_tail_build(lease, plan, pins, |atom| resolve_atom.resolve(atom))
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            {
+                dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
+                    built.publish_into(self.prepared_operand_destination_slot(destination));
+                    self.next_resident_stateless_bif_generation = request
+                        .generation
+                        .get()
+                        .checked_add(1)
+                        .and_then(core::num::NonZeroU64::new);
+                    self.fcalls = self.fcalls.saturating_sub(cost as i32);
+                    self.ip += 1;
+                    return Ok(None);
+                }
+                // This tuple plan has only original pinned words and scalar
+                // literals. The saved module lender spans its complete drop;
+                // no heap owner or moving effect is retired here.
+                dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => {
+                    drop(pending)
+                }
+            }
+        }
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .expect("validated original module")
+            .dispatch_borrow();
+        let Instruction::PutTuple { elements, .. } = &owner.instructions[request.resume_ip] else {
+            unreachable!("validated PutTuple opcode");
+        };
+        match self.prepare_resident_data_construction(
+            request.destination,
+            owner.shared(),
+            elements.iter(),
+            ResidentDataConstructionAnswer::Tuple {
+                arity: request.arity,
+            },
             None,
         ) {
             Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
@@ -55933,7 +56105,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
 
-                Err(DispatchStop::Error(e @ InterpError::PutListConstructionRequested { .. })) => {
+                Err(DispatchStop::Error(
+                    e @ (InterpError::PutListConstructionRequested { .. }
+                    | InterpError::PutTupleConstructionRequested { .. }),
+                )) => {
                     self.process.fcalls = fcalls_before_instruction;
                     self.save_dispatch_module();
                     return Err(e);
@@ -76133,6 +76308,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if self.process.resident_stateless_bif.is_none() {
+            let generation = self
+                .process
+                .next_resident_stateless_bif_generation
+                .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
+            return Err(InterpError::PutTupleConstructionRequested {
+                request: ResidentPutTupleRequest {
+                    generation,
+                    resume_ip: self.process.ip,
+                    destination: *dst,
+                    arity: elements.len(),
+                },
+            });
+        }
 
         {
             // Resolve only original-module immediates under this lexical lender.

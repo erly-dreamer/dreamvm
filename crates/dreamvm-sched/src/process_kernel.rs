@@ -34965,6 +34965,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
+    /// Settle the source-free ordinary tuple before admitting a cold holder.
+    // Preserve the interpreter's move-only handoff without allocating an error box.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn settle_running_put_tuple(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::ResidentPutTupleRequest,
+    ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
+    {
+        let atoms = self.context.state.arc_atom_table();
+        task.interp.settle_running_put_tuple(
+            request,
+            heap,
+            self.context.state.term_domain_lease(),
+            self.context.state.identity_domain(),
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        )
+    }
+
     /// Materialize, invoke, and settle one selected stateless BIF while its
     /// process remains withdrawn from the scheduler store.
     pub(crate) fn install_running_resident_stateless_bif(

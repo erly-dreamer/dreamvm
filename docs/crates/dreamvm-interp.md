@@ -25,6 +25,15 @@ image operands or capacity misses promote into the same canonical stateless
 holder before literal import or complete-root growth. Promotion consumes the
 original nonce, rather than reserving a second operation.
 
+Ordinary `PutTuple` uses the same source-free handoff with exact stopped
+opcode, destination and arity coordinates. Register inputs are resolved before
+destination reservation and scalar literal preparation. The existing term-tail
+transaction publishes fitting tuples without a cold holder. Image operands,
+foreign module qualification or a capacity miss promote into the same canonical
+holder using the original nonce. The declined tuple candidate contains only
+nonowning root coordinates and a scalar recipe; its retirement precedes that
+promotion while the original opcode lender remains alive.
+
 Selected `prim_file:open/2` receives the same original code-path virtual-reader
 projection as selected loader reads. Its file continuation owns that snapshot;
 no new registry or file-server dispatch is introduced.
