@@ -66,6 +66,8 @@ pub struct SelectedMatchSpecLintReport {
     pub source: OwnedTerm,
     /// Ordered diagnostics.
     pub diagnostics: Vec<SelectedMatchSpecLintDiagnostic>,
+    /// Outer syntax failed before the match compiler could start.
+    pub precheck_failed: bool,
     index: SourceIndexBuilder,
 }
 
@@ -1199,7 +1201,7 @@ impl SelectedMatchSpecLintWorkspace {
                         .node(root)
                         .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
                         .kind;
-                    if matches!(kind, SourceNodeKind::Cons | SourceNodeKind::Nil) {
+                    if matches!(kind, SourceNodeKind::Cons) {
                         self.outer_cursor = Some(root);
                     } else {
                         self.push_error("Match programs are not in a list.")?;
@@ -1229,6 +1231,8 @@ impl SelectedMatchSpecLintWorkspace {
                             work_charged: charged,
                             report: SelectedMatchSpecLintReport {
                                 source,
+                                precheck_failed: self.next_clause == 0
+                                    && !self.diagnostics.is_empty(),
                                 diagnostics: std::mem::take(&mut self.diagnostics),
                                 index: std::mem::replace(
                                     &mut self.index,
@@ -1382,6 +1386,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(2), Some(1)]
         );
+    }
+
+    #[test]
+    fn nil_spec_is_outer_precheck_error_and_skips_compiler() {
+        let mut lint = SelectedMatchSpecLintWorkspace::new(
+            OwnedTerm::portable_nil(),
+            SelectedMatchSpecLintDialect::Table,
+        );
+        loop {
+            match lint.resume(1).unwrap() {
+                SelectedMatchSpecLintProgress::Pending { .. } => {}
+                SelectedMatchSpecLintProgress::Ready { report, .. } => {
+                    assert!(report.precheck_failed);
+                    assert_eq!(report.diagnostics.len(), 1);
+                    assert_eq!(
+                        report.diagnostics[0].template,
+                        "Match programs are not in a list."
+                    );
+                    break;
+                }
+                SelectedMatchSpecLintProgress::NeedCapacity { required, .. } => {
+                    lint.reserve_capacity(required).unwrap();
+                }
+            }
+        }
     }
 
     #[test]
