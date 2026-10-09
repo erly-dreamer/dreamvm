@@ -188,6 +188,8 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 # and uses jemalloc. The alloc-jemalloc and alloc-mimalloc features are
 # mutually exclusive; omitting both selects the system allocator.
 default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
+# Private ADR 0052 installation qualification, without memory certification.
+allocation-origin-candidate = []
 # The selected C1 heap, word, and root authority is the ordinary interpreter
 # composition. Generated native entry remains closed until its later authority
 # cutover.
