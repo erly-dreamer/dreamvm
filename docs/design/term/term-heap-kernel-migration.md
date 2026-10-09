@@ -1663,11 +1663,13 @@ prepared, but it cannot claim authority before its predecessors land.
    Slice 5b holder correctness is already complete before that independent
    opening.
 
-Slices 1 through 4 are
-implemented under `term-heap-kernel-migration`. The VM
-identity runtime-owner group permits exactly one private domain claim and
-returns its first non-cloneable scheduler lease atomically. Primary assembly
-moves the unique owner into shared `Environment`; every successfully
+Slices 1 through 4 were implemented under the historical
+`term-heap-kernel-migration` selector. That selector is deleted; the ordinary
+runtime uses the sole coallocated B5 RegionSet. The retained precursor notes
+below describe the original proof progression, not a selectable runtime.
+The current VM identity runtime-owner group permits exactly one private domain
+claim and returns its first non-cloneable scheduler lease atomically. Primary
+assembly moves the unique owner into shared `Environment`; every successfully
 constructed sibling acquires one fresh lease. Clones and independently
 acquired runtime owners cannot claim another domain. The environment's
 VM-wide shutdown authority idempotently and nonblockingly seals new lease,
@@ -1686,9 +1688,9 @@ identity handle cannot reopen the domain. The witness belongs to the Slice 4
 owner core, which remains neither process storage nor a production publication
 target.
 
-Slice 4 joins that marker with two caller-completed direct-space prototypes
-and one cold directory as a single `Send + !Sync`, non-cloneable owner. Stable
-boxed word storage and a replaceable dense-byte prototype index provide O(1)
+The historical Slice 4 precursor joined that marker with two caller-completed
+direct-space prototypes and one cold directory as a single `Send + !Sync`,
+non-cloneable owner. Stable boxed word storage and a replaceable dense-byte prototype index provide O(1)
 range, alignment, exact-start, and shape validation across the fixed young and
 old domains. Validation performs no directory, domain, lock, atomic, reference
 count, allocation, counter, or observer work. Empty spaces and an empty cold

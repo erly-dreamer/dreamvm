@@ -210,10 +210,11 @@ Flags: `GATED`.
   reconstruction, boxed interior-slot visits, forwarding, and raw cons access.
   Exclusive region ownership, live allocation extents, correct pointer tags,
   and guard-scoped TLS installation must all hold.
-- Gate at C0 audit: `dreamvm-term/unsafe-arena` is off in the term
-  crate's direct default and mutually exclusive with
-  `term-heap-kernel-migration`. Higher-level shipped feature sets currently
-  enable the legacy arena.
+- Historical gate at C0 audit: `dreamvm-term/unsafe-arena` was off in the
+  term crate's direct default and mutually exclusive with
+  `term-heap-kernel-migration`. Higher-level shipped feature sets then enabled
+  the legacy arena. Both selectors and that arena are deleted; ordinary
+  production uses the sole coallocated B5 RegionSet.
 - Owner and evidence at C0 audit: `dreamvm-term` owns the kernel under ADRs 0009
   and 0013. Existing tests and arena evidence apply to this bit-48-era region
   and TLS protocol only.
@@ -232,7 +233,7 @@ Flags: `GATED`.
   authority, or a stale TLS pointer causes UB. A region from another VM must
   never validate a direct word. Region reserve, commit, slack, and metadata
   are first-class density costs.
-- Exact source evidence: `crates/dreamvm-term/src/arena.rs`
+- Historical source evidence, retained in Git: `crates/dreamvm-term/src/arena.rs`
   (`Arena::for_region` and `enter_current_arena`),
   `crates/dreamvm-term/src/arena_kernel.rs` (`from_word`,
   `visit_boxed_interior_slots`, `ConsPtr`, `Slab`, and `region_bump`),
