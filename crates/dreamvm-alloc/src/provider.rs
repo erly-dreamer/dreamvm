@@ -105,6 +105,393 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
     }
 }
 
+#[cfg(feature = "origin-handles-qualification")]
+mod handles {
+    use super::*;
+    use allocator_api2::alloc::{AllocError, Allocator as ApiAllocator, Global};
+    use std::{ptr::NonNull, sync::OnceLock};
+
+    // Only a controlled allocation through the actual global instance can
+    // publish this immutable provider. No caller-supplied callback is admitted.
+    static OBSERVED: OnceLock<&'static dyn DirectProvider> = OnceLock::new();
+
+    trait DirectProvider: Sync {
+        fn index(&self) -> &Index;
+        fn allocate_direct(
+            &self,
+            layout: Layout,
+            origin: Option<&Origin>,
+            zeroed: bool,
+        ) -> Result<NonNull<[u8]>, AllocError>;
+        unsafe fn deallocate_direct(
+            &self,
+            pointer: NonNull<u8>,
+            layout: Layout,
+            origin: Option<&Origin>,
+        );
+    }
+
+    impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
+        fn index(&self) -> &Index {
+            &self.index
+        }
+
+        fn allocate_direct(
+            &self,
+            layout: Layout,
+            origin: Option<&Origin>,
+            zeroed: bool,
+        ) -> Result<NonNull<[u8]>, AllocError> {
+            if layout.size() == 0 {
+                let pointer = NonNull::new(std::ptr::without_provenance_mut(layout.align()))
+                    .expect("Layout alignment is nonzero");
+                return Ok(NonNull::slice_from_raw_parts(pointer, 0));
+            }
+            // SAFETY: Layout describes a nonzero allocation. The original
+            // backend, not the global observer/index, owns this exact block.
+            let raw = unsafe {
+                if zeroed {
+                    self.inner.alloc_zeroed(layout)
+                } else {
+                    self.inner.alloc(layout)
+                }
+            };
+            let pointer = NonNull::new(raw).ok_or(AllocError)?;
+            if !origin::allocated(origin, layout.size()) {
+                // SAFETY: candidate is unpublished and retains the exact layout.
+                unsafe { self.inner.dealloc(raw, layout) };
+                return Err(AllocError);
+            }
+            Ok(NonNull::slice_from_raw_parts(pointer, layout.size()))
+        }
+
+        unsafe fn deallocate_direct(
+            &self,
+            pointer: NonNull<u8>,
+            layout: Layout,
+            origin: Option<&Origin>,
+        ) {
+            if layout.size() == 0 {
+                return;
+            }
+            // SAFETY: handle retains the allocating backend and origin; caller
+            // supplies a live block with its exact returned allocation layout.
+            unsafe { self.inner.dealloc(pointer.as_ptr(), layout) };
+            origin::released(origin, layout.size());
+        }
+    }
+
+    impl<A: GlobalAlloc + Sync + 'static> Allocator<A> {
+        /// Qualifies this exact installed global instance for owned handles.
+        ///
+        /// A live black-boxed allocation must appear in this instance's index
+        /// with its fresh origin and exact extent, then return the origin to
+        /// zero. Success publishes this immutable backend once. It does not
+        /// certify VM context coverage or enable a memory query.
+        ///
+        /// # Errors
+        /// Returns unavailable for an unobserved probe or a different instance
+        /// than the provider previously published.
+        pub fn observe_global(
+            &'static self,
+        ) -> Result<crate::GlobalObservation, crate::AccountingError> {
+            let account = crate::OriginAccount::new();
+            let origin = account.origin();
+            let observed = origin.with_scope(|| {
+                let value = std::hint::black_box(Box::new(std::hint::black_box([0_u8; 257])));
+                let address = std::hint::black_box(value.as_ptr()).addr();
+                let matched = self.index.observes(address, &origin, 257)
+                    && account.snapshot().live_bytes == 257;
+                drop(value);
+                matched && account.snapshot().live_bytes == 0
+            });
+            if !observed {
+                return Err(crate::AccountingError::GlobalObservationUnavailable);
+            }
+            let provider = *OBSERVED.get_or_init(|| self);
+            if !std::ptr::eq(provider.index(), &self.index) {
+                return Err(crate::AccountingError::GlobalObservationUnavailable);
+            }
+            Ok(crate::GlobalObservation::proved_provider())
+        }
+    }
+
+    /// An immutable allocator handle retaining its original allocation origin.
+    ///
+    /// Before an installed provider is qualified, this forwards to Global with
+    /// no direct accounting. Qualified handles allocate through the same
+    /// backend and counters without an opaque address-index entry. Clones and
+    /// allocator-aware containers preserve the handle through final release;
+    /// converting ownership into a container that loses this allocator is not
+    /// supported. The handle has no public counter or raw-allocation controls.
+    #[derive(Clone)]
+    pub struct OriginAllocator {
+        provider: Option<&'static dyn DirectProvider>,
+        origin: Option<Origin>,
+    }
+
+    /// Captures the qualified backend and current original origin once.
+    ///
+    /// No direct charges are enabled before actual global-instance proof.
+    #[must_use]
+    pub fn capture_allocator() -> OriginAllocator {
+        let provider = OBSERVED.get().copied();
+        OriginAllocator {
+            provider,
+            origin: origin::current(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use allocator_api2::{boxed::Box as AllocBox, vec::Vec as AllocVec};
+        use std::{
+            cell::RefCell,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        static OTHER: Allocator<System> = Allocator::system();
+
+        #[test]
+        fn installed_instance_proof_preserves_original_vector_box_extent() {
+            super::super::tests::GLOBAL.observe_global().unwrap();
+            assert!(matches!(
+                OTHER.observe_global(),
+                Err(crate::AccountingError::GlobalObservationUnavailable)
+            ));
+            let account = crate::OriginAccount::new();
+            let allocator = account.origin().with_scope(capture_allocator);
+            let mut values = AllocVec::new_in(allocator);
+            values.try_reserve_exact(17).unwrap();
+            values.extend(0_u64..17);
+            let bytes = values.capacity() * std::mem::size_of::<u64>();
+            assert_eq!(account.snapshot().live_bytes, bytes);
+            assert!(
+                super::super::tests::GLOBAL
+                    .index
+                    .origin(values.as_ptr().addr())
+                    .is_none()
+            );
+            let boxed = values.into_boxed_slice();
+            assert_eq!(
+                account.snapshot().live_bytes,
+                17 * std::mem::size_of::<u64>()
+            );
+            let other = crate::OriginAccount::new();
+            other.origin().with_scope(|| drop(boxed));
+            assert_eq!(account.snapshot().live_bytes, 0);
+            assert_eq!(other.snapshot().live_bytes, 0);
+        }
+
+        #[test]
+        fn handles_release_original_origin_on_other_thread_and_tls_teardown() {
+            super::super::tests::GLOBAL.observe_global().unwrap();
+            let account = crate::OriginAccount::new();
+            let allocator = account.origin().with_scope(capture_allocator);
+            let boxed = AllocBox::new_in([7_u8; 31], allocator.clone());
+            std::thread::spawn(move || drop(boxed)).join().unwrap();
+            assert_eq!(account.snapshot().live_bytes, 0);
+            thread_local! {
+                static LAST: RefCell<Option<AllocVec<u8, OriginAllocator>>> = const { RefCell::new(None) };
+            }
+            let origin = account.origin();
+            std::thread::spawn(move || {
+                // Initialize LAST first, so CURRENT is destroyed before LAST.
+                LAST.with(|last| assert!(last.borrow().is_none()));
+                let allocator = origin.with_scope(capture_allocator);
+                let mut value = AllocVec::new_in(allocator);
+                value.try_reserve_exact(41).unwrap();
+                value.push(9);
+                LAST.with(|last| *last.borrow_mut() = Some(value));
+            })
+            .join()
+            .unwrap();
+            assert_eq!(account.snapshot().live_bytes, 0);
+        }
+
+        #[test]
+        fn unpublished_handle_fallback_resize_keeps_original_origin() {
+            // Private fallback construction models a capture before publication.
+            let account = crate::OriginAccount::new();
+            let other = crate::OriginAccount::new();
+            let allocator = OriginAllocator {
+                provider: None,
+                origin: Some(account.origin()),
+            };
+            let mut value = AllocVec::new_in(allocator);
+            value.try_reserve_exact(8).unwrap();
+            value.extend_from_slice(&[1_u8; 8]);
+            assert_eq!(account.snapshot().live_bytes, 8);
+            other
+                .origin()
+                .with_scope(|| value.try_reserve_exact(8).unwrap());
+            assert_eq!(account.snapshot().live_bytes, value.capacity());
+            assert_eq!(other.snapshot().live_bytes, 0);
+            drop(value);
+            assert_eq!(account.snapshot().live_bytes, 0);
+        }
+
+        #[test]
+        fn direct_layout_resize_and_zeroing_conserve_requested_extents() {
+            super::super::tests::GLOBAL.observe_global().unwrap();
+            let account = crate::OriginAccount::new();
+            let allocator = account.origin().with_scope(capture_allocator);
+            for size in [0, 1, 7, 257] {
+                for alignment in [1, 8, 64] {
+                    let layout = Layout::from_size_align(size, alignment).unwrap();
+                    let block = allocator.allocate_zeroed(layout).unwrap();
+                    assert_eq!(block.len(), size);
+                    assert_eq!(block.cast::<u8>().as_ptr().addr() % alignment, 0);
+                    assert_eq!(account.snapshot().live_bytes, size);
+                    // SAFETY: returned exact extent is live and suitably aligned;
+                    // all bytes were initialized by allocate_zeroed.
+                    unsafe {
+                        let bytes =
+                            std::slice::from_raw_parts_mut(block.cast::<u8>().as_ptr(), size);
+                        assert!(bytes.iter().all(|byte| *byte == 0));
+                        bytes.fill(0x5a);
+                        let grown_layout =
+                            Layout::from_size_align(size + 19, alignment * 2).unwrap();
+                        let grown = allocator
+                            .grow_zeroed(block.cast(), layout, grown_layout)
+                            .unwrap();
+                        assert_eq!(grown.len(), size + 19);
+                        assert_eq!(grown.cast::<u8>().as_ptr().addr() % (alignment * 2), 0);
+                        let bytes =
+                            std::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), grown.len());
+                        assert!(bytes[..size].iter().all(|byte| *byte == 0x5a));
+                        assert!(bytes[size..].iter().all(|byte| *byte == 0));
+                        assert_eq!(account.snapshot().live_bytes, size + 19);
+                        let shrunk_layout =
+                            Layout::from_size_align(size.min(3), alignment).unwrap();
+                        let shrunk = allocator
+                            .shrink(grown.cast(), grown_layout, shrunk_layout)
+                            .unwrap();
+                        assert_eq!(shrunk.len(), size.min(3));
+                        assert_eq!(account.snapshot().live_bytes, size.min(3));
+                        assert!(
+                            std::slice::from_raw_parts(shrunk.cast::<u8>().as_ptr(), shrunk.len())
+                                .iter()
+                                .all(|byte| *byte == 0x5a)
+                        );
+                        allocator.deallocate(shrunk.cast(), shrunk_layout);
+                    }
+                    assert_eq!(account.snapshot().live_bytes, 0);
+                }
+            }
+            crate::origin::inject_live_bytes(&account, usize::MAX);
+            assert!(
+                allocator
+                    .allocate(Layout::from_size_align(1, 1).unwrap())
+                    .is_err()
+            );
+            assert_eq!(account.snapshot().live_bytes, usize::MAX);
+            crate::origin::inject_live_bytes(&account, 0);
+        }
+
+        #[test]
+        fn direct_block_retains_origin_after_account_owner_shutdown() {
+            super::super::tests::GLOBAL.observe_global().unwrap();
+            let account = crate::OriginAccount::new();
+            let weak = crate::origin::account_weak(&account);
+            let allocator = account.origin().with_scope(capture_allocator);
+            let value = AllocBox::new_in([3_u8; 29], allocator);
+            drop(account);
+            assert!(weak.upgrade().is_some());
+            std::thread::spawn(move || drop(value)).join().unwrap();
+            assert!(weak.upgrade().is_none());
+        }
+
+        struct Refusing {
+            refuse: AtomicBool,
+        }
+        // SAFETY: unchanged System forwarding, with null refusal before allocation.
+        unsafe impl GlobalAlloc for Refusing {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                if self.refuse.load(Ordering::Relaxed) {
+                    std::ptr::null_mut()
+                } else {
+                    unsafe { System.alloc(layout) }
+                }
+            }
+            unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(pointer, layout) };
+            }
+        }
+        static REFUSING: Allocator<Refusing> = Allocator::from_allocator(Refusing {
+            refuse: AtomicBool::new(false),
+        });
+
+        #[test]
+        fn direct_handle_resize_refusal_preserves_block_and_charge() {
+            // Private kernel fault access does not publish an unproved provider.
+            let account = crate::OriginAccount::new();
+            let allocator = OriginAllocator {
+                provider: Some(&REFUSING),
+                origin: Some(account.origin()),
+            };
+            let mut values = AllocVec::new_in(allocator);
+            values.try_reserve_exact(8).unwrap();
+            values.extend_from_slice(&[1_u8, 2, 3, 4, 5, 6, 7, 8]);
+            let pointer = values.as_ptr();
+            REFUSING.inner.refuse.store(true, Ordering::Relaxed);
+            assert!(values.try_reserve_exact(8).is_err());
+            REFUSING.inner.refuse.store(false, Ordering::Relaxed);
+            assert_eq!(values.as_ptr(), pointer);
+            assert_eq!(values.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(account.snapshot().live_bytes, 8);
+            values.try_reserve_exact(8).unwrap();
+            assert_eq!(account.snapshot().live_bytes, values.capacity());
+            drop(values);
+            assert_eq!(account.snapshot().live_bytes, 0);
+        }
+    }
+
+    // SAFETY: every clone retains the same backend/origin. Exact-size blocks
+    // permit only their original layout; no larger usable extent is advertised.
+    // The default grow/shrink methods allocate before copying/freeing and leave
+    // the original unchanged on refusal, including changed alignment and zeroed
+    // growth. No final release consults TLS or reconstructs pointer provenance.
+    unsafe impl ApiAllocator for OriginAllocator {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            match self.provider {
+                Some(provider) => provider.allocate_direct(layout, self.origin.as_ref(), false),
+                None => match &self.origin {
+                    Some(origin) => origin.with_scope(|| Global.allocate(layout)),
+                    None => origin::host_scope(|| Global.allocate(layout)),
+                },
+            }
+        }
+
+        fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            match self.provider {
+                Some(provider) => provider.allocate_direct(layout, self.origin.as_ref(), true),
+                None => match &self.origin {
+                    Some(origin) => origin.with_scope(|| Global.allocate_zeroed(layout)),
+                    None => origin::host_scope(|| Global.allocate_zeroed(layout)),
+                },
+            }
+        }
+
+        unsafe fn deallocate(&self, pointer: NonNull<u8>, layout: Layout) {
+            // SAFETY: caller returns the original live block to the same cloned
+            // allocator with its fitting (here exact-size) layout.
+            unsafe {
+                match self.provider {
+                    Some(provider) => {
+                        provider.deallocate_direct(pointer, layout, self.origin.as_ref());
+                    }
+                    None => Global.deallocate(pointer, layout),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "origin-handles-qualification")]
+pub use handles::{OriginAllocator, capture_allocator};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,7 +505,7 @@ mod tests {
     };
 
     #[global_allocator]
-    static GLOBAL: Allocator<System> = Allocator::system();
+    pub(super) static GLOBAL: Allocator<System> = Allocator::system();
 
     struct Observed {
         refuse: AtomicBool,

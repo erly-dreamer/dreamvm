@@ -123,6 +123,16 @@ escaping standard-library owners also prevent a partial container migration
 from proving complete accounting. Do not open that implementation as another
 variant of the rejected installation.
 
+ADR 0052 now qualifies a distinct provider-owned handle seam behind the direct
+default-off `origin-handles-qualification` feature. A real global probe must
+bind its immutable handle to the exact installed provider instance. Private
+allocator-aware buffers retain that provider and their original origin; its
+sealed forwarding entry points use the same backend and counters without an
+index entry. Opaque allocations keep the existing index. Final release needs
+no TLS, and before publication handles delegate to ordinary Global. The
+extension has no runtime consumer until its allocation, refusal, lifetime and
+strict-provenance qualification closes. It establishes no CPU benefit.
+
 The ordinary CLI must install the qualified provider around its actual chosen
 backend, obtain the real global observation probe, and certify complete
 contexts on the original account supplied during VM construction. Its daemon

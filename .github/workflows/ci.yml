@@ -125,15 +125,20 @@ jobs:
 
       - name: Check isolated provider, layout properties and refusal
         run: |
-          cargo +stable clippy -p dreamvm-alloc --all-targets -- -D warnings
-          cargo +stable test -p dreamvm-alloc --lib
+          cargo +stable clippy -p dreamvm-alloc --all-targets \
+            --features origin-handles-qualification -- -D warnings
+          cargo +stable test -p dreamvm-alloc --lib \
+            --test origin_allocator_uninstalled \
+            --features origin-handles-qualification
         working-directory: ${{ github.workspace }}
 
       - name: Miri provenance, refusal and final-release conservation
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
-          cargo +nightly-2026-01-19 miri test -p dreamvm-alloc --lib
+          cargo +nightly-2026-01-19 miri test -p dreamvm-alloc --lib \
+            --test origin_allocator_uninstalled \
+            --features origin-handles-qualification
         working-directory: ${{ github.workspace }}
 
   # ADR 0049 selects the ordinary B5 allocation kernel. This lane exercises

@@ -87,6 +87,11 @@ pub struct GlobalObservation {
     _private: (),
 }
 impl GlobalObservation {
+    #[cfg(feature = "origin-handles-qualification")]
+    pub(crate) fn proved_provider() -> Self {
+        Self { _private: () }
+    }
+
     /// Probes exact global allocation and final release in a fresh origin.
     ///
     /// The black-boxed live allocation must charge exactly its requested extent,
