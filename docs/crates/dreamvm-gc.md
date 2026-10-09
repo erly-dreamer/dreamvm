@@ -67,6 +67,11 @@ bounded chunks containing tuples and flat maps. Its borrowed precharge covers
 physical source and destination extents before root admission, including a
 refused candidate. The existing cons-only append transaction remains the
 nonmoving path for rooted list chunks.
+The fitting term-tail transaction borrows an exact pinned-root scratch with
+its original allocator. On a capacity miss or refusal, the pending build keeps
+that same scratch until its separate complete-root fallback prepares the
+moving cohort. Root ordinals, publication checks and refusal custody remain
+unchanged.
 Rootless single-PID results also try the existing term-tail installer before
 root enumeration. A capacity miss retains the opaque prepared plan and exact
 owner-publication stamp. Its fallback validates that stamp, admits every

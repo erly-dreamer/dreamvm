@@ -49,6 +49,12 @@ escaping result-root cohorts keep their original owners and allocation routes.
 Nested descriptor payloads, unrelated semantic schedules and final
 B5/root owners retain their existing allocation routes. This adds no cache,
 value owner, runtime selector or memory-query certification.
+The fitting term-tail build's fresh transaction-local pinned root words retain
+the allocator captured after exact pin validation. One shared root-count and
+capacity check serves that retained buffer and the existing standard complete
+root cohort. A fit borrows the retained words; a miss or refusal keeps their
+original allocation until the complete moving-root cohort is prepared. This
+does not change pin identity, resident publication or final root ownership.
 The canonical Fragment map schedule now captures one original allocator for
 its discovery tables, graph stack, order and sort scratch, and retained
 coordinate boxes. Its fixed hash semantics, checked semantic budget and

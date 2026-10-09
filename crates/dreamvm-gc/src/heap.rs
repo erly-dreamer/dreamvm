@@ -1149,8 +1149,9 @@ use dreamvm_term::{
     RegionSetListVisit, RegionSetModuleLiteralTermBuildCommit, RegionSetOwnedTermTermBuildCommit,
     RegionSetOwner, RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm,
-    RegionSetPinnedTermBatchRejection, RegionSetResidentListCell, RegionSetTermBuildRejection,
+    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep, RegionSetPinnedRootScratch,
+    RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection, RegionSetResidentListCell,
+    RegionSetTermBuildRejection,
     RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
     RegionSetWritableAppendMode, RegionSetWritableAppendRejection,
     RegionSetWritableTailFinishRejection, SchedulerTermLease, SealedUniqueFragment,
@@ -5029,7 +5030,7 @@ impl ProcessTermScope<'_> {
             }
         }
         let pin_count = pins.len();
-        let local_roots = match self.heap.region_set.combine_complete_roots_and_pins(
+        let local_roots = match self.heap.region_set.combine_complete_roots_and_pins_retained(
             &identity,
             0,
             core::iter::empty(),
@@ -7709,7 +7710,7 @@ pub enum ProcessRegionRecordBuildFailure<ResolveError> {
 #[must_use = "the prepared source cohort must install or retire"]
 pub struct PreparedProcessRegionTermTailBuild {
     identity: RegionRootScanIdentity,
-    local_roots: Box<[ExecutionWord]>,
+    local_roots: RegionSetPinnedRootScratch,
     plan: PreparedTermBuild,
 }
 

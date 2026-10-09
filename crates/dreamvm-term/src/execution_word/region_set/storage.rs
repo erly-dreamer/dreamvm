@@ -238,6 +238,40 @@ fn finish_exact_build_box<T>(
     Ok(values.into_boxed_slice())
 }
 
+trait PinnedRootScratchVec: core::ops::Deref<Target = [ExecutionWord]> + Extend<ExecutionWord> {
+    fn empty() -> Self;
+    fn reserve_exact(&mut self, count: usize) -> Result<(), ()>;
+    fn has_exact_capacity(&self, count: usize) -> bool;
+}
+
+impl PinnedRootScratchVec for Vec<ExecutionWord> {
+    fn empty() -> Self {
+        Self::new()
+    }
+
+    fn reserve_exact(&mut self, count: usize) -> Result<(), ()> {
+        self.try_reserve_exact(count).map_err(|_| ())
+    }
+
+    fn has_exact_capacity(&self, count: usize) -> bool {
+        has_exact_capacity(self, count)
+    }
+}
+
+impl PinnedRootScratchVec for BuildVec<ExecutionWord> {
+    fn empty() -> Self {
+        Self::new_in(capture_allocator())
+    }
+
+    fn reserve_exact(&mut self, count: usize) -> Result<(), ()> {
+        self.try_reserve_exact(count).map_err(|_| ())
+    }
+
+    fn has_exact_capacity(&self, count: usize) -> bool {
+        has_exact_build_capacity(self, count)
+    }
+}
+
 /// The third nonzero, nonwrapping clock in the 5b RegionSet contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -11837,6 +11871,23 @@ pub struct RegionSetPinnedTerm {
     stamp: PublicationTargetReceipt,
     word: ExecutionWord,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// Exact transaction-local resident root words with retained allocation origin.
+///
+/// A fitting append only borrows these words. A capacity miss or refusal keeps
+/// this same allocation in the caller's pending build until the complete-root
+/// fallback has prepared its separate moving cohort.
+#[doc(hidden)]
+#[must_use = "the pinned root scratch must enter its prepared build or retire"]
+pub struct RegionSetPinnedRootScratch(BuildBox<ExecutionWord>);
+
+impl core::ops::Deref for RegionSetPinnedRootScratch {
+    type Target = [ExecutionWord];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// Why a transaction-local resident pin could not rejoin its owner.
@@ -41182,15 +41233,59 @@ impl RegionSetOwner {
         complete_roots: impl Iterator<Item = ExecutionWord>,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<Box<[ExecutionWord]>, RegionSetPinnedTermBatchRejection> {
+        let (combined, combined_len) = self.prepare_complete_roots_and_pins::<Vec<ExecutionWord>>(
+            identity,
+            complete_root_count,
+            complete_roots,
+            pins,
+        )?;
+        finish_exact_box(combined, combined_len)
+            .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)
+    }
+
+    /// Prepare a borrowed-on-fit local cohort whose backing retains its
+    /// original allocator through a pending tail miss or refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same pin, root-count, or exact-capacity rejection as the
+    /// complete-root sibling before any resident mutation.
+    #[doc(hidden)]
+    pub fn combine_complete_roots_and_pins_retained(
+        &self,
+        identity: &RegionRootScanIdentity,
+        complete_root_count: usize,
+        complete_roots: impl Iterator<Item = ExecutionWord>,
+        pins: Vec<RegionSetPinnedTerm>,
+    ) -> Result<RegionSetPinnedRootScratch, RegionSetPinnedTermBatchRejection> {
+        let (combined, combined_len) = self
+            .prepare_complete_roots_and_pins::<BuildVec<ExecutionWord>>(
+                identity,
+                complete_root_count,
+                complete_roots,
+                pins,
+            )?;
+        finish_exact_build_box(combined, combined_len)
+            .map(RegionSetPinnedRootScratch)
+            .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)
+    }
+
+    fn prepare_complete_roots_and_pins<Buffer: PinnedRootScratchVec>(
+        &self,
+        identity: &RegionRootScanIdentity,
+        complete_root_count: usize,
+        complete_roots: impl Iterator<Item = ExecutionWord>,
+        pins: Vec<RegionSetPinnedTerm>,
+    ) -> Result<(Buffer, usize), RegionSetPinnedTermBatchRejection> {
         self.validate_pinned_terms(identity, pins.iter())?;
         let combined_len = complete_root_count
             .checked_add(pins.len())
             .ok_or(RegionSetPinnedTermBatchRejection::Allocation)?;
-        let mut combined = Vec::new();
+        let mut combined = Buffer::empty();
         combined
-            .try_reserve_exact(combined_len)
+            .reserve_exact(combined_len)
             .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)?;
-        if !has_exact_capacity(&combined, combined_len) {
+        if !combined.has_exact_capacity(combined_len) {
             return Err(RegionSetPinnedTermBatchRejection::Allocation);
         }
         combined.extend(complete_roots);
@@ -41203,8 +41298,7 @@ impl RegionSetOwner {
             );
         }
         combined.extend(pins.into_iter().map(|pin| pin.word));
-        finish_exact_box(combined, combined_len)
-            .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)
+        Ok((combined, combined_len))
     }
 
     /// Atomically advance one caller-owned list cursor into two resident slots.
