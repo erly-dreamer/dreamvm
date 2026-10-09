@@ -486,6 +486,8 @@ pub enum SelectedSystemInfoVmQuery {
     DirtyCpuSchedulersOnline,
     /// Configured dirty IO execution seats, including seats not yet started.
     DirtyIoSchedulers,
+    /// Actual worker count of the runtime serving this VM's async I/O.
+    ThreadPoolSize,
     /// Ordered global garbage collection defaults.
     GarbageCollection,
     /// Default major collection interval.

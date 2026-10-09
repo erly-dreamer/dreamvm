@@ -7,6 +7,13 @@ request remains; refusal retains the service and does not repeat collection.
 A running task parked behind that original GC service restores `Waiting`,
 rather than retaining a `Running` status that rejects its continuation wake.
 
+The selected thread-pool system-info query reads the Tokio handle entered by
+the current scheduler drive. The daemon enters the one runtime it built on
+boot and on each sibling drive thread; an embedder's entered runtime supplies
+its own actual worker count. A runtime-free synchronous drive returns `notsup`
+through the ordinary selected exception terminal. The scheduler stores no
+duplicate pool setting.
+
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
 bytes and absolute filename through complete-root result publication. Missing

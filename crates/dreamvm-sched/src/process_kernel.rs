@@ -41679,6 +41679,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        // The daemon enters the same Tokio runtime for boot and every
+        // scheduler drive thread. An embedder supplies its own entered runtime.
+        // Observe that actual I/O pool, rather than mirroring the +A setting.
+        let thread_pool_size = if matches!(query, Query::ThreadPoolSize) {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => Some(handle.metrics().num_workers()),
+                Err(_) => {
+                    // A synchronously driven embedded Scheduler can have no
+                    // async I/O runtime at all. Return the existing typed
+                    // absence terminal instead of claiming an invented pool.
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let reason = builder.atom(erly_symbols::Atom::known("notsup"))?;
+                        let roles = builder.tuple(&[reason])?;
+                        builder.select_result(roles)
+                    })
+                    .map_err(|_| Failure::HolderAllocation)?;
+                    let built = self.build_running_resident_stateless_term(
+                        task,
+                        heap_scope,
+                        plan,
+                        Vec::new(),
+                    )?;
+                    let nil = heap_scope.nil();
+                    let mut roles = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+                    let unpacked =
+                        heap_scope.unpack_built_tuple_into_slice(built.built, &mut roles[..1]);
+                    report_running_resident_stateless_build_retirement(
+                        built.retirement_incident,
+                        "system-info-thread-pool-unavailable",
+                    );
+                    unpacked.map_err(|_| Failure::TerminalInstall)?;
+                    let exception =
+                        dreamvm_error::ResidentExceptionInstallMetadata::yielding_error()
+                            .finish_installed(roles, nil);
+                    task.interp
+                        .finish_direct_process_bif_exception(call, exception)?;
+                    return Ok(RunningSelectedProcessBifSettlement::Continue);
+                }
+            }
+        } else {
+            None
+        };
         // These are canonical VM counters, not byte-accounting estimates.
         // Capture each once for this diagnostic construction attempt.
         let diagnostic_counts = matches!(query, Query::DiagnosticInfo).then(|| {
@@ -41910,6 +41952,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         Query::DirtyIoSchedulers => u64::try_from(
                             dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        Query::ThreadPoolSize => u64::try_from(
+                            thread_pool_size.expect("thread-pool query observed its runtime"),
                         )
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                         _ => unreachable!("VM scalar query"),

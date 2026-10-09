@@ -35,6 +35,10 @@ The selected `system_info/1` producer forwards port parallelism, thread and
 kernel polling capabilities and multi-scheduling mode to the canonical
 scheduler owner. `system_info(creation)` reads the calling VM's canonical
 node creation, initialized to zero and seeded by distribution registration.
+`system_info(thread_pool_size)` reads the worker count of the I/O runtime
+entered by the serving scheduler, including a host-provided runtime in an
+embedded VM. A runtime-free synchronous embed returns `notsup`. No BIF-level
+copy of `+A` or the worker count is retained.
 It does not synthesize an OTP platform configuration. The distribution
 buffer busy limit is read in bytes from the calling VM's current Environment
 atomic, including updates through the existing scheduler setter.

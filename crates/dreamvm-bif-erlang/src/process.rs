@@ -293,6 +293,7 @@ fn bif_system_info_selected<'call>(
             "dirty_cpu_schedulers" => Query::Vm(Vm::DirtyCpuSchedulers),
             "dirty_cpu_schedulers_online" => Query::Vm(Vm::DirtyCpuSchedulersOnline),
             "dirty_io_schedulers" => Query::Vm(Vm::DirtyIoSchedulers),
+            "thread_pool_size" => Query::Vm(Vm::ThreadPoolSize),
             "garbage_collection" => Query::Vm(Vm::GarbageCollection),
             "fullsweep_after" => Query::Vm(Vm::FullSweepAfter),
             "min_heap_size" => Query::Vm(Vm::MinHeapSize),
@@ -329,7 +330,6 @@ fn bif_system_info_selected<'call>(
             | "message_queue_data"
             | "procs"
             | "sequential_tracer"
-            | "thread_pool_size"
             | "all_schedulers_state"
             | "beam_jump_table"
             | "check_io"

@@ -2349,36 +2349,20 @@ fn run_inner(
     //    on a tokio runtime until a shutdown signal arrives.
     //
     // `+A N` sets the tokio multi-thread worker count. The flag must be parsed
-    // here -- before the runtime is built -- because tokio's `worker_threads`
-    // must be supplied to the builder, not after construction. We parse only the
-    // `+A` flag at this early stage; the full VmFlags application happens later
-    // in `configure_vm_flags` once the scheduler is live.
+    // here before the runtime is built because tokio's `worker_threads` must
+    // be supplied to the builder. OTP first reads ERL_THREAD_POOL_SIZE, then
+    // lets an explicit +A override it, and defaults to one async thread.
+    // The full VmFlags application happens after the scheduler is live.
     // Effective vm.args for pre-runtime flag extraction (same precedence rule
     // as the runtime path: CLI --vm-args wins; fall back to release layout).
-    let async_threads = extract_async_threads(&args, pre_effective_vm_args);
+    let async_threads = resolved_async_threads(&args, pre_effective_vm_args)?;
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
-    if let Some(n) = async_threads {
-        // `+A N` maps to tokio's async thread pool (the multi-thread runtime
-        // workers). OTP's `+A` controls the async thread pool used for driver
-        // I/O; DREAM uses tokio workers for the same purpose.
-        //
-        // OTP enforces a lower bound of 1 and an upper bound of 1024
-        // (`erl_init.c::sys_init`). We follow the same bounds.
-        let clamped = n.clamp(1, 1024);
-        if clamped != n {
-            tracing::warn!(
-                requested = n,
-                applied = clamped,
-                "+A value clamped to the [1, 1024] range (OTP bounds)"
-            );
-        }
-        rt_builder.worker_threads(clamped as usize);
-        tracing::info!(
-            worker_threads = clamped,
-            "+A: tokio worker thread count set"
-        );
-    }
+    // This is the actual pool later observed by system_info(thread_pool_size).
+    // Leaving Tokio's CPU-count default in place would report a different
+    // value from OTP for an otherwise ordinary unconfigured VM.
+    rt_builder.worker_threads(async_threads);
+    tracing::info!(worker_threads = async_threads, "VM async worker count set");
     // The dirty/offload trap pool (v0.8 F2). DREAM used to leave this to tokio's
     // implicit default, which meant `dreamvm:blocking_pool_info/0` could only
     // answer `pool_size => unknown`: tokio exposes the pool's momentary
@@ -8414,6 +8398,64 @@ fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) ->
     };
     let (vm_flags, _) = parse_vm_flags(&synthetic);
     vm_flags.async_threads
+}
+
+/// Resolve the runtime's actual async-worker count before construction.
+///
+/// OTP's `erl_init.c` takes the inherited `ERL_THREAD_POOL_SIZE`, then applies
+/// an explicit `+A` override. The environment value uses C `atoi` prefix
+/// parsing and is clamped after flag processing; an explicit out-of-range +A
+/// is a launch error. The VM environment overlay also contains erlexec `-env`
+/// assignments and takes precedence over the inherited host environment.
+fn resolved_async_threads(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<usize, DaemonError> {
+    if let Some(requested) = extract_async_threads(args, effective_vm_args) {
+        if !(1..=1024).contains(&requested) {
+            return Err(DaemonError::usage(format!(
+                "bad number of async threads {requested} (+A accepts 1..1024)"
+            )));
+        }
+        return Ok(requested as usize);
+    }
+    let overlay = args.beam_env_set.iter().rev().find_map(|entry| {
+        entry
+            .split_once('=')
+            .and_then(|(key, value)| (key == "ERL_THREAD_POOL_SIZE").then_some(value))
+    });
+    let inherited = if args.beam_env == BeamEnvMode::Inherit {
+        std::env::var("ERL_THREAD_POOL_SIZE").ok()
+    } else {
+        None
+    };
+    let configured = overlay.or(inherited.as_deref());
+    Ok(configured.map_or(1, otp_async_threads_from_env))
+}
+
+/// Match the part of `atoi` relevant to OTP's clamped async-thread setting.
+fn otp_async_threads_from_env(value: &str) -> usize {
+    let mut bytes = value.trim_ascii_start().bytes();
+    let first = bytes.next();
+    let negative = first == Some(b'-');
+    let digits = match first {
+        Some(b'-' | b'+') => bytes,
+        Some(_) => value.trim_ascii_start().bytes(),
+        None => return 1,
+    };
+    let mut count = 0usize;
+    let mut saw_digit = false;
+    for digit in digits.take_while(u8::is_ascii_digit) {
+        saw_digit = true;
+        count = count
+            .saturating_mul(10)
+            .saturating_add(usize::from(digit - b'0'));
+    }
+    if negative || !saw_digit {
+        1
+    } else {
+        count.clamp(1, 1024)
+    }
 }
 
 /// Extract the `+t N` atom-table size from the daemon args before the scheduler
@@ -19057,6 +19099,27 @@ mod tests {
             None,
             "absent +A must yield None"
         );
+    }
+
+    #[test]
+    fn resolved_async_threads_obey_flag_env_and_otp_default() {
+        let mut args = bare_daemon_args();
+        args.beam_env = BeamEnvMode::Empty;
+        assert_eq!(resolved_async_threads(&args, None).unwrap(), 1);
+
+        args.beam_env_set
+            .push("ERL_THREAD_POOL_SIZE=7tail".to_owned());
+        assert_eq!(resolved_async_threads(&args, None).unwrap(), 7);
+        args.erl_flags = vec!["+A".to_owned(), "3".to_owned()];
+        assert_eq!(resolved_async_threads(&args, None).unwrap(), 3);
+
+        args.erl_flags = vec!["+A".to_owned(), "0".to_owned()];
+        assert!(resolved_async_threads(&args, None).is_err());
+        args.erl_flags.clear();
+        args.beam_env_set
+            .push("ERL_THREAD_POOL_SIZE=2048".to_owned());
+        assert_eq!(resolved_async_threads(&args, None).unwrap(), 1024);
+        assert_eq!(otp_async_threads_from_env("-12"), 1);
     }
 
     // -- extract_atom_table_size --

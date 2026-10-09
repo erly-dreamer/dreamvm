@@ -328,6 +328,13 @@ be polled during boot and must never move to another OS thread afterward.
 Tokio workers remain available for asynchronous I/O, signals, and shutdown
 coordination; they do not own scheduler state.
 
+The daemon's Tokio runtime is the VM's async I/O pool. Its worker count follows
+the explicit `+A` flag, then `ERL_THREAD_POOL_SIZE`, then OTP's default of one.
+An explicit `+A` outside 1 through 1024 fails startup; the inherited or
+`-env` pool size is clamped to that range after OTP's decimal-prefix parsing.
+Boot and every scheduler drive thread enter this same runtime handle, so
+`erlang:system_info(thread_pool_size)` observes the built pool directly.
+
 For an interactive boot that evaluates `.erlang`, the CLI asks the scheduler
 to arm its VM-local init-started transition before shell processes run. After
 the startup file finishes, it asks that same scheduler to complete the

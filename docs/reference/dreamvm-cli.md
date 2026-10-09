@@ -148,6 +148,14 @@ $ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \
     -config releases/0.1.0/sys
 ```
 
+`+A N` sets the async I/O worker count from 1 through 1024. Without `+A`,
+`ERL_THREAD_POOL_SIZE` supplies the count, including a value set by `-env`;
+otherwise the default is one, as on Erlang/OTP. An explicit out-of-range
+`+A` fails startup, while the environment setting is clamped to that range.
+`erlang:system_info(thread_pool_size)` reports the workers in the runtime that
+serves the VM. A synchronously driven embedded VM with no async runtime raises
+`error:notsup` for that query.
+
 Later `-pa` flag groups take precedence over earlier groups, while directory
 order within each group is preserved. Inline `-pa` groups precede groups from
 `--vm-args`; `-pz` directories remain in source order at the end of the path.
