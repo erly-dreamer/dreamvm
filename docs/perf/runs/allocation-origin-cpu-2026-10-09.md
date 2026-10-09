@@ -277,3 +277,31 @@ retain the qualified receiver transaction without claiming that it qualifies
 the observer. End caller and index experiments here. Exact observation cost
 remains unresolved, and no source-backed faster allocator-origin mechanism is
 qualified. Memory support and ordinary observer installation stay closed.
+
+## Provider-owned graph-control buffers
+
+The qualified original-origin handle seam now carries private Fragment graph
+planning vectors, lookup maps and boxed control fields through their complete
+producer and consumer. Nested payloads, semantic map schedules and final
+B5/root owners keep their existing routes. Isolated allocator laws and pinned
+strict-provenance Miri pass; all affected term and GC tests pass.
+
+The same committed-source matched release comparison uses the selected
+provider around jemalloc, the existing fixture, CPU affinity, scheduler count
+and warm-pair protocol. The actual global-instance probe publishes the handle
+route before VM construction without certifying memory queries. Every result
+is `1562`; raw output and binaries remain outside Git.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User task-clock | 2723.00 ms | 2999.20 ms | 10.14% |
+| User cycles | 13,692,951,266 | 15,129,350,208 | 10.49% |
+| User instructions | 28,641,154,690 | 31,543,699,946 | 10.13% |
+
+Each measured pair still exceeds the five percent gate. Baseline execution
+time is essentially unchanged from the preceding receiver cut, so this result
+does not manufacture an acceptance by slowing the comparison class. Delete
+the private installation feature. The handle seam and safe graph-control
+custody do not qualify ordinary installation; memory support remains closed.
+Further integration needs a complete remaining control-buffer boundary before
+another comparison, rather than another isolated caller or index variant.
