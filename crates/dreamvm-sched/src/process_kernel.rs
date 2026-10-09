@@ -18191,6 +18191,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .context
                             .state
                             .prepare_selected_dist_monitor(PendingDistMonitor {
+                                connection_epoch: None,
                                 watcher: observer.clone(),
                                 target: DistMonitorTarget::Pid(target.clone()),
                                 ref_: reference.clone(),
@@ -19542,6 +19543,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .context
                         .state
                         .prepare_selected_dist_monitor(PendingDistMonitor {
+                            connection_epoch: None,
                             watcher: caller.clone(),
                             target: DistMonitorTarget::Pid(target.clone()),
                             ref_: monitor_ref.clone(),
@@ -19857,6 +19859,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .context
             .state
             .prepare_selected_dist_monitor(PendingDistMonitor {
+                connection_epoch: None,
                 watcher: observer.clone(),
                 target: dist_target.clone(),
                 ref_: reply_ref.clone(),
@@ -20119,6 +20122,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let observer = self.process().pid.clone();
             let monitor = match self.context.state.prepare_selected_dist_monitor(
                 dreamvm_process::PendingDistMonitor {
+                    connection_epoch: None,
                     watcher: observer.clone(),
                     target: dist_target.clone(),
                     ref_: reply_ref.clone(),
@@ -50433,6 +50437,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .context
                 .state
                 .prepare_selected_dist_monitor(dreamvm_process::PendingDistMonitor {
+                    connection_epoch: None,
                     watcher: observer,
                     target: dist_target,
                     ref_: reference.clone(),

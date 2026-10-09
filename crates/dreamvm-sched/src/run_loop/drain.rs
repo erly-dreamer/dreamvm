@@ -10514,8 +10514,8 @@ impl Scheduler {
             .map_err(|_| ProcessEffectError::RemoteUnsupported)?;
         self.kernel
             .state_mut()
-            .pending_dist_monitors
-            .push(PendingDistMonitor {
+            .queue_dist_monitor(PendingDistMonitor {
+                connection_epoch: None,
                 watcher: watcher.clone(),
                 target: DistMonitorTarget::Pid(target.clone()),
                 ref_,
@@ -12157,6 +12157,8 @@ impl Scheduler {
             monitor_only: true,
             next_connection_link: 0,
             next_connection_monitor: 0,
+            pending_monitors: Vec::new(),
+            next_pending_monitor: 0,
             pending_spawn_monitors: Vec::new(),
             next_pending_spawn_monitor: 0,
             pending_spawn_replies: Vec::new(),
@@ -12335,6 +12337,11 @@ impl Scheduler {
             .map_err(|_| ())?;
         noconnection.push_str("noconnection");
         let noconnection_result = DistSpawnReplyResult::Refused(noconnection);
+        let pending_monitors = self
+            .kernel
+            .state()
+            .prepare_selected_nodedown_pending_monitors(connection_epoch)
+            .map_err(|_| ())?;
         let spawn_cleanups = self
             .kernel
             .state()
@@ -12348,6 +12355,8 @@ impl Scheduler {
             monitor_only: false,
             next_connection_link: 0,
             next_connection_monitor: 0,
+            pending_monitors,
+            next_pending_monitor: 0,
             pending_spawn_monitors,
             next_pending_spawn_monitor: 0,
             pending_spawn_replies,
@@ -12709,6 +12718,41 @@ impl Scheduler {
                 self.io.pending_selected_nodedown = Some(pending);
                 return Err(event);
             }
+        }
+
+        if let Some(original) = pending
+            .pending_monitors
+            .get(pending.next_pending_monitor)
+            .cloned()
+        {
+            let from = match &original.target {
+                dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid.clone()),
+                dreamvm_process::DistMonitorTarget::Name { name, .. } => {
+                    let mut text = String::new();
+                    if text.try_reserve_exact(name.as_str().len()).is_err() {
+                        self.io.pending_selected_nodedown = Some(pending);
+                        return Err(event);
+                    }
+                    text.push_str(name.as_str());
+                    DistMonitorObject::Name(text)
+                }
+            };
+            let relationship = DistEvent::MonitorPExit {
+                recipient: DistMonitorRecipient::Process(original.watcher.clone()),
+                ref_: original.ref_.clone(),
+                from,
+                reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
+            };
+            if self.apply_selected_dist_event(relationship).is_err() {
+                self.io.pending_selected_nodedown = Some(pending);
+                return Err(event);
+            }
+            self.kernel
+                .state_mut()
+                .commit_selected_nodedown_pending_monitor(&original);
+            pending.next_pending_monitor += 1;
+            self.io.pending_selected_nodedown = Some(pending);
+            return Err(event);
         }
 
         if let Some(stale) = pending

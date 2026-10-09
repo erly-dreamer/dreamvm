@@ -538,6 +538,8 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) monitor_only: bool,
     pub(crate) next_connection_link: usize,
     pub(crate) next_connection_monitor: usize,
+    pub(crate) pending_monitors: Vec<dreamvm_process::PendingDistMonitor>,
+    pub(crate) next_pending_monitor: usize,
     pub(crate) pending_spawn_monitors: Vec<dreamvm_process::PendingDistSpawnMonitor>,
     pub(crate) next_pending_spawn_monitor: usize,
     pub(crate) pending_spawn_replies: Vec<SelectedNodeDownSpawnReply>,

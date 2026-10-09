@@ -5755,3 +5755,8 @@ once. Checked requested-backing subtotals remain in the original trap recipe
 through terminal-build refusal. Each Home is observed independently; concurrent
 allocation, retirement and migration can affect this non-atomic observation.
 The row is not a coherent VM total and includes no external or borrowed owners.
+
+Node-down snapshots the exact epoch-bound unclaimed remote-monitor cohort
+before effects. Each original DOWN publishes through the retained monitor
+terminal before the matching pending source withdraws. Refusal retains both
+sources; no node-name scan retires replacement monitors.

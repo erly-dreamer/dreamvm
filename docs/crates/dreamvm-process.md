@@ -2428,3 +2428,7 @@ spaces once, and excludes borrowed literal owners, external manifest backing
 and unpublished transaction candidates. It is neither allocator usable size
 nor a VM-wide memory total. The scalar follows the existing owner-qualified
 observation boundary without adding an allocation owner.
+
+Ordinary remote-monitor admission retains the original connected epoch in its
+pending source. A cold request remains unbound until its first controller is
+selected. Exact old-controller cleanup never consumes a replacement request.

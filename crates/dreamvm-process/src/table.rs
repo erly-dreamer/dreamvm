@@ -791,6 +791,8 @@ impl DistMonitorTarget {
 /// One pending outbound process or registered-name monitor.
 #[derive(Debug, Clone)]
 pub struct PendingDistMonitor {
+    /// Original physical connection, selected at admission or first cold flush.
+    pub connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     /// The local watcher pid (the caller of `erlang:monitor/2`).
     pub watcher: Pid,
     /// The remote pid or registered-name target, retaining its semantic role.
@@ -1002,10 +1004,12 @@ impl PendingDistMonitor {
     )]
     fn assert_detached_root_contract(&self) {
         let Self {
+            connection_epoch,
             watcher,
             target,
             ref_,
         } = self;
+        let _: &Option<dreamvm_term::VmNodeConnectionEpoch> = connection_epoch;
         let _: &Pid = watcher;
         let _: &DistMonitorTarget = target;
         let _: &DreamRef = ref_;
@@ -10040,8 +10044,13 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn prepare_selected_dist_monitor(
         &mut self,
-        pending: PendingDistMonitor,
+        mut pending: PendingDistMonitor,
     ) -> Result<PreparedSelectedDistMonitorAdmission, PendingDistMonitor> {
+        if pending.connection_epoch.is_none() {
+            pending.connection_epoch = self
+                .identity_domain
+                .connected_node_epoch(pending.target.node_atom());
+        }
         if self.pending_dist_monitors.try_reserve(1).is_err() {
             return Err(pending);
         }
@@ -10153,7 +10162,12 @@ impl ProcessState {
     }
 
     #[doc(hidden)]
-    pub fn queue_dist_monitor(&mut self, pending: PendingDistMonitor) {
+    pub fn queue_dist_monitor(&mut self, mut pending: PendingDistMonitor) {
+        if pending.connection_epoch.is_none() {
+            pending.connection_epoch = self
+                .identity_domain
+                .connected_node_epoch(pending.target.node_atom());
+        }
         self.pending_dist_monitors.push(pending);
     }
 
@@ -10587,6 +10601,37 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
         process_services::is_local_node(&self.identity_domain, node)
+    }
+
+    /// Snapshot only unclaimed monitors belonging to the original connection.
+    /// Cold unbound requests are not teardown work for a retired controller.
+    ///
+    /// # Errors
+    /// Returns a reservation failure before publishing a cleanup cohort.
+    #[doc(hidden)]
+    pub fn prepare_selected_nodedown_pending_monitors(
+        &self,
+        epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
+    ) -> Result<Vec<PendingDistMonitor>, std::collections::TryReserveError> {
+        let matches = |entry: &&PendingDistMonitor| {
+            epoch.is_some() && entry.connection_epoch.as_ref() == epoch
+        };
+        let count = self.pending_dist_monitors.iter().filter(matches).count();
+        let mut selected = Vec::new();
+        selected.try_reserve_exact(count)?;
+        selected.extend(self.pending_dist_monitors.iter().filter(matches).cloned());
+        Ok(selected)
+    }
+
+    /// Withdraw the exact unclaimed source after its original DOWN publishes.
+    #[doc(hidden)]
+    pub fn commit_selected_nodedown_pending_monitor(&mut self, original: &PendingDistMonitor) {
+        self.pending_dist_monitors.retain(|entry| {
+            !(entry.watcher == original.watcher
+                && entry.target == original.target
+                && entry.ref_ == original.ref_
+                && entry.connection_epoch == original.connection_epoch)
+        });
     }
 
     /// Cancel one monitor setup which has not left this scheduler yet.
@@ -17521,6 +17566,7 @@ mod selected_tests {
 
         let monitor = state
             .prepare_selected_dist_monitor(PendingDistMonitor {
+                connection_epoch: None,
                 watcher: watcher.clone(),
                 target: DistMonitorTarget::Pid(remote.clone()),
                 ref_: reference.clone(),
@@ -17607,6 +17653,7 @@ mod selected_tests {
         for reference in [&first_ref, &second_ref] {
             let monitor = state
                 .prepare_selected_dist_monitor(PendingDistMonitor {
+                    connection_epoch: None,
                     watcher: watcher.clone(),
                     target: DistMonitorTarget::Name {
                         node: node.atom().clone(),
@@ -17674,6 +17721,7 @@ mod selected_tests {
         for (monitor, reply) in [(&monitor_ref, &reply_alias), (&survivor_ref, &survivor_ref)] {
             let admission = state
                 .prepare_selected_dist_monitor(PendingDistMonitor {
+                    connection_epoch: None,
                     watcher: caller.clone(),
                     target: DistMonitorTarget::Pid(target.clone()),
                     ref_: monitor.clone(),
@@ -17745,6 +17793,7 @@ mod selected_tests {
         let monitor = owner
             .state
             .prepare_selected_dist_monitor(PendingDistMonitor {
+                connection_epoch: None,
                 watcher: caller.clone(),
                 target: DistMonitorTarget::Pid(target.clone()),
                 ref_: monitor_ref.clone(),

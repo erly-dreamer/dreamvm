@@ -7373,6 +7373,7 @@ impl<'a> ResidentOps<'a> {
         monitor_ref: DreamRef,
     ) -> bool {
         self.backend.queue_dist_monitor(PendingDistMonitor {
+            connection_epoch: None,
             watcher: watcher.clone(),
             target: DistMonitorTarget::Pid(target.clone()),
             ref_: monitor_ref.clone(),

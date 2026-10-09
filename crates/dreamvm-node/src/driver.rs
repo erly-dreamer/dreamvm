@@ -3245,11 +3245,21 @@ pub(crate) async fn flush_dist_monitors(
     if pending.is_empty() {
         return;
     }
-    for entry in pending {
+    for mut entry in pending {
         let peer_node = NodeName::parse(entry.target.node_atom().as_str()).ok();
-        let result = node
-            .send_monitor_p(&entry.watcher, &entry.target, entry.ref_.clone())
-            .await;
+        let current_epoch = peer_node
+            .as_ref()
+            .and_then(|peer| node.selected_dist_spawn_connection_epoch(peer));
+        if entry.connection_epoch.is_none() {
+            // A cold request chooses its first actual controller exactly once.
+            entry.connection_epoch = current_epoch.clone();
+        }
+        let result = if current_epoch.is_some() && entry.connection_epoch == current_epoch {
+            node.send_monitor_p(&entry.watcher, &entry.target, entry.ref_.clone())
+                .await
+        } else {
+            Ok(false)
+        };
         let delivered = match result {
             Ok(true) => true,
             Ok(false) => false,
