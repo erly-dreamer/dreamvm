@@ -62,13 +62,36 @@
 #[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
 compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
 
-#[cfg(feature = "alloc-mimalloc")]
+#[cfg(all(
+    feature = "alloc-mimalloc",
+    not(feature = "allocation-origin-candidate")
+))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(feature = "alloc-jemalloc")]
+#[cfg(all(
+    feature = "alloc-jemalloc",
+    not(feature = "allocation-origin-candidate")
+))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(feature = "alloc-mimalloc", feature = "allocation-origin-candidate"))]
+#[global_allocator]
+static GLOBAL: dreamvm_alloc::Allocator<mimalloc::MiMalloc> =
+    dreamvm_alloc::Allocator::from_allocator(mimalloc::MiMalloc);
+
+#[cfg(all(feature = "alloc-jemalloc", feature = "allocation-origin-candidate"))]
+#[global_allocator]
+static GLOBAL: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
+    dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
+
+#[cfg(all(
+    feature = "allocation-origin-candidate",
+    not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))
+))]
+#[global_allocator]
+static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -1841,6 +1864,12 @@ fn run_with_bundle_inner(
     bundle: RuntimeBundle,
     native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> ExitCode {
+    #[cfg(feature = "allocation-origin-candidate")]
+    if GLOBAL.observe_global().is_err() {
+        eprintln!("allocation-origin qualification cannot observe the installed provider");
+        return ExitCode::FAILURE;
+    }
+
     // Generated applications enter this shared body with an exact runtime
     // expectation, so they need to recognize the same private
     // producer-supervisor mode as the stock binary.

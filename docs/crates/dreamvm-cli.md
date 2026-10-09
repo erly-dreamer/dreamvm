@@ -1082,6 +1082,15 @@ does not execute it.
 - [Known limitations](../reference/known-limitations.md)
 - [Durable backlog](../process/backlog.md)
 
+## Allocation-origin installation qualification
+
+The private direct default-off `allocation-origin-candidate` feature wraps
+the executable's chosen backend with the sole ADR 0052 provider. The shared
+bundle entry probes that actual instance before publishing origin handles for
+private planning buffers. It certifies no VM contexts and leaves memory queries
+unsupported. This feature exists only for the bounded matched CPU comparison;
+delete it after acceptance or rejection. Ordinary installation remains closed.
+
 ## Non-goals
 
 - Defining VM semantics or serving as the Rust embedding facade.
