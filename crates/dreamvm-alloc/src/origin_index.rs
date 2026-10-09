@@ -1,6 +1,6 @@
 use crate::origin::{self, Origin};
 use allocator_api2::alloc::System;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, hash_map::Entry as MapEntry};
 use std::{
     hash::{BuildHasherDefault, Hasher},
     sync::{Mutex, MutexGuard},
@@ -85,60 +85,45 @@ impl Index {
     // metadata and count growth before charging or publishing an entry.
     pub(crate) fn admit(&self, address: usize, origin: &Origin, bytes: usize) -> Result<(), ()> {
         let mut shard = self.shard(address);
-        if shard.entries.contains_key(&address) {
-            std::process::abort();
-        }
         #[cfg(test)]
         if refuse_reservation() {
             return Err(());
         }
         shard.entries.try_reserve(1).map_err(|_| ())?;
-        let key = origin.key();
-        let count = match shard.groups.get(&key) {
-            Some(group) => group.count.checked_add(1).ok_or(())?,
-            None => {
-                #[cfg(test)]
-                if refuse_reservation() {
-                    return Err(());
-                }
-                shard.groups.try_reserve(1).map_err(|_| ())?;
-                1
-            }
+        let Shard { entries, groups } = &mut *shard;
+        let entry = match entries.entry(address) {
+            MapEntry::Vacant(entry) => entry,
+            MapEntry::Occupied(_) => std::process::abort(),
         };
-        if !origin::allocated(Some(origin), bytes) {
-            return Err(());
-        }
-        match shard.groups.get_mut(&key) {
-            Some(group) => group.count = count,
-            None => {
-                if shard
-                    .groups
-                    .insert(
-                        key,
-                        Group {
-                            origin: origin.clone(),
-                            count,
-                        },
-                    )
-                    .is_some()
-                {
-                    std::process::abort();
-                }
+        let key = origin.key();
+        if let Some(group) = groups.get_mut(&key) {
+            let count = group.count.checked_add(1).ok_or(())?;
+            if !origin::allocated(Some(origin), bytes) {
+                return Err(());
             }
+            group.count = count;
+        } else {
+            #[cfg(test)]
+            if refuse_reservation() {
+                return Err(());
+            }
+            groups.try_reserve(1).map_err(|_| ())?;
+            let group = match groups.entry(key) {
+                MapEntry::Vacant(group) => group,
+                MapEntry::Occupied(_) => std::process::abort(),
+            };
+            if !origin::allocated(Some(origin), bytes) {
+                return Err(());
+            }
+            group.insert(Group {
+                origin: origin.clone(),
+                count: 1,
+            });
         }
-        if shard
-            .entries
-            .insert(
-                address,
-                Entry {
-                    origin_key: key,
-                    bytes,
-                },
-            )
-            .is_some()
-        {
-            std::process::abort();
-        }
+        entry.insert(Entry {
+            origin_key: key,
+            bytes,
+        });
         Ok(())
     }
 
