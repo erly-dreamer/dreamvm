@@ -54,11 +54,16 @@ its own actual worker count. A runtime-free synchronous drive returns `notsup`
 through the ordinary selected exception terminal. The scheduler stores no
 duplicate pool setting.
 
-The inactive memory improper-tail destination joins the original retained
+The selected memory improper-tail destination joins the original retained
 tail to the interpreter's qualified captured-stack plan under the complete
 RootInventory. It installs `function_clause` only after the plan commits;
 allocation or inventory refusal leaves the continuation's tail and scalar
-snapshot available for retry. The memory query producer remains `notsup`.
+snapshot available for retry. Ordinary CLI run and daemon construction observe
+the installed global provider and certify the original allocation account
+before constructing VM state. The memory producer uses one complete snapshot
+from that account. An embedded account without actual global observation and
+complete-context certification still reports `notsup`; scheduler construction
+alone does not certify it.
 
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
