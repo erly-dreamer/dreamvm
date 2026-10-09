@@ -21572,14 +21572,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
     ) -> Result<Option<bool>, dreamvm_interp::SelectedMatchSpecSourceFailure> {
         use dreamvm_interp::{
+            ResidentStatelessBifFailure as BuildFailure,
             ResidentStatelessBifInvocation as Invocation,
             ResidentStatelessBifStagedTerminal as Terminal,
             SelectedMatchSpecSourceFailure as Failure,
         };
         if let Some(source) = task.interp.selected_match_spec_primitive_operand(request)? {
-            let built = self
-                .build_running_owned_value(task, heap_scope, source)
-                .map_err(|_| Failure::SourceProjection)?;
+            let built = match self.build_running_owned_value(task, heap_scope, source) {
+                Ok(built) => built,
+                Err(BuildFailure::HolderAllocation | BuildFailure::RootInventory) => {
+                    // The original source and `primitive.next` remain in the
+                    // interpreter holder until the published word installs.
+                    return Ok(Some(true));
+                }
+                Err(_) => return Err(Failure::SourceProjection),
+            };
             if built.retirement_incident {
                 return Err(Failure::SourceProjection);
             }

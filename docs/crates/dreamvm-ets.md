@@ -180,7 +180,16 @@ owner enters ETS. The same selected compiler and evaluator run the diagnostic
 request as one source-owned transaction. OTP 29 defines warning severity but
 has no active warning producer in `erl_db_util.c`. The interpreter renders
 term-bearing templates through its canonical term printer and installs the
-ordered result through the destination-owned terminal.
+ordered result through the destination-owned terminal. Diagnostic severity,
+text, and multiplicity follow OTP, as does chronology for ordered source
+sequences. Map expression traversal follows the runtime's own physical map
+representation. Pinned OTP `erlang:match_spec_test/3` documents an error list
+without promising its order, and `maps:iterator/1` documents undefined map
+iteration order. In `erts/emulator/beam/erl_db_util.c`, `dmc_map` visits a
+hashmap through `hashmap_iterator_prev`; `vadd_dmc_err` and
+`db_format_dmc_err_info` preserve that traversal's diagnostic chronology.
+Exact cross-runtime ordering of diagnostics reached through unordered map
+traversal is not established.
 Match-variable labels are held as compact identities. Trace lint uses the
 selected trace-variable bound; table lint follows the compiler's sparse
 numeric-label grammar and source-node bound. Clause changes advance a
