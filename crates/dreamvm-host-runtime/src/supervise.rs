@@ -24,14 +24,18 @@ use std::future::Future;
 use tokio::runtime::Handle;
 
 // Retain the original future and scope its polling and cancellation retirement.
-struct AccountedFuture<F> {
+pub(crate) struct AccountedFuture<F> {
     future: Option<std::pin::Pin<Box<F>>>,
     context: Option<dreamvm_alloc::AccountingContext>,
 }
 impl<F> AccountedFuture<F> {
-    fn new(future: F, context: Option<dreamvm_alloc::AccountingContext>) -> Self {
+    pub(crate) fn new(future: F, context: Option<dreamvm_alloc::AccountingContext>) -> Self {
+        let future = match context.as_ref() {
+            Some(context) => context.with_scope(|| Box::pin(future)),
+            None => Box::pin(future),
+        };
         Self {
-            future: Some(Box::pin(future)),
+            future: Some(future),
             context,
         }
     }
@@ -79,7 +83,7 @@ impl HostExitRoute {
     #[cfg(feature = "beam")]
     pub(crate) fn terminal_producer(pid: dreamvm_term::Pid, host_op_tx: HostOpSender) -> Self {
         Self {
-            accounting: dreamvm_alloc::capture_context(),
+            accounting: host_op_tx.allocation_context(),
             effects: ResidentHostEffects::try_bind_current(host_op_tx, pid)
                 .expect("a supervised host task starts after exact resident publication"),
             role: SupervisedHostTaskRole::TerminalProducer,
@@ -88,7 +92,7 @@ impl HostExitRoute {
 
     pub(crate) fn terminal_producer_for_resident(effects: ResidentHostEffects) -> Self {
         Self {
-            accounting: dreamvm_alloc::capture_context(),
+            accounting: effects.allocation_context(),
             effects,
             role: SupervisedHostTaskRole::TerminalProducer,
         }
@@ -96,7 +100,7 @@ impl HostExitRoute {
 
     pub(crate) fn auxiliary(effects: ResidentHostEffects) -> Self {
         Self {
-            accounting: dreamvm_alloc::capture_context(),
+            accounting: effects.allocation_context(),
             effects,
             role: SupervisedHostTaskRole::Auxiliary,
         }

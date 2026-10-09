@@ -965,6 +965,7 @@ fn retire_selected_apply_mfa_source(source: crate::SelectedApplyMfaSource) {
 /// wake would leave the effect waiting for the park timeout.
 #[derive(Clone)]
 pub struct HostOpSender {
+    accounting: Option<dreamvm_alloc::AccountingContext>,
     tx: std::sync::mpsc::Sender<HostOp>,
     notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     reply_scope: ReplyScope,
@@ -1014,6 +1015,20 @@ pub enum SupervisedHostTaskRole {
 }
 
 impl HostOpSender {
+    /// Retains the original VM context for asynchronous host work.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_accounting_context(mut self, context: dreamvm_alloc::AccountingContext) -> Self {
+        self.accounting = Some(context);
+        self
+    }
+
+    /// Returns the original lane's context, or none for standalone host lanes.
+    #[must_use]
+    pub fn allocation_context(&self) -> Option<dreamvm_alloc::AccountingContext> {
+        self.accounting.clone()
+    }
+
     /// Pair the trusted host-effect channel with its scheduler wake signal.
     ///
     /// # Panics
@@ -1040,6 +1055,7 @@ impl HostOpSender {
             reply_scope,
             live_node,
             pid_directory: None,
+            accounting: None,
 
             ingress_gate: None,
         }
@@ -1061,6 +1077,7 @@ impl HostOpSender {
             reply_scope: ReplyScope::from_domain(identity_domain.clone()),
             live_node: LiveNodeIdentity::from_domain(identity_domain),
             pid_directory: None,
+            accounting: None,
 
             ingress_gate: None,
         }
@@ -3214,6 +3231,12 @@ impl core::fmt::Debug for ResidentHostOpRejected {
 }
 
 impl ResidentHostEffects {
+    /// Retains the admitted effect lane's original allocation context.
+    #[must_use]
+    pub fn allocation_context(&self) -> Option<dreamvm_alloc::AccountingContext> {
+        self.sender.allocation_context()
+    }
+
     /// Bind one trusted scheduler lane to its current resident generation.
     ///
     /// # Panics

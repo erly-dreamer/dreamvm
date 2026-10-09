@@ -12,6 +12,7 @@ default = []
 beam = ["dep:dreamvm-port", "dep:dreamvm-bif-inet"]
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 # Original Port-home operations retain the existing typed call and settlement.
 dreamvm-port = { path = "../dreamvm-port", optional = true }
 # Typed classic socket completion uses the existing resident HostOp lane.

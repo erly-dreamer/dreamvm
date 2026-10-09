@@ -72431,6 +72431,15 @@ impl ProcessKernel {
         )
         .with_pid_directory(self.state().pid_directory_handle());
 
+        #[cfg(feature = "beam")]
+        let sender = match self.vm_registries.as_ref() {
+            Some(vm) => sender.with_accounting_context(
+                vm.memory_accounting
+                    .context(dreamvm_alloc::AllocationCategory::System),
+            ),
+            None => sender,
+        };
+
         sender.with_selected_ingress_gate(self.selected_ingress_gate.clone())
     }
 

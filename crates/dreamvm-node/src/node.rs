@@ -4713,6 +4713,19 @@ impl DreamNode {
         now: Instant,
         excluded: &[NodeName],
     ) -> SeedDialOutcome {
+        let context = self.allocation_context.clone();
+        AccountedNodeFuture::new(
+            self.reconnect_dropped_excluding_inner(now, excluded),
+            context,
+        )
+        .await
+    }
+
+    async fn reconnect_dropped_excluding_inner(
+        &mut self,
+        now: Instant,
+        excluded: &[NodeName],
+    ) -> SeedDialOutcome {
         // Snapshot the due set to avoid borrow conflicts while we dial.
         let candidates = self.due_dropped_peers_excluding(now, excluded);
 

@@ -7,6 +7,12 @@ startup. Deferred blocking callback work captures that same owner before
 submission. Host-only tasks without an admitted context retain host allocation
 behavior; this boundary does not certify complete native runtime coverage.
 
+After original resident activation, asynchronous native process factories and
+body drives enter that resident's Processes allocation context for each poll
+and cancellation destruction. Thread process bodies and their original
+terminal finalization enter the same account synchronously. The existing
+TaskBridge, admission limits and lifecycle receipts are unchanged.
+
 Embedded scheduler construction preserves a rejected host clock qualification
 as the original typed runtime-service source. Module activation failures also
 retain their exact typed source; unexpected failures cross as owned error text

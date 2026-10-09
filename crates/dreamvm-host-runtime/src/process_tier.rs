@@ -2868,40 +2868,47 @@ pub(crate) fn async_spawn_factory(
                 let Ok(runtime) = runtime_receiver.wait_active().await else {
                     return;
                 };
-                task_latch.bind_runtime(Arc::clone(&runtime));
-                let host_op_tx = RuntimeHostEffects::resident(runtime.resident_effects());
-                let resource_owner = runtime
-                    .take_resource_owner()
-                    .expect("an activated async process retains its resource owner");
-                let ctx = AsyncCtx {
-                    pid: task_pid.clone(),
-                    inbound: inbound_rx,
-                    ack: task_latch.clone(),
-                    host_op_tx: host_op_tx.clone(),
-                    kernel_mask: KernelMask::EMPTY,
-                    resource_owner,
-                };
-                let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
-                    Ok(fut) => fut,
-                    Err(payload) => {
-                        let message =
-                            dreamvm_resources::truncate_panic_message(&payload_string(payload))
-                                .to_owned();
-                        tracing::error!(
-                            service,
-                            payload = %message,
-                            "native tier process factory panicked"
-                        );
-                        if task_latch.fail_factory(message.clone()) {
+                let accounting = runtime.allocation_context().map(|context| {
+                    context.with_category(dreamvm_alloc::AllocationCategory::Processes)
+                });
+                let drive = async move {
+                    task_latch.bind_runtime(Arc::clone(&runtime));
+                    let host_op_tx = RuntimeHostEffects::resident(runtime.resident_effects());
+                    let resource_owner = runtime
+                        .take_resource_owner()
+                        .expect("an activated async process retains its resource owner");
+                    let ctx = AsyncCtx {
+                        pid: task_pid.clone(),
+                        inbound: inbound_rx,
+                        ack: task_latch.clone(),
+                        host_op_tx: host_op_tx.clone(),
+                        kernel_mask: KernelMask::EMPTY,
+                        resource_owner,
+                    };
+                    let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
+                        Ok(fut) => fut,
+                        Err(payload) => {
+                            let message =
+                                dreamvm_resources::truncate_panic_message(&payload_string(payload))
+                                    .to_owned();
+                            tracing::error!(
+                                service,
+                                payload = %message,
+                                "native tier process factory panicked"
+                            );
+                            if task_latch.fail_factory(message.clone()) {
+                                return;
+                            }
+
+                            let reason = SelectedNativeExitSource::rust_panic(&message);
+                            publish_terminal(reason, &task_latch, &host_op_tx, &task_pid).await;
                             return;
                         }
-
-                        let reason = SelectedNativeExitSource::rust_panic(&message);
-                        publish_terminal(reason, &task_latch, &host_op_tx, &task_pid).await;
-                        return;
-                    }
+                    };
+                    drive_async(fut, task_latch, host_op_tx, task_pid, service).await;
                 };
-                drive_async(fut, task_latch, host_op_tx, task_pid, service).await;
+                let drive = crate::supervise::AccountedFuture::new(drive, accounting);
+                drive.await;
             });
             Ok(seat)
         }),
@@ -3007,6 +3014,12 @@ pub(crate) fn thread_spawn_factory(
                         drop(permit);
                         return;
                     };
+                    let accounting = runtime.allocation_context().map(|context| {
+                        context.with_category(dreamvm_alloc::AllocationCategory::Processes)
+                    });
+                    let _allocation_scope = accounting
+                        .as_ref()
+                        .map(dreamvm_alloc::AccountingContext::enter);
                     thread_latch.bind_runtime(Arc::clone(&runtime));
                     let host_op_tx = RuntimeHostEffects::resident(runtime.resident_effects());
                     let resource_owner = runtime

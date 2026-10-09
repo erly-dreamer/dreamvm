@@ -683,38 +683,42 @@ impl SchedulerRuntimeService for DistributionRuntime {
         runtime: &tokio::runtime::Handle,
     ) {
         let mut distribution = *self;
-        runtime.block_on(async {
-            // Worker services have finished before the primary service reaches
-            // this point. Flush their final detached batches while the peer
-            // pool and registered node identity are still alive.
-            loop {
-                let drained = distribution.flush_worker_ops(scheduler, usize::MAX).await;
-                let final_halt = matches!(
-                    scheduler.arc_environment().halt_cell.get(),
-                    Some((_, dreamvm_sched::HaltKind::Immediate))
-                );
-                if !final_halt
-                    || (drained == 0
-                        && !distribution.node.selected_dist_outbound_pending()
-                        && distribution.pending_link_exits.is_none())
-                {
-                    break;
-                }
-                // The final halt leaves original control/fence consumers live.
-                match scheduler.run_one() {
-                    dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
-                        scheduler.park_for_process_capacity(wait)
+        let context = distribution.node.allocation_context().cloned();
+        runtime.block_on(AccountedNodeFuture::new(
+            async {
+                // Worker services have finished before the primary service reaches
+                // this point. Flush their final detached batches while the peer
+                // pool and registered node identity are still alive.
+                loop {
+                    let drained = distribution.flush_worker_ops(scheduler, usize::MAX).await;
+                    let final_halt = matches!(
+                        scheduler.arc_environment().halt_cell.get(),
+                        Some((_, dreamvm_sched::HaltKind::Immediate))
+                    );
+                    if !final_halt
+                        || (drained == 0
+                            && !distribution.node.selected_dist_outbound_pending()
+                            && distribution.pending_link_exits.is_none())
+                    {
+                        break;
                     }
-                    dreamvm_sched::RunResult::ResidentActionWait(_)
-                    | dreamvm_sched::RunResult::ProfileDeliveryWait
-                    | dreamvm_sched::RunResult::TraceLifecycleWait => {
-                        scheduler.park_for_io_public(10)
+                    // The final halt leaves original control/fence consumers live.
+                    match scheduler.run_one() {
+                        dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
+                            scheduler.park_for_process_capacity(wait)
+                        }
+                        dreamvm_sched::RunResult::ResidentActionWait(_)
+                        | dreamvm_sched::RunResult::ProfileDeliveryWait
+                        | dreamvm_sched::RunResult::TraceLifecycleWait => {
+                            scheduler.park_for_io_public(10)
+                        }
+                        _ => std::thread::yield_now(),
                     }
-                    _ => std::thread::yield_now(),
                 }
-            }
-            distribution.finish_shutdown().await;
-        });
+                distribution.finish_shutdown().await;
+            },
+            context,
+        ));
     }
 
     fn abort(self: Box<Self>, _scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {

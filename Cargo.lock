@@ -2215,6 +2215,7 @@ dependencies = [
 name = "dreamvm-node-substrate"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
