@@ -163,20 +163,14 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 // fires `large_heap` only when the data is live across the GC (a dead `_Big`
 // does NOT fire, verified against real `erl`).
 #[test]
-#[ignore = "the safe snapshot collector counts stored values, not BEAM heap \
-              words, so the fixture's 40000 live words stay far below the \
-              OTP-clamped 16384-word threshold and large_heap cannot fire; \
-              see the value-denominated safe-arm row in \
-              docs/reference/otp-parity-gaps.md"]
 fn system_monitor_large_heap_fires() {
     // The fixture requests a small threshold; OTP clamps `large_heap` to a
     // 16384-word minimum, and the child keeps ~40000 words live across an
     // explicit GC, so post-GC `young + old` exceeds the clamp and
     // `{monitor, Pid, large_heap, Props}` arrives. The fixture also verifies
-    // the `heap_size` and `old_heap_size` keys are in Props. Word-denominated,
-    // so this runs on the shipped `unsafe-arena` collector only (the safe
-    // snapshot heap is value-denominated and also walks the 40000-term live
-    // set slowly enough to burn two minutes proving nothing).
+    // the `heap_size` and `old_heap_size` keys are in Props. The ordinary B5
+    // collector observes physical word extents and publishes the event after
+    // collection with the original monitor recipient.
     //
     // OTP: `erl_gc.c:884-888` fires when
     //   `young + old >= erts_system_monitor_large_heap`.
