@@ -3226,7 +3226,10 @@ pub(super) fn lexical_socket_iov_prefix<Source: ExactMapKeySemanticSource>(
     let SemanticValue::Object(message) = source.root_value()? else {
         return Ok(LexicalSocketField::Invalid);
     };
-    if !matches!(source.object_header(message)?, SemanticObjectHeader::Map { .. }) {
+    if !matches!(
+        source.object_header(message)?,
+        SemanticObjectHeader::Map { .. }
+    ) {
         return Ok(LexicalSocketField::Invalid);
     }
     let Some(mut list) = socket_map_field(source, message, "iov")? else {

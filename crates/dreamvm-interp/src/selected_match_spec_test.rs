@@ -1140,21 +1140,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Some(SelectedCallTraceSource::AwaitingDetach(_)
                         | SelectedCallTraceSource::Detaching(_))));
         let terminal_pending = matches!(&holder.stage,
-            SelectedMatchSpecStage::Terminal { render, .. }
-                if matches!(render.phase,
-                    MatchSpecDiagnosticPhase::Source(_)
-                    | MatchSpecDiagnosticPhase::Building {
-                        owned: Some(_),
-                        plan: Some(_),
-                    }
-                    | MatchSpecDiagnosticPhase::List {
-                        owned: Some(_),
-                        plan: Some(_),
-                    }
-                    | MatchSpecDiagnosticPhase::Final {
-                        owned: Some(_),
-                        plan: Some(_),
-                    }));
+        SelectedMatchSpecStage::Terminal { render, .. }
+            if matches!(render.phase,
+                MatchSpecDiagnosticPhase::Source(_)
+                | MatchSpecDiagnosticPhase::Building {
+                    owned: Some(_),
+                    plan: Some(_),
+                }
+                | MatchSpecDiagnosticPhase::List {
+                    owned: Some(_),
+                    plan: Some(_),
+                }
+                | MatchSpecDiagnosticPhase::Final {
+                    owned: Some(_),
+                    plan: Some(_),
+                }));
         let pending = terminal_pending
             || primitive_result
             || matches!(
