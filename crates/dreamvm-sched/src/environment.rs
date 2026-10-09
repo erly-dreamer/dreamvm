@@ -1192,10 +1192,10 @@ impl Environment {
             Arc::new(dreamvm_interp::code_service_observation::CodeServiceObservation::default());
 
         let code_load_epoch = modules.code_load_epoch();
-        let resident_ets_registry = dreamvm_alloc::with_current_category(
-            dreamvm_alloc::AllocationCategory::Ets,
-            || Arc::new(ResidentEtsRegistry::new(identity_domain.clone())),
-        );
+        let resident_ets_registry =
+            dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Ets, || {
+                Arc::new(ResidentEtsRegistry::new(identity_domain.clone()))
+            });
         resident_ets_registry.bind_reference_recovery();
         Self {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
@@ -1270,8 +1270,11 @@ impl dreamvm_interp::NativeEntryLookup for Environment {
 
 impl Drop for Environment {
     fn drop(&mut self) {
-        let _accounting = self.vm_registries.memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System).enter();
+        let _accounting = self
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         // Fail-safe teardown preserves the same order as explicit shutdown.
         // Consume the opaque service so its worker joins and text retires
         // before the term-domain owner begins its terminal transition.
