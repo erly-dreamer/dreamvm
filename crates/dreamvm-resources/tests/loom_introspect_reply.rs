@@ -18,87 +18,108 @@
 //!
 //! Same reason as `loom_cross_sched_inbox`: `dreamvm-sched` transitively
 //! depends on `tokio::net`, which is `#![cfg(not(loom))]`, so the cross-sched
-//! reply transport ([`IntrospectReply`]) lives at layer 5 in `cross_sched.rs`
+//! reply transport ([`ResidentIntrospectReplyAck`]) lives at layer 5
+//! in `cross_sched.rs`
 //! where loom can model-check it.
 //!
 //! # What is modelled
 //!
-//! The request/reply round-trip at the reply-cell seam. The requester (the
-//! trapped `process_info` BIF) and the target (the interpreter serving the
-//! parked request) share an [`IntrospectReply`] cell. The target `deliver`s the
-//! computed result on one thread while the requester `take`s (polls its trap)
-//! on another, racing.
+//! The request/reply round-trip at the reply-cell seam. The requester and
+//! target share the original reply channel. The target consumes the unique
+//! [`ResidentIntrospectReplyAck`] into its reply fence, selects a typed snapshot,
+//! and completes caller ingress while the requester polls its wait on another
+//! thread.
 //!
 //! Invariants asserted:
 //!
 //! - **No loss.** Once the target delivers, the requester eventually observes
 //!   the result -- a poll that races ahead of the deliver sees `None`
 //!   (Poll::Pending, re-polled next slot); a poll after the deliver sees the
-//!   value. Across every interleaving, a post-join take returns the delivered
-//!   value.
+//!   snapshot. Across every interleaving, either the racing poll or a post-join
+//!   poll receives the selected snapshot.
 //! - **No duplication / exactly-once.** The result is observed at most once:
-//!   `take` empties the cell, so a second `take` returns `None`. This is the
-//!   "no double-resume" guarantee for the trapped requester.
+//!   polling consumes the ready result, so a second poll remains pending.
+//!   This is the "no double-resume" guarantee for the trapped requester.
 
 #![cfg(loom)]
 
-use dreamvm_resources::cross_sched::IntrospectReply;
-use dreamvm_term::Term;
+use dreamvm_resources::cross_sched::{
+    ResidentIntrospectReplyAck, ResidentIntrospectReplyWait, ResidentIntrospectResult,
+    ResidentTraceInfoSnapshot,
+};
+
+fn poll_reply(wait: &mut ResidentIntrospectReplyWait) -> Option<ResidentIntrospectResult> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::future::Future::poll(std::pin::Pin::new(wait), &mut context) {
+        std::task::Poll::Ready(result) => Some(result),
+        std::task::Poll::Pending => None,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Scenario: the target delivers the result while the requester polls its trap.
 //
-// The requester polls `take()` on the main thread (modelling
+// The requester polls its wait on the main thread (modelling
 // resume_completed_traps polling the trap future); the target delivers on a
 // spawned thread (modelling the interpreter's serve point in the target's
 // slot). Loom explores every interleaving of the two against the shared cell.
 //
-// Invariant 1 (no loss): a post-join take observes the delivered value iff the
+// Invariant 1 (no loss): a post-join poll observes the delivered value iff the
 //   mid-flight poll did not already consume it -- so exactly one of the two
 //   observes it, and the value is never dropped.
 // Invariant 2 (exactly-once): the value is observed at most once across the
-//   mid-flight poll + the post-join take (no double-resume of the requester).
+//   mid-flight poll + the post-join poll (no double-resume of the requester).
 // ---------------------------------------------------------------------------
 
 #[test]
 fn introspect_reply_no_loss_and_exactly_once() {
     loom::model(|| {
-        let reply = IntrospectReply::new();
-        let serve_side = reply.clone();
+        let (serve_side, mut reply) = ResidentIntrospectReplyAck::channel();
 
         // Target serve point: compute + deliver the snapshot result.
         let h = loom::thread::spawn(move || {
-            serve_side.deliver(Term::int(7));
+            let mut fence = serve_side.into_reply_fence();
+            fence.select_trace_info(Ok(ResidentTraceInfoSnapshot {
+                flags: 7,
+                tracer: None,
+                sessions: Vec::new(),
+            }));
+            fence.complete();
         });
 
         // Requester trap poll racing the deliver: may see None (Pending) or the
         // value, depending on the interleaving loom picks.
-        let mid_flight = reply.take();
+        let mid_flight = poll_reply(&mut reply);
 
         h.join().expect("serve thread panicked");
 
         // Post-join sweep: whatever the mid-flight poll missed.
-        let post_join = reply.take();
+        let post_join = poll_reply(&mut reply);
 
         // Invariant 1 (no loss): the value lands in exactly one of the two
         // observations -- it is never dropped.
-        let observations: Vec<Term> = [mid_flight, post_join].into_iter().flatten().collect();
+        let observations: Vec<ResidentIntrospectResult> =
+            [mid_flight, post_join].into_iter().flatten().collect();
         assert_eq!(
             observations.len(),
             1,
             "the delivered result must be observed exactly once (no loss, no dup); \
-             observed {observations:?}"
+             observed {} result(s)",
+            observations.len()
         );
-        assert_eq!(
-            observations[0],
-            Term::int(7),
-            "the observed result must be the delivered value"
+        assert!(
+            matches!(
+                &observations[0],
+                ResidentIntrospectResult::TraceInfo(Ok(snapshot))
+                    if snapshot.flags == 7 && snapshot.tracer.is_none() && snapshot.sessions.is_empty()
+            ),
+            "the observed result must be the delivered snapshot"
         );
 
-        // Invariant 2 (exactly-once): the cell is now empty -- a further poll
+        // Invariant 2 (exactly-once): the cell is now empty; a further poll
         // never re-observes the value (no double-resume of the trapped requester).
         assert!(
-            reply.take().is_none(),
+            poll_reply(&mut reply).is_none(),
             "the reply cell must be empty after the result is taken"
         );
     });

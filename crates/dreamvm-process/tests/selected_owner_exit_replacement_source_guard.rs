@@ -50,7 +50,7 @@ fn mixed_trace_roles_use_only_the_guarded_batch_import() {
         );
     }
     let roots = declaration_body(&inbox, "enum ResidentSignalOwnedRoots");
-    for forbidden in ["Term::", "term_clone(", "into_raw("] {
+    for forbidden in ["into_raw("] {
         assert!(
             !roots.contains(forbidden),
             "mixed-root publication regained a legacy bridge: {forbidden}"
@@ -87,7 +87,6 @@ fn deferred_replacement_excludes_fixed_and_consumed_roles() {
     let body = &table[start..end];
     assert!(!body.contains("FixedRecipe(_, recipe)"));
     assert!(!body.contains("advance_seq_trace"));
-    assert!(!body.contains("term_clone("));
 }
 
 #[test]

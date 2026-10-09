@@ -10,8 +10,8 @@
 //! ## Return-value conventions
 //!
 //! All BIFs follow OTP's `{ok, Value} | {error, Reason}` convention.
-//! Successful results return `Term::tuple([atom_ok, ...])`.
-//! Failures return `Term::tuple([atom_error, ReasonAtom])`.
+//! Successful results publish `{ok, ...}` through the caller destination.
+//! Failures publish `{error, ReasonAtom}` through the same result transaction.
 //! Hard type errors (wrong term shape for a required argument) raise
 //! `Exception::error(badarg)` matching OTP behaviour.
 //!
@@ -1167,7 +1167,7 @@ fn parse_services_line(line: &str, table: &mut HashMap<String, u16>) {
 
 /// One owned kernel option from a connect option list.
 ///
-/// The caller's `Term` cannot cross into the off-thread connect trap. This
+/// A borrowed caller term cannot cross into the off-thread connect trap. This
 /// compact plan preserves source order while carrying only host-owned values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ConnectKernelOpt {

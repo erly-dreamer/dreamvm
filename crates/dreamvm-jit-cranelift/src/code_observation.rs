@@ -343,7 +343,7 @@ pub struct JitCurrentNativeDefinitionSnapshot {
 pub struct JitCurrentNativeLayouts {
     /// Complete private invocation frame layout.
     pub frame: AbiLayout,
-    /// One owning X or Y home word.
+    /// One data-only 64-bit X or Y home word in the historical ABI.
     pub register_home_word: AbiLayout,
     /// Minimum process-owned X-home words required by current native code.
     pub fixed_x_home_words: u64,
@@ -827,13 +827,15 @@ pub(crate) fn build_current_native_packet(
 }
 
 fn current_native_layouts() -> JitCurrentNativeLayouts {
+    // Historical object inspection describes eight-byte tagged words, not
+    // a live term owner or an executable register-home capability.
     let fixed_x_home_words = crate::legacy_layout::X_REG_COUNT as u64;
     let fixed_x_home_bytes = fixed_x_home_words
-        .checked_mul(std::mem::size_of::<dreamvm_term::Term>() as u64)
+        .checked_mul(std::mem::size_of::<u64>() as u64)
         .expect("fixed X-register slab size fits u64");
     let scratch_y_home_words = crate::legacy_layout::LEGACY_Y_STACK_WORDS as u64;
     let scratch_y_home_bytes = scratch_y_home_words
-        .checked_mul(std::mem::size_of::<dreamvm_term::Term>() as u64)
+        .checked_mul(std::mem::size_of::<u64>() as u64)
         .expect("scratch Y-register slab size fits u64");
     let scratch_continuation_words = crate::legacy_layout::LEGACY_CONT_STACK_WORDS as u64;
     let scratch_continuation_bytes = scratch_continuation_words
@@ -841,7 +843,7 @@ fn current_native_layouts() -> JitCurrentNativeLayouts {
         .expect("scratch continuation slab size fits u64");
     JitCurrentNativeLayouts {
         frame: AbiLayout::of::<crate::legacy_layout::LegacyFrameLayout>(),
-        register_home_word: AbiLayout::of::<dreamvm_term::Term>(),
+        register_home_word: AbiLayout::of::<u64>(),
         fixed_x_home_words,
         fixed_x_home_bytes,
         scratch_y_home_words,

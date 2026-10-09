@@ -1105,7 +1105,7 @@ mod tests {
                     let nested = || { ::dreamvm_bif_erlang::BIF_REGISTRY };
                 }
             }
-            fn also_real() { ::dreamvm_term::Term }
+            fn also_real() { ::dreamvm_term::OwnedTerm }
             "#,
         );
 
@@ -1114,7 +1114,7 @@ mod tests {
             "test module blanked: {code}"
         );
         assert!(code.contains("Exception"), "code above survives: {code}");
-        assert!(code.contains("Term"), "code below survives: {code}");
+        assert!(code.contains("OwnedTerm"), "code below survives: {code}");
     }
 
     /// `#[cfg(test)]` on a non-module item has no body to blank, and must not

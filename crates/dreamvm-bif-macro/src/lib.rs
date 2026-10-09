@@ -309,7 +309,7 @@ mod selected_generation_tests {
     fn owning_term_signature_is_rejected() {
         let error = expand_bif(
             quote! { module = "erlang", arity = 1 },
-            syn::parse_quote! { fn old(value: ::dreamvm_term::Term) -> ::dreamvm_term::Term { value } },
+            syn::parse_quote! { fn old(value: ::dreamvm_term::OwnedTerm) -> ::dreamvm_term::OwnedTerm { value } },
         ).expect_err("owning callback is retired");
         assert!(
             error
@@ -1136,9 +1136,8 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
 // ---------------------------------------------------------------------------
 // Registry shim
 //
-// A thin `&[Term] -> Result<Term, Exception>` (or the `wants_process` triple)
-// adapter used by `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY`. The shim asserts
-// arity, prepares the declared arguments, and calls the inner function. It does
+// A lexical NativeCall/BifArgs adapter used by the canonical BIF registry.
+// The shim asserts arity and calls the declared lexical callback. It does
 // not charge reductions or catch panics; the canonical dispatch table owns
 // accounting and panic isolation around the callback.
 // ---------------------------------------------------------------------------

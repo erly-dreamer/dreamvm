@@ -15,7 +15,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_resources::fault_inject::{self, Point};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::Pid as DreamPid;
 
 static FAULT_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -97,8 +97,9 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let mut receiver = schedulers.remove(0);
-    let sender = schedulers.remove(0);
+    let mut sender = schedulers.remove(0);
     let pid = spawn_parked_receiver(&mut receiver, suffix);
+    let sender_pid = spawn_parked_receiver(&mut sender, &format!("{suffix}_sender"));
 
     fault_inject::arm(point, 8_192);
     let start = Arc::new(Barrier::new(2));
@@ -114,7 +115,7 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
             loop {
                 match receiver.run_one() {
                     RunResult::Exited(exited, _, value) if exited == expected_pid => {
-                        assert!(matches!(value.view(), ReprView::Int(37)));
+                        assert_eq!(value.as_portable_small(), Some(37));
                         return;
                     }
                     _ => std::thread::yield_now(),
@@ -142,9 +143,30 @@ fn delayed_publication_still_wakes(point: Point, suffix: &str) {
         .name(format!("pinned-fault-sender-{suffix}"))
         .spawn(move || {
             sender_start.wait();
-            assert!(sender.test_with_resident_ops(|residents| {
-                residents.send(&target, Term::from(37i64))
-            }));
+            sender
+                .host_op_sender()
+                .send_selected_host_source(
+                    sender_pid,
+                    dreamvm_node_substrate::SendDest::LocalPid(target),
+                    dreamvm_node_substrate::SelectedHostSendSource::from_typed(37_i64),
+                )
+                .unwrap_or_else(|_| panic!("the live sender retains its selected source"));
+            // Drive the original sender's accepted preparation/publication
+            // phases. Quiescence must include retained native continuations.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if matches!(sender.run_one(), RunResult::Drained)
+                    && !sender.has_runnable_work()
+                    && !sender.has_pollable_traps()
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the selected sender did not publish"
+                );
+                std::thread::yield_now();
+            }
             publication_tx
                 .send(())
                 .expect("the receiver retains its publication completion lane");

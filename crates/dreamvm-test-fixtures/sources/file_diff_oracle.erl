@@ -28,8 +28,7 @@
 %%     `access`, and -- the actual C4 guard -- the STRUCTURAL SHAPE the three
 %%     `{time, T}` modes render mtime in (a `{{Y,Mo,D},{H,Mi,S}}` calendar tuple
 %%     for `local`/`universal`, a bare integer for `posix`). That shape is
-%%     exactly what crosses the `erly_etf::Term` <-> `dreamvm_term::Term`
-%%     boundary the design names as the fidelity risk.
+%%     preserved when decoded file results enter the process-owned heap.
 %%   - `list_dir/1` order is unspecified, so the test sorts both sides.
 %%
 %% OTP citations (no fabrication -- verified against the 29.0.1 source tree):

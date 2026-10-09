@@ -930,7 +930,7 @@ mod resume_tests {
         assert!(selected.contains("TrapCompletion::Resume"));
         assert!(selected.contains("Box<dyn ResumeRecipe + Send>"));
         assert!(selected.contains("CancelOnDrop"));
-        for forbidden in ["TrapResult", "Result<Term", "ExecutionWord", "block_on"] {
+        for forbidden in ["TrapResult", "ExecutionWord", "block_on"] {
             assert!(
                 !selected.contains(forbidden),
                 "selected completion holder must not contain {forbidden}"

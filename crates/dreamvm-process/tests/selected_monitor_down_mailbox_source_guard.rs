@@ -81,7 +81,6 @@ fn demonitor_flush_is_allocation_free_and_exact_current_only() {
         "Vec::",
         "ExecutionWord",
         "OwnedTerm",
-        "ReprView",
         ".view(",
     ] {
         assert!(

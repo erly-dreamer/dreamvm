@@ -5174,7 +5174,7 @@ fn inline_module_value(module: &DreamModule, value: &ModuleValue) -> Result<Term
     })
 }
 
-/// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
+/// LIT_FLAG: high bit selects a portable literal material reference.
 const LIT_FLAG: u64 = MATERIAL_LITERAL_FLAG;
 const Y_REG_FLAG: u64 = 1 << 62;
 
@@ -6289,10 +6289,9 @@ fn emit_materialize_typed_y_frame(
     );
 }
 
-/// Byte offset of `JitFrame.x_regs` (the `*mut Term` X-register slab base), for
-/// the Tier-2 fixnum fast path to load an operand's tagged word inline (no shim).
-/// `#[repr(C)]` on the frame + `#[repr(transparent)]` on `Term` make the resulting
-/// `load.i64` at an 8-byte stride a sound read of the tagged word.
+/// Byte offset of the historical frame's X-register address field. Object
+/// inspection models tagged-word loads at an eight-byte stride. This data-only
+/// ABI description does not authorize a runtime pointer or generated entry.
 const X_REGS_OFFSET: i32 =
     std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, x_regs) as i32;
 
@@ -10511,7 +10510,7 @@ fn emit_instrs(
 
             // `select_tuple_arity {src, fail, [(arity, label)]}` -- a multi-way
             // branch on a tuple's arity. Mirrors `SelectVal`: the case arities
-            // are retained as `Term::int(arity)` so the shared `(Term, u32)`
+            // are retained as portable ETF integers so the shared `(Term, u32)`
             // material/decode machinery applies; the shim returns the matching label
             // (or `fail`), then the same dispatch chain branches on it. View-only
             // (reads the tuple arity, no element access) -> no GC safepoint.
@@ -14482,7 +14481,7 @@ fn emit_fixnum_arith(
         // (checked_mul overflow) branch and builds the full bignum. On no
         // overflow the i64 product goes to `store_int`, which boxes it as a
         // fixnum or (for an i61 < p <= i64 product) a bignum, matching eval's
-        // `Some` branch (`Term::from(i64)`).
+        // `Some` branch with canonical integer construction.
         InspectionIntegerOpcode::Mul => {
             let lo = builder.ins().imul(va, vb);
             let hi = builder.ins().smulhi(va, vb);
@@ -14510,7 +14509,7 @@ fn emit_fixnum_arith(
         // not overflow i64); `va op vb` on i64 is still the exact two's-complement
         // result and `emit_store_int`/the flush promotes it to a bignum if it
         // exceeds fixnum range -- byte-identical to `InspectionIntegerOpcode::eval`'s
-        // `Term::from(a & b)` (which likewise never overflows i64). This is why
+        // canonical integer result (which likewise never overflows i64). This is why
         // the interpreter's InspectionIntegerOpcode added band/bor/bxor but deliberately left
         // bsl/bsr out (a shift CAN grow without bound).
         InspectionIntegerOpcode::Band => builder.ins().band(va, vb),

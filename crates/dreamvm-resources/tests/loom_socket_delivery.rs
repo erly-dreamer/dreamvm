@@ -42,9 +42,9 @@
 use std::sync::mpsc;
 
 use dreamvm_resources::socket_delivery::{
-    self, ActiveMode, SocketDeliveryRegistry, SocketKind, SocketMessage,
+    self, ActiveMode, SocketDeliveryRegistry, SocketIdentity, SocketKind, SocketMessage,
 };
-use dreamvm_term::{Pid, Term, VmIdentityDomain};
+use dreamvm_term::{Pid, VmIdentityDomain};
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,12 +58,9 @@ fn test_pid(domain: &VmIdentityDomain, n: u32) -> Pid {
     domain.mint_pid(n, 0).expect("valid local test pid")
 }
 
-/// A `Term` that stands in for a socket resource handle.
-///
-/// `SocketDeliveryRegistry` does not inspect the term; it carries it through
-/// to `PendingDelivery::socket_term`. An atom is the cheapest stand-in.
-fn dummy_socket_term() -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(b"socket_handle").expect("valid atom"))
+/// A canonical socket identity from this registry's VM domain.
+fn dummy_socket_identity(registry: &SocketDeliveryRegistry) -> SocketIdentity {
+    SocketIdentity::Port(registry.identity_domain().mint_port(1).expect("valid port"))
 }
 
 #[test]
@@ -100,7 +97,11 @@ fn concurrent_register_and_drain_delivers_exactly_once() {
         // Thread A: register + arm the pre-loaded channel.
         let h_a = loom::thread::spawn(move || {
             let id = reg_a
-                .register(owner_a.clone(), dummy_socket_term(), SocketKind::Tcp)
+                .register(
+                    owner_a.clone(),
+                    dummy_socket_identity(&reg_a),
+                    SocketKind::Tcp,
+                )
                 .expect("local owner");
             reg_a.arm(id, ActiveMode::True, owner_a, Some(rx));
         });
@@ -150,12 +151,12 @@ fn concurrent_register_yields_distinct_ids() {
 
         let h_a = loom::thread::spawn(move || {
             reg_a
-                .register(owner_a, dummy_socket_term(), SocketKind::Tcp)
+                .register(owner_a, dummy_socket_identity(&reg_a), SocketKind::Tcp)
                 .expect("local owner")
         });
         let h_b = loom::thread::spawn(move || {
             reg_b
-                .register(owner_b, dummy_socket_term(), SocketKind::Ssl)
+                .register(owner_b, dummy_socket_identity(&reg_b), SocketKind::Ssl)
                 .expect("local owner")
         });
 
@@ -204,7 +205,11 @@ fn historical_socket_delivery_follows_owner_across_migration_residency_flip() {
         let (tx, rx) = mpsc::channel::<SocketMessage>();
         tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
         let id = registry
-            .register(owner.clone(), dummy_socket_term(), SocketKind::Tcp)
+            .register(
+                owner.clone(),
+                dummy_socket_identity(&registry),
+                SocketKind::Tcp,
+            )
             .expect("local owner");
         registry.arm(id, ActiveMode::True, owner.clone(), Some(rx));
 

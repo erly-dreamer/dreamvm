@@ -213,8 +213,8 @@ fn selected_is_atom_exception<'call>(
 // ---------------------------------------------------------------------------
 // The rest of the is_<type>/1 family
 //
-// Same shape: delegate to `Term::is_*`; never raise. Backed by the same
-// `Repr` discriminants the IR-level guard tests use, so a BIF call from
+// Same shape: inspect the borrow-only lexical term class. The IR-level guard
+// tests use the same BEAM-visible families, so a BIF call from
 // outside a guard (e.g. queue.erl's `is_queue(Q) when is_list(R), is_list(F)`
 // where the compiler emits a BIF call rather than a guard test) sees the
 // same answer as a guard.
@@ -930,12 +930,9 @@ fn selected_is_boolean_exception<'call>(
 /// `erlang:is_bitstring/1` -- `true` for any bitstring (byte-aligned binary or
 /// sub-byte bitstring). This is the superset of `is_binary/1`.
 ///
-/// `is_binary/1` returns `true` only for whole-byte values (`Repr::Binary`);
-/// `is_bitstring/1` returns `true` for both `Repr::Binary` and
-/// `Repr::BitBinary` (sub-byte). Under the canonical-repr invariant a
-/// `Repr::BitBinary` is always genuinely sub-byte (a byte-aligned view is
-/// demoted to `Repr::Binary` by `Term::bitstring`), so these two BIFs diverge
-/// exactly on sub-byte values -- which is the correct OTP behaviour.
+/// Both predicates inspect the canonical binary bit length. `is_binary/1`
+/// accepts only whole-byte values; `is_bitstring/1` also accepts sub-byte
+/// values. They differ exactly on non-byte-aligned bit lengths, matching OTP.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1` (line 209).
 /// Probed on OTP 29.0.5: `is_bitstring(<<5:3>>) = true`, `is_binary(<<5:3>>) = false`.
@@ -1138,7 +1135,7 @@ fn selected_is_integer_3_exception<'call>(
 ///
 /// DREAM's immediate integer representation is wider, so BIFs whose contract
 /// tests OTP's `is_small` predicate must apply these numeric bounds rather
-/// than relying on [`dreamvm_term::ReprView::Int`] alone.
+/// than relying on the immediate execution-word encoding alone.
 const OTP_SMALL_MIN: i64 = -(1_i64 << 59);
 const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
 

@@ -44,7 +44,7 @@
 //!   written by `set_cookie/2` and read by `get_cookie/1`.
 //!
 //! The cookie values are stored as `String`; BIFs round-trip them through
-//! atom intern to produce `Term::atom(...)`.
+//! the original VM atom registry and publish through the caller destination.
 //!
 //! ## Zero-length cookie
 //!

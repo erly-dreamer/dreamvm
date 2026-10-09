@@ -7,7 +7,7 @@ license.workspace = true
 description = "Native resource lifecycles and VM-owned coordination for DREAM"
 
 # `ErasedResource` and `ResourceRef` live in dreamvm-term so
-# `Repr::Resource(ResourceRef)` does not invert the layer graph. This crate
+# resource-bearing semantic documents do not invert the layer graph. This crate
 # implements the erased contract for `ResourceInner<T>` and re-exports the
 # handle as part of its public resource API.
 [features]

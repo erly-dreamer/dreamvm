@@ -1,20 +1,15 @@
-//! N3 regression guard: `ssl_pem_cache:init/1` must not badarg under the
-//! tagged-`Term` rep.
+//! Regression guard: `ssl_pem_cache:init/1` must accept boxed native time.
 //!
-//! The phase5 Phoenix-boot acceptance test regressed at the N3 commit (the
-//! `Term` -> tagged `u64` flip, ADR 0013): `application:ensure_all_started(ssl)`
-//! failed because `ssl_pem_cache:init/1` raised `badarg`.
+//! Historically, the tagged-word migration exposed an integer projection bug:
+//! `application:ensure_all_started(ssl)` failed because the conversion helper
+//! accepted only immediate integers and rejected an i64-range boxed bignum.
+//! The retired representation-view names are not part of the current API.
 //!
 //! `ssl_pem_cache:init/1` (OTP 29.0.5, `lib/ssl/src/ssl_pem_cache.erl`) ends
 //! with `erlang:convert_time_unit(os:system_time(), native, second)`.
-//! `os:system_time()` returns native-unit (nanosecond) wall-clock time --
-//! ~1.78e18 as of 2025. Under the tagged rep an `i64` outside the i61 immediate
-//! range (`> 1 << 60`, ~1.15e18) is stored as a boxed bignum and viewed as
-//! `ReprView::BigInt`, not `ReprView::Int`. `erlang:convert_time_unit/3` matched
-//! only `ReprView::Int` on its `Time` argument, so it badarg'd on the boxed
-//! native-time value. The fix accepts an i64-range bignum there
-//! (`stdlib.rs::time_int_arg`), per the same ADR-0013 pattern already used by
-//! `counters.rs::int_arg`.
+//! Native nanosecond wall-clock values exceed the immediate integer range.
+//! The canonical integer projection must accept them whether their physical
+//! representation is immediate or a boxed bignum.
 //!
 //! These probes compile real OTP-targeted `.beam` bytes via the selected
 //! `erlc` and run them on a booted scheduler (ADR 0008). They skip cleanly when
@@ -129,7 +124,7 @@ fn run_probe(name: &str, src: &str) -> String {
 /// (the small-int ceiling) yet well within i64 range -- exactly the shape of an
 /// `os:system_time()` native-time value.
 ///
-/// Pre-fix (`ReprView::Int`-only match) this raises `badarg` and the probe
+/// The historical immediate-only conversion raises `badarg` and the probe
 /// returns the `badarg` atom; post-fix it returns `pass`.
 #[test]
 fn n3_convert_time_unit_accepts_large_native_time() {
@@ -196,7 +191,7 @@ fn n3_ssl_pem_cache_init_primitive_walk() {
     let out = run_probe("pem_walk", src);
     assert_eq!(
         out, "all_pass",
-        "a ssl_pem_cache:init/1 primitive badarg'd under the tagged-Term rep; \
+        "a ssl_pem_cache:init/1 primitive rejected boxed native time; \
          first failure: {out}"
     );
 }
