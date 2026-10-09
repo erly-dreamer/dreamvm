@@ -34,6 +34,13 @@ owner lease, result shape, and PID domain; a capacity miss returns the
 unmodified prepared plan. The ordinary moving installer still requires its
 complete root cohort.
 
+Sealed cons-only results beyond the fixed cons specialization use the existing
+generic term-tail writer when vacant capacity fits. That writer already admits
+cons children in mixed plans and prepares every word and start before the
+single publication. A capacity miss retains the same prepared plan for the
+ordinary complete-root growth path; fitting results preserve all prior roots
+and their owner allocation.
+
 Fitting sealed term tails admit normalized BigInt nodes through the existing
 typed cold descriptor writer. Exact limb storage, cold slots, record extents,
 placements and output words prepare before the single vacant-tail publication.

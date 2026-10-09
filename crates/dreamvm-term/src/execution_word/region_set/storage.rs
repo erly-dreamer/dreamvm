@@ -111,27 +111,27 @@ use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot, Portab
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlMessage, LexicalSocketField,
-    LexicalSocketIovPrefix,
-    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor, OwnedSemanticPairProgress,
-    PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
-    PersistentMapObservation, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
-    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
-    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
-    PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
-    PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
-    PreparedSemanticOperation, ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
-    SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality,
-    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
+    LexicalSocketIovPrefix, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor,
+    OwnedSemanticPairProgress, PersistentMapCensusScratchReport,
+    PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
+    PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
+    PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotRole,
+    PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute,
+    PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
+    PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
+    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
+    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticObjectHeader,
+    SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
     SemanticWorkspaceScratchBudget, SocketPersistentObject, compare_scalars, hash_scalar,
     lexical_atom_map_scalar, lexical_binary_bit_len, lexical_bounded_map_field,
     lexical_bounded_persistent_root, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
     lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
     lexical_project_iodata, lexical_project_persistent_iodata, lexical_socket_address,
     lexical_socket_controls, lexical_socket_iov_prefix, lexical_visit_persistent_list,
-    lexical_visit_projected_list,
-    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
-    semantic_equal_prepared_operation, semantic_hash_prepared_operation, socket_persistent_field,
-    socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
+    lexical_visit_projected_list, scalar_equal_with, scalar_rank,
+    semantic_compare_prepared_operation, semantic_equal_prepared_operation,
+    semantic_hash_prepared_operation, socket_persistent_field, socket_persistent_header,
+    socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -26974,12 +26974,7 @@ impl RegionSetOwner {
         plan: &mut PreparedTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        if (!plan.nodes.is_empty()
-            && plan
-                .nodes
-                .iter()
-                .all(|node| matches!(node, TermBuildNode::Cons { .. })))
-            || plan.active_writable_alias.is_some()
+        if plan.active_writable_alias.is_some()
             || !plan.nodes.iter().all(|node| {
                 matches!(
                     node,
@@ -82242,6 +82237,84 @@ mod tests {
                     })
                     .unwrap()
                     .unwrap();
+            })
+            .unwrap();
+        // Longer sealed cons results use the same generic tail writer. A
+        // capacity miss preserves the plan and every source before growth.
+        let count = (LiveB5Source::open(&owner)
+            .unwrap()
+            .descriptor
+            .young_capacity
+            / 2
+            + 1)
+        .max(65);
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let mut tail = builder.existing(roots.get(0).unwrap())?;
+            for index in (0..count).rev() {
+                let head = builder.small(i64::try_from(index).unwrap())?;
+                tail = builder.cons(head, tail)?;
+            }
+            builder.select_result(tail)
+        })
+        .unwrap();
+        assert!(!plan.is_bounded_cons_build());
+        let plan = plan
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                1,
+            )
+            .unwrap();
+        let before = owner_projection_state(&owner);
+        let plan =
+            match owner.try_install_prepared_term_tail_build(&domain.lease, &[first], plan, base) {
+                Ok(Err(plan)) => plan,
+                _ => panic!("the complete long cons plan survives its capacity miss"),
+            };
+        assert_eq!(owner_projection_state(&owner), before);
+        let source = LiveB5Source::open(&owner).unwrap();
+        let capacity = source.descriptor.young_len + count * 2;
+        let old_capacity = source.descriptor.old_capacity;
+        let cold_capacity = source.descriptor.cold_capacity;
+        drop(source);
+        let grown = owner
+            .grow_stopped(
+                Box::new([first, preserved_old, tuple.exported_root]),
+                B5Growth {
+                    young_capacity: capacity,
+                    old_capacity,
+                    cold_capacity,
+                },
+            )
+            .unwrap_or_else(|_| panic!("reserve genuine capacity for the retained cons plan"));
+        let mut owner = grown.owner;
+        let first = grown.roots[0];
+        let unselected = grown.roots[1];
+        let before = owner.root_scan_identity(&domain.lease).unwrap();
+        let allocation = owner.live_base_and_layout().unwrap();
+        let appended =
+            match owner.try_install_prepared_term_tail_build(&domain.lease, &[first], plan, base) {
+                Ok(Ok(commit)) => commit,
+                _ => panic!("a long sealed cons result fits the original generic tail"),
+            };
+        assert_eq!(owner.live_base_and_layout().unwrap(), allocation);
+        assert!(before.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+        assert!(appended.rewritten_existing_roots.is_none());
+        owner.shallow_validate_root_word(&before, first).unwrap();
+        owner
+            .shallow_validate_root_word(&before, unselected)
+            .unwrap();
+        assert_eq!(appended.constructed_objects, count);
+        assert_eq!(appended.replacement_young_binary_words, 71);
+        assert_eq!(appended.replacement_old_binary_words, 83);
+        owner
+            .with_owner_term_ref(appended.exported_root, |list| {
+                assert_eq!(
+                    list.visit_list(count + 9, |_| true).unwrap(),
+                    RegionSetListVisit::Proper {
+                        elements: count + 9
+                    }
+                );
             })
             .unwrap();
         owner.close();
