@@ -491,8 +491,10 @@ without scanning unrelated table objects.
 
 Ordered navigation and select/fold cursors borrow the original table's static
 physical path through the same selected holder. Ordinary ordered read queries
-qualify the cached top key before root search; mutation queries invalidate the
-seat instead. Capacity refusal retains the original request and candidate,
+qualify the cached top key before root search; insert/delete queries invalidate
+the seat instead. Update validation uses uncached root search and leaves the
+static path intact until successful immutable publication. Capacity refusal
+retains the original request and candidate,
 and comparison yield retains the path and whole immutable tree. Completed or
 cancelled holders release the seat through their existing postlease source
 retirement, without lending process words to the table publication.

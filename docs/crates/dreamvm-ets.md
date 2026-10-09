@@ -76,9 +76,11 @@ path, matching OTP's static `get_any_stack` seat. First/last, next/previous,
 slot and select/fold traversals borrow that seat only at the exact generation
 and root; concurrent calls use uncached paths. Ordinary reads first compare
 its retained top key and otherwise search the root without replacing the
-path. Mutation search invalidates the original seat, including an in-flight
-borrower, before changing topology. The original holder restores only a still
-valid path; stale coordinates and their retained whole-tree source retire
+path. Insert/delete search invalidates the original seat, including an
+in-flight borrower, before changing topology. Update search follows OTP's
+uncached `find_node2` route without clearing the path before validation;
+successful immutable publication invalidates the replaced root. The original
+holder restores only a still valid path; stale coordinates and their retained whole-tree source retire
 after the resident lease. No second table or comparator-sorted index exists.
 
 `rename/2` changes the one current name in table metadata. The registry

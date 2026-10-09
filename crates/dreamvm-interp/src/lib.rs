@@ -27911,7 +27911,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.stage = if let Some(ordered) = table.ordered() {
                     ResidentEtsStage::OrderedCandidates {
                         table: Arc::clone(&table),
-                        step: ordered.snapshot().mutation_query(),
+                        step: ordered.snapshot().query(),
                     }
                 } else {
                     ResidentEtsStage::Hash { table }
@@ -70248,6 +70248,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     )));
                                 }
                             }
+                        } else if matches!(
+                            operation,
+                            ResidentEtsOperation::UpdateCounter
+                                | ResidentEtsOperation::UpdateCounterDefault
+                                | ResidentEtsOperation::UpdateElement
+                                | ResidentEtsOperation::UpdateElementDefault
+                        ) {
+                            // OTP find_node2 does not consume or invalidate the
+                            // static path before an update's arguments succeed.
+                            snapshot.query()
                         } else {
                             snapshot.mutation_query()
                         };

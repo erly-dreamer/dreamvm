@@ -1838,6 +1838,39 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_static_path_cannot_return_after_table_clear() {
+        let domain = VmIdentityDomain::new();
+        let table = ResidentEtsOrderedTable::new(TableId(11), domain.clone());
+        let zero = ResidentEtsOrderedStoreVersion::new(domain.clone());
+        let one = insert(&zero, &[], 2, 20);
+        let two = insert(&one, &[Ordering::Less], 1, 10);
+        table.publication.write().unwrap().version = two;
+        let snapshot = table.snapshot();
+        let mut cursor = snapshot.begin_navigation_objects(false).unwrap();
+        assert_eq!(
+            cursor.next().unwrap().unwrap().as_portable_small(),
+            Some(10)
+        );
+        // A second caller cannot borrow or replace the active static seat.
+        let independent = snapshot.traversal(true).unwrap();
+        assert!(independent.seat.is_none());
+        let mut empty = Some(ResidentEtsOrderedStoreVersion::new(domain));
+        let retired = table.commit_clear(&snapshot, &mut empty).unwrap();
+        assert_eq!(
+            cursor.next().unwrap().unwrap().as_portable_small(),
+            Some(20)
+        );
+        drop(cursor);
+        let current = table.snapshot().traversal(true).unwrap();
+        assert!(current.nodes.is_empty());
+        assert!(current.root.is_none());
+        assert!(current.seat.is_some());
+        drop(current);
+        drop(independent);
+        drop(retired);
+    }
+
+    #[test]
     fn ordered_routes_path_copy_and_rebalance_without_mutating_sources() {
         let zero = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
         let one = insert(&zero, &[], 2, 20);
