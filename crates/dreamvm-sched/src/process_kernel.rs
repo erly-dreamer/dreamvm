@@ -47784,19 +47784,101 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port
                     }
                 };
-                dreamvm_port::invoke_resident_port_call(
-                    ResidentPortCall::GetData { port },
+                match dreamvm_port::invoke_resident_port_call(
+                    ResidentPortCall::GetData { port: port.clone() },
                     port_table,
                     handle,
-                )
-                .map_err(|error| match error {
-                    ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
-                        ResidentStatelessBifFailure::Dispatch
+                ) {
+                    Ok(plan) => plan,
+                    Err(ResidentPortCallError::Badarg) => {
+                        // OTP port_get_data raises badarg for a closed Port;
+                        // inet_db:lookup_socket catches that original exception.
+                        let prepared = (|| {
+                            let request = pending_request.as_ref();
+                            let (module, function, arity) =
+                                task.interp.direct_port_exception_origin(request)?;
+                            let mut selected = Vec::new();
+                            selected
+                                .try_reserve_exact(arity)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            for index in 0..arity {
+                                selected.push(
+                                    task.interp
+                                        .prepare_direct_port_argument_pin(request, index)?
+                                        .pin(heap_scope)?,
+                                );
+                            }
+                            let (exception, incident) = self.build_running_selected_exception(
+                                task,
+                                heap_scope,
+                                dreamvm_bif_traits::ExceptionSpec::Badarg,
+                                None,
+                                selected,
+                                module,
+                                function,
+                                arity,
+                                false,
+                                false,
+                            )?;
+                            Ok::<_, ResidentStatelessBifFailure>((exception, incident))
+                        })();
+                        let (exception, incident) = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(
+                                ResidentStatelessBifFailure::RootInventory
+                                | ResidentStatelessBifFailure::TerminalInstall,
+                            ) => {
+                                return Ok(RunningSelectedPortSettlement::Retry {
+                                    request: pending_request.take().restore_recipe(
+                                        ResidentPortCallRecipe::GetData {
+                                            target: dreamvm_interp::ResidentPortTarget::Port(port),
+                                        },
+                                    ),
+                                });
+                            }
+                            Err(failure) => return Err(failure),
+                        };
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((ResidentStatelessBifFailure::TerminalInstall, request)) => {
+                                report_running_resident_stateless_build_retirement(
+                                    incident,
+                                    "direct-port-get-data-error",
+                                );
+                                return Ok(RunningSelectedPortSettlement::Retry {
+                                    request: request.restore_recipe(
+                                        ResidentPortCallRecipe::GetData {
+                                            target: dreamvm_interp::ResidentPortTarget::Port(port),
+                                        },
+                                    ),
+                                });
+                            }
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                report_running_resident_stateless_build_retirement(
+                                    incident,
+                                    "direct-port-get-data-error",
+                                );
+                                return Err(failure);
+                            }
+                        };
+                        task.interp.finish_direct_port_exception(armed, exception);
+                        report_running_resident_stateless_build_retirement(
+                            incident,
+                            "direct-port-get-data-error",
+                        );
+                        return Ok(RunningSelectedPortSettlement::Continue);
                     }
-                    ResidentPortCallError::SystemLimit => {
-                        ResidentStatelessBifFailure::TerminalInstall
+                    Err(ResidentPortCallError::Notsup) => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
                     }
-                })?
+                    Err(ResidentPortCallError::SystemLimit) => {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                }
             }
             ResidentPortCallRecipe::Close { target } => {
                 let handle = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?;

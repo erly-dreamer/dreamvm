@@ -60,6 +60,10 @@
 //!   `port_command/2`, `port_close/1`, `port_info/1,2`, and the `Port !
 //!   Message` operation.
 //!
+//! Erlang `port_get_data/1` raises `badarg` for a closed Port. The loaded
+//! `inet_db:lookup_socket/1` wrapper translates that exception to
+//! `{error, closed}` for classic sockets.
+//!
 //! # Related crates
 //!
 //! `dreamvm-bif-inet` owns classic and modern network socket ports.

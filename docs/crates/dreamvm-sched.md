@@ -200,6 +200,11 @@ before detaching data or exit reasons. The original caller materialization
 seat retains request and roots while the same Home FIFO owns the admitted
 call. Local callers use that FIFO too; completed terminals never recheck
 current membership or replay an effect after destination refusal.
+When `port_get_data/1` has no remaining Live Home, its lower missing-Port
+`Badarg` remains a public exception. The caller's original argument pins and
+complete root inventory build that exception; preparation refusal retains the
+same lexical request. A semantic closed Port is not a settlement invariant
+failure. This preserves the loaded `inet_db:lookup_socket/1` closed result.
 
 Classic birth cancellation withdraws the original cold purpose before Task
 close. It aborts the original worker, removes only its derived weak row using
