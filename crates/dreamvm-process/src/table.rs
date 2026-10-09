@@ -11739,6 +11739,85 @@ impl ProcessState {
 
     /// Repost one already-classified exact routed record.
     #[doc(hidden)]
+    /// Repost a notice through its original shared ingress lane.
+    ///
+    /// # Errors
+    /// Returns the untouched notice on admission refusal or receiver closure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn repost_arrival_notice_recovering(
+        &self,
+        home: usize,
+        notice: crate::ArrivalWakeNotice,
+    ) -> Result<(), crate::ArrivalWakeNotice> {
+        let Some(outbox) = &self.cross_sched else {
+            return Err(notice);
+        };
+        let Some(sender) = outbox.arrival_sender(home) else {
+            return Err(notice);
+        };
+        sender.try_send_recovering(notice)?;
+        outbox.record_activity();
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
+        Ok(())
+    }
+
+    /// Repost the original exact PID control without losing refused custody.
+    ///
+    /// # Errors
+    /// Returns the untouched record on admission refusal or receiver closure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn repost_routed_pid_signal_recovering(
+        &self,
+        home: usize,
+        routed: crate::RoutedPidSignal,
+    ) -> Result<(), crate::RoutedPidSignal> {
+        let Some(outbox) = &self.cross_sched else {
+            return Err(routed);
+        };
+        let Some(sender) = outbox
+            .routed_senders
+            .as_ref()
+            .and_then(|senders| senders.get(home))
+        else {
+            return Err(routed);
+        };
+        sender.try_send_recovering(routed)?;
+        outbox.record_activity();
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
+        Ok(())
+    }
+
+    /// Route one original rootless control, retaining it on admission refusal.
+    ///
+    /// # Errors
+    /// Returns the untouched control on admission refusal or receiver closure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn route_control_to_home_recovering(
+        &self,
+        home: usize,
+        signal: CrossSchedSignal,
+    ) -> Result<(), CrossSchedSignal> {
+        let Some(outbox) = &self.cross_sched else {
+            return Err(signal);
+        };
+        let Some(sender) = outbox.senders.get(home) else {
+            return Err(signal);
+        };
+        sender.try_send_recovering(signal)?;
+        outbox.record_activity();
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
+        Ok(())
+    }
+
     pub fn repost_routed_pid_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
@@ -14832,6 +14911,85 @@ impl ProcessTable {
     /// record. The scheduler receiver may call it only after classifying the
     /// carried observation against the current arrival cell.
     #[doc(hidden)]
+    /// Repost a notice through its original shared ingress lane.
+    ///
+    /// # Errors
+    /// Returns the untouched notice on admission refusal or receiver closure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn repost_arrival_notice_recovering(
+        &self,
+        home: usize,
+        notice: crate::ArrivalWakeNotice,
+    ) -> Result<(), crate::ArrivalWakeNotice> {
+        let Some(outbox) = &self.cross_sched else {
+            return Err(notice);
+        };
+        let Some(sender) = outbox.arrival_sender(home) else {
+            return Err(notice);
+        };
+        sender.try_send_recovering(notice)?;
+        outbox.record_activity();
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
+        Ok(())
+    }
+
+    /// Repost the original exact PID control without losing refused custody.
+    ///
+    /// # Errors
+    /// Returns the untouched record on admission refusal or receiver closure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn repost_routed_pid_signal_recovering(
+        &self,
+        home: usize,
+        routed: crate::RoutedPidSignal,
+    ) -> Result<(), crate::RoutedPidSignal> {
+        let Some(outbox) = &self.cross_sched else {
+            return Err(routed);
+        };
+        let Some(sender) = outbox
+            .routed_senders
+            .as_ref()
+            .and_then(|senders| senders.get(home))
+        else {
+            return Err(routed);
+        };
+        sender.try_send_recovering(routed)?;
+        outbox.record_activity();
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
+        Ok(())
+    }
+
+    /// Route one original rootless control, retaining it on admission refusal.
+    ///
+    /// # Errors
+    /// Returns the untouched control on admission refusal or receiver closure.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn route_control_to_home_recovering(
+        &self,
+        home: usize,
+        signal: CrossSchedSignal,
+    ) -> Result<(), CrossSchedSignal> {
+        let Some(outbox) = &self.cross_sched else {
+            return Err(signal);
+        };
+        let Some(sender) = outbox.senders.get(home) else {
+            return Err(signal);
+        };
+        sender.try_send_recovering(signal)?;
+        outbox.record_activity();
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
+        Ok(())
+    }
+
     pub fn repost_routed_pid_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;

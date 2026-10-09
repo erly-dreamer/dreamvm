@@ -1,5 +1,16 @@
 # dreamvm-sched
 
+Fired receive timeouts remain owned by the original arming wheel until one
+current-home control admission succeeds. The receiving owner compares and
+clears the exact retained timer Ref before recording the resume IP; duplicate
+or canceled controls cannot produce another timeout. Moving routes retain
+notices and controls at their original inbox heads, and superseded arrival
+notices restamp the same canonical ingress before forwarding to the actual
+home. Consumer claim refusal returns the notice to that same head. Eager
+receive-timer cancellation on a moved owner still needs source-preserving
+original-wheel admission before production movement can be enabled.
+
+
 Resident-body boxing and original BEAM Task admission enter the original
 scheduler VM's Processes allocation category, including admission outside a
 VM drive or under another VM's context. Registry attachment qualifies that

@@ -1,5 +1,11 @@
 # dreamvm-process
 
+Recovering arrival-notice, exact PID-control and rootless-control reposting
+reuse the installed scheduler queues. Admission failure returns original
+custody; successful admission publishes once before waking the selected home.
+These routing operations grant no resident or timer-wheel ownership.
+
+
 The distributed-spawn option continuation and selected effect share one
 transferable ticket state. Its mutex serializes only the parsing, completed
 and canceled transitions; detached roles leave that guard before publication

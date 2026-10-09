@@ -89855,7 +89855,38 @@ impl ProcessKernel {
         }
     }
 
-    fn settle_selected_receive_timeout(&mut self, target: &DreamPid, timer_ref: &DreamRef) -> bool {
+    pub(crate) fn settle_selected_receive_timeout(
+        &mut self,
+        target: &DreamPid,
+        timer_ref: &DreamRef,
+    ) -> bool {
+        match self.state.pid_directory_handle().resolve_route(target) {
+            Ok(route) => match route.state() {
+                dreamvm_process::ResolvedPidRouteState::Moving { .. } => return false,
+                dreamvm_process::ResolvedPidRouteState::PendingSpawn { home }
+                | dreamvm_process::ResolvedPidRouteState::Active { home } => {
+                    if self
+                        .state
+                        .cross_sched_home()
+                        .is_some_and(|local| local != home)
+                    {
+                        return self.state.route_control_to_home_recovering(
+                            home,
+                            dreamvm_resources::cross_sched::CrossSchedSignal::SelectedReceiveTimeout {
+                                target: target.clone(), timer_ref: timer_ref.clone(),
+                            },
+                        ).is_ok();
+                    }
+                }
+            },
+            Err(dreamvm_process::PidMigrationError::RoutesDisabled) => {}
+            Err(
+                dreamvm_process::PidMigrationError::NotLive
+                | dreamvm_process::PidMigrationError::StaleGeneration
+                | dreamvm_process::PidMigrationError::ForeignPid,
+            ) => return true,
+            Err(_) => return false,
+        }
         let present = self.contains_resident(target);
         match self.with_rescheduled_resident_mut(target, |process| {
             if process.receive_timer.as_ref() != Some(timer_ref) {
@@ -101966,6 +101997,30 @@ mod tests {
                 .is_none(),
             "a retired exact pid has no summary"
         );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn selected_receive_timeout_compares_original_ref_and_settles_once() {
+        let mut kernel = claimed_kernel();
+        let owner = kernel.spawn_resident(SpawnOpts::default());
+        kernel.arm_receive_timer(&owner, dreamvm_timer::now_ms() + 1000, 17);
+        let timer_ref = kernel
+            .with_resident(&owner, |process| process.receive_timer.clone())
+            .flatten()
+            .unwrap();
+        let foreign_ref = kernel.state().timers().reserve_selected_ref();
+        assert!(kernel.settle_selected_receive_timeout(&owner, &foreign_ref));
+        assert_eq!(
+            kernel
+                .with_resident(&owner, |process| process.receive_timer.clone())
+                .flatten(),
+            Some(timer_ref.clone())
+        );
+        assert!(kernel.settle_selected_receive_timeout(&owner, &timer_ref));
+        assert_eq!(kernel.take_receive_timeout_resume_ip(&owner), Some(17));
+        assert!(kernel.settle_selected_receive_timeout(&owner, &timer_ref));
+        assert_eq!(kernel.take_receive_timeout_resume_ip(&owner), None);
     }
 
     #[cfg(feature = "beam")]

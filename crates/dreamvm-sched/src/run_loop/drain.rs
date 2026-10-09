@@ -2320,8 +2320,7 @@ impl Scheduler {
             self.work_observation.record_cross_home_process_signal();
             self.apply_arrival_notice(notice);
         }
-        let routed = self.io.routed_pid_inbox_rx.drain();
-        for signal in routed {
+        if let Some(signal) = self.io.routed_pid_inbox_rx.take_front() {
             applied = true;
             #[cfg(feature = "test-observability")]
             self.authority_observation.record_wake_drain();
@@ -2347,22 +2346,52 @@ impl Scheduler {
             PidRouteRelation::Superseded { current } => match notice.restamp(current) {
                 Ok(notice) => notice,
                 Err(notice) => {
-                    self.retire_arrival_notice(notice);
+                    self.io.arrival_inbox_rx.restore_front(notice);
                     return;
                 }
             },
+            PidRouteRelation::UnexpectedMoving => {
+                self.io.arrival_inbox_rx.restore_front(notice);
+                return;
+            }
             PidRouteRelation::NotLive
             | PidRouteRelation::StaleGeneration
             | PidRouteRelation::StaleProducer
             | PidRouteRelation::FutureEpoch
-            | PidRouteRelation::CorruptTransition
-            | PidRouteRelation::UnexpectedMoving => {
+            | PidRouteRelation::CorruptTransition => {
                 self.retire_arrival_notice(notice);
                 return;
             }
         };
-        let Some(claim) = notice.into_owner_claim() else {
+        let Some(home) = Self::resolved_route_home(notice.route()) else {
+            self.io.arrival_inbox_rx.restore_front(notice);
             return;
+        };
+        if self
+            .kernel
+            .state()
+            .cross_sched_home()
+            .is_some_and(|local| local != home)
+        {
+            if let Err(notice) = self
+                .kernel
+                .state()
+                .repost_arrival_notice_recovering(home, notice)
+            {
+                self.io.arrival_inbox_rx.restore_front(notice);
+            }
+            return;
+        }
+        if !self.kernel.contains_resident(notice.route().key().pid()) {
+            self.io.arrival_inbox_rx.restore_front(notice);
+            return;
+        }
+        let claim = match notice.into_owner_claim_recover() {
+            Ok(claim) => claim,
+            Err(notice) => {
+                self.io.arrival_inbox_rx.restore_front(notice);
+                return;
+            }
         };
         self.kernel.with_resident_owner(|owner| {
             dreamvm_process::ResidentOwner::commit_arrival_owner_claim(owner, claim)
@@ -2526,11 +2555,6 @@ impl Scheduler {
                 let (_, signal) = routed.into_parts();
                 let restamped = RoutedPidSignal::new(current, signal)
                     .expect("a classified route advance retains the exact target");
-                // Production can supersede a routed record only when a child
-                // activates PendingSpawn -> Active at the same home, epoch,
-                // and producer. This receiver is therefore the current
-                // physical owner and can apply the freshly classified record
-                // without an allocating repost or a receiver-close race.
                 self.route_classified_pid_signal(restamped, false);
             }
             PidRouteRelation::NotLive => {
@@ -2560,6 +2584,7 @@ impl Scheduler {
                 #[cfg(feature = "test-observability")]
                 self.authority_observation
                     .record_routed_wake_unexpected_moving();
+                self.io.routed_pid_inbox_rx.restore_front(routed);
             }
         }
     }
@@ -2574,8 +2599,14 @@ impl Scheduler {
                     self.authority_observation.record_routed_wake_unroutable();
                     return;
                 };
-                let posted = self.kernel.state().repost_routed_pid_signal(home, routed);
-                self.record_routed_wake_repost_result(posted);
+                let result = self
+                    .kernel
+                    .state()
+                    .repost_routed_pid_signal_recovering(home, routed);
+                self.record_routed_wake_repost_result(result.is_ok());
+                if let Err(routed) = result {
+                    self.io.routed_pid_inbox_rx.restore_front(routed);
+                }
             } else {
                 #[cfg(feature = "test-observability")]
                 self.authority_observation.record_routed_wake_applied();
@@ -2595,14 +2626,16 @@ impl Scheduler {
             return;
         };
         if observed_home != local_home {
-            let posted = self
+            let result = self
                 .kernel
                 .state()
-                .repost_routed_pid_signal(observed_home, routed);
-            self.record_routed_wake_repost_result(posted);
+                .repost_routed_pid_signal_recovering(observed_home, routed);
+            self.record_routed_wake_repost_result(result.is_ok());
+            if let Err(routed) = result {
+                self.io.routed_pid_inbox_rx.restore_front(routed);
+            }
         } else {
-            #[cfg(feature = "test-observability")]
-            self.authority_observation.record_routed_wake_unroutable();
+            self.io.routed_pid_inbox_rx.restore_front(routed);
         }
     }
 
@@ -2656,36 +2689,84 @@ impl Scheduler {
     /// records and external-completion wakes until the later control cutover.
     /// A record whose target has already exited is a silent no-op.
     pub(crate) fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
-        // A raw PID-targeted record routed to the wrong scheduler is reposted to
-        // the PID's fixed admission home. A single-scheduler VM has no sibling
-        // route, so this guard is inert there.
+        // The original arming wheel handles timer access. Every other control
+        // follows the canonical current PID route and retains custody in Moving.
         if Self::is_forwardable_cross_sched(&signal) {
-            #[cfg(feature = "test-observability")]
-            let is_wake = false;
-            let target_pid = signal.target();
-            if target_pid
-                .local_parts(self.kernel.state().identity_domain())
-                .is_none()
+            match self
+                .kernel
+                .state()
+                .pid_directory_handle()
+                .resolve_route(signal.target())
             {
-                return;
-            }
-            let target = target_pid.clone();
-            if !self.kernel.home_is_local(&target) {
-                // If a sibling owns it, `try_route_cross_sched` enqueues onto
-                // that sibling's inbox. If routing returns false the pid is gone
-                // or remote, preserving OTP's dead-process no-op.
-                //
-                // The forward carries its own wake: `try_route_cross_sched`
-                // pokes the destination's `sched_inbox_notify` on both the
-                // staged-delivery and the raw-control branch, so a parked new
-                // home drains this signal as an event rather than at its next
-                // idle backstop. No second poke belongs here.
-                if self.kernel.try_route_cross_sched(signal) {
-                    #[cfg(feature = "test-observability")]
-                    self.authority_observation
-                        .record_stale_home_forward(is_wake);
+                Ok(route) => match route.state() {
+                    ResolvedPidRouteState::Moving { .. } => {
+                        self.io.sched_inbox_rx.restore_front(signal);
+                        return;
+                    }
+                    ResolvedPidRouteState::PendingSpawn { home }
+                    | ResolvedPidRouteState::Active { home } => {
+                        if self
+                            .kernel
+                            .state()
+                            .cross_sched_home()
+                            .is_some_and(|local| local != home)
+                        {
+                            match self
+                                .kernel
+                                .state()
+                                .route_control_to_home_recovering(home, signal)
+                            {
+                                Ok(()) => {
+                                    #[cfg(feature = "test-observability")]
+                                    self.authority_observation.record_stale_home_forward(false);
+                                }
+                                Err(signal) => self.io.sched_inbox_rx.restore_front(signal),
+                            }
+                            return;
+                        }
+                        if !self.kernel.contains_resident(signal.target()) {
+                            self.io.sched_inbox_rx.restore_front(signal);
+                            return;
+                        }
+                    }
+                },
+                Err(dreamvm_process::PidMigrationError::RoutesDisabled) => {
+                    if signal
+                        .target()
+                        .local_parts(self.kernel.state().identity_domain())
+                        .is_none()
+                    {
+                        return;
+                    }
+                    if !self.kernel.home_is_local(signal.target()) {
+                        let Some(home) =
+                            self.kernel.state().coordination_owner_home(signal.target())
+                        else {
+                            return;
+                        };
+                        match self
+                            .kernel
+                            .state()
+                            .route_control_to_home_recovering(home, signal)
+                        {
+                            Ok(()) => {
+                                #[cfg(feature = "test-observability")]
+                                self.authority_observation.record_stale_home_forward(false);
+                            }
+                            Err(signal) => self.io.sched_inbox_rx.restore_front(signal),
+                        }
+                        return;
+                    }
                 }
-                return;
+                Err(
+                    dreamvm_process::PidMigrationError::NotLive
+                    | dreamvm_process::PidMigrationError::StaleGeneration
+                    | dreamvm_process::PidMigrationError::ForeignPid,
+                ) => return,
+                Err(_) => {
+                    self.io.sched_inbox_rx.restore_front(signal);
+                    return;
+                }
             }
         }
 
@@ -3045,6 +3126,16 @@ impl Scheduler {
     /// on a genuinely dead pid.
     fn apply_local_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         match signal {
+            CrossSchedSignal::SelectedReceiveTimeout { target, timer_ref } => {
+                if !self
+                    .kernel
+                    .settle_selected_receive_timeout(&target, &timer_ref)
+                {
+                    self.io.sched_inbox_rx.restore_front(
+                        CrossSchedSignal::SelectedReceiveTimeout { target, timer_ref },
+                    );
+                }
+            }
             CrossSchedSignal::SelectedTimerInfo { .. } => {
                 unreachable!("selected timer info is consumed by the mailbox publication lane")
             }

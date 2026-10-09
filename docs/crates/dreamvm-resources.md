@@ -1,5 +1,11 @@
 # dreamvm-resources
 
+Selected receive-timeout controls carry only the original PID and canonical
+Ref. Recovering single-value admission uses the existing prepared queue
+segment and returns unchanged custody on allocation or receiver refusal.
+The scheduler retains failed admission in the original FIFO head.
+
+
 The distribution inbox also carries the original native-fiber send receipt.
 Its canonical VM Ref qualifies the exact pending operation without importing a
 process-layer generation type. Fallible single-event admission returns the same

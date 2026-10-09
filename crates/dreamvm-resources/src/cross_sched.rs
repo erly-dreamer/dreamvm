@@ -1016,6 +1016,14 @@ impl Drop for SelectedPortDemonitorAck {
 /// its destination owner before publication.
 #[derive(Debug)]
 pub enum CrossSchedSignal {
+    /// Settle one fired receive timer on the process's current physical owner.
+    /// The original arming wheel remains the cancellation authority.
+    SelectedReceiveTimeout {
+        /// Exact process whose retained receive reference is compared.
+        target: Pid,
+        /// Original canonical timer reference, consumed at most once.
+        timer_ref: Ref,
+    },
     /// Final Port demonitor fence, behind earlier DOWN records on this FIFO.
     SelectedPortDemonitorAck(SelectedPortDemonitorAck),
     /// Access one timer on its arming scheduler after the caller's synchronous
@@ -1266,6 +1274,10 @@ impl CrossSchedSignal {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
+            Self::SelectedReceiveTimeout { target, timer_ref } => {
+                let _: &Pid = target;
+                let _: &Ref = timer_ref;
+            }
             Self::SelectedPortDemonitorAck(ack) => {
                 let _: &SelectedPortDemonitorAck = ack;
             }
@@ -1987,7 +1999,8 @@ impl CrossSchedSignal {
     pub fn target(&self) -> &Pid {
         match self {
             CrossSchedSignal::SelectedTimerAccess { requester, .. } => requester,
-            CrossSchedSignal::SelectedTimerInfo { target, .. } => target,
+            CrossSchedSignal::SelectedTimerInfo { target, .. }
+            | CrossSchedSignal::SelectedReceiveTimeout { target, .. } => target,
             CrossSchedSignal::Send { target, .. }
             | CrossSchedSignal::Link { target, .. }
             | CrossSchedSignal::Unlink { target, .. }
@@ -3794,6 +3807,24 @@ impl<T> Channel<T> {
 }
 
 impl<T> Sender<T> {
+    /// Admit one value into the original queue, retaining it on refusal.
+    ///
+    /// # Errors
+    /// Returns the original value on allocation refusal or receiver closure.
+    pub fn try_send_recovering(&self, value: T) -> Result<(), T> {
+        let mut batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(value),
+        };
+        batch.push_prepared(value);
+        self.commit_prepared(batch).map_err(|batch| {
+            batch
+                .into_entries()
+                .pop()
+                .expect("one selected value remains unpublished")
+        })
+    }
+
     /// Enqueue one value. Never blocks beyond acquiring the lock for a single
     /// `Vec::push`.
     pub fn send(&self, value: T) {
@@ -4283,6 +4314,16 @@ mod tests {
         static DOMAIN: std::sync::OnceLock<dreamvm_term::VmIdentityDomain> =
             std::sync::OnceLock::new();
         DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
+    }
+
+    #[test]
+    fn recovering_send_retains_closed_receiver_value_and_admits_once() {
+        let (sender, receiver) = Channel::new();
+        assert!(sender.try_send_recovering(7).is_ok());
+        assert_eq!(receiver.take_front(), Some(7));
+        assert_eq!(receiver.take_front(), None);
+        drop(receiver);
+        assert_eq!(sender.try_send_recovering(9), Err(9));
     }
 
     #[test]
