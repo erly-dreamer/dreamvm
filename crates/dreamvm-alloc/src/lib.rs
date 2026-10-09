@@ -9,6 +9,8 @@
 #[cfg(feature = "allocation-origin-qualification")]
 mod origin;
 #[cfg(feature = "allocation-origin-qualification")]
+mod origin_index;
+#[cfg(feature = "allocation-origin-qualification")]
 #[allow(unsafe_code)]
 mod provider;
 

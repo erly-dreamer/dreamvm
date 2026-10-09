@@ -8,7 +8,7 @@ description = "Inactive qualification of allocation-origin observation"
 
 [features]
 default = []
-allocation-origin-qualification = []
+allocation-origin-qualification = ["dep:hashbrown", "dep:allocator-api2"]
 
 [lints.rust]
 unsafe_code = "deny"
@@ -17,3 +17,7 @@ missing_docs = "warn"
 [lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
+
+[dependencies]
+hashbrown = { version = "0.17", default-features = false, features = ["allocator-api2"], optional = true }
+allocator-api2 = { version = "0.2.21", optional = true }

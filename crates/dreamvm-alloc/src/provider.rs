@@ -1,34 +1,30 @@
-//! Audited inactive allocation-origin wrapper selected for qualification only.
+//! Audited inactive allocator forwarding kernel.
 //!
-//! Header wrapping is adapted from tracking-allocator 0.4.0 allocator.rs,
-//! copyright its contributors, under MPL-2.0 (LICENSE-MPL-2.0). The original
-//! value owner still controls allocation and final release. Accounting does not
-//! inspect object contents.
-//!
-//! Every successful allocation requests the checked padded header/object layout
-//! from the same inner allocator. The returned pointer remains within that
-//! original allocation. Release subtracts the identical checked offset and
-//! reads only our initialized header before releasing the original base.
-//! Resize uses a distinct allocation and copies only the caller-authorized
-//! minimum extent, preserving old storage on refusal and original origin on
-//! success. Zeroing touches object bytes only. No callback can unwind.
+//! The exact inner pointer and layout are returned unchanged. Safe System-backed
+//! metadata retains allocation origin out of band; object addresses are lookup
+//! keys only, never reconstructed pointers. No object prefix is accessed.
+//! Deallocation removes metadata before freeing, then retires the retained
+//! account outside the index guard. Resize admits a distinct replacement before
+//! copying the caller-authorized minimum extent and retiring the original.
 
-use crate::origin::{self, Origin};
+use crate::{
+    origin::{self, Origin},
+    origin_index::Index,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
-
-#[repr(C)]
-struct Header {
-    origin: Option<Origin>,
-}
 
 /// Inactive allocator candidate, exposed only by its direct qualification feature.
 pub struct Allocator<A> {
     inner: A,
+    index: Index,
 }
 impl<A> Allocator<A> {
     /// Wraps an existing allocator without changing its ownership contract.
     pub const fn from_allocator(inner: A) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            index: Index::new(),
+        }
     }
 }
 impl Allocator<System> {
@@ -37,50 +33,32 @@ impl Allocator<System> {
         Self::from_allocator(System)
     }
 }
-fn wrapped(layout: Layout) -> Option<(Layout, usize)> {
-    Layout::new::<Header>()
-        .extend(layout)
-        .ok()
-        .map(|(layout, offset)| (layout.pad_to_align(), offset))
-}
 impl<A: GlobalAlloc> Allocator<A> {
-    unsafe fn allocate(&self, object: Layout, origin: Option<Origin>, zeroed: bool) -> *mut u8 {
-        let Some((layout, offset)) = wrapped(object) else {
-            return std::ptr::null_mut();
+    unsafe fn allocate(&self, requested: Layout, origin: Option<Origin>, zeroed: bool) -> *mut u8 {
+        // SAFETY: the caller supplies a valid nonzero allocation layout.
+        let pointer = if zeroed {
+            unsafe { self.inner.alloc_zeroed(requested) }
+        } else {
+            unsafe { self.inner.alloc(requested) }
         };
-        // SAFETY: wrapped returns a valid nonzero header-containing layout.
-        let base = unsafe { self.inner.alloc(layout) };
-        if base.is_null() {
-            return base;
+        if pointer.is_null() {
+            return pointer;
         }
-        // SAFETY: base has Header alignment and space; offset is within layout.
-        unsafe {
-            base.cast::<Header>().write(Header { origin });
-        }
-        let output = unsafe { base.add(offset) };
-        if zeroed {
-            // SAFETY: the checked object extent lies within the new allocation.
+        if let Some(origin) = origin
+            && let Err(rejected) = self.index.admit(pointer.addr(), origin, requested.size())
+        {
+            // SAFETY: unpublished candidate is still exclusively owned here.
             unsafe {
-                output.write_bytes(0, object.size());
-            }
-        }
-        // The initialized header exclusively owns the retained account handle.
-        let retained = unsafe { &*base.cast::<Header>() };
-        if !origin::allocated(retained.origin.as_ref(), layout.size()) {
-            // SAFETY: this unpublished candidate alone owns the initialized
-            // header. Withdraw it off the header loan, then release its base.
-            let rejected = unsafe { base.cast::<Header>().read() };
-            unsafe {
-                self.inner.dealloc(base, layout);
+                self.inner.dealloc(pointer, requested);
             }
             drop(rejected);
             return std::ptr::null_mut();
         }
-        output
+        pointer
     }
 }
-// SAFETY: preserves requested alignment and object extent, null on refusal,
-// original-base deallocation, and realloc's original-pointer failure contract.
+// SAFETY: forwards unchanged pointer, layout, alignment, zeroing and final free.
+// Resize failure leaves the original live pointer and origin entry intact.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe { self.allocate(layout, origin::current(), false) }
@@ -88,39 +66,32 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         unsafe { self.allocate(layout, origin::current(), true) }
     }
-    unsafe fn dealloc(&self, object: *mut u8, requested: Layout) {
-        let Some((layout, offset)) = wrapped(requested) else {
-            // A pointer produced by this allocator cannot have this layout.
-            std::process::abort();
-        };
-        // SAFETY: caller supplies the original live object pointer and layout.
-        let base = unsafe { object.sub(offset) };
-        let header = unsafe { base.cast::<Header>().read() };
+    unsafe fn dealloc(&self, pointer: *mut u8, requested: Layout) {
+        let retired = self.index.remove(pointer.addr());
+        // SAFETY: caller supplies original live pointer and exact requested layout.
         unsafe {
-            self.inner.dealloc(base, layout);
+            self.inner.dealloc(pointer, requested);
         }
-        origin::released(header.origin.as_ref(), layout.size());
-        drop(header);
+        if let Some(entry) = retired {
+            origin::released(Some(&entry.origin), entry.bytes);
+            drop(entry);
+        }
     }
-    unsafe fn realloc(&self, object: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
+    unsafe fn realloc(&self, pointer: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
         let Ok(new) = Layout::from_size_align(new_size, old.align()) else {
             return std::ptr::null_mut();
         };
-        let Some((_, offset)) = wrapped(old) else {
-            std::process::abort();
-        };
-        // SAFETY: caller supplies our original live allocation and exact layout.
-        let header = unsafe { &*object.sub(offset).cast::<Header>() };
-        let replacement = unsafe { self.allocate(new, header.origin.clone(), false) };
+        let origin = self.index.origin(pointer.addr());
+        let replacement = unsafe { self.allocate(new, origin, false) };
         if replacement.is_null() {
             return replacement;
         }
-        // SAFETY: allocations are disjoint and both contain the minimum extent.
+        // SAFETY: distinct live allocations each contain the minimum extent.
         unsafe {
-            std::ptr::copy_nonoverlapping(object, replacement, old.size().min(new_size));
+            std::ptr::copy_nonoverlapping(pointer, replacement, old.size().min(new_size));
         }
         unsafe {
-            self.dealloc(object, old);
+            self.dealloc(pointer, old);
         }
         replacement
     }
@@ -204,9 +175,6 @@ mod tests {
                 assert_eq!(account.snapshot().live_bytes, 0);
             }
         }
-        let empty = Layout::from_size_align(0, 64).unwrap();
-        assert_eq!(wrapped(empty).unwrap().0.size() % 64, 0);
-        assert!(wrapped(Layout::from_size_align(isize::MAX as usize, 1).unwrap()).is_none());
     }
 
     #[test]
@@ -234,6 +202,8 @@ mod tests {
             pointer.write_bytes(0x5a, layout.size());
         }
         let before = account.snapshot();
+        assert!(unsafe { allocator.realloc(pointer, layout, usize::MAX) }.is_null());
+        assert_eq!(account.snapshot(), before);
         allocator.inner.refuse.store(true, Ordering::Relaxed);
         assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
         assert_eq!(account.snapshot(), before);
@@ -256,6 +226,44 @@ mod tests {
         );
         unsafe {
             allocator.dealloc(resized, Layout::from_size_align(97, 64).unwrap());
+        }
+        assert_eq!(account.snapshot().live_bytes, 0);
+    }
+
+    #[test]
+    fn metadata_refusal_retires_candidate_and_preserves_resize_source() {
+        let allocator = Allocator::from_allocator(Observed::new());
+        let account = OriginAccount::new();
+        let layout = Layout::from_size_align(37, 64).unwrap();
+        crate::origin_index::refuse_next_reservation();
+        assert!(
+            account
+                .origin()
+                .with_scope(|| unsafe { allocator.alloc(layout) })
+                .is_null()
+        );
+        assert_eq!(account.snapshot().live_bytes, 0);
+        assert_eq!(
+            allocator.inner.allocated.load(Ordering::Relaxed),
+            allocator.inner.released.load(Ordering::Relaxed)
+        );
+        let pointer = account
+            .origin()
+            .with_scope(|| unsafe { allocator.alloc(layout) });
+        unsafe {
+            pointer.write_bytes(0x6b, layout.size());
+        }
+        let before = account.snapshot();
+        crate::origin_index::refuse_next_reservation();
+        assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
+        assert_eq!(account.snapshot(), before);
+        assert!(
+            unsafe { std::slice::from_raw_parts(pointer, layout.size()) }
+                .iter()
+                .all(|byte| *byte == 0x6b)
+        );
+        unsafe {
+            allocator.dealloc(pointer, layout);
         }
         assert_eq!(account.snapshot().live_bytes, 0);
     }

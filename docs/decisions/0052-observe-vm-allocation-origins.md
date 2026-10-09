@@ -20,13 +20,14 @@ container solely for accounting would change unrelated ownership and costs.
 ## Decision
 
 Observe allocation origin at the application's selected allocator boundary.
-The observer receives the original requested layout, actual wrapped extent,
-and an originating VM/category identity from the allocation provider. It
-withdraws the same charge on final deallocation, including cross-thread drops.
-The charge is the provider's actual requested wrapped extent, including its
-per-allocation origin header and padding, once. The original object layout is
-separate diagnostic data; it is neither added to that extent nor substituted
-for it. Allocator usable size and carrier slack are excluded.
+The observer receives the exact inner allocation layout and an originating
+VM/category identity. It withdraws the same charge on final deallocation,
+including cross-thread drops. The returned object pointer and requested layout
+are unchanged. Origin metadata lives in a separate System-allocated index;
+there is no object-prefix header. Charge the original requested layout once.
+Observer index storage belongs to explicitly owned Host infrastructure, rather
+than a second charge for the runtime object. Allocator usable size and carrier
+slack are excluded.
 No callback reads object bytes, relocates values, retains a process root, or
 decides whether to free an allocation. Existing value owners remain the sole
 owners of allocation, movement, and retirement.
@@ -85,11 +86,21 @@ consumer may enable it during qualification. This is a fresh narrow amendment
 to ADR 0009; it reuses neither the tagged-word nor the B5 exception. It selects
 no production provider and grants no unsafe permission elsewhere.
 
-The private kernel may wrap the original allocation layout with an origin
-header, recover that header for final release and preserve it through realloc.
-Its safety review must prove layout arithmetic, alignment, zeroing, pointer
-provenance, null and overflow propagation, and exactly-once release. Safe
+The private kernel forwards the original allocation and retains its origin in
+a safe sharded index keyed only by object address. An address is never converted
+back into a pointer. Metadata uses an explicit System allocator and a fixed
+nonallocating hasher. Index reservation and counter admission are fallible and
+complete before publication; refusal frees the unpublished candidate and
+preserves existing allocations. Remove an entry before freeing its object so
+address reuse cannot collide with an old charge. Counter retirement, final
+account drops and inner deallocation occur outside index guards.
+
+Resize prepares a separately admitted replacement with the original origin,
+copies only the authorized minimum extent, and then retires the old allocation.
+Every refusal leaves the original pointer, bytes and charge unchanged. Safe
 code owns origin registration, scoped restoration and counter publication.
+Review layout arithmetic, alignment, zeroing, pointer provenance, null and
+overflow propagation, and exactly-once release.
 Use immutable one-time tracker publication; omit tracker replacement and
 tracking-disable APIs. Callback execution must neither allocate nor retire
 charged runtime owners. Scope admission must not allocate.
@@ -116,6 +127,16 @@ query, failure terminals, and public memory contract together. Do not activate
 an always-running observer whose counters have no complete query consumer.
 Until that cut is ready, keep the current explicit unsupported result and the
 existing selected C1 heap, execution-word, and root authority.
+
+## Rejected header mechanism
+
+The first qualification kernel prepends an origin header. Strict-provenance
+Miri rejects its backward projection after a standard container narrows the
+returned pointer's borrow permission to the object. Address subtraction does
+not restore permission to access the prefix. Delete that mechanism; the index
+correction returns the complete original inner allocation unchanged. This
+finding does not justify weakening Miri or reconstructing pointer provenance
+from an exposed address.
 
 ## Consequences
 

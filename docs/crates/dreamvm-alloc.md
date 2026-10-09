@@ -17,17 +17,24 @@ The direct, default-off `allocation-origin-qualification` feature exposes only
 the candidate and its proof surface. No facade forwarding or runtime consumer
 may enable it before selection.
 
-The candidate header retains a dynamic atomic account through an `Arc` handle.
-Account metadata originates in Host scope. Header release consumes its handle
-exactly once, without consulting thread-local scope state. There is no global
-account registry or arbitrary callback. This is observer metadata, not a new
-owner of the allocated runtime value.
+The candidate returns the exact original allocator pointer and layout. A safe
+sharded index retains a dynamic atomic account through an `Arc` handle, keyed
+only by allocation address. Neither keys nor metadata reconstruct a pointer.
+Account and index metadata originate in Host scope; index storage uses the
+System allocator explicitly. This is observer metadata, not a new owner of the
+allocated runtime value.
 
-One private `provider.rs` contains the audited raw allocation wrapper. All
-other code is safe. Preserve the original requested layout and record the
-wrapped extent once, including origin metadata and alignment padding. Final
-release uses the original origin across threads and after VM shutdown. Clones
-and imports add no new charge; pre-admission host backing remains host origin.
+One private `provider.rs` contains the audited allocation forwarding kernel.
+All other code is safe. Charge the original requested extent once, without a
+prefix header, allocator usable size or carrier slack. Final release uses the
+original origin across threads and after VM shutdown. Clones and imports add no
+new charge; pre-admission host backing remains host origin.
+
+Fallible index reservation and checked charge admission precede publication.
+Refusal releases only the unpublished candidate. Remove the exact index entry
+before freeing its object; retire its account outside all index guards. Resize
+prepares a replacement under the original origin and preserves the old pointer,
+bytes and charge on every refusal. There is no arbitrary callback or reset API.
 
 Origin registration and nested scoped entry cannot replace existing VM
 identity. Guards restore the previous scope on return and unwind, are bound to

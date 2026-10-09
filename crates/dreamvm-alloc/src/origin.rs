@@ -15,15 +15,15 @@ pub(crate) struct Account {
 
 /// A dynamic qualification account whose own storage has Host origin.
 ///
-/// Original allocation headers retain this same account after its public
+/// Original allocation index entries retain this same account after its public
 /// owner and scope tokens are dropped. No VM or category registry is supplied.
 #[derive(Clone, Debug)]
 pub struct OriginAccount(Arc<Account>);
 
-/// Current requested wrapped extent belonging to one origin.
+/// Current requested allocation extent belonging to one origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginSnapshot {
-    /// Live requested bytes, including provider header and alignment padding.
+    /// Live requested bytes of original inner allocations.
     pub live_bytes: usize,
 }
 
