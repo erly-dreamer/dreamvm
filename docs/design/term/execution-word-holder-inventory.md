@@ -241,7 +241,7 @@ execution holder or an `OffHeapTerm` wrapper.
 
 ## Historical running and stopped execution holders
 
-| Current holder | Current ownership and root law | Selected authority | Deletion or conversion prerequisite |
+| Pre-cutover holder | Pre-cutover ownership and root law | Selected authority | Deletion or conversion prerequisite |
 | --- | --- | --- | --- |
 | `dreamvm_term::Term` | The word owns its tagged payload; clone and drop perform family work. Raw words are `!Send + !Sync`. | Private `ExecutionWord`; ownership moves to `RegionSetOwner`, Fragment, literal, or manifest. | Every execution holder uses the word; each family has a flat form or owner descriptor; the old owning clone and drop paths are deleted. |
 | `dreamvm_gc::ProcessHeap::{young, old, regions}` | The safe backend retains `Vec<Term>` snapshots. The arena backend separately owns `HeapRegions`, stable boxed owners, and a ledger. | Exactly one `RegionSetOwner` embedded in `ProcessHeap`, with fixed process spaces and lazy paged cold descriptor slots. | C1 slice 5b atomically replaces both vectors, `HeapRegions`, the zero-sized witness, and parallel manifest storage. It proves the complete trace plus descriptor retirement and reuse without adding a sidecar. If 5c selects attachment, it separately extends tracing, quiescence, receiver-exit cleanup, retirement, reuse, and density evidence before opening that schema. |
@@ -271,9 +271,11 @@ execution holder or an `OffHeapTerm` wrapper.
 
 ## Root categories
 
-`RootCategory::ALL` currently names these process-root classes:
+The pre-cutover `RootCategory::ALL` classification named these process-root
+classes. The current exact seal and typed zero proofs are owned by
+`dreamvm-sched::root_inventory` and its crate scope:
 
-| Mutable term categories | Current zero-authority categories |
+| Historical mutable categories | Historical zero-authority categories |
 | --- | --- |
 | X register, Y stack, dictionary key and value, caught stacktrace, exception, pending exception class and value, pending apply, yielding BIF, resident persistent-term detach, resident lexical semantics, active sequence-trace label, inbox message and label, deferred message, pending dictionary key and value, and I/O option | Opaque trap capture, opaque mailbox-await capture, detached process boundary, outbound distribution, timer payload, public call, attached Fragment, native statepoint, scheduler task boundary, native-fiber resume, and opaque native execution owner |
 
@@ -302,7 +304,7 @@ opaque capture and cannot carry that borrow across threads.
 
 ## Term-family interiors
 
-| Family or interior | Current owner | Version 1 disposition | Deletion prerequisite |
+| Historical family or interior | Pre-cutover owner | Version 1 disposition | Deletion prerequisite |
 | --- | --- | --- | --- |
 | `ConsCell { head, tail }` | Per-cell box, slab owner, process arena, or detached atomic cell depending on allocation mode | Two adjacent `ExecutionWord` fields in a process block, or two adjacent `FragmentStorageWord` fields in a Fragment segment | V1a covers all list operations and removes legacy cons admission; V3 deletes slab and address-bit ownership. |
 | `Boxed::Tuple` | Stable boxed owner containing a term vector | One object header plus flat `ExecutionWord` fields in process storage, or `FragmentStorageWord` fields in a Fragment segment | V1a covers all tuple operations and deletes the tuple owner descriptor and ledger seams. |
@@ -331,7 +333,7 @@ persistent-root exception and exposes no mutable process slots.
 
 ## Detached and durable holders
 
-| Current holder | Current boundary and owner | Selected authority | Deletion prerequisite |
+| Pre-cutover holder | Pre-cutover boundary and owner | Selected authority | Deletion prerequisite |
 | --- | --- | --- | --- |
 | `dreamvm_term::OffHeapTerm` | Deep-copies heap-backed structure into a detached per-node graph and certifies `Send + Sync`. | `OwnedTerm` for public shared ownership, `DetachedTerm` for unique signal transport, or an exact subsystem Fragment owner. | Slice 5b converts every reachable row, then deletes the runtime type, generic conversions, and ambient atomic allocation. C2 retains no compatibility owner. |
 | `dreamvm_ir::{Operand::Literal, Instruction::SelectVal, DreamModule, ModuleMetadata, RecordFieldDef}` | Lowering detaches literals and metadata into `OffHeapTerm`; an `Arc<DreamModule>` owns one code generation. | Exact literal Fragment or immutable literal owner. In the later native product, `CodeBinding` leases that exact code-server-owned literal owner without becoming its term representation or generation authority. | Slice 5b converts complete family materialization for literals and metadata. The code-lifetime vertical later proves current/old generation, reload, purge, and stale-ticket behavior without retaining an old term owner. |
@@ -381,7 +383,7 @@ policy.
 
 ## Native and code-material holders
 
-| Current holder | Current law | Selected law and deletion gate |
+| Pre-cutover holder | Pre-cutover law | Selected law and deletion gate |
 | --- | --- | --- |
 | `dreamvm_jit_cranelift::JitFrame` | Raw `*mut Term` X/Y banks and exception pointer form the private ABI. | Uses `ExecutionWord` banks only after the exact statepoint and private ABI versions agree; V1a rejects entry. |
 | `JitScratch` and unwind storage | TLS scratch owns `Vec<Term>` and `Vec<UnwoundFrame>`; deopt clones owning values. | Process-owned compact spill and typed exit records contain `ExecutionWord`; no clone/drop movement remains. |
@@ -395,7 +397,7 @@ spills, and side exits can carry any family.
 
 ## Temporary bridges and deletion owners
 
-| Bridge | Current value | Owner | Delete or replace when |
+| Historical bridge | Pre-cutover value | Owner | Delete or replace when |
 | --- | --- | --- | --- |
 | Private `ExecutionWord`, safe proof backend, and term-only owner core | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, complete-scan reuse premise, inert-word `Send + Sync`, safe-owner `Send + !Sync`, and thread-bound projection and mutation authority without a production mint. Slice 4 joins the marker, two prototype direct spaces, lazy cold directory, guarded sole-owner Fragment attachment, nonowning capability, borrowed projection, and immediate scan in one private move-only owner. Both 5a packets are complete: the category seal supplies exact ranges and retained typed zeros, and the owner-bound adapter supplies weak scan identity plus shallow exact-owner word admission while keeping `Term` holders. | `dreamvm-term`, `dreamvm-gc`, and `dreamvm-sched` | Bind the completed adapter, words, and owner through the atomic 5b `ProcessHeap` replacement, convert every holder, and keep every proof-only constructor unreachable from production. |
 | `LegacyProcessTerm` and `LegacyDetachedTerm` | Move-only wrappers around current `Term` and `OffHeapTerm`. | `dreamvm-gc` | Replace, rather than embed, them with closed RegionSet or immutable-range descriptors and typed manifest leases before a production word constructor. |
@@ -408,7 +410,7 @@ spills, and side exits can carry any family.
 | Procedural signal detachment | `Signal::detach_payloads`, mixed `Term` and `OffHeapTerm` staging records, an ownership Boolean, and manual reply-cell conversion encode ownership by convention. | `dreamvm-process` and `dreamvm-resources` | Slice 5b converts every term-bearing arm to `DetachedTerm`, installs exactly `Heap(ExecutionWord)` as the resident value, and deletes all procedural seams. Slice 5c may later select and open an attached schema. |
 | Raw suspension completion | `TrapFuture` returns resident terms, mailbox resume accepts raw results, and opaque futures can hide ownership from roots. | `dreamvm-error`, `dreamvm-process`, and `dreamvm-resources` | V1a installs one consuming resume-recipe completion shape, permits owned values only inside that recipe, converts central and generated producers, proves zero-root awaits and exact slab or builder scans, then deletes old constructors. |
 | `LegacyOwningTermAbi` | Makes every generated native entry declare dependence on owning `Term`. | Interpreter and native backends | Slice 5b deletes every production admission and invocation route, leaving only stale-tag rejection. After C1, completed C3 with production `RunLease`, and minimum C5, ADR 0050 may open the narrow new default-off product through the VM-local service. |
-| Current `unsafe-arena` | Moves cons only and retains stable boxes, ledger, bit-48 ownership, fixed slabs, and ambient allocation. | `dreamvm-term` and `dreamvm-gc` | V3 supplies a fresh flat-region implementation and ADR 0009 evidence, then deletes every old mechanism. |
+| Retired `unsafe-arena` | Moves cons only and retains stable boxes, ledger, bit-48 ownership, fixed slabs, and ambient allocation. | `dreamvm-term` and `dreamvm-gc` | V3 supplies a fresh flat-region implementation and ADR 0009 evidence, then deletes every old mechanism. |
 | Static statepoint schema | Proves data shape and verification without runtime storage or binding authority. | `dreamvm-native-statepoint` | Native vertical binds it to runtime admission, roots, spills, exits, and exact `CodeBinding` leases. |
 | JIT material store, raw-address registry, and retired graveyard | Keep owning terms and native addresses alive indirectly. | `dreamvm-jit-cranelift` and code-lifetime owner | Slice 5b removes their production admission. The later ADR 0050 switch uses service-owned text and bindings, code-server-owned generation and literals, and activation-owned leases, then deletes residual backstops for the admitted narrow route. |
 
@@ -533,6 +535,6 @@ The inventory is complete at the core checkpoint when:
 - every native materialization and spill retains exact word, storage, and
   binding authority;
 - every temporary bridge above has reached its deletion prerequisite; and
-- repository searches for current owning `Term` and `OffHeapTerm` storage find
-  only public boundary adapters that are scheduled for deletion in the same
-  migration series.
+- no current owning `Term` or `OffHeapTerm` storage survives; historical
+  descriptions retain their deletion rationale rather than granting a new
+  storage authority.

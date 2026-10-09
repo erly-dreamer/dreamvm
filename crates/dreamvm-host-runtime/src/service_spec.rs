@@ -35,9 +35,8 @@ mod sealed {
 
 /// Convert a typed-service factory result into initialized service state.
 ///
-/// This trait is implemented for `T` and `Result<T, E>` where `E: Encode`.
-/// The selected term-owner composition additionally requires `E: Send +
-/// 'static` because it moves the encoder to the activated resident before
+/// This trait is implemented for `T` and for `Result<T, E>` when `E: Encode +
+/// Send + 'static`. The activated resident moves the encoder before
 /// constructing the reason. It is sealed; it appears publicly only so
 /// [`ServiceSpec::typed`] can accept infallible and fallible factories without
 /// separate constructors.
@@ -90,10 +89,9 @@ pub struct ServiceSpec {
 impl ServiceSpec {
     /// Build a typed service from an infallible or fallible factory.
     ///
-    /// A fallible factory may return `Result<T, E>` for any supported `E:
-    /// Encode`. Its encoded error is returned as [`SpawnError::InitFailed`]
-    /// without a wrapper. The selected term-owner composition also requires
-    /// `E: Send + 'static` so the activated resident constructs that reason.
+    /// A fallible factory may return `Result<T, E>` where `E: Encode + Send
+    /// + 'static`. Its encoded error is returned as [`SpawnError::InitFailed`]
+    /// without a wrapper after the activated resident constructs that reason.
     pub fn typed<T, F, O>(factory: F) -> Self
     where
         T: TypedGenServer,
@@ -127,9 +125,8 @@ impl ServiceSpec {
     /// The factory future runs on this VM's Tokio runtime after the pid, name,
     /// and mailbox bridge exist. It runs fresh for the initial service and each
     /// supervised replacement. A fallible future may return `Result<T, E>` for
-    /// any supported `E: Encode`; the exact encoded error becomes
-    /// [`SpawnError::InitFailed`]. The selected term-owner composition also
-    /// requires `E: Send + 'static`. Initialization waits without a deadline;
+    /// `E: Encode + Send + 'static`; the exact encoded error becomes
+    /// [`SpawnError::InitFailed`]. Initialization waits without a deadline;
     /// use [`Self::typed_async_with_init_timeout`] to set one.
     pub fn typed_async<T, F, Fut, O>(factory: F) -> Self
     where

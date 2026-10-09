@@ -1315,15 +1315,16 @@ rather than reinterpreting the backing.
 
 `NativeCall`, `BifArgs`, `ExecutionWord`, `YieldingRootId`, the interpreter
 root slab, and prepared build plans are kernel capabilities, not the intended
-native authoring API. Ordinary Rust code continues to author typed `#[bif]`
-functions through `DecodeRef`, `Decode`, `Encode`, `TermRef`, `OwnedTerm`, and
-the standard return and raise verbs. The selected lower and lexical BIF
+native authoring API. Native application code uses typed `Decode` and
+`Encode`, the public `Bytes` binary wrapper, and `OwnedTerm` for retained
+dynamic values. Internal BIF implementations use scoped `TermRef` projection
+and the standard return and raise verbs. The selected lower and lexical BIF
 facades now lend a byte-aligned lease through a higher-ranked callback and use
 a 64-byte call-local fallback for inline packed binaries. Neither surface
 coerces a match context or exposes a word, lease, owner, or storage descriptor.
-Owned and caller-buffer copies reuse that authority. This does not activate
-the selected SDK `DecodeRef<'a>` path; its complete authoring adapter must
-still preserve the public decode lifetime over the scoped callback.
+Owned and caller-buffer copies reuse that authority. Public `Decode` returns
+owned Rust values; scoped binary projection does not expose a borrowed SDK
+decoder or a runtime storage capability.
 
 A call with no live structural borrow may allocate directly in the process
 heap through rewritable root slots. When a structural borrow is live, the call
@@ -2575,9 +2576,11 @@ work.
   form, owned payloads inside the one trap-resume recipe, and zero-root mailbox
   resume contract must replace their raw and procedural boundaries in that
   same 5b slice.
-- `FiberPark::MultiCall` replies and server-down reasons and `FiberDeliver` eval
-  result, reason, and stacktrace still use `OffHeapTerm`; their detached or
-  owned V1a completion terminals are not implemented.
+- At this historical precursor checkpoint, `FiberPark::MultiCall` replies and
+  server-down reasons and `FiberDeliver` eval results retained `OffHeapTerm`.
+  That carrier and its unfinished terminals are retired. Current retained
+  replies use canonical `OwnedTerm` or `DetachedTerm` sources and consume the
+  original resume recipe through the inventoried process roots.
 - The temporary build authority already rejects `unsafe-arena` and the legacy
   generated ABI; those fail-closed checks must remain while V1a is active.
 
