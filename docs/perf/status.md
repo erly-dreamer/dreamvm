@@ -25,7 +25,12 @@ startup-sensitive OTP net; the report preserves its qualified values.
 The C1 authority and deletion boundary is closed. The C1/C3 performance
 objective remains open: these results do not demonstrate removal of the
 structural performance ceilings or improvement over the pre-arc product.
-The reconstructed historical default and interpreter comparison is pending.
+The same-host reconstructed pre-arc comparison finds the current product
+19.04 times slower on ring, 8.98 times slower on gen_server and 171.93 times
+slower on fib command time. Fib is also 5.90 times slower than the old
+interpreter. Mix rebuild time grows from 4.539 to 68.801 seconds. These
+qualified product comparisons demonstrate regressions, not their individual
+causes; JIT loss alone does not explain the message or interpreter controls.
 Current profiles identify repeated term validation, allocation, call-trace
 preparation and resident/message work alongside interpreter dispatch. Restoring
 a compatible JIT and reducing these costs belong to the remaining work.

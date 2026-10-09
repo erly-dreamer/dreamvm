@@ -95,22 +95,75 @@ currently locks and samples time before checking its accounting enable flags.
 The next investigation follows these concrete paths, preserving dynamic
 statistics and trace behavior rather than deleting required accounting.
 
+## Same-host pre-arc comparison
+
+The follow-up reconstructs the committed full v0.8 baseline source from before
+the architecture arc, with the latest erly source committed by that baseline's
+commit time. An isolated target builds it unchanged with Rust 1.95.0 and the
+release profile. Its original defaults include jemalloc, the old collector and
+JIT. A second build changes only JIT activation, keeping the old collector and
+other default features. The failed shared-cache attempt supplies no evidence.
+
+The historical executables retain their original embedded OTP 29.0.1 and
+Elixir 1.20.2. These are reconstructed source comparators, not the original
+August executable or an isolated bisect of one C1/C3 change. Exact source,
+feature and executable identities remain in the external record.
+
+The existing interleaved runner measures the same current committed fixture
+bytes and arguments on CPU 2, three rounds per row, with no builds in flight.
+All variants return the same expected answer. These are full command wall times,
+including startup and result formatting, with no boot subtraction. The ring and
+gen_server inputs are smaller than the counter rows above and must not be
+combined with their absolute measurements.
+
+| Workload | Pre-arc default ms | Pre-arc interpreter ms | Current ms | Current / pre-arc default |
+| --- | ---: | ---: | ---: | ---: |
+| Ring, 1,000 processes and 100,000 hops | 164 | 160 | 3,123 | 19.04 |
+| Gen_server, 10,000 calls | 200 | 198 | 1,796 | 8.98 |
+| Fib, argument 35 | 97 | 2,829 | 16,677 | 171.93 |
+
+Current fib is also 5.90 times slower than the reconstructed old interpreter.
+The ring and gen_server controls change little when the old JIT is disabled.
+The product regressions therefore cannot be attributed solely to the loss of
+JIT execution. The comparison does not identify which individual change causes
+the extra work, nor does it justify restoring the old ownership machinery.
+
+The same current Mix harness and fixture also run against the reconstructed
+pre-arc default. Its driver selects the same external OTP 29.0.5 and Elixir
+1.20.3 roots used in the current campaign. Both campaigns pass the sampler's
+artifact-set and no-op checks. They run serially on the same quiet host rather
+than interleaving old and current builds; the adjacent OTP controls remain
+close and do not show a comparable slowdown.
+
+| Fresh-VM Mix workload | Pre-arc default seconds | Current seconds | Current / pre-arc default |
+| --- | ---: | ---: | ---: |
+| App rebuild | 4.539 | 68.801 | 15.16 |
+| No-op control | 1.078 | 6.335 | 5.88 |
+
+The preceding product already has OTP gaps. Making the current runtime faster
+than that reference is the immediate regression-recovery boundary; it is not
+OTP parity. The C1/C3 performance objective remains unfinished.
+
 ## Next work
 
-1. Compare the reconstructed pre-arc default and interpreter control with the
-   frozen current executable on identical input, host and compiler. The old
-   JIT and collector stay confined to that historical reference. Until this
-   comparison completes, historical ratios do not isolate the cost of C1/C3.
-2. Remove evidenced repeated work in ordinary calls, message delivery and
+1. Remove evidenced repeated work in ordinary calls, message delivery and
    term construction. Reuse admitted scopes and keep optional tracing and
    statistics cold when inactive, while preserving ownership, roots, dynamic
    enablement and exact OTP behavior. A profile identifies a starting point,
    not permission to remove checks or a causal speedup estimate.
-3. Restore a C1/C3-compatible JIT path under the existing native-code design.
+2. Restore a C1/C3-compatible JIT path under the existing native-code design.
    Correct roots, reduction charging, yield/resume, RunLease and code lifetime
    must join a working local-call path. The old owning-term ABI cannot return.
-4. Measure useful scheduler placement and scaling once per-process work is
+3. Measure useful scheduler placement and scaling once per-process work is
    understood. Fixed residency and extra idle schedulers are not scale-out.
+
+Retain the reconstructed default and interpreter as measurement references.
+First recover and improve representative message, term and application time
+relative to the pre-arc product. Continue toward the standing OTP parity bar;
+regression recovery alone does not finish that objective. Measure each useful
+implementation batch on the affected existing rows, using their correctness
+checks and matched CPU/time evidence. Do not turn one profile into a private
+optimization arc or demand a new full baseline after every small edit.
 
 The existing performance bar already requires comparison with DREAM's previous
 baseline, attribution of regressions and progress toward representative OTP
@@ -135,3 +188,11 @@ DREAM_CLI_BIN=/home/devuser/dream-main-disk/release/dreamvm \
 DREAM_CLI_BIN=/home/devuser/dream-main-disk/release/dreamvm \
   ROUNDS=3 SCHEDULERS=1 taskset -c 2 bash scripts/perf-macro.sh
 ```
+
+The historical command-time comparison uses `scripts/perf-ab-interleaved.sh`
+with three labelled commands per row. Each command uses `taskset -c 2` and the
+same fixture and arguments; the frozen binaries are the pre-arc default,
+pre-arc interpreter and current default. The historical Mix comparison uses
+`ROUNDS=3 SCHEDULERS=1 taskset -c 2 bash scripts/perf-macro.sh` with
+`DREAM_CLI_BIN` pointing to the reconstructed default. Build and measurement
+identities and the exact labelled replay commands remain outside Git.

@@ -41,9 +41,26 @@ The program also delivers a reusable evidence system that can answer:
 
 ## Active emergency frontier
 
-The full v0.8 baseline currently places these rows in the 10x class:
+The [current C1/C3 product measurement](../perf/runs/c1-c3-current-runtime-2026-10-09.md)
+now supplies a quiet-host comparison with both pinned OTP and the reconstructed
+pre-arc default and interpreter. Process/message, term and application work
+regress materially; JIT loss alone does not explain the controls. Recover and
+improve representative CPU and application time over that product while
+retaining one authority and exact behavior. Use current hot paths to select
+work, including repeated term qualification and construction, call-trace
+preparation and resident/message work. Restore compatible generated execution
+through the existing native-code design. Small metadata or memory differences
+are not the primary frontier.
 
-| Priority | Workload | Current signal | First attribution question |
+The table and attribution below preserve the preceding baseline's frontier.
+They do not characterize the interpreter-only C1/C3 product; the linked current
+record and performance status own the new measurements. Unmeasured application
+scaling and distribution gaps remain open rather than being inferred from the
+old movement implementation.
+
+The preceding full v0.8 baseline placed these rows in the 10x class:
+
+| Priority | Workload | Recorded signal | First attribution question |
 | ---: | --- | --- | --- |
 | 1 | Phoenix saturation | The last migration-era baseline put OTP/DREAM at 20.40x at +S1 and 2,064x to 5,966x at +S4 through +S16; a current fixed-residency baseline is missing | What fixed-owner process, message, and cross-home work owns the current single-level and multi-scheduler gap? |
 | 2 | Socket receive in list mode | 48.25x instructions and 31.16x cycles | How much work belongs to byte-list construction, collection, evacuation, and promotion? |
