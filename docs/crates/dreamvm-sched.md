@@ -26,6 +26,12 @@ its own actual worker count. A runtime-free synchronous drive returns `notsup`
 through the ordinary selected exception terminal. The scheduler stores no
 duplicate pool setting.
 
+The inactive memory improper-tail destination joins the original retained
+tail to the interpreter's qualified captured-stack plan under the complete
+RootInventory. It installs `function_clause` only after the plan commits;
+allocation or inventory refusal leaves the continuation's tail and scalar
+snapshot available for retry. The memory query producer remains `notsup`.
+
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
 bytes and absolute filename through complete-root result publication. Missing

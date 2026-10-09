@@ -11,6 +11,12 @@ projecting its module and function. Loaded error-handler helpers republish
 those exact canonical atoms; name-only lookup wrappers with dummy indices
 cannot serve as resident return or argument words.
 
+The inactive selected memory improper-tail plan qualifies the original public
+`erlang:memory/1` BIF before building OTP's private `memory_1/2` argument and
+recursive frames, the `memory/1` wrapper frame, and the current caller stack.
+The tail remains an inventoried root; the memory record is source-free scalar
+data captured by the eventual producer.
+
 Ordinary `PutList` first requests same-slot fitting construction using only
 original operand coordinates, stopped IP and its nonwrapping admission nonce.
 The saved dispatch owner and X/Y registers retain every source. A fitting

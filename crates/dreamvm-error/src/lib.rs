@@ -2982,6 +2982,34 @@ pub enum InetOptionsFunctionClauseKind {
     ImproperTail,
 }
 
+/// Source-free values in OTP's private `erlang:memory_1/2` record.
+///
+/// The selected memory query captures these once before it walks a list. An
+/// improper tail uses the same snapshot in its failing argument frame; no VM
+/// counter or resident term coordinate crosses this protocol.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldingMemoryRecord {
+    /// Total allocated bytes.
+    pub total: u64,
+    /// Process memory bytes.
+    pub processes: u64,
+    /// Used process memory bytes.
+    pub processes_used: u64,
+    /// Non-process memory bytes.
+    pub system: u64,
+    /// Atom memory bytes.
+    pub atom: u64,
+    /// Used atom memory bytes.
+    pub atom_used: u64,
+    /// Binary memory bytes.
+    pub binary: u64,
+    /// Code memory bytes.
+    pub code: u64,
+    /// ETS memory bytes.
+    pub ets: u64,
+}
+
 /// Scheduler-owned operations for one bounded yielding slice.
 ///
 /// The implementation joins the exact resident root slab, process heap,
@@ -3594,6 +3622,19 @@ pub trait YieldingResumeDestination {
         encoded_arities: &[u8],
     ) -> Result<(), YieldingResumeFailure> {
         let _ = (tail, kind, encoded_arities);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Install the qualified `erlang:memory_1/2` improper-tail failure.
+    ///
+    /// The destination joins the retained tail to the closed memory record
+    /// and captures the original caller stack. Refusal retains both inputs.
+    fn install_memory_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        record: YieldingMemoryRecord,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (tail, record);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -4985,6 +5026,36 @@ impl<'resume> YieldingResumeContext<'resume> {
         match self
             .destination
             .install_inet_options_function_clause(tail, kind, encoded_arities)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Raise the private `erlang:memory_1/2` improper-tail exception.
+    ///
+    /// A destination refusal leaves the continuation active with the same
+    /// retained tail and source-free snapshot for an exact retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed destination refusal without publishing an exception.
+    pub fn raise_memory_function_clause(
+        &mut self,
+        tail: YieldingRootId,
+        record: YieldingMemoryRecord,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_memory_function_clause(tail, record)
         {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Raised;

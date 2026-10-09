@@ -50,6 +50,12 @@ For a local NIF-start intercept, the interpreter's current frame is the
 private stub, so installation omits it behind the synthetic private frame.
 An external call retains its Erlang caller frame.
 
+The inactive `erlang:memory/1` improper-tail terminal accepts one retained
+tail and a closed nine-value memory record. Refusal leaves both available for
+retry. Its destination qualifies the original BIF and captures the private
+`memory_1/2` frames with the live caller; the protocol accepts no caller
+supplied frame or resident word.
+
 `ExceptionFlags` preserves OTP's packed class-independent flags and reason
 code index. Named constructors on the install metadata preserve OTP's reason
 codes; generic fresh reasons retain the appropriate error, exit, or throw

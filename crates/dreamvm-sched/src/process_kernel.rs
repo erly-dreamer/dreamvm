@@ -56512,6 +56512,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
     }
 
+    fn install_memory_function_clause(
+        &mut self,
+        tail: dreamvm_error::YieldingRootId,
+        record: dreamvm_error::YieldingMemoryRecord,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let plan = self
+            .task
+            .interp
+            .prepare_memory_function_clause_plan(record)?;
+        self.install_exception_plan(
+            plan,
+            &[tail],
+            dreamvm_error::ResidentExceptionInstallMetadata::function_clause_with_captured_stacktrace(),
+        )
+    }
+
     fn install_length_badarg(
         &mut self,
         original: dreamvm_error::YieldingRootId,
