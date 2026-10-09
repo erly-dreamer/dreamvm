@@ -162,6 +162,11 @@ defines warning severity but has no active warning producer in
 complete OTP special-form diagnostic mapping, interpreter term rendering,
 one-input evaluation, and destination-owned result terminal must join before
 the BIF is registered.
+Match-variable labels are held as compact identities. Trace lint uses the
+selected trace-variable bound; table lint follows the compiler's sparse
+numeric-label grammar and source-node bound. Clause changes advance a
+generation rather than scanning the previous label set. A large numeric
+label cannot cause allocation proportional to its value.
 
 Expression validation permits at most 4096 recursive descents per guard or
 body expression and reports `system_limit` beyond that resource bound.

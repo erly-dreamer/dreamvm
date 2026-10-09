@@ -5,9 +5,10 @@
 //! value owner and moves to the ordinary selected compiler after linting.
 
 use super::{
-    EventSlot, SelectedTraceCallOpcode, SelectedTraceExpressionScope,
-    SelectedTraceMatchCompileCapacity, SelectedTraceMatchCompileRejection, SourceIndexBuilder,
-    SourceNodeId, SourceNodeKind, parse_dollar_var, selected_table_call_allowed,
+    EventSlot, MAX_SELECTED_TRACE_PATTERN_NODES, MAX_SELECTED_TRACE_VARIABLES,
+    SelectedTraceCallOpcode, SelectedTraceExpressionScope, SelectedTraceMatchCompileCapacity,
+    SelectedTraceMatchCompileRejection, SourceIndexBuilder, SourceNodeId, SourceNodeKind,
+    parse_dollar_var, parse_ets_dollar_var, selected_table_call_allowed,
     selected_trace_call_allowed_in_scope, selected_trace_call_opcode,
 };
 use dreamvm_bif_traits::TraceMatchSpecTarget;
@@ -15,6 +16,7 @@ use dreamvm_term::{
     OwnedTerm, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
 };
+use std::collections::HashMap;
 
 /// The dialect passed as the third argument of `erlang:match_spec_test/3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +119,16 @@ enum LintTask {
         remaining: usize,
         scope: SelectedTraceExpressionScope,
     },
+    CollectReverse {
+        edge: Option<u32>,
+        remaining: usize,
+        base: usize,
+        scope: SelectedTraceExpressionScope,
+    },
+    EmitReverse {
+        base: usize,
+        scope: SelectedTraceExpressionScope,
+    },
 }
 
 enum LintPhase {
@@ -135,7 +147,12 @@ pub struct SelectedMatchSpecLintWorkspace {
     index: SourceIndexBuilder,
     tasks: Vec<LintTask>,
     diagnostics: Vec<SelectedMatchSpecLintDiagnostic>,
-    bound_variables: Vec<bool>,
+    // A label occupies one slot irrespective of its numeric value. The
+    // generation retires one clause without scanning all prior labels.
+    bound_variables: HashMap<u32, u32>,
+    bound_generation: u32,
+    bound_count: usize,
+    reverse_children: Vec<SourceNodeId>,
     clauses: Vec<SourceNodeId>,
     outer_cursor: Option<SourceNodeId>,
     trace_head_cursor: Option<SourceNodeId>,
@@ -156,7 +173,10 @@ impl SelectedMatchSpecLintWorkspace {
             index: SourceIndexBuilder::new(),
             tasks: Vec::new(),
             diagnostics: Vec::new(),
-            bound_variables: Vec::new(),
+            bound_variables: HashMap::new(),
+            bound_generation: 0,
+            bound_count: 0,
+            reverse_children: Vec::new(),
             clauses: Vec::new(),
             outer_cursor: None,
             trace_head_cursor: None,
@@ -259,27 +279,55 @@ impl SelectedMatchSpecLintWorkspace {
         Ok(())
     }
 
-    fn child(
+    fn first_child(
         &self,
         node: SourceNodeId,
-        ordinal: usize,
     ) -> Result<SourceNodeId, SelectedTraceMatchCompileRejection> {
-        let mut edge = self
+        let edge = self
             .index
             .node(node)
             .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
-            .first_child;
-        for _ in 0..ordinal {
-            edge = self
-                .index
-                .edge(edge.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?)
-                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
-                .next;
-        }
+            .first_child
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
         self.index
-            .edge(edge.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?)
+            .edge(edge)
             .map(|edge| edge.child)
             .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)
+    }
+
+    fn bind_variable(&mut self, variable: u32) -> Result<(), SelectedTraceMatchCompileRejection> {
+        if self.variable_is_bound(variable) {
+            return Ok(());
+        }
+        let limit = match self.dialect {
+            SelectedMatchSpecLintDialect::Trace => MAX_SELECTED_TRACE_VARIABLES,
+            SelectedMatchSpecLintDialect::Table => MAX_SELECTED_TRACE_PATTERN_NODES,
+        };
+        if self.bound_count >= limit {
+            return Err(SelectedTraceMatchCompileRejection::SystemLimit);
+        }
+        if !self.bound_variables.contains_key(&variable) {
+            self.bound_variables
+                .try_reserve(1)
+                .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+        }
+        self.bound_variables.insert(variable, self.bound_generation);
+        self.bound_count += 1;
+        Ok(())
+    }
+
+    fn variable_is_bound(&self, variable: u32) -> bool {
+        self.bound_variables.get(&variable) == Some(&self.bound_generation)
+    }
+
+    fn parse_variable(
+        &self,
+        name: &str,
+    ) -> Result<Option<u32>, SelectedTraceMatchCompileRejection> {
+        match self.dialect {
+            SelectedMatchSpecLintDialect::Trace => parse_dollar_var(name),
+            SelectedMatchSpecLintDialect::Table => parse_ets_dollar_var(name),
+        }
     }
 
     fn special_error(
@@ -290,6 +338,113 @@ impl SelectedMatchSpecLintWorkspace {
     ) -> Option<(&'static str, bool)> {
         let trace = self.dialect == SelectedMatchSpecLintDialect::Trace;
         let guard = scope == SelectedTraceExpressionScope::Guard;
+        match name {
+            "const" if arity != 1 => {
+                return Some((
+                    "Special form 'const' called with more than one argument in %T.",
+                    true,
+                ));
+            }
+            "self" if arity != 0 => {
+                return Some(("Special form 'self' called with arguments in %T.", true));
+            }
+            "and" if arity == 0 => {
+                return Some(("Special form 'and' called without arguments in %T.", true));
+            }
+            "or" if arity == 0 => {
+                return Some(("Special form 'or' called without arguments in %T.", true));
+            }
+            "andalso" | "andthen" if arity == 0 => {
+                return Some((
+                    "Special form 'andalso' called without arguments in %T.",
+                    true,
+                ));
+            }
+            "orelse" if arity == 0 => {
+                return Some((
+                    "Special form 'orelse' called without arguments in %T.",
+                    true,
+                ));
+            }
+            "is_seq_trace" => {
+                return if !trace {
+                    Some(("Special form 'is_seq_trace' used in wrong dialect.", false))
+                } else if arity != 0 {
+                    Some((
+                        "Special form 'is_seq_trace' called with arguments in %T.",
+                        true,
+                    ))
+                } else {
+                    None
+                };
+            }
+            "set_seq_token" => {
+                return if !trace {
+                    Some(("Special form 'set_seq_trace' used in wrong dialect.", false))
+                } else if guard {
+                    Some((
+                        "Special form 'set_seq_trace' called in guard context.",
+                        false,
+                    ))
+                } else if arity != 2 {
+                    Some((
+                        "Special form 'set_seq_token' called with wrong number of arguments in %T.",
+                        true,
+                    ))
+                } else {
+                    None
+                };
+            }
+            "get_seq_token" => {
+                return if !trace {
+                    Some(("Special form 'get_seq_token' used in wrong dialect.", false))
+                } else if guard {
+                    Some((
+                        "Special form 'get_seq_token' called in guard context.",
+                        false,
+                    ))
+                } else if arity != 0 {
+                    Some((
+                        "Special form 'get_seq_token' called with arguments in %T.",
+                        true,
+                    ))
+                } else {
+                    None
+                };
+            }
+            "enable_trace" | "disable_trace" | "trace" => {
+                let (wrong_dialect, guard_context, wrong_arity, valid) = match name {
+                    "enable_trace" => (
+                        "Special form 'enable_trace' used in wrong dialect.",
+                        "Special form 'enable_trace' called in guard context.",
+                        "Special form 'enable_trace' called with wrong number of arguments in %T.",
+                        arity == 1 || arity == 2,
+                    ),
+                    "disable_trace" => (
+                        "Special form 'disable_trace' used in wrong dialect.",
+                        "Special form 'disable_trace' called in guard context.",
+                        "Special form 'disable_trace' called with wrong number of arguments in %T.",
+                        arity == 1 || arity == 2,
+                    ),
+                    _ => (
+                        "Special form 'trace' used in wrong dialect.",
+                        "Special form 'trace' called in guard context.",
+                        "Special form 'trace' called with wrong number of arguments in %T.",
+                        arity == 2 || arity == 3,
+                    ),
+                };
+                return if !trace {
+                    Some((wrong_dialect, false))
+                } else if guard {
+                    Some((guard_context, false))
+                } else if !valid {
+                    Some((wrong_arity, true))
+                } else {
+                    None
+                };
+            }
+            _ => {}
+        }
         let (wrong_dialect, guard_context, wrong_arity, expected) = match name {
             "message" => (
                 "Special form 'message' used in wrong dialect.",
@@ -339,6 +494,12 @@ impl SelectedMatchSpecLintWorkspace {
                 "Special form 'silent' called with wrong number of arguments in %T.",
                 1,
             ),
+            "current_stacktrace" => (
+                "Special form 'current_stacktrace' used in wrong dialect.",
+                "Special form 'current_stacktrace' called in guard context.",
+                "Special form 'current_stacktrace' called with wrong number of arguments in %T.",
+                arity.min(1),
+            ),
             _ => return None,
         };
         if !trace {
@@ -355,11 +516,16 @@ impl SelectedMatchSpecLintWorkspace {
     fn step(&mut self, task: LintTask) -> Result<(), SelectedTraceMatchCompileRejection> {
         match task {
             LintTask::Clause(node) => {
-                self.bound_variables.fill(false);
+                let next_generation = self
+                    .bound_generation
+                    .checked_add(1)
+                    .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?;
                 let (head, guards, body) = self.index.three_children(node)?;
                 self.tasks
                     .try_reserve(3)
                     .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                self.bound_generation = next_generation;
+                self.bound_count = 0;
                 self.tasks.push(LintTask::Body(body, false));
                 self.tasks.push(LintTask::Guards(guards, false));
                 self.tasks.push(LintTask::Head {
@@ -387,16 +553,8 @@ impl SelectedMatchSpecLintWorkspace {
                 }
                 match &source.kind {
                     SourceNodeKind::Atom(atom) if atom.as_str() != "_" => {
-                        if let Some(variable) = parse_dollar_var(atom.as_str())? {
-                            let index = usize::try_from(variable)
-                                .map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
-                            if self.bound_variables.len() <= index {
-                                self.bound_variables
-                                    .try_reserve(index + 1 - self.bound_variables.len())
-                                    .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
-                                self.bound_variables.resize(index + 1, false);
-                            }
-                            self.bound_variables[index] = true;
+                        if let Some(variable) = self.parse_variable(atom.as_str())? {
+                            self.bind_variable(variable)?;
                         }
                     }
                     SourceNodeKind::Tuple { arity } => {
@@ -463,7 +621,7 @@ impl SelectedMatchSpecLintWorkspace {
                             self.push_error("Underscore found in map key.")?;
                             return Ok(());
                         }
-                        if parse_dollar_var(atom.as_str())?.is_some() {
+                        if self.parse_variable(atom.as_str())?.is_some() {
                             self.push_error("Variable found in map key.")?;
                             return Ok(());
                         }
@@ -546,16 +704,14 @@ impl SelectedMatchSpecLintWorkspace {
                     .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
                 match &source.kind {
                     SourceNodeKind::Atom(atom) => {
-                        if let Some(variable) = parse_dollar_var(atom.as_str())? {
-                            let index = usize::try_from(variable)
-                                .map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
-                            if !self.bound_variables.get(index).copied().unwrap_or(false) {
+                        if let Some(variable) = self.parse_variable(atom.as_str())? {
+                            if !self.variable_is_bound(variable) {
                                 self.push_number_error("Variable $%d is unbound.", variable)?;
                             }
                         }
                     }
                     SourceNodeKind::Tuple { arity } if *arity > 0 => {
-                        let operator = self.child(node, 0)?;
+                        let operator = self.first_child(node)?;
                         let operator_kind = &self
                             .index
                             .node(operator)
@@ -572,9 +728,10 @@ impl SelectedMatchSpecLintWorkspace {
                             self.tasks
                                 .try_reserve(1)
                                 .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
-                            self.tasks.push(LintTask::ExpressionChildren {
+                            self.tasks.push(LintTask::CollectReverse {
                                 edge: inner.first_child,
                                 remaining: *inner_arity,
+                                base: self.reverse_children.len(),
                                 scope,
                             });
                             return Ok(());
@@ -593,6 +750,36 @@ impl SelectedMatchSpecLintWorkspace {
                                 self.push_error(template)?;
                             }
                             return Ok(());
+                        }
+                        if name.as_str() == "current_stacktrace" && arity == 1 {
+                            let argument_edge =
+                                self.index
+                                    .edge(source.first_child.ok_or(
+                                        SelectedTraceMatchCompileRejection::SourceProjection,
+                                    )?)
+                                    .and_then(|edge| edge.next)
+                                    .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+                            let argument = self
+                                .index
+                                .edge(argument_edge)
+                                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                                .child;
+                            match &self
+                                .index
+                                .node(argument)
+                                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                                .kind
+                            {
+                                SourceNodeKind::Small(value) if *value < 0 => {
+                                    self.push_error("Special form 'current_stacktrace' called with negative integer argument.")?;
+                                    return Ok(());
+                                }
+                                SourceNodeKind::Small(_) => return Ok(()),
+                                _ => {
+                                    self.push_error("Special form 'current_stacktrace' called with non small argument.")?;
+                                    return Ok(());
+                                }
+                            }
                         }
                         let target = TraceMatchSpecTarget::Call;
                         match selected_trace_call_opcode(name.as_str(), arity, target) {
@@ -622,19 +809,29 @@ impl SelectedMatchSpecLintWorkspace {
                         self.tasks
                             .try_reserve(1)
                             .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
-                        self.tasks.push(LintTask::ExpressionChildren {
-                            edge: self
-                                .index
-                                .edge(
-                                    source.first_child.ok_or(
-                                        SelectedTraceMatchCompileRejection::SourceProjection,
-                                    )?,
-                                )
-                                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
-                                .next,
-                            remaining: arity,
-                            scope,
-                        });
+                        let argument_edge = self
+                            .index
+                            .edge(
+                                source
+                                    .first_child
+                                    .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?,
+                            )
+                            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                            .next;
+                        if matches!(name.as_str(), "andalso" | "andthen" | "orelse") {
+                            self.tasks.push(LintTask::ExpressionChildren {
+                                edge: argument_edge,
+                                remaining: arity,
+                                scope,
+                            });
+                        } else {
+                            self.tasks.push(LintTask::CollectReverse {
+                                edge: argument_edge,
+                                remaining: arity,
+                                base: self.reverse_children.len(),
+                                scope,
+                            });
+                        }
                     }
                     SourceNodeKind::Tuple { .. } => {
                         self.push_term_error("%T is neither a function call, nor a tuple (tuples are written {{ ... }}).", node, None)?;
@@ -686,6 +883,54 @@ impl SelectedMatchSpecLintWorkspace {
                     remaining: remaining - 1,
                     scope,
                 });
+                self.tasks.push(LintTask::Expression(child, scope));
+            }
+            LintTask::CollectReverse {
+                edge,
+                remaining,
+                base,
+                scope,
+            } => {
+                if remaining == 0 {
+                    self.tasks
+                        .try_reserve(1)
+                        .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                    self.tasks.push(LintTask::EmitReverse { base, scope });
+                    return Ok(());
+                }
+                let source_edge = self
+                    .index
+                    .edge(edge.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?)
+                    .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+                self.tasks
+                    .try_reserve(1)
+                    .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                self.reverse_children
+                    .try_reserve(1)
+                    .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                self.reverse_children.push(source_edge.child);
+                self.tasks.push(LintTask::CollectReverse {
+                    edge: source_edge.next,
+                    remaining: remaining - 1,
+                    base,
+                    scope,
+                });
+            }
+            LintTask::EmitReverse { base, scope } => {
+                if self.reverse_children.len() == base {
+                    return Ok(());
+                }
+                if self.reverse_children.len() < base {
+                    return Err(SelectedTraceMatchCompileRejection::SourceProjection);
+                }
+                self.tasks
+                    .try_reserve(2)
+                    .map_err(|_| SelectedTraceMatchCompileRejection::Storage)?;
+                let child = self
+                    .reverse_children
+                    .pop()
+                    .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+                self.tasks.push(LintTask::EmitReverse { base, scope });
                 self.tasks.push(LintTask::Expression(child, scope));
             }
         }
@@ -843,7 +1088,7 @@ impl SelectedMatchSpecLintWorkspace {
                                     self.clauses.push(clause);
                                     self.outer_cursor = Some(tail);
                                     if self.dialect == SelectedMatchSpecLintDialect::Trace {
-                                        let head = self.child(clause, 0)?;
+                                        let head = self.first_child(clause)?;
                                         if matches!(&self.index.node(head)
                                             .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?.kind,
                                             SourceNodeKind::Cons) {
@@ -941,5 +1186,76 @@ impl SelectedMatchSpecLintWorkspace {
         Ok(SelectedMatchSpecLintProgress::Pending {
             work_charged: charged,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_symbols::Atom;
+
+    #[test]
+    fn sparse_table_label_and_reverse_call_diagnostics_use_bounded_source() {
+        use dreamvm_term::OwnedTermBoundedVisitEvent as Visit;
+
+        // [{'$2147483647', [], [{'+', '$1', '$2'}]}]
+        let events = [
+            Visit::BeginCons,
+            Visit::BeginTuple { arity: 3 },
+            Visit::Atom(Atom::known("$2147483647")),
+            Visit::Nil,
+            Visit::BeginCons,
+            Visit::BeginTuple { arity: 3 },
+            Visit::Atom(Atom::known("+")),
+            Visit::Atom(Atom::known("$1")),
+            Visit::Atom(Atom::known("$2")),
+            Visit::End,
+            Visit::Nil,
+            Visit::End,
+            Visit::End,
+            Visit::Nil,
+            Visit::End,
+        ];
+        let mut index = SourceIndexBuilder::new();
+        index
+            .reserve(SelectedTraceMatchCompileCapacity {
+                nodes: events.len(),
+                edges: events.len(),
+                frames: events.len(),
+                ..Default::default()
+            })
+            .unwrap();
+        for event in events {
+            index.process(&event).unwrap();
+        }
+        let (clause, _) = index.two_children(index.root.unwrap()).unwrap();
+        let mut lint = SelectedMatchSpecLintWorkspace::new(
+            OwnedTerm::portable_nil(),
+            SelectedMatchSpecLintDialect::Table,
+        );
+        lint.index = index;
+        lint.tasks.push(LintTask::Clause(clause));
+        while let Some(task) = lint.tasks.pop() {
+            lint.step(task).unwrap();
+        }
+        assert_eq!(lint.bound_variables.len(), 1);
+        assert_eq!(lint.bound_count, 1);
+        assert!(lint.variable_is_bound(2_147_483_647));
+        assert_eq!(
+            lint.diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.number)
+                .collect::<Vec<_>>(),
+            [Some(2), Some(1)]
+        );
+        lint.bound_generation += 1;
+        lint.bound_count = 0;
+        assert!(!lint.variable_is_bound(2_147_483_647));
+        lint.bind_variable(7).unwrap();
+        assert_eq!(lint.bound_variables.len(), 2);
+        for label in 0..=MAX_SELECTED_TRACE_VARIABLES {
+            lint.bind_variable(label as u32).unwrap();
+        }
+        assert_eq!(lint.bound_count, MAX_SELECTED_TRACE_VARIABLES + 1);
     }
 }
