@@ -15,4 +15,5 @@ missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 
 [dependencies]
+hashbrown = { version = "0.17", default-features = false, features = ["allocator-api2"] }
 allocator-api2 = { version = "0.2.21" }

@@ -187,3 +187,25 @@ feature. Restore the previously qualified header-free provider. This design
 provides no CPU qualification for global installation or query activation.
 Stop metadata variants without a distinct evidenced cause; the safety proof
 cannot substitute for the production execution-time requirement.
+
+## Safe flat address table
+
+The matched release candidate replaces only the generic address map with a
+safe System-allocated flat table, preserving original per-entry account handles
+and backend support. Both executables include the current detach-root transfer
+and immediate-child work deletion. Inputs, affinity, backend and warm-pair
+protocol remain unchanged; every result is `1562`. Provider tests, Clippy,
+strict-provenance Miri and the independent source review pass.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User CPU time | 2972.88 ms | 3371.06 ms | 13.39% |
+| User cycles | 14,942,083,444 | 17,004,466,127 | 13.80% |
+| User instructions | 32,092,245,788 | 35,526,155,495 | 10.70% |
+
+Baseline measured CPU spans 2969.18 to 3047.74 ms; observer CPU spans 3355.18 to
+3372.47 ms. Every pair exceeds the gate. Delete the flat table and private
+installation feature; restore the previously qualified map. Fewer instructions
+than another rejected candidate cannot qualify execution-time cost, and safe
+correctness alone does not warrant retaining a more complex index. Ordinary
+observation and memory-query activation remain closed.
