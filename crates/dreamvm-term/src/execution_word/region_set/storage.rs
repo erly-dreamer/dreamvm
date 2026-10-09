@@ -10236,7 +10236,7 @@ fn map_update_same_portable_word(word: ExecutionWord, root: &PersistentRoot) -> 
     }
 }
 
-fn map_update_is_immediate_word(word: ExecutionWord) -> bool {
+fn is_immediate_execution_word(word: ExecutionWord) -> bool {
     matches!(
         word.decode(),
         Ok(DecodedExecutionWord::Small(_)
@@ -11333,7 +11333,7 @@ fn compare_flat_lookup_immediate_tuple(
         let right = live.resident_field_word(right, field)?;
         // Decode and validate each visited scalar through the canonical reader;
         // a mismatch never inspects later fields.
-        if !map_update_is_immediate_word(left) || !map_update_is_immediate_word(right) {
+        if !is_immediate_execution_word(left) || !is_immediate_execution_word(right) {
             return Ok(None);
         }
         let SemanticValue::Scalar(_) = live.word_value(left)? else {
@@ -11408,7 +11408,7 @@ fn compare_flat_point_immediate_tuple_order(
         *work += 2;
         let left_word = live.resident_field_word(left, field)?;
         let right_word = live.resident_field_word(right, field)?;
-        if !map_update_is_immediate_word(left_word) || !map_update_is_immediate_word(right_word) {
+        if !is_immediate_execution_word(left_word) || !is_immediate_execution_word(right_word) {
             return Ok(None);
         }
         let SemanticValue::Scalar(left_scalar) = live.word_value(left_word)? else {
@@ -34814,8 +34814,8 @@ impl RegionSetOwner {
         // Replacing or removing only portable immediates cannot change the
         // reachable external-binary lease set. Qualify the selected old pair
         // too: the route receipt records an ordinal, not an equality proof.
-        let no_binary_delta = if map_update_is_immediate_word(key)
-            && (removing || map_update_is_immediate_word(value))
+        let no_binary_delta = if is_immediate_execution_word(key)
+            && (removing || is_immediate_execution_word(value))
         {
             match receipt.route {
                 PreparedMapUpdatePointRoute::Missing { .. } => true,
@@ -34852,12 +34852,12 @@ impl RegionSetOwner {
                             RelocationWordLocation::Root(receipt.current_map_role),
                         )
                         .map_err(map_map_update_point_relocation_rejection)?;
-                    map_update_is_immediate_word(
+                    is_immediate_execution_word(
                         old_key
                             .descriptor
                             .child(old_key.offset)
                             .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
-                    ) && map_update_is_immediate_word(
+                    ) && is_immediate_execution_word(
                         old_value
                             .descriptor
                             .child(old_value.offset)
@@ -36661,7 +36661,7 @@ impl RegionSetOwner {
                 && workspace.semantic.is_clear()
                 && workspace.bindings.is_empty()
                 && let PreparedLexicalSemanticOperandRef::Resident(incoming_word) = incoming
-                && map_update_is_immediate_word(incoming_word)
+                && is_immediate_execution_word(incoming_word)
             {
                 let token = overlay_route
                     .candidate(candidate)
@@ -36733,7 +36733,7 @@ impl RegionSetOwner {
                                 work_charged,
                             }
                         })?;
-                if map_update_is_immediate_word(candidate_word) {
+                if is_immediate_execution_word(candidate_word) {
                     workspace.clear();
                     return Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
                         work_charged: 1,
@@ -55204,6 +55204,11 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
 
                 for (child_index, child) in descriptor.children.iter().copied().enumerate().rev() {
+                    // Fully decoded immediate leaves need no traversal seat. Keep
+                    // malformed and owning words on the original LIFO path.
+                    if is_immediate_execution_word(child) {
+                        continue;
+                    }
                     reserve_detach_vec(
                         &mut work,
                         1,
@@ -55243,6 +55248,9 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                                 .descriptor
                                 .child(qualified.offset)
                                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                            if is_immediate_execution_word(child) {
+                                continue;
+                            }
                             reserve_detach_vec(
                                 &mut work,
                                 1,
@@ -55379,6 +55387,9 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                             .map_err(|error| {
                                 RegionSetFragmentDetachRejection::Word(error.into())
                             })?;
+                        if is_immediate_execution_word(child) {
+                            continue;
+                        }
                         reserve_detach_vec(
                             &mut work,
                             1,
@@ -95593,7 +95604,8 @@ mod tests {
         finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
         assert_eq!(session.hybrid.replacements.len(), 2);
         assert_eq!(
-            session.hybrid.detached_roots.len(), 1,
+            session.hybrid.detached_roots.len(),
+            1,
             "the repeated nested Hybrid key/value is detached once and cloned by owner"
         );
         let detached = owner
