@@ -1089,3 +1089,10 @@ does not execute it.
 - Carrying speculative commands or unfinished designs. User-visible gaps
   belong in [Known limitations](../reference/known-limitations.md), and durable unfinished
   work belongs in the [backlog](../process/backlog.md).
+
+## Flat allocation observation qualification
+
+The private default-off `allocation-origin-candidate` feature wraps the existing
+allocator backend to measure the safe flat address index under ADR 0052.
+It neither certifies context coverage nor enables memory queries. Remove the
+feature after the bounded CPU decision.
