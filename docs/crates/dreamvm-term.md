@@ -795,8 +795,11 @@ use the same qualification core with a fresh local reader; no reader survives
 an admission, capacity refusal or yield.
 
 A rooted semantic pair invocation lazily borrows one opened reader and one
-VM wire-identity snapshot across its bounded steps. The snapshot belongs only
-to that invocation and is re-read after any return. Each step borrows the
+VM wire-identity snapshot across child preflight and the following lexical
+step. The first child role is checked before capture, and capacity-only
+returns do not open the reader. Hybrid order uses the same local borrow for
+its child preflight and comparison. The snapshot belongs only to that
+invocation and is re-read after any return. Each step borrows the
 current role identities and schedules;
 every return drops the reader before root admission or owner movement. The
 workspace retains rooted operation state and never retains a reader.

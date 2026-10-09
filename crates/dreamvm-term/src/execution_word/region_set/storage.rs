@@ -8853,12 +8853,16 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         }
 
         let target = PreparedMapUpdateSemanticTaskTarget::HybridOrder(parent_role);
-        match self.preflight_rooted_pair_child(
+        let mut open_source = None;
+        let mut wire_identity = None;
+        match self.preflight_rooted_pair_child_in_source(
             owner,
             roots,
             update_generation,
             capability,
             target,
+            &mut open_source,
+            &mut wire_identity,
         )? {
             PreparedRootedSemanticChildPreflight::Ready => {}
             progress => return Ok(progress),
@@ -8880,17 +8884,27 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .word(parent_role)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)
                 .map_err(map_map_update_plan_rejection)?;
-            let source = LiveB5Source::open_region_set_detach(owner)
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
-                .map_err(map_map_update_plan_rejection)?;
-            let wire_identity = source
-                .marker()
-                .current_vm_wire_identity()
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
-                .map_err(map_map_update_plan_rejection)?;
+            if open_source.is_none() {
+                open_source = Some(
+                    LiveB5Source::open_region_set_detach(owner)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                        .map_err(map_map_update_plan_rejection)?,
+                );
+            }
+            let source = open_source.as_ref().expect("opened resident source");
+            if wire_identity.is_none() {
+                wire_identity = Some(
+                    source
+                        .marker()
+                        .current_vm_wire_identity()
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                        .map_err(map_map_update_plan_rejection)?,
+                );
+            }
+            let wire_identity = wire_identity.as_ref().expect("captured wire identity");
             let left_source = RootedLiveRegionSemanticSource::from_open_source(
                 owner,
-                (&source, &wire_identity),
+                (source, wire_identity),
                 roots,
                 parent_role,
                 &self.resident_identities,
@@ -8900,7 +8914,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .map_err(map_map_update_plan_rejection)?;
             let right_source = RootedLiveRegionSemanticSource::from_open_source(
                 owner,
-                (&source, &wire_identity),
+                (source, wire_identity),
                 roots,
                 parent_role,
                 &self.resident_identities,
@@ -9223,29 +9237,32 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
         target: PreparedMapUpdateSemanticTaskTarget,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
+        let mut source = None;
+        let mut wire_identity = None;
         self.preflight_rooted_pair_child_in_source(
             owner,
             roots,
             update_generation,
             capability,
             target,
-            None,
+            &mut source,
+            &mut wire_identity,
         )
     }
 
-    fn preflight_rooted_pair_child_in_source(
+    fn preflight_rooted_pair_child_in_source<'owner>(
         &mut self,
-        owner: &RegionSetOwner,
+        owner: &'owner RegionSetOwner,
         roots: PreparedMapUpdateResidentRootSet<'_>,
         update_generation: u64,
         capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
         target: PreparedMapUpdateSemanticTaskTarget,
-        source: Option<&LiveB5Source<'_>>,
+        source: &mut Option<LiveB5Source<'owner>>,
+        wire_identity: &mut Option<(Atom, u32)>,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
-        // Only this immutable invocation shares the wire snapshot. Acquire it
-        // after the first child's original root-role validation, never on a
-        // capacity-only return or across a resumed slice.
-        let mut wire_identity = None;
+        // Acquire the reader and wire snapshot after the first child's root
+        // role validation, never on a capacity-only return. Both remain local
+        // to this immutable invocation and are dropped before any yield.
         loop {
             if let Some(family) = self.preflight_hybrid_base_bindings(owner, roots, target)? {
                 return Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(
@@ -9264,29 +9281,31 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 let parent_word = roots
                     .word(parent_role)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
-                let source = match source {
-                    Some(source) => {
-                        if wire_identity.is_none() {
-                            wire_identity = Some(
-                                source
-                                    .marker()
-                                    .current_vm_wire_identity()
-                                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
-                                    .map_err(map_map_update_plan_rejection)?,
-                            );
-                        }
-                        let identity = wire_identity.as_ref().expect("captured wire identity");
-                        Ok(LiveRegionSemanticSource {
-                            owner,
-                            source: LiveRegionSemanticStorage::Borrowed(source),
-                            root: parent_word,
-                            local_node: identity.0.clone(),
-                            local_creation: identity.1,
-                        })
-                    }
-                    None => LiveRegionSemanticSource::new(owner, parent_word),
+                if source.is_none() {
+                    *source = Some(
+                        LiveB5Source::open_region_set_detach(owner)
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                            .map_err(map_map_update_plan_rejection)?,
+                    );
                 }
-                .map_err(map_map_update_plan_rejection)?;
+                let opened = source.as_ref().expect("opened resident source");
+                if wire_identity.is_none() {
+                    *wire_identity = Some(
+                        opened
+                            .marker()
+                            .current_vm_wire_identity()
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                            .map_err(map_map_update_plan_rejection)?,
+                    );
+                }
+                let identity = wire_identity.as_ref().expect("captured wire identity");
+                let source = LiveRegionSemanticSource {
+                    owner,
+                    source: LiveRegionSemanticStorage::Borrowed(opened),
+                    root: parent_word,
+                    local_node: identity.0.clone(),
+                    local_creation: identity.1,
+                };
                 let SemanticValue::Object(parent) =
                     source.root_value().map_err(map_map_update_plan_rejection)?
                 else {
@@ -39467,7 +39486,8 @@ impl RegionSetOwner {
                 update_generation,
                 capability,
                 PreparedMapUpdateSemanticTaskTarget::Main,
-                open_source.as_ref(),
+                &mut open_source,
+                &mut wire_identity,
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
