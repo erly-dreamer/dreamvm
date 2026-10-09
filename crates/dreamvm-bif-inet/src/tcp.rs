@@ -4356,52 +4356,122 @@ fn selected_inet_setopts_list(
     }
 }
 
-fn selected_tcp_setopt_active(
+pub(crate) fn selected_tcp_setopt_apply(
     resource: &dreamvm_term::ResourceRef,
-    update: ParsedActiveOpt,
+    option: &SelectedInetSetOpt,
 ) -> Result<(), erly_symbols::Atom> {
-    selected_tcp_setopt_active_with_passive(resource, update, None)
+    // Preserve rejection of non-stream options before resource qualification.
+    if matches!(
+        option,
+        SelectedInetSetOpt::Sctp(_) | SelectedInetSetOpt::Udp(_)
+    ) {
+        return Err(atom_einval());
+    }
+    let socket = lookup_socket(resource);
+    let listener = if socket.is_none() {
+        lookup_listener(resource)
+    } else {
+        None
+    };
+    tcp_setopt_from_original(
+        resource,
+        &socket_delivery::current_or_fallback(),
+        socket.as_ref(),
+        listener.as_ref(),
+        option,
+    )
 }
 
-pub(crate) fn selected_tcp_setopt_active_with_passive(
+pub(crate) fn original_tcp_setopt_active_with_passive(
+    original: &crate::classic_port::ClassicResource,
     resource: &dreamvm_term::ResourceRef,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
+    update: ParsedActiveOpt,
+    passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+) -> Result<(), erly_symbols::Atom> {
+    match original {
+        crate::classic_port::ClassicResource::Connected(socket) => tcp_setopt_active_from_original(
+            resource,
+            deliveries,
+            Some(socket),
+            None,
+            update,
+            passive,
+        ),
+        crate::classic_port::ClassicResource::Listener(listener) => {
+            tcp_setopt_active_from_original(
+                resource,
+                deliveries,
+                None,
+                Some(listener),
+                update,
+                passive,
+            )
+        }
+        crate::classic_port::ClassicResource::Datagram(_) => Err(atom_einval()),
+    }
+}
+
+pub(crate) fn original_tcp_setopt_apply(
+    original: &crate::classic_port::ClassicResource,
+    resource: &dreamvm_term::ResourceRef,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
+    option: &SelectedInetSetOpt,
+) -> Result<(), erly_symbols::Atom> {
+    match original {
+        crate::classic_port::ClassicResource::Connected(socket) => {
+            tcp_setopt_from_original(resource, deliveries, Some(socket), None, option)
+        }
+        crate::classic_port::ClassicResource::Listener(listener) => {
+            tcp_setopt_from_original(resource, deliveries, None, Some(listener), option)
+        }
+        crate::classic_port::ClassicResource::Datagram(_) => Err(atom_einval()),
+    }
+}
+
+fn tcp_setopt_active_from_original(
+    resource: &dreamvm_term::ResourceRef,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
+    socket: Option<&Resource<SocketState>>,
+    listener: Option<&Resource<ListenerState>>,
     update: ParsedActiveOpt,
     mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
 ) -> Result<(), erly_symbols::Atom> {
-    if let Some(socket) = lookup_socket(resource) {
+    if let Some(socket) = socket {
         let (owner, delivery, inner) = socket
             .with_value(|state| (state.owner(), state.delivery_id(), state.clone_inner()))
             .map_err(|_| atom_einval())?;
         let current = delivery
-            .and_then(socket_delivery::active_mode)
+            .and_then(|id| deliveries.active_mode(id))
             .unwrap_or(ActiveMode::Passive);
         let (mode, notify_passive) =
             transition_active_mode(current, update).map_err(|_| atom_einval())?;
         if let Some(owner) = owner {
             if let Some(delivery) = delivery {
-                if !socket_delivery::arm(delivery, mode, owner.clone(), None) {
+                if !deliveries.arm(delivery, mode, owner.clone(), None) {
                     return Err(atom_einval());
                 }
                 inner.arm_budget(mode);
             } else if mode.is_active() {
                 let handle =
                     tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
-                let delivery = socket_delivery::register(
-                    owner.clone(),
-                    crate::classic_port::socket_identity(resource),
-                    SocketKind::Tcp,
-                )
-                .ok_or(atom_einval())?;
+                let delivery = deliveries
+                    .register(
+                        owner.clone(),
+                        crate::classic_port::socket_identity(resource),
+                        SocketKind::Tcp,
+                    )
+                    .ok_or(atom_einval())?;
                 let (tx, rx) = std::sync::mpsc::channel();
-                if !socket_delivery::arm(delivery, mode, owner.clone(), Some(rx)) {
-                    socket_delivery::deregister(delivery);
+                if !deliveries.arm(delivery, mode, owner.clone(), Some(rx)) {
+                    deliveries.deregister(delivery);
                     return Err(atom_einval());
                 }
                 inner.arm_budget(mode);
                 socket
                     .with_value(|state| state.set_delivery_id(delivery))
                     .map_err(|_| atom_einval())?;
-                spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
+                spawn_socket_reader(inner, tx, deliveries.waker(), &handle);
             }
             if notify_passive {
                 if let Some(slot) = passive.as_mut() {
@@ -4409,7 +4479,7 @@ pub(crate) fn selected_tcp_setopt_active_with_passive(
                         notice.commit();
                     }
                 } else {
-                    socket_delivery::notify_passive(
+                    deliveries.notify_passive(
                         owner,
                         crate::classic_port::socket_identity(resource),
                         SocketKind::Tcp,
@@ -4419,7 +4489,7 @@ pub(crate) fn selected_tcp_setopt_active_with_passive(
         }
         return Ok(());
     }
-    let listener = lookup_listener(resource).ok_or(atom_einval())?;
+    let listener = listener.ok_or(atom_einval())?;
     let (current, owner) = listener
         .with_value(|state| (state.listen_active(), state.owner()))
         .map_err(|_| atom_einval())?;
@@ -4434,7 +4504,7 @@ pub(crate) fn selected_tcp_setopt_active_with_passive(
                 notice.commit();
             }
         } else {
-            socket_delivery::notify_passive(
+            deliveries.notify_passive(
                 owner,
                 crate::classic_port::socket_identity(resource),
                 SocketKind::Tcp,
@@ -4444,14 +4514,17 @@ pub(crate) fn selected_tcp_setopt_active_with_passive(
     Ok(())
 }
 
-pub(crate) fn selected_tcp_setopt_apply(
+fn tcp_setopt_from_original(
     resource: &dreamvm_term::ResourceRef,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
+    socket: Option<&Resource<SocketState>>,
+    listener: Option<&Resource<ListenerState>>,
     option: &SelectedInetSetOpt,
 ) -> Result<(), erly_symbols::Atom> {
     match option {
         SelectedInetSetOpt::Sctp(_) | SelectedInetSetOpt::Udp(_) => return Err(atom_einval()),
         SelectedInetSetOpt::Kernel(kernel, soft) => {
-            if let Some(socket) = lookup_socket(resource) {
+            if let Some(socket) = socket {
                 let fd = socket
                     .with_value(|state| state.clone_inner().socket_fd.clone())
                     .map_err(|_| atom_einval())?;
@@ -4467,7 +4540,7 @@ pub(crate) fn selected_tcp_setopt_apply(
                         .map_err(|_| atom_einval())?;
                 }
             } else {
-                let listener = lookup_listener(resource).ok_or(atom_einval())?;
+                let listener = listener.ok_or(atom_einval())?;
                 let cell = listener
                     .with_value(|state| state.clone_inner())
                     .map_err(|_| atom_einval())?;
@@ -4486,16 +4559,18 @@ pub(crate) fn selected_tcp_setopt_apply(
             }
         }
         SelectedInetSetOpt::Action(action) => match action {
-            SetoptsEntry::Active(update) => selected_tcp_setopt_active(resource, *update)?,
+            SetoptsEntry::Active(update) => tcp_setopt_active_from_original(
+                resource, deliveries, socket, listener, *update, None,
+            )?,
             SetoptsEntry::Soft(soft) => {
-                if let Some(socket) = lookup_socket(resource) {
+                if let Some(socket) = socket {
                     socket
                         .with_value(|state| {
                             state.update_soft_opts(|opts| apply_soft_opt(opts, soft))
                         })
                         .map_err(|_| atom_einval())?;
                 } else {
-                    lookup_listener(resource)
+                    listener
                         .ok_or(atom_einval())?
                         .with_value(|state| {
                             state.update_soft_opts(|opts| apply_soft_opt(opts, soft))
@@ -4504,7 +4579,7 @@ pub(crate) fn selected_tcp_setopt_apply(
                 }
             }
             SetoptsEntry::SendTimeout(timeout) => {
-                if let Some(socket) = lookup_socket(resource) {
+                if let Some(socket) = socket {
                     socket
                         .with_value(|state| {
                             state.set_send_timeout_ms(*timeout);
@@ -4512,7 +4587,7 @@ pub(crate) fn selected_tcp_setopt_apply(
                         })
                         .map_err(|_| atom_einval())?;
                 } else {
-                    lookup_listener(resource)
+                    listener
                         .ok_or(atom_einval())?
                         .with_value(|state| {
                             state.update_soft_opts(|opts| opts.send_timeout_ms = *timeout)
@@ -4521,7 +4596,7 @@ pub(crate) fn selected_tcp_setopt_apply(
                 }
             }
             SetoptsEntry::SendTimeoutClose(close) => {
-                if let Some(socket) = lookup_socket(resource) {
+                if let Some(socket) = socket {
                     socket
                         .with_value(|state| {
                             state.set_send_timeout_close(*close);
@@ -4529,7 +4604,7 @@ pub(crate) fn selected_tcp_setopt_apply(
                         })
                         .map_err(|_| atom_einval())?;
                 } else {
-                    lookup_listener(resource)
+                    listener
                         .ok_or(atom_einval())?
                         .with_value(|state| {
                             state.update_soft_opts(|opts| opts.send_timeout_close = *close)
@@ -4538,7 +4613,7 @@ pub(crate) fn selected_tcp_setopt_apply(
                 }
             }
             SetoptsEntry::ExitOnClose(exit) => {
-                if let Some(socket) = lookup_socket(resource) {
+                if let Some(socket) = socket {
                     socket
                         .with_value(|state| {
                             state.set_exit_on_close(*exit);
@@ -4546,7 +4621,7 @@ pub(crate) fn selected_tcp_setopt_apply(
                         })
                         .map_err(|_| atom_einval())?;
                 } else {
-                    lookup_listener(resource)
+                    listener
                         .ok_or(atom_einval())?
                         .with_value(|state| {
                             state.update_soft_opts(|opts| opts.exit_on_close = *exit)

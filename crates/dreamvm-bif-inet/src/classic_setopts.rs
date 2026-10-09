@@ -12,8 +12,9 @@ use std::sync::Arc;
 #[doc(hidden)]
 pub struct PreparedClassicSetopts {
     pub(crate) resource: ResourceRef,
+    deliveries: Arc<SocketDeliveryRegistry>,
     // The canonical Home lends this exact allocation, not a provider lookup.
-    datagram_source: Option<dreamvm_resources::Resource<crate::udp::UdpSocketState>>,
+    original_source: crate::classic_port::ClassicResource,
     pub(crate) entries: Vec<(O, Option<PreparedSocketNotice>)>,
     pub(crate) datagram: bool,
     pub(crate) malformed: bool,
@@ -21,7 +22,7 @@ pub struct PreparedClassicSetopts {
 impl PreparedClassicSetopts {
     pub(crate) fn prepare(
         resource: ResourceRef,
-        datagram_source: Option<dreamvm_resources::Resource<crate::udp::UdpSocketState>>,
+        original_source: crate::classic_port::ClassicResource,
         deliveries: Arc<SocketDeliveryRegistry>,
         port: &dreamvm_term::Port,
         owner: Option<Pid>,
@@ -68,7 +69,8 @@ impl PreparedClassicSetopts {
         // inet_set_opts accepts the incomplete ordinary suffix (len < 5).
         Ok(Self {
             resource,
-            datagram_source,
+            deliveries,
+            original_source,
             entries,
             datagram,
             malformed,
@@ -99,10 +101,12 @@ impl PreparedClassicSetopts {
                             return Err(einval);
                         }
                         crate::udp::apply_original_udp_setopt_with_passive(
-                            self.datagram_source
-                                .as_ref()
-                                .expect("canonical UDP Home allocation"),
+                            match &self.original_source {
+                                crate::classic_port::ClassicResource::Datagram(source) => source,
+                                _ => unreachable!("canonical UDP Home allocation"),
+                            },
                             &self.resource,
+                            &self.deliveries,
                             option,
                             None,
                         )?;
@@ -111,33 +115,44 @@ impl PreparedClassicSetopts {
                 O::Action(A::Active(update)) => {
                     if self.datagram {
                         crate::udp::apply_original_udp_setopt_with_passive(
-                            self.datagram_source
-                                .as_ref()
-                                .expect("canonical UDP Home allocation"),
+                            match &self.original_source {
+                                crate::classic_port::ClassicResource::Datagram(source) => source,
+                                _ => unreachable!("canonical UDP Home allocation"),
+                            },
                             &self.resource,
+                            &self.deliveries,
                             option,
                             Some(notice),
                         )?;
                     } else {
-                        crate::tcp::selected_tcp_setopt_active_with_passive(
+                        crate::tcp::original_tcp_setopt_active_with_passive(
+                            &self.original_source,
                             &self.resource,
+                            &self.deliveries,
                             *update,
                             Some(notice),
                         )?;
                     }
                 }
                 O::Udp(multicast) if !self.datagram => {
-                    apply_stream_multicast(&self.resource, multicast)?
+                    apply_stream_multicast(&self.original_source, multicast)?
                 }
                 option if self.datagram => crate::udp::apply_original_udp_setopt_with_passive(
-                    self.datagram_source
-                        .as_ref()
-                        .expect("canonical UDP Home allocation"),
+                    match &self.original_source {
+                        crate::classic_port::ClassicResource::Datagram(source) => source,
+                        _ => unreachable!("canonical UDP Home allocation"),
+                    },
                     &self.resource,
+                    &self.deliveries,
                     option,
                     None,
                 )?,
-                option => crate::tcp::selected_tcp_setopt_apply(&self.resource, option)?,
+                option => crate::tcp::original_tcp_setopt_apply(
+                    &self.original_source,
+                    &self.resource,
+                    &self.deliveries,
+                    option,
+                )?,
             }
         }
         if self.malformed { Err(einval) } else { Ok(()) }
@@ -406,8 +421,15 @@ impl crate::classic_port::ClassicPortResource {
         let callback = PreparedClassicSetopts::prepare(
             self.as_resource_ref(),
             match self.original_resource() {
-                crate::classic_port::ClassicResource::Datagram(resource) => Some(resource.clone()),
-                _ => None,
+                crate::classic_port::ClassicResource::Datagram(resource) => {
+                    crate::classic_port::ClassicResource::Datagram(resource.clone())
+                }
+                crate::classic_port::ClassicResource::Connected(resource) => {
+                    crate::classic_port::ClassicResource::Connected(resource.clone())
+                }
+                crate::classic_port::ClassicResource::Listener(resource) => {
+                    crate::classic_port::ClassicResource::Listener(resource.clone())
+                }
             },
             self.control_deliveries(),
             self.control_port(),
@@ -427,17 +449,19 @@ impl crate::classic_port::ClassicPortResource {
 }
 
 fn apply_stream_multicast(
-    resource: &ResourceRef,
+    original: &crate::classic_port::ClassicResource,
     option: &crate::udp::SelectedUdpSetOpt,
 ) -> Result<(), erly_symbols::Atom> {
     let einval = erly_symbols::Atom::known("einval");
-    if let Some(socket) = crate::tcp::lookup_socket(resource) {
+    if let crate::classic_port::ClassicResource::Connected(socket) = original {
         let inner = socket
             .with_value(|state| state.clone_inner())
             .map_err(|_| einval)?;
         return apply_multicast_fd(&*inner.socket_fd, option);
     }
-    let listener = crate::tcp::lookup_listener(resource).ok_or_else(|| einval.clone())?;
+    let crate::classic_port::ClassicResource::Listener(listener) = original else {
+        return Err(einval);
+    };
     let inner = listener
         .with_value(|state| state.clone_inner())
         .map_err(|_| einval.clone())?;

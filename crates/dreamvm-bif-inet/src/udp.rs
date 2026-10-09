@@ -4160,12 +4160,19 @@ pub(crate) fn apply_selected_udp_setopt_with_passive(
     {
         return Err(atom_einval());
     }
-    apply_original_udp_setopt_with_passive(&socket, resource, option, passive)
+    apply_original_udp_setopt_with_passive(
+        &socket,
+        resource,
+        &socket_delivery::current_or_fallback(),
+        option,
+        passive,
+    )
 }
 
 pub(crate) fn apply_original_udp_setopt_with_passive(
     socket: &Resource<UdpSocketState>,
     resource: &dreamvm_term::ResourceRef,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
     option: &crate::tcp::SelectedInetSetOpt,
     mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
 ) -> Result<(), erly_symbols::Atom> {
@@ -4339,35 +4346,36 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                     .with_value(|state| (state.owner(), state.delivery_id()))
                     .map_err(|_| atom_einval())?;
                 let current = delivery
-                    .and_then(socket_delivery::active_mode)
+                    .and_then(|id| deliveries.active_mode(id))
                     .unwrap_or(ActiveMode::Passive);
                 let (mode, notify_passive) = crate::tcp::transition_active_mode(current, *update)
                     .map_err(|_| atom_einval())?;
                 if let Some(owner) = owner {
                     if let Some(delivery) = delivery {
-                        if !socket_delivery::arm(delivery, mode, owner.clone(), None) {
+                        if !deliveries.arm(delivery, mode, owner.clone(), None) {
                             return Err(atom_einval());
                         }
                         inner.arm_budget(mode);
                     } else if mode.is_active() {
                         let handle =
                             tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
-                        let delivery = socket_delivery::register(
-                            owner.clone(),
-                            crate::classic_port::socket_identity(resource),
-                            SocketKind::Udp,
-                        )
-                        .ok_or(atom_einval())?;
+                        let delivery = deliveries
+                            .register(
+                                owner.clone(),
+                                crate::classic_port::socket_identity(resource),
+                                SocketKind::Udp,
+                            )
+                            .ok_or(atom_einval())?;
                         let (tx, rx) = std::sync::mpsc::channel();
-                        if !socket_delivery::arm(delivery, mode, owner.clone(), Some(rx)) {
-                            socket_delivery::deregister(delivery);
+                        if !deliveries.arm(delivery, mode, owner.clone(), Some(rx)) {
+                            deliveries.deregister(delivery);
                             return Err(atom_einval());
                         }
                         inner.arm_budget(mode);
                         socket
                             .with_value(|state| state.set_delivery_id(delivery))
                             .map_err(|_| atom_einval())?;
-                        spawn_udp_reader(inner, tx, socket_delivery::waker(), &handle);
+                        spawn_udp_reader(inner, tx, deliveries.waker(), &handle);
                     }
                     if notify_passive {
                         if let Some(slot) = passive.as_mut() {
@@ -4375,7 +4383,7 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                                 notice.commit();
                             }
                         } else {
-                            socket_delivery::notify_passive(
+                            deliveries.notify_passive(
                                 owner,
                                 crate::classic_port::socket_identity(resource),
                                 SocketKind::Udp,
