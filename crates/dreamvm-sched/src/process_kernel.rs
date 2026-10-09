@@ -64450,13 +64450,13 @@ impl ProcessKernel {
             }
         });
         drop(sessions);
-        if let Some(birth) = birth {
-            if let Err(panic) = birth.retire() {
-                if incident.is_none() {
-                    incident = Some(panic);
-                } else {
-                    crate::host_attachment::retire_panic_contained(panic);
-                }
+        if let Some(birth) = birth
+            && let Err(panic) = birth.retire()
+        {
+            if incident.is_none() {
+                incident = Some(panic);
+            } else {
+                crate::host_attachment::retire_panic_contained(panic);
             }
         }
         *operation.delivery_mut() = delivery;
