@@ -35530,6 +35530,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             has_top_args,
                             has_error_info,
                         );
+                        if !has_top_args && !has_error_info {
+                            return task.interp.finish_resident_stateless_bif_user_raise_value(
+                                target,
+                                reason_argument,
+                                metadata,
+                                heap_scope.nil(),
+                            );
+                        }
                         let mut selected = Vec::new();
                         selected
                             .try_reserve_exact(metadata.term_count())

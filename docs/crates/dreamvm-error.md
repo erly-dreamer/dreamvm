@@ -34,6 +34,14 @@ failures. The scheduler joins every retained role to the process's complete
 root inventory before publication. A failed build leaves the prior resident
 state intact.
 
+A value-only user raise uses its original argument word directly from the
+stateless call holder. The holder is already in the complete running root
+inventory; the exception joins that same owner before the call retires. The
+single `Value` role is checked before installation, so `error/1`, `throw/1`,
+`exit/1`, and value-only `error/2,3` retain their OTP class and flag metadata
+without a fallible one-element tuple build. Raises with displayed Args or
+EEP-54 information still use the multi-role installation transaction.
+
 The crypto private-NIF schema retains the structured raw reason and exact
 original argument frame. The same four-role installation serves stateless
 pkey calls and yielding hash calls before `crypto.beam` translates their

@@ -45951,6 +45951,44 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Install a value-only user raise from its original rooted argument.
+    ///
+    /// The stateless holder retains that argument through the same running
+    /// inventory that will visit the installed exception. No tuple, pin, or
+    /// second term owner is needed for this single semantic role.
+    #[doc(hidden)]
+    pub fn finish_resident_stateless_bif_user_raise_value(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        reason_argument: usize,
+        metadata: ResidentExceptionInstallMetadata,
+        owner_nil: dreamvm_term::ExecutionWord,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        if metadata.term_count() != 1
+            || !matches!(metadata.roles().next(), Some(OwnedExceptionTermRole::Value))
+        {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.fail != Label::NO_FAIL
+            || holder.terminal.is_some()
+            || holder.exception.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let reason = holder
+            .arguments
+            .get(reason_argument)
+            .copied()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        let exception = metadata.finish_owner_minted_value(reason, owner_nil);
+        self.finish_resident_stateless_bif_exception(target, exception)
+    }
+
     /// Publish a once-only exception and consume its saved scalar decision.
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_once_exception(
