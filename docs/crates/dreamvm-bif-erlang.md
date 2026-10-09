@@ -2686,6 +2686,24 @@ before category, element, or improper-tail validation; other shapes raise
 `badarg`. The native memory diagnostic service remains a separate aggregate
 of VM-tracked process state, not the complete Erlang allocator query.
 
+Accounting must follow the lifetime of the allocating owner, including
+unpublished transaction candidates, shared backing, resize, and final release.
+The B5 heap exposes its exact published requested layout extent, but that
+observation excludes external manifests and unpublished candidates. Binary
+payload length is not backing capacity, and standard `Arc` and `HashMap`
+interfaces do not expose their complete allocation extents. Neither those
+private layouts nor missing categories may be filled with estimates.
+Host-global allocator statistics also include unrelated Rust allocations and
+other embedded VMs, so they cannot supply a per-VM total.
+
+Pinned OTP's `erlang.erl` memory contract excludes the emulator executable,
+native stacks, and allocator carrier slack. It includes dynamically loaded
+BEAM code and Erlang process heap and stack blocks. Its documented incomplete
+system accounting does not establish that DREAM's published heap backing alone
+implements the process, atom, binary, code, and ETS categories. Requested Rust
+layout bytes are exact observations of those allocations, not proof of numeric
+identity with OTP's allocator block accounting.
+
 The selected `system_info({allocator|allocator_sizes, NameOrNames})` capability
 reader validates the pinned allocator catalogue, rejects duplicates, empty
 lists, improper tails, and unknown names, and preserves valid request order.
