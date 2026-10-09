@@ -1096,3 +1096,17 @@ of the complete root inventory instead of allocating an ordinal array. Root
 arity, overflow, source retention and ordered cohort qualification stay on
 the existing preparation path; arbitrary root maps retain their explicit
 ordinals. The fitting and moving writers consume the same prepared values.
+
+
+Lexical semantic, candidate map-update and Fragment-detach transfer carriers
+retain exact charged progress, local root roles, weak publication receipts and
+immutable backing owners. They grant no projection, remapping or complete
+resident-transfer authority. Selected GetMapElements pin storage is admitted
+before source consumption; lease, publication and every pin validate before
+withdrawal or restoration. Refusal retains the complete original workspace or
+carrier. Restoration joins the seated original heap and preserves every
+receipt instead of issuing a fresh pin. The scheduler must still join the
+whole stopped interpreter and complete inventory to its destination owner.
+Pin-bearing selection and nested candidate carriers reserve fallible control
+storage before consumption. Retained payload origins move intact; this new
+control storage is allocation overhead, unlike the allocation-free recipe DTOs.

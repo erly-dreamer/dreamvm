@@ -776,3 +776,13 @@ spaces once, and excludes borrowed literal owners, external manifest backing
 and unpublished transaction candidates. It is neither allocator usable size
 nor a VM-wide memory total. The scalar follows the existing owner-qualified
 observation boundary without adding an allocation owner.
+
+Unique heap transfer consumes the original ProcessHeap only after the
+scheduler seals its canonical complete holder inventory through ordinary root
+admission. Inert custody exposes no mutation or projection. Destination lease
+qualification returns the same heap and a nonclone exact-publication receipt.
+The receipt alone is not a resident, interpreter or execution-seat certificate.
+The upper installer validates all pending custody against the actual heap and
+consumes the receipt with the complete interpreter restore. No collection or
+BEAM execution runs between heap installation and that consumption. Source queue
+rollback stays owned by the scheduler until that installation succeeds.

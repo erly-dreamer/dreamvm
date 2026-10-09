@@ -75,6 +75,69 @@ fn take_replacement_owner_exit_fanout_storage_fault(
 }
 
 #[cfg(test)]
+mod process_heap_owner_transfer_tests {
+    use super::*;
+    use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner};
+
+    #[test]
+    fn original_heap_transfer_retains_refusals_and_joins_only_same_publication() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let foreign_runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_foreign_owner, foreign_lease) = foreign_runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let root = heap.with_term_scope(|scope| scope.nil());
+        let original = heap.region_set.root_scan_identity(&lease).unwrap();
+
+        let (error, heap) = match heap.prepare_owner_transfer(&foreign_lease, |_| Ok::<_, ()>(())) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("a foreign lease cannot withdraw the original heap"),
+        };
+        assert!(matches!(
+            error,
+            ProcessHeapOwnerTransferFailure::TermDomain(_)
+        ));
+        let (error, heap) = match heap.prepare_owner_transfer(&lease, |_| Err("unsealed holder")) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("failed complete inventory admission must retain the heap"),
+        };
+        assert!(matches!(
+            error,
+            ProcessHeapOwnerTransferFailure::Inventory("unsealed holder")
+        ));
+        assert!(original.same_publication(&heap.region_set.root_scan_identity(&lease).unwrap()));
+
+        let transfer = heap
+            .prepare_owner_transfer(&lease, |admission| admission.admit(root).map(|_| ()))
+            .unwrap_or_else(|_| panic!("the original nil root qualifies"));
+        let transfer = match transfer.install(&foreign_lease) {
+            Err((ProcessHeapOwnerTransferFailure::TermDomain(_), transfer)) => transfer,
+            _ => panic!("foreign installation must return intact custody"),
+        };
+        let worker_lease = owner.acquire_scheduler_lease().unwrap();
+        let heap = std::thread::spawn(move || {
+            let (mut heap, receipt) = transfer
+                .install(&worker_lease)
+                .unwrap_or_else(|_| panic!("the original heap installs on its destination"));
+            let mut sibling = ProcessHeap::new_in_term_domain(&worker_lease).unwrap();
+            sibling.with_term_scope(|scope| {
+                assert!(matches!(
+                    receipt.validate(&scope, &worker_lease),
+                    Err(ProcessHeapOwnerTransferFailure::PublicationChanged)
+                ));
+            });
+            heap.with_term_scope(|scope| receipt.validate(&scope, &worker_lease).unwrap());
+            drop(receipt);
+            heap
+        })
+        .join()
+        .unwrap();
+        assert!(original.same_publication(&heap.region_set.root_scan_identity(&lease).unwrap()));
+        drop(heap);
+    }
+}
+
+#[cfg(test)]
 mod guarded_owned_cohort_tests {
     use core::convert::Infallible;
 
@@ -9337,8 +9400,9 @@ impl ProcessBinaryVHeapPolicy {
 /// # Ownership
 ///
 /// The heap is owned and accessed exclusively by its process while that
-/// process holds a scheduler slot. Cross-process and cross-thread transfer
-/// uses a detached owner; the heap itself is never shared.
+/// process holds a scheduler slot. Cross-process value transfer uses detached
+/// ownership. A complete resident handoff may move the unique original heap
+/// under its admitted holder inventory; the heap itself is never shared.
 pub struct ProcessHeap {
     /// Sole owner of both direct generations and every cold descriptor.
     region_set: RegionSetOwner,
@@ -9369,6 +9433,99 @@ pub struct ProcessHeap {
 
 #[cfg(target_pointer_width = "64")]
 const _: [(); 104] = [(); core::mem::size_of::<ProcessHeap>()];
+
+/// Inert custody of the exact heap admitted for a complete resident handoff.
+///
+/// The scheduler seals all holder categories through the preparation callback
+/// before withdrawing the resident. This carrier owns the original heap, not
+/// a copy, and exposes no projection, collection or mutation operation.
+#[doc(hidden)]
+#[must_use = "the original heap must install or retire"]
+pub struct ProcessHeapOwnerTransfer {
+    heap: ProcessHeap,
+    identity: RegionRootScanIdentity,
+}
+
+/// Exact original-heap join produced only by consuming transfer custody.
+///
+/// This nonclone receipt is not a complete interpreter or destination-seat
+/// certificate. The upper resident installer must combine it with the whole
+/// original interpreter transfer and consume it after validating all holders.
+#[doc(hidden)]
+#[must_use = "consume the heap join with the complete resident installation"]
+pub struct ProcessHeapOwnerInstallReceipt {
+    identity: RegionRootScanIdentity,
+}
+
+/// Refusal before the original heap or its transfer custody is consumed.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ProcessHeapOwnerTransferFailure<InventoryError> {
+    /// The lease cannot qualify the original heap.
+    TermDomain(TermDomainClockRejection),
+    /// The scheduler's complete holder admission refuses.
+    Inventory(InventoryError),
+    /// The installed scope no longer names the original publication.
+    PublicationChanged,
+}
+
+impl ProcessHeapOwnerTransfer {
+    /// Install the same unique heap under a destination scheduler lease.
+    ///
+    /// # Errors
+    /// Returns the entire unchanged carrier on lease or publication refusal.
+    #[allow(clippy::result_large_err, reason = "refusal preserves the unique heap")]
+    pub fn install(
+        self,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        (ProcessHeap, ProcessHeapOwnerInstallReceipt),
+        (
+            ProcessHeapOwnerTransferFailure<core::convert::Infallible>,
+            Self,
+        ),
+    > {
+        let identity = match self.heap.region_set.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(error) => return Err((ProcessHeapOwnerTransferFailure::TermDomain(error), self)),
+        };
+        if !self.identity.same_publication(&identity) {
+            return Err((ProcessHeapOwnerTransferFailure::PublicationChanged, self));
+        }
+        Ok((
+            self.heap,
+            ProcessHeapOwnerInstallReceipt {
+                identity: self.identity,
+            },
+        ))
+    }
+}
+
+impl ProcessHeapOwnerInstallReceipt {
+    /// Requalify this original-heap join against the actual installed scope.
+    ///
+    /// The upper installer validates every retained holder before consuming
+    /// this receipt. A failure preserves both receipt and whole interpreter
+    /// custody; a successful complete restore consumes the receipt once.
+    ///
+    /// # Errors
+    /// Returns exact lease refusal or changed original publication.
+    pub fn validate(
+        &self,
+        scope: &ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), ProcessHeapOwnerTransferFailure<core::convert::Infallible>> {
+        let identity = scope
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessHeapOwnerTransferFailure::TermDomain)?;
+        if !self.identity.same_publication(&identity) {
+            return Err(ProcessHeapOwnerTransferFailure::PublicationChanged);
+        }
+        Ok(())
+    }
+}
 
 struct MaxHeapSizeLimits {
     young: usize,
@@ -9712,6 +9869,45 @@ impl ProcessHeap {
             has_collected: false,
             committed_allocation_words: 0,
             cold_collection_baseline_words: 0,
+        })
+    }
+
+    /// Admit all original holders before entering unique heap transfer custody.
+    ///
+    /// The scheduler callback seals its canonical complete RootInventory.
+    /// Admission cannot mutate the heap or mint a destination execution seat.
+    /// The source keeps its original resident rollback seat separately.
+    ///
+    /// # Errors
+    /// Returns the unchanged original heap on lease or inventory refusal.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err, reason = "refusal preserves the unique heap")]
+    pub fn prepare_owner_transfer<InventoryError>(
+        self,
+        lease: &SchedulerTermLease,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<(), InventoryError>,
+    ) -> Result<ProcessHeapOwnerTransfer, (ProcessHeapOwnerTransferFailure<InventoryError>, Self)>
+    {
+        let identity = match self.region_set.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(error) => return Err((ProcessHeapOwnerTransferFailure::TermDomain(error), self)),
+        };
+        let result = {
+            let mut admission = ProcessRegionRootAdmission {
+                view: self.region_set.root_admission_view(),
+                identity: identity.clone(),
+                _thread_bound: core::marker::PhantomData,
+            };
+            admit(&mut admission)
+        };
+        if let Err(error) = result {
+            return Err((ProcessHeapOwnerTransferFailure::Inventory(error), self));
+        }
+        Ok(ProcessHeapOwnerTransfer {
+            heap: self,
+            identity,
         })
     }
 
@@ -10597,3 +10793,243 @@ mod selected_max_heap_limit_tests {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+impl ProcessTermScope<'_> {
+    /// Join exact semantic custody to this seated process heap.
+    /// Refusal preserves the complete supplied source without publication.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal with the source.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete semantic source"
+    )]
+    pub fn prepare_lexical_semantic_workspace_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::PreparedLexicalSemanticWorkspace,
+    ) -> Result<
+        dreamvm_term::PreparedLexicalSemanticWorkspaceTransfer,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::PreparedLexicalSemanticWorkspace,
+        ),
+    > {
+        source.prepare_owner_transfer(&self.heap.region_set, lease)
+    }
+
+    /// Join exact semantic custody to this seated process heap.
+    /// Refusal preserves the complete supplied source without publication.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal with the source.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete semantic source"
+    )]
+    pub fn restore_lexical_semantic_workspace_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::PreparedLexicalSemanticWorkspaceTransfer,
+    ) -> Result<
+        dreamvm_term::PreparedLexicalSemanticWorkspace,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::PreparedLexicalSemanticWorkspaceTransfer,
+        ),
+    > {
+        source.restore_owner_transfer(&self.heap.region_set, lease)
+    }
+
+    /// Join exact semantic custody to this seated process heap.
+    /// Refusal preserves the complete supplied source without publication.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal with the source.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete semantic source"
+    )]
+    pub fn prepare_map_update_semantic_workspace_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceTransfer,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        ),
+    > {
+        source.prepare_owner_transfer(&self.heap.region_set, lease)
+    }
+
+    /// Join exact semantic custody to this seated process heap.
+    /// Refusal preserves the complete supplied source without publication.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal with the source.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete semantic source"
+    )]
+    pub fn restore_map_update_semantic_workspace_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceTransfer,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceTransfer,
+        ),
+    > {
+        source.restore_owner_transfer(&self.heap.region_set, lease)
+    }
+
+    /// Join exact semantic custody to this seated process heap.
+    /// Refusal preserves the complete supplied source without publication.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal with the source.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete semantic source"
+    )]
+    pub fn prepare_fragment_detach_session_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::RegionSetFragmentDetachSession,
+    ) -> Result<
+        dreamvm_term::RegionSetFragmentDetachSessionTransfer,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::RegionSetFragmentDetachSession,
+        ),
+    > {
+        source.prepare_owner_transfer(&self.heap.region_set, lease)
+    }
+
+    /// Join exact semantic custody to this seated process heap.
+    /// Refusal preserves the complete supplied source without publication.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal with the source.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete semantic source"
+    )]
+    pub fn restore_fragment_detach_session_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::RegionSetFragmentDetachSessionTransfer,
+    ) -> Result<
+        dreamvm_term::RegionSetFragmentDetachSession,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::RegionSetFragmentDetachSessionTransfer,
+        ),
+    > {
+        source.restore_owner_transfer(&self.heap.region_set, lease)
+    }
+}
+
+impl ProcessTermScope<'_> {
+    /// Join the exact portable-hash transaction to this seated process heap.
+    ///
+    /// # Errors
+    /// Refusal returns the complete source without publication.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete hash transaction"
+    )]
+    pub fn prepare_portable_hash_session_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::RegionSetPortableHashSession,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashSessionTransfer,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::RegionSetPortableHashSession,
+        ),
+    > {
+        source.prepare_owner_transfer(&self.heap.region_set, lease)
+    }
+    /// Join the exact portable-hash transaction to this seated process heap.
+    ///
+    /// # Errors
+    /// Refusal returns the complete source without publication.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete hash transaction"
+    )]
+    pub fn restore_portable_hash_session_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::RegionSetPortableHashSessionTransfer,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashSession,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::RegionSetPortableHashSessionTransfer,
+        ),
+    > {
+        source.restore_owner_transfer(&self.heap.region_set, lease)
+    }
+}
+
+impl ProcessTermScope<'_> {
+    /// Join the completed selected-value cohort to this seated heap.
+    ///
+    /// # Errors
+    /// Refusal returns the complete original cohort without publication.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the complete selection"
+    )]
+    pub fn prepare_get_map_elements_selection_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::PreparedGetMapElementsSelectionBatch,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatchTransfer,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        ),
+    > {
+        source.prepare_owner_transfer(&self.heap.region_set, lease)
+    }
+    /// Join the completed selected-value cohort to this seated heap.
+    ///
+    /// # Errors
+    /// Refusal returns the complete original cohort without publication.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the complete selection"
+    )]
+    pub fn restore_get_map_elements_selection_owner_transfer(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: dreamvm_term::PreparedGetMapElementsSelectionBatchTransfer,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        (
+            dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+            dreamvm_term::PreparedGetMapElementsSelectionBatchTransfer,
+        ),
+    > {
+        source.restore_owner_transfer(&self.heap.region_set, lease)
+    }
+}
