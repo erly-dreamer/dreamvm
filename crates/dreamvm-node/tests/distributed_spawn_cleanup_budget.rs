@@ -66,8 +66,12 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
         .vm_identity_domain()
         .mint_pid(1, 0)
         .expect("scheduler test pid");
+    let connection_epoch = scheduler
+        .vm_identity_domain()
+        .connected_node_epoch(peer_name.as_atom())
+        .expect("the original real peer has a connected epoch in this VM");
     let cleanup = || DistSpawnCleanupState {
-        connection_epoch: None,
+        connection_epoch: Some(connection_epoch.clone()),
         peer_node: peer_name.clone(),
         link: true,
         monitor: true,

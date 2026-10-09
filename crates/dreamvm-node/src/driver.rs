@@ -1120,6 +1120,14 @@ impl SelectedDistSpawnHead {
             ) {
                 dreamvm_sched::SelectedDistSpawnConnectionBinding::Bound => {}
                 dreamvm_sched::SelectedDistSpawnConnectionBinding::Retired => {
+                    if scheduler
+                        .retire_uninstalled_dist_spawn_request(&self.requester, &self.request_ref)
+                    {
+                        tracing::error!(
+                            target: "dreamvm_distribution::dist_spawn_request",
+                            "contained uninstalled spawn cleanup retirement incident",
+                        );
+                    }
                     return SelectedDistSpawnDrive::Complete;
                 }
                 dreamvm_sched::SelectedDistSpawnConnectionBinding::Changed => {
@@ -1918,6 +1926,7 @@ fn retire_selected_dist_spawn_initial(options: OwnedTerm, arguments: OwnedTerm) 
 
 fn retire_selected_dist_spawn_request(request: PendingDistSpawnRequest) {
     let PendingDistSpawnRequest {
+        connection_epoch,
         target_node,
         from,
         group_leader,
@@ -1930,6 +1939,7 @@ fn retire_selected_dist_spawn_request(request: PendingDistSpawnRequest) {
     } = request;
     retire_selected_dist_spawn_initial(options, args);
     drop((
+        connection_epoch,
         target_node,
         from,
         group_leader,
@@ -2356,8 +2366,8 @@ pub(crate) fn quarantine_dist_spawn_cleanup_overflows(node: &mut DreamNode, sche
     // quarantine. The latter matters when the remote side reconnects inbound
     // before every scheduler home has applied the old connection's node-down.
     let _ = scheduler.take_dist_spawn_cleanup_quarantines();
-    for peer in scheduler.dist_spawn_cleanup_quarantined_peers() {
-        if !node.is_connected(&peer) {
+    for (peer, epoch) in scheduler.dist_spawn_cleanup_quarantined_peers() {
+        if node.selected_dist_spawn_connection_epoch(&peer).as_ref() != Some(&epoch) {
             continue;
         }
         tracing::warn!(

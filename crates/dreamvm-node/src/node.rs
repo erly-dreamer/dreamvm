@@ -4641,13 +4641,35 @@ impl DreamNode {
             local_monitors: monitors,
         });
         if let Some(peer) = peer {
-            for (target, reference) in peer.conn.dist_monitors.local_cleanup_on_nodedown_borrowed()
+            for (wire_target, bound, reference) in peer
+                .conn
+                .dist_monitors
+                .cleanup_targets_on_nodedown_borrowed()
             {
-                events.push(DistEvent::DemonitorP {
-                    to: target.retained_in(&self.identity_domain)?,
-                    ref_: DreamRef::external(reference.clone())
-                        .retained_in(&self.identity_domain)?,
-                });
+                let ref_ =
+                    DreamRef::external(reference.clone()).retained_in(&self.identity_domain)?;
+                let event = match wire_target {
+                    MonitorTarget::Pid(pid) => DistEvent::DemonitorP {
+                        to: match bound {
+                            Some(target) => target.retained_in(&self.identity_domain)?,
+                            None => DreamPid::external(pid.clone())
+                                .retained_in(&self.identity_domain)?,
+                        },
+                        ref_,
+                    },
+                    MonitorTarget::Name(name) => {
+                        let mut text = String::new();
+                        text.try_reserve_exact(name.as_str().len())
+                            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+                        text.push_str(name.as_str());
+                        DistEvent::DemonitorPName {
+                            peer_node: node.clone(),
+                            name: text,
+                            ref_,
+                        }
+                    }
+                };
+                events.push(event);
             }
         }
         Ok(events)
@@ -5141,11 +5163,12 @@ mod tests {
         let (_, replacement_remote) = attach_test_peer(&mut node, name, 39).await;
         let replacement_epoch = node.pool.get(&peer).unwrap().node_entry.epoch();
         assert_ne!(original_epoch, replacement_epoch);
-        let (sender, receiver) = DistInbox::new_in_domain(node.identity_domain.clone());
+        let (sender, receiver) =
+            dreamvm_resources::DistInbox::new_in_domain(node.identity_domain.clone());
         node.drain_pending_restart_fanouts(&sender).unwrap();
         let events = receiver.drain();
         let [
-            DistEvent::NodeDown {
+            dreamvm_resources::DistEvent::NodeDown {
                 node: departed,
                 connection_epoch: Some(epoch),
                 notify_node_observers,

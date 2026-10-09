@@ -527,15 +527,17 @@ impl DistMonitorTable {
             .collect()
     }
 
-    /// Borrow bound inbound monitors without allocating a cleanup snapshot.
+    /// Borrow each original inbound monitor's wire target and optional bound pid.
+    ///
+    /// Unresolved names remain cleanup subjects. Binding a name does not change
+    /// its wire target or add a second cleanup relationship.
     #[doc(hidden)]
-    pub fn local_cleanup_on_nodedown_borrowed(&self) -> impl Iterator<Item = (&DreamPid, &ErlRef)> {
-        self.monitors.iter().filter_map(|entry| {
-            entry
-                .local_target
-                .as_ref()
-                .map(|target| (target, &entry.ref_))
-        })
+    pub fn cleanup_targets_on_nodedown_borrowed(
+        &self,
+    ) -> impl Iterator<Item = (&MonitorTarget, Option<&DreamPid>, &ErlRef)> {
+        self.monitors
+            .iter()
+            .map(|entry| (&entry.wire_target, entry.local_target.as_ref(), &entry.ref_))
     }
 
     /// Number of recorded monitors (for tests and diagnostics).
@@ -1074,7 +1076,21 @@ mod tests {
             table.monitors_to_notify(&target, &reason, false).is_empty(),
             "an unresolved name monitor is not attached to an arbitrary pid"
         );
+        let cleanup = table
+            .cleanup_targets_on_nodedown_borrowed()
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(cleanup.as_slice(), [(MonitorTarget::Name(wire), None, reference)]
+            if wire == &name && *reference == &ref_)
+        );
         assert!(table.bind_named(&ref_, target.clone()));
+        let cleanup = table
+            .cleanup_targets_on_nodedown_borrowed()
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(cleanup.as_slice(), [(MonitorTarget::Name(wire), Some(bound), reference)]
+            if wire == &name && *bound == &target && *reference == &ref_)
+        );
         let messages = table.monitors_to_notify(&target, &reason, false);
         assert!(matches!(
             messages.as_slice(),
