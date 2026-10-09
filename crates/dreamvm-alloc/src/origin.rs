@@ -153,13 +153,11 @@ pub(crate) fn allocated(origin: Option<&Origin>, extent: usize) -> bool {
 }
 #[inline]
 pub(crate) fn released(origin: Option<&Origin>, extent: usize) {
+    // Exact entry removal withdraws each extent once. Its charge remains in
+    // live until this operation, so other valid releases cannot underflow it.
+    // Underflow is an internal ownership violation, never a resource refusal.
     if let Some(Origin(account)) = origin
-        && account
-            .live
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_sub(extent)
-            })
-            .is_err()
+        && account.live.fetch_sub(extent, Ordering::Relaxed) < extent
     {
         std::process::abort();
     }
