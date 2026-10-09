@@ -2,15 +2,46 @@ use crate::origin::{self, Origin};
 use allocator_api2::alloc::System;
 use hashbrown::HashMap;
 use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{BuildHasherDefault, Hash, Hasher},
+    hash::{BuildHasherDefault, Hasher},
     sync::{Mutex, MutexGuard},
 };
 
 // Fixed qualification topology, with no runtime policy selector. These shards
 // avoid a process-wide linear search; their overhead remains unqualified.
 const SHARDS: usize = 16;
-type Entries = HashMap<usize, Entry, BuildHasherDefault<DefaultHasher>, System>;
+// Keys are trusted allocator addresses, not attacker-selected message bytes.
+// Mix their aligned low bits into the full hash without cryptographic work.
+// HashMap still compares the complete usize key after any hash collision.
+fn mix_address(address: usize) -> u64 {
+    let mut value = address as u64;
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write_usize(&mut self, address: usize) {
+        self.0 = mix_address(address);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // The index uses usize::hash, which calls write_usize. Keep the trait
+        // method defined for other byte input without dropping any bytes.
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+            self.0 = (self.0 ^ (self.0 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
+    }
+}
+
+type Entries = HashMap<usize, Entry, BuildHasherDefault<AddressHasher>, System>;
 pub(crate) struct Entry {
     pub(crate) origin: Origin,
     pub(crate) bytes: usize,
@@ -28,9 +59,7 @@ impl Index {
     }
 
     fn shard(&self, address: usize) -> MutexGuard<'_, Entries> {
-        let mut hasher = DefaultHasher::new();
-        address.hash(&mut hasher);
-        let index = (hasher.finish() as usize) % SHARDS;
+        let index = (mix_address(address) as usize) % SHARDS;
         match self.shards[index].lock() {
             Ok(guard) => guard,
             Err(_) => std::process::abort(),

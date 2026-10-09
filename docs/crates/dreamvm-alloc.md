@@ -23,6 +23,11 @@ Account and index metadata originate in Host scope; index storage uses the
 System allocator explicitly. This is observer metadata, not a new owner of the
 allocated runtime value.
 
+The index uses the same deterministic address-mixing function for shard
+selection and map hashing. Its keys come from the allocator, not user-selected
+protocol input, so cryptographic hashing is unnecessary. Collisions still
+compare the complete address key; mixing grants no pointer provenance.
+
 One private `provider.rs` contains the audited allocation forwarding kernel.
 All other code is safe. Charge the original requested extent once, without a
 prefix header, allocator usable size or carrier slack. Final release uses the
