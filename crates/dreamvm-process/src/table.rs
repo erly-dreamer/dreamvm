@@ -10042,6 +10042,10 @@ impl ProcessState {
     /// Reserve one selected remote-monitor queue slot before publishing the
     /// observer-side monitor origin.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "reservation refusal returns the original monitor source without another fallible allocation"
+    )]
     pub fn prepare_selected_dist_monitor(
         &mut self,
         mut pending: PendingDistMonitor,
@@ -10049,7 +10053,7 @@ impl ProcessState {
         if pending.connection_epoch.is_none() {
             pending.connection_epoch = self
                 .identity_domain
-                .connected_node_epoch(pending.target.node_atom());
+                .connected_node_epoch(&pending.target.node_atom());
         }
         if self.pending_dist_monitors.try_reserve(1).is_err() {
             return Err(pending);
@@ -10166,7 +10170,7 @@ impl ProcessState {
         if pending.connection_epoch.is_none() {
             pending.connection_epoch = self
                 .identity_domain
-                .connected_node_epoch(pending.target.node_atom());
+                .connected_node_epoch(&pending.target.node_atom());
         }
         self.pending_dist_monitors.push(pending);
     }
