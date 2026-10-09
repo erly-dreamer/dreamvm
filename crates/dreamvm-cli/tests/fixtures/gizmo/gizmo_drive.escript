@@ -62,10 +62,16 @@ main([EbinDir]) ->
     %% --- rest_for_one restart: crash alpha, both alpha+beta restart ---
     {GenAlpha0, GenBeta0} = gizmo:worker_generations(),
     emit("worker_gens_initial", {GenAlpha0, GenBeta0}),
+    OldAlpha = whereis(gizmo_worker_alpha),
     OldBeta = whereis(gizmo_worker_beta),
     gizmo_worker:crash(alpha),
-    _ = await_restart(gizmo_worker_alpha, whereis(gizmo_worker_alpha)),
+    NewAlpha = await_restart(gizmo_worker_alpha, OldAlpha),
+    true = is_pid(NewAlpha) andalso NewAlpha =/= OldAlpha,
     NewBeta = await_restart(gizmo_worker_beta, OldBeta),
+    true = is_pid(NewBeta) andalso NewBeta =/= OldBeta,
+    %% The supervisor starts alpha before beta; beta's reply proves both
+    %% replacement callbacks have finished their generation updates.
+    {pong, beta} = gen_server:call(NewBeta, ping),
     {GenAlpha1, GenBeta1} = gizmo:worker_generations(),
     %% rest_for_one: alpha restarted AND beta (started after alpha) restarted.
     emit("rest_for_one_alpha_bumped", GenAlpha1 > GenAlpha0),
@@ -75,8 +81,13 @@ main([EbinDir]) ->
     %% Crashing beta (the last child) restarts ONLY beta, not alpha.
     {GenAlpha2, GenBeta2} = gizmo:worker_generations(),
     AlphaPidBefore = whereis(gizmo_worker_alpha),
+    BetaPidBefore = whereis(gizmo_worker_beta),
     gizmo_worker:crash(beta),
-    _ = await_restart(gizmo_worker_beta, whereis(gizmo_worker_beta)),
+    BetaPidAfter = await_restart(gizmo_worker_beta, BetaPidBefore),
+    true = is_pid(BetaPidAfter) andalso BetaPidAfter =/= BetaPidBefore,
+    %% gen registers the replacement before its callback init runs. A reply
+    %% from that exact PID proves init's generation update has completed.
+    {pong, beta} = gen_server:call(BetaPidAfter, ping),
     {GenAlpha3, GenBeta3} = gizmo:worker_generations(),
     emit("crash_beta_alpha_steady", GenAlpha3 =:= GenAlpha2),
     emit("crash_beta_beta_bumped", GenBeta3 > GenBeta2),
