@@ -87,6 +87,30 @@ combined distinct names exhaust the process registry; that case is reported as
 `ProcessCapacityExceeded` without partially publishing the new VM entry. This
 process-wide representation is not a hostile-tenant isolation boundary.
 
+## Allocation ownership
+
+Construction charges the table's shard storage to the current VM's Atom
+allocation category and retains that original accounting context. First
+admission charges the VM-owned name, ordered inventory growth, shard-map
+growth, and any newly allocated canonical registry storage to that same
+original category, even when a sibling scheduler performs the admission. A
+standalone table constructed without a VM context uses the current VM context
+for a later admission, if one exists. Read-only lookups and the temporary
+Latin-1 decode do not become retained atom-table storage.
+
+The canonical `dreamvm-term` atom registry is process-wide. An entry created
+before VM admission retains its Host origin; an entry first created by this VM
+retains that VM's Atom origin after other VMs import the same identity and
+even after the first VM shuts down. Imports and clones do not recharge it.
+OTP's `erlang.erl` adds `atom_table` blocks equally to `atom` and `atom_used`.
+In pinned OTP 29, `erts_atom_get_text_space_sizes` also reports the same
+`atom_space` amount as reserved and used. DREAM's table and canonical registry
+storage consists of ordinary requested allocation blocks without a separate
+text arena; spare logical capacity inside a Vec or map does not create an OTP
+`atom_space` reserve. This category join does not certify all atom allocation
+contexts or enable `erlang:memory/{0,1}`; the complete query still requires
+qualified values for every category and used-block owner.
+
 ## Crate boundaries
 
 - `erly-symbols` owns canonical atom identity and UTF-8/Latin-1 construction.

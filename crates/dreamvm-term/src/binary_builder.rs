@@ -21,6 +21,7 @@
 //! `erts_bs_put_utf8`, `erts_bs_put_utf16`, and `erts_bs_put_float`.
 
 use crate::OwnedBitstringBytes;
+use dreamvm_alloc::{AllocationCategory, with_current_category};
 
 /// Why a binary-construction segment or the final result could not be built.
 ///
@@ -168,7 +169,9 @@ impl BinaryBuilder {
     /// refc binary, so the closest equivalent is a Vec pre-sized to the hint.
     pub fn with_capacity(capacity: usize) -> Self {
         BinaryBuilder {
-            bytes: Vec::with_capacity(capacity),
+            bytes: with_current_category(AllocationCategory::Binary, || {
+                Vec::with_capacity(capacity)
+            }),
             bit_len: 0,
         }
     }
@@ -185,9 +188,10 @@ impl BinaryBuilder {
             return Err(BuildError::SystemLimit);
         }
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(bit_capacity.div_ceil(8))
-            .map_err(|_| BuildError::SystemLimit)?;
+        with_current_category(AllocationCategory::Binary, || {
+            bytes.try_reserve_exact(bit_capacity.div_ceil(8))
+        })
+        .map_err(|_| BuildError::SystemLimit)?;
         Ok(Self { bytes, bit_len: 0 })
     }
 
@@ -200,9 +204,10 @@ impl BinaryBuilder {
             return Err(SelectedBinaryBuilderReservationFailure::SystemLimit);
         }
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(bit_capacity.div_ceil(8))
-            .map_err(|_| SelectedBinaryBuilderReservationFailure::Allocation)?;
+        with_current_category(AllocationCategory::Binary, || {
+            bytes.try_reserve_exact(bit_capacity.div_ceil(8))
+        })
+        .map_err(|_| SelectedBinaryBuilderReservationFailure::Allocation)?;
         Ok(Self { bytes, bit_len: 0 })
     }
 
@@ -229,7 +234,7 @@ impl BinaryBuilder {
     /// be taken by value.
     pub fn from_prefix(prefix: &[u8]) -> Self {
         BinaryBuilder {
-            bytes: prefix.to_vec(),
+            bytes: with_current_category(AllocationCategory::Binary, || prefix.to_vec()),
             bit_len: prefix.len() * 8,
         }
     }
@@ -246,7 +251,11 @@ impl BinaryBuilder {
         let byte_idx = self.bit_len / 8;
         let shift = 7 - (self.bit_len % 8);
         if byte_idx == self.bytes.len() {
-            self.bytes.push(0);
+            if self.bytes.len() == self.bytes.capacity() {
+                with_current_category(AllocationCategory::Binary, || self.bytes.push(0));
+            } else {
+                self.bytes.push(0);
+            }
         }
         self.bytes[byte_idx] |= (bit & 1) << shift;
         self.bit_len += 1;

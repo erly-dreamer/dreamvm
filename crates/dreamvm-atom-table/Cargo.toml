@@ -7,6 +7,7 @@ license.workspace = true
 description = "Per-VM atom admission with process-wide packed identities"
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 rustc-hash = { workspace = true }

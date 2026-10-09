@@ -7,6 +7,7 @@
 //! helpers, matching the C NIF trap. The native walk retains source roots for
 //! exact error tails and builds its result in the caller's destination.
 
+use dreamvm_alloc::{AllocationCategory, with_current_category};
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
 use dreamvm_error::{
@@ -864,7 +865,8 @@ impl SelectedUnicodeContinuation {
                 }
                 SelectedUnicodeRest::CarryOnly(bytes) => {
                     if !self.scratch_has_part {
-                        let bytes = bytes.clone();
+                        let bytes =
+                            with_current_category(AllocationCategory::Binary, || bytes.clone());
                         context.replace_root(self.scratch, &[], move |builder, roots| {
                             debug_assert!(roots.is_empty());
                             let binary =

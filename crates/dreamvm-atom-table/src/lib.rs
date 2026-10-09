@@ -73,6 +73,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHasher;
 
+use dreamvm_alloc::{AccountingContext, AllocationCategory};
 use dreamvm_term::atom_registry::AtomRegistryError;
 use dreamvm_term::{AtomIndex, atom_registry};
 use erly_symbols::Atom;
@@ -323,6 +324,8 @@ impl Shard {
 /// from multiple threads.
 pub struct AtomTable {
     shards: Box<[Shard]>,
+    /// The original VM's Atom account, if construction ran in a VM context.
+    accounting: Option<AccountingContext>,
     /// Names in this VM's admission order.
     ///
     /// The process-global packed index is canonical representation, not this
@@ -342,11 +345,13 @@ impl AtomTable {
     pub fn assert_gc_field_contract(&self) {
         let Self {
             shards,
+            accounting,
             admission_order,
             cap,
             total_count,
         } = self;
         let _: *const Box<[Shard]> = shards;
+        let _: &Option<AccountingContext> = accounting;
         let _: &RwLock<Vec<Arc<str>>> = admission_order;
         let _: &u32 = cap;
         let _: &AtomicU32 = total_count;
@@ -388,12 +393,16 @@ impl AtomTable {
             });
         }
 
-        let shards: Box<[Shard]> = (0..SHARD_COUNT).map(|_| Shard::new()).collect();
-        Ok(Self {
-            shards,
-            admission_order: RwLock::new(Vec::new()),
-            cap: capacity,
-            total_count: AtomicU32::new(0),
+        dreamvm_alloc::with_current_category(AllocationCategory::Atom, || {
+            let accounting = dreamvm_alloc::capture_context();
+            let shards: Box<[Shard]> = (0..SHARD_COUNT).map(|_| Shard::new()).collect();
+            Ok(Self {
+                shards,
+                accounting,
+                admission_order: RwLock::new(Vec::new()),
+                cap: capacity,
+                total_count: AtomicU32::new(0),
+            })
         })
     }
 
@@ -474,7 +483,10 @@ impl AtomTable {
         // existing identity and cannot turn aggregate multi-VM exhaustion into
         // a process-wide panic. Nothing in the VM table has been mutated yet;
         // on failure, release the count slot claimed above.
-        let index = match atom_registry::try_intern(name) {
+        // A newly created canonical entry keeps this first admitting VM's
+        // original Atom allocation origin even when another VM later imports
+        // its identity. Existing registry backing is not recharged.
+        let index = match self.with_atom_scope(|| atom_registry::try_intern(name)) {
             Ok(index) => index,
             Err(error) => {
                 self.total_count.fetch_sub(1, Ordering::Relaxed);
@@ -494,13 +506,15 @@ impl AtomTable {
         // shard entry is published, so `names()` cannot observe the inventory
         // entry before the corresponding lookup entry exists. This lock is
         // never taken by existing-name lookups.
-        let admitted_name: Arc<str> = Arc::from(name);
-        let mut admission_order = self
-            .admission_order
-            .write()
-            .expect("atom-table admission-order lock poisoned");
-        admission_order.push(Arc::clone(&admitted_name));
-        state.by_name.insert(admitted_name, index.clone());
+        self.with_atom_scope(|| {
+            let admitted_name: Arc<str> = Arc::from(name);
+            let mut admission_order = self
+                .admission_order
+                .write()
+                .expect("atom-table admission-order lock poisoned");
+            admission_order.push(Arc::clone(&admitted_name));
+            state.by_name.insert(admitted_name, index.clone());
+        });
         Ok(index)
     }
 
@@ -659,6 +673,13 @@ impl AtomTable {
     /// Returns the maximum number of distinct atoms this VM can admit.
     pub fn capacity(&self) -> u32 {
         self.cap
+    }
+
+    fn with_atom_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.accounting {
+            Some(context) => context.with_scope(f),
+            None => dreamvm_alloc::with_current_category(AllocationCategory::Atom, f),
+        }
     }
 
     fn admitted_name_at(&self, name: &str, index: u32, generation: u16) -> Option<Arc<str>> {

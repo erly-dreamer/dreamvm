@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::cell::Cell;
 
 use bytes::Bytes;
+use dreamvm_alloc::{AllocationCategory, with_current_category};
 use triomphe::ThinArc;
 
 use crate::NativeResourceBinaryLease;
@@ -87,10 +88,15 @@ impl WritableBinaryAlloc {
             return Err(());
         }
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity).map_err(|_| ())?;
+        with_current_category(AllocationCategory::Binary, || {
+            bytes.try_reserve_exact(capacity)
+        })
+        .map_err(|_| ())?;
         bytes.resize(capacity, 0);
         Ok(Self {
-            bytes: Arc::from(bytes.into_boxed_slice()),
+            bytes: with_current_category(AllocationCategory::Binary, || {
+                Arc::from(bytes.into_boxed_slice())
+            }),
             extent: 0,
         })
     }
@@ -527,9 +533,11 @@ impl BinaryOwnerLease {
         }
         let alloc = WritableBinaryAlloc::try_empty(capacity)?;
         Ok(Self {
-            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(Arc::new(
-                RetainedBinaryStorage::Writable(alloc),
-            ))),
+            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(
+                with_current_category(AllocationCategory::Binary, || {
+                    Arc::new(RetainedBinaryStorage::Writable(alloc))
+                }),
+            )),
             retained_byte_charge: capacity,
         })
     }
@@ -581,9 +589,11 @@ impl BinaryOwnerLease {
         copy_bits(bytes, source_bit_len, tail, 0, tail_bits);
         alloc.mark_used(total_bits);
         Ok(Self {
-            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(Arc::new(
-                RetainedBinaryStorage::Writable(alloc),
-            ))),
+            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(
+                with_current_category(AllocationCategory::Binary, || {
+                    Arc::new(RetainedBinaryStorage::Writable(alloc))
+                }),
+            )),
             retained_byte_charge: capacity,
         })
     }
@@ -778,9 +788,11 @@ impl BinaryOwnerLease {
         copy_bits(bytes, used_bits, tail, 0, tail_bits);
         replacement.mark_used(total_bits);
         Ok(Some(Self {
-            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(Arc::new(
-                RetainedBinaryStorage::Writable(replacement),
-            ))),
+            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(
+                with_current_category(AllocationCategory::Binary, || {
+                    Arc::new(RetainedBinaryStorage::Writable(replacement))
+                }),
+            )),
             retained_byte_charge: capacity,
         }))
     }
@@ -794,7 +806,9 @@ impl BinaryOwnerLease {
         if PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
             return Err(triomphe::AllocError);
         }
-        let owner = ThinArc::try_from_header_and_iter(bytes, std::iter::empty::<u8>())?;
+        let owner = with_current_category(AllocationCategory::Binary, || {
+            ThinArc::try_from_header_and_iter(bytes, std::iter::empty::<u8>())
+        })?;
         let retained_byte_charge = owner.header.header.len();
         Ok(Self {
             storage: BinaryOwnerLeaseStorage::Prepared(owner),
@@ -853,8 +867,10 @@ impl BinaryOwnerLease {
         if PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
             return Err(BinaryOwnerLeaseRepackFailure::Allocation);
         }
-        let repacked = ThinArc::try_from_header_and_iter(root, bytes.into_iter())
-            .map_err(|_| BinaryOwnerLeaseRepackFailure::Allocation)?;
+        let repacked = with_current_category(AllocationCategory::Binary, || {
+            ThinArc::try_from_header_and_iter(root, bytes.into_iter())
+        })
+        .map_err(|_| BinaryOwnerLeaseRepackFailure::Allocation)?;
         Ok(Self {
             storage: BinaryOwnerLeaseStorage::Repacked(repacked),
             retained_byte_charge: self.retained_byte_charge,
@@ -1078,9 +1094,11 @@ impl BinaryStorage {
     #[inline]
     #[cfg(test)]
     pub(crate) fn writable(capacity: usize) -> Self {
-        let storage = Arc::new(RetainedBinaryStorage::Writable(WritableBinaryAlloc::empty(
-            capacity,
-        )));
+        let storage = with_current_category(AllocationCategory::Binary, || {
+            Arc::new(RetainedBinaryStorage::Writable(WritableBinaryAlloc::empty(
+                capacity,
+            )))
+        });
         Self::Retained(storage)
     }
 
@@ -1191,7 +1209,9 @@ impl BinaryStorage {
     /// Root bytes selected from one exact native-resource allocation.
     #[inline]
     pub(crate) fn native_resource(lease: NativeResourceBinaryLease) -> Self {
-        Self::Retained(Arc::new(RetainedBinaryStorage::NativeResource(lease)))
+        Self::Retained(with_current_category(AllocationCategory::Binary, || {
+            Arc::new(RetainedBinaryStorage::NativeResource(lease))
+        }))
     }
 
     fn retained_root(&self) -> RetainedBinaryRoot {
@@ -1215,9 +1235,11 @@ impl BinaryStorage {
     #[cfg(test)]
     pub(crate) fn repacked(&self, bytes: Vec<u8>) -> Self {
         let root = self.retained_root();
-        Self::Retained(Arc::new(RetainedBinaryStorage::Repacked {
-            bytes: Bytes::from(bytes),
-            root,
+        Self::Retained(with_current_category(AllocationCategory::Binary, || {
+            Arc::new(RetainedBinaryStorage::Repacked {
+                bytes: Bytes::from(bytes),
+                root,
+            })
         }))
     }
 

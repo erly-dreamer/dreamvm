@@ -28,6 +28,14 @@ retaining or freezing its backing. Ordinary binaries are not contexts.
 
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`).
 
+Binary builders enter the current VM's Binary allocation category when they
+allocate or grow byte storage. Retained binary owners enter that category for
+their new shared control allocation as well. Importing an existing Vec, Arc,
+or resource and cloning a retained lease preserve the backing's original
+allocation origin. Adoption does not reclassify bytes allocated by another
+producer; those producers must scope their own initial allocation. These
+scopes do not establish complete VM allocation-context coverage.
+
 A rootless single-PID build may use the existing audited term-tail installer
 before requesting complete moving roots. The attempt validates the exact
 owner lease, result shape, and PID domain; a capacity miss returns the

@@ -11,6 +11,7 @@ description = "BEAM value storage and VM-level identity types for DREAM"
 test-observability = []
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-term-hash = { workspace = true }

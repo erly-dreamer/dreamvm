@@ -13,6 +13,7 @@
 //! implementation is the behavioral authority.
 
 use crate::extensions::dream_extensions_enabled;
+use dreamvm_alloc::{AllocationCategory, with_current_category};
 use dreamvm_bif_traits::ExportLookup;
 
 use dreamvm_bif_traits::{
@@ -1880,7 +1881,11 @@ impl SelectedEtfContinuation {
                     return Ok(YieldingBifStep::Yielded { reductions: 1 });
                 }
                 let mut copy = Vec::new();
-                if copy.try_reserve_exact(bytes.len()).is_err() {
+                if with_current_category(AllocationCategory::Binary, || {
+                    copy.try_reserve_exact(bytes.len())
+                })
+                .is_err()
+                {
                     self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic };
                     return Ok(YieldingBifStep::Yielded { reductions: 1 });
                 }
@@ -1958,7 +1963,11 @@ impl SelectedEtfContinuation {
                         }
                         let take =
                             (len - segment_offset).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
-                        if copied.try_reserve_exact(take).is_err() {
+                        if with_current_category(AllocationCategory::Binary, || {
+                            copied.try_reserve_exact(take)
+                        })
+                        .is_err()
+                        {
                             self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                                 bytes,
                                 parts,
