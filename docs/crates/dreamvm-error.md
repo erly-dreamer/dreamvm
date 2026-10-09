@@ -100,7 +100,12 @@ Future polling carries no thread-local process cost.
 `YieldingBifStart` admits a scalar or host-owned `YieldingBifSeed` and binds
 its declared source values to opaque `YieldingRootId` values. The interpreter
 owns the generational root slab. A `YieldingBifContinuation` retains scalar
-state, host buffers, and root IDs, then operates through one nonescaping
+state, host buffers, and root IDs. It requires `Send`, but not `Sync`, and owns
+no resident roots, heap capability, or retained projection. Moving the
+continuation grants no access to its process-owned slab. After a complete
+resident transfer, the destination scheduler opens a fresh context under the
+canonical RunLease; the prior context and its lexical views do not move.
+The continuation operates through one nonescaping
 `YieldingResumeContext`. Projection, comparison, retained-root builds,
 returns, and raises are purpose-bound operations on that context. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to

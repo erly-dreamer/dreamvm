@@ -1,5 +1,11 @@
 # dreamvm-process
 
+The distributed-spawn option continuation and selected effect share one
+transferable ticket state. Its mutex serializes only the parsing, completed
+and canceled transitions; detached roles leave that guard before publication
+or retirement. The same atomic receipt records contained retirement incidents.
+Moving the ticket does not qualify resident roots or enable resident migration.
+
 Original resident process construction enters the current VM's Processes
 allocation category for its heap and process-owned backing. It does not
 reclassify imported allocations or subtract vacant heap words from used

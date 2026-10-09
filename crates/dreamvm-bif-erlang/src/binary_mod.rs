@@ -1061,7 +1061,7 @@ const MATCH_REDUCTIONS_PER_SLICE: usize = 4_000;
 
 const MATCH_BYTES_PER_SLICE: usize = MATCH_BYTES_PER_REDUCTION * MATCH_REDUCTIONS_PER_SLICE;
 
-type SelectedMatchScanner = Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>;
+type SelectedMatchScanner = Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow + Send>;
 
 enum MatchWindow {
     Continue {

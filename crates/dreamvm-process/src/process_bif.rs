@@ -13,13 +13,11 @@ use dreamvm_term::Pid;
 
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome as SelectedNativeOutcome};
 use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
-
-use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::ResidentOps;
@@ -125,7 +123,7 @@ pub struct SelectedDistSpawnOwnedRoles {
     wire_options: Option<dreamvm_term::OwnedTerm>,
     reply_tag: Option<dreamvm_term::OwnedTerm>,
     monitor_tag: Option<dreamvm_term::OwnedTerm>,
-    retirement_incident: Rc<Cell<bool>>,
+    retirement_incident: Arc<AtomicBool>,
 }
 
 impl SelectedDistSpawnOwnedRoles {
@@ -135,7 +133,7 @@ impl SelectedDistSpawnOwnedRoles {
         wire_options: dreamvm_term::OwnedTerm,
         reply_tag: dreamvm_term::OwnedTerm,
         monitor_tag: Option<dreamvm_term::OwnedTerm>,
-        retirement_incident: Rc<Cell<bool>>,
+        retirement_incident: Arc<AtomicBool>,
     ) -> Self {
         Self {
             args: Some(args),
@@ -167,14 +165,14 @@ impl SelectedDistSpawnOwnedRoles {
                 .take()
                 .expect("a completed dist-spawn ticket retains its reply tag"),
             self.monitor_tag.take(),
-            self.retirement_incident.get(),
+            self.retirement_incident.load(Ordering::Acquire),
         )
     }
 }
 
 impl Drop for SelectedDistSpawnOwnedRoles {
     fn drop(&mut self) {
-        let retirement = Rc::clone(&self.retirement_incident);
+        let retirement = Arc::clone(&self.retirement_incident);
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(self.args.take());
             drop(self.wire_options.take());
@@ -183,7 +181,7 @@ impl Drop for SelectedDistSpawnOwnedRoles {
         }))
         .is_err()
         {
-            retirement.set(true);
+            retirement.store(true, Ordering::Release);
         }
     }
 }
@@ -223,8 +221,8 @@ enum SelectedDistSpawnTicketState {
 /// Producer half retained by the CPU continuation only.
 #[doc(hidden)]
 pub struct SelectedDistSpawnTicketProducer {
-    state: Rc<RefCell<SelectedDistSpawnTicketState>>,
-    retirement_incident: Rc<Cell<bool>>,
+    state: Arc<Mutex<SelectedDistSpawnTicketState>>,
+    retirement_incident: Arc<AtomicBool>,
 }
 
 impl SelectedDistSpawnTicketProducer {
@@ -252,12 +250,14 @@ impl SelectedDistSpawnTicketProducer {
             wire_options,
             reply_tag,
             monitor_tag,
-            Rc::clone(&self.retirement_incident),
+            Arc::clone(&self.retirement_incident),
         );
-        let Ok(mut state) = self.state.try_borrow_mut() else {
-            return Err(roles);
-        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !matches!(*state, SelectedDistSpawnTicketState::Parsing) {
+            drop(state);
             return Err(roles);
         }
         *state = SelectedDistSpawnTicketState::Ready(SelectedDistSpawnReady {
@@ -275,9 +275,10 @@ impl SelectedDistSpawnTicketProducer {
     /// Cancel a semantically rejected request before any scheduler effect.
     #[doc(hidden)]
     pub fn cancel(&self) -> bool {
-        let Ok(mut state) = self.state.try_borrow_mut() else {
-            return false;
-        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !matches!(*state, SelectedDistSpawnTicketState::Parsing) {
             return false;
         }
@@ -296,8 +297,8 @@ pub struct SelectedDistSpawnTicket {
     pub function: erly_symbols::Atom,
     pub request_ref: dreamvm_term::Ref,
     pub spawn_request_tag: bool,
-    state: Rc<RefCell<SelectedDistSpawnTicketState>>,
-    retirement_incident: Rc<Cell<bool>>,
+    state: Arc<Mutex<SelectedDistSpawnTicketState>>,
+    retirement_incident: Arc<AtomicBool>,
 }
 
 /// Terminal state observed after one selected yielding BIF completes.
@@ -324,32 +325,31 @@ impl SelectedDistSpawnTicket {
             state,
             retirement_incident,
         } = self;
-        match state.try_borrow_mut() {
-            Ok(mut state) => {
-                match std::mem::replace(&mut *state, SelectedDistSpawnTicketState::Canceled) {
-                    SelectedDistSpawnTicketState::Ready(ready) => {
-                        SelectedDistSpawnTicketOutcome::Ready(SelectedDistSpawnPublication {
-                            target_node,
-                            from,
-                            group_leader,
-                            module,
-                            function,
-                            request_ref,
-                            spawn_request_tag,
-                            ready,
-                        })
-                    }
-                    SelectedDistSpawnTicketState::Canceled => {
-                        SelectedDistSpawnTicketOutcome::Canceled {
-                            retirement_incident: retirement_incident.get(),
-                        }
-                    }
-                    SelectedDistSpawnTicketState::Parsing => {
-                        SelectedDistSpawnTicketOutcome::Pending
-                    }
-                }
+        // The guard protects only this move. Constructing publication and
+        // retiring any detached role happen after the sole ticket is unlocked.
+        let outcome = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *state, SelectedDistSpawnTicketState::Canceled)
+        };
+        match outcome {
+            SelectedDistSpawnTicketState::Ready(ready) => {
+                SelectedDistSpawnTicketOutcome::Ready(SelectedDistSpawnPublication {
+                    target_node,
+                    from,
+                    group_leader,
+                    module,
+                    function,
+                    request_ref,
+                    spawn_request_tag,
+                    ready,
+                })
             }
-            Err(_) => SelectedDistSpawnTicketOutcome::Pending,
+            SelectedDistSpawnTicketState::Canceled => SelectedDistSpawnTicketOutcome::Canceled {
+                retirement_incident: retirement_incident.load(Ordering::Acquire),
+            },
+            SelectedDistSpawnTicketState::Parsing => SelectedDistSpawnTicketOutcome::Pending,
         }
     }
 }
@@ -2675,11 +2675,11 @@ impl<'resident> ProcessBifContext<'resident> {
                 dreamvm_term::next_ref_counter(),
             ))
             .map_err(|_| ())?;
-        let state = Rc::new(RefCell::new(SelectedDistSpawnTicketState::Parsing));
-        let retirement_incident = Rc::new(Cell::new(false));
+        let state = Arc::new(Mutex::new(SelectedDistSpawnTicketState::Parsing));
+        let retirement_incident = Arc::new(AtomicBool::new(false));
         let producer = SelectedDistSpawnTicketProducer {
-            state: Rc::clone(&state),
-            retirement_incident: Rc::clone(&retirement_incident),
+            state: Arc::clone(&state),
+            retirement_incident: Arc::clone(&retirement_incident),
         };
         self.effect = Some(SelectedProcessBifEffect::DistSpawnRequest(
             SelectedDistSpawnTicket {
@@ -2885,6 +2885,85 @@ pub struct SelectedNativeSpawnRequest {
 mod selected_spawn_abandon_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn dist_spawn_ticket_moves_producer_and_preserves_one_publication() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let from = domain.mint_pid(1, 0).unwrap();
+        let request_ref = domain.mint_ref([19, 0, 0]).unwrap();
+        let state = Arc::new(Mutex::new(SelectedDistSpawnTicketState::Parsing));
+        let retirement_incident = Arc::new(AtomicBool::new(false));
+        let producer = SelectedDistSpawnTicketProducer {
+            state: Arc::clone(&state),
+            retirement_incident: Arc::clone(&retirement_incident),
+        };
+        let ticket = SelectedDistSpawnTicket {
+            target_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
+            from: from.clone(),
+            group_leader: from.clone(),
+            module: erly_symbols::Atom::known("erlang"),
+            function: erly_symbols::Atom::known("self"),
+            request_ref: request_ref.clone(),
+            spawn_request_tag: true,
+            state: Arc::clone(&state),
+            retirement_incident: Arc::clone(&retirement_incident),
+        };
+        let producer = std::thread::spawn(move || {
+            let role = || dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("ok"));
+            assert!(
+                producer
+                    .finish(
+                        0,
+                        false,
+                        false,
+                        false,
+                        false,
+                        None,
+                        role(),
+                        role(),
+                        role(),
+                        None
+                    )
+                    .is_ok()
+            );
+            producer
+        })
+        .join()
+        .unwrap();
+        let SelectedDistSpawnTicketOutcome::Ready(publication) = ticket.take_outcome() else {
+            panic!("the moved producer publishes one exact completed request")
+        };
+        assert_eq!(publication.from, from);
+        assert_eq!(publication.request_ref, request_ref);
+        assert!(Arc::ptr_eq(
+            &publication.ready.roles.retirement_incident,
+            &retirement_incident
+        ));
+        // Retiring the extracted publication cannot run while the ticket lock
+        // is held, even when this observer holds its canonical state guard.
+        let guard = state.lock().unwrap();
+        drop(publication);
+        assert!(!retirement_incident.load(Ordering::Acquire));
+        drop(guard);
+        assert!(!producer.cancel());
+        let role = || dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("ok"));
+        assert!(
+            producer
+                .finish(
+                    0,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    role(),
+                    role(),
+                    role(),
+                    None
+                )
+                .is_err()
+        );
+    }
 
     #[test]
     fn sent_link_request_moves_from_reply_owner_to_late_cleanup() {

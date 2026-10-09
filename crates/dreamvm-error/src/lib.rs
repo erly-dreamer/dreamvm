@@ -5103,10 +5103,14 @@ impl<'resume> YieldingResumeContext<'resume> {
 /// complete scheduler RootInventory.
 /// This protocol is deliberately separate from async traps: resuming it never
 /// waits for external readiness and must perform a bounded amount of CPU work.
-/// It is deliberately not `Send`, so process-local continuation state stays
-/// with the scheduler that owns its resident roots.
+/// Implementations are `Send` and own no resident roots, heap capability, or
+/// retained projection. Opaque root IDs continue to name the process-owned
+/// slab; moving this state does not authorize access to that slab. After a
+/// complete resident transfer, the destination scheduler supplies a fresh
+/// context under its canonical RunLease. The context and its lexical views
+/// cannot cross that owner boundary. Shared concurrent access is not required.
 #[doc(hidden)]
-pub trait YieldingBifContinuation: 'static {
+pub trait YieldingBifContinuation: Send + 'static {
     /// Run one bounded selected slice under the exact resident destination.
     fn resume(
         &mut self,
