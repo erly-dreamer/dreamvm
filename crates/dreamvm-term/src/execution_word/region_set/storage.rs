@@ -39276,16 +39276,12 @@ impl RegionSetOwner {
                         );
                     }
                     if wire_identity.is_none() {
-                        wire_identity = Some(
-                            source
-                                .marker()
-                                .current_vm_wire_identity()
-                                .map_err(|_| {
-                                    map_lexical_semantic_rejection(
-                                        PersistentMapRejection::InvalidFragmentProjection,
-                                    )
-                                })?,
-                        );
+                        wire_identity =
+                            Some(source.marker().current_vm_wire_identity().map_err(|_| {
+                                map_lexical_semantic_rejection(
+                                    PersistentMapRejection::InvalidFragmentProjection,
+                                )
+                            })?);
                     }
                     compare_flat_lookup_immediate_word(
                         self,
@@ -39354,10 +39350,12 @@ impl RegionSetOwner {
                                 work_charged,
                             })?;
                     if progress.is_some() {
-                        return Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                            work_charged,
-                            selected: None,
-                        });
+                        return Ok(
+                            PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                                work_charged,
+                                selected: None,
+                            },
+                        );
                     }
                     if work_charged == work_budget {
                         return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {

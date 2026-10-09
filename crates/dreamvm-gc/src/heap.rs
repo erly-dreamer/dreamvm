@@ -1149,14 +1149,13 @@ use dreamvm_term::{
     RegionSetListVisit, RegionSetModuleLiteralTermBuildCommit, RegionSetOwnedTermTermBuildCommit,
     RegionSetOwner, RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep, RegionSetPinnedRootScratch,
-    RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection, RegionSetResidentListCell,
-    RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
-    RegionSetWritableAppendMode, RegionSetWritableAppendRejection,
-    RegionSetWritableTailFinishRejection, SchedulerTermLease, SealedUniqueFragment,
-    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRootMap,
-    TermBuildRootMapRejection, TermDomainClockRejection,
+    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
+    RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
+    RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
+    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection, SchedulerTermLease,
+    SealedUniqueFragment, TermBuildAtomResolver, TermBuildPlanPreparationRejection,
+    TermBuildRootMap, TermBuildRootMapRejection, TermDomainClockRejection,
 };
 
 /// Irreversible production RegionSet collection outcome.
@@ -5030,12 +5029,11 @@ impl ProcessTermScope<'_> {
             }
         }
         let pin_count = pins.len();
-        let local_roots = match self.heap.region_set.combine_complete_roots_and_pins_retained(
-            &identity,
-            0,
-            core::iter::empty(),
-            pins,
-        ) {
+        let local_roots = match self
+            .heap
+            .region_set
+            .combine_complete_roots_and_pins_retained(&identity, 0, core::iter::empty(), pins)
+        {
             Ok(roots) => roots,
             Err(error) => {
                 return Err(ProcessRegionTermTailBuildFailure::Unprepared {
