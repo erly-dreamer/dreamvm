@@ -89,9 +89,10 @@ pub struct ServiceSpec {
 impl ServiceSpec {
     /// Build a typed service from an infallible or fallible factory.
     ///
-    /// A fallible factory may return `Result<T, E>` where `E: Encode + Send
-    /// + 'static`. Its encoded error is returned as [`SpawnError::InitFailed`]
-    /// without a wrapper after the activated resident constructs that reason.
+    /// A fallible factory may return `Result<T, E>`. Its error type must
+    /// implement `Encode + Send + 'static`. The encoded error is returned as
+    /// [`SpawnError::InitFailed`] without a wrapper after the activated
+    /// resident constructs that reason.
     pub fn typed<T, F, O>(factory: F) -> Self
     where
         T: TypedGenServer,
