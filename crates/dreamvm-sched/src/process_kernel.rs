@@ -65402,85 +65402,94 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let mut retained_zero_roots = None;
-                let installer = match heap_scope.prepare_guarded_owned_term_term_build(
-                    term_lease,
-                    &mut owned,
-                    &mut plan,
-                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                    |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                    },
-                ) {
-                    Ok(installer) => installer,
-                    Err(
-                        PreparationFailure::Inventory(_)
-                        | PreparationFailure::RootScratchAllocationFailure,
-                    ) => {
-                        let mut roles = owned.expect("retry retains the custom reply tag");
-                        let reply_tag = roles
-                            .pop()
-                            .expect("one spawn reply retains exactly one owned role");
-                        debug_assert!(roles.is_empty());
-                        resident
-                            .process_mut()
-                            .rare_mut()
-                            .dist_spawn_reply_state
-                            .insert(
-                                request_ref.clone(),
-                                dreamvm_process::DistSpawnReplyState {
-                                    peer_node,
-                                    connection_epoch,
-                                    reply_tag,
-                                    no_smsg,
-                                    no_emsg,
-                                    link,
-                                    monitor,
-                                    monitor_tag,
-                                },
-                            );
-                        let _ = resident
-                            .process_mut()
-                            .inbox
-                            .cancel_message_insertion(reservation);
-                        return Transaction::Retry;
-                    }
-                    Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
-                        let _ = resident
-                            .process_mut()
-                            .inbox
-                            .cancel_message_insertion(reservation);
-                        let mut incident = None;
-                        if let Some(roles) = owned {
-                            incident = retire_selected_send_values(roles);
-                        }
-                        if let Some(plan) = plan.take()
-                            && let Some(later) = retire_selected_send_values(plan)
-                        {
-                            if incident.is_none() {
-                                incident = Some(later);
-                            } else {
-                                crate::host_attachment::retire_panic_contained(later);
-                            }
-                        }
-                        if let Some(tag) = monitor_tag
-                            && let Some(later) = retire_selected_send_values(tag)
-                        {
-                            if incident.is_none() {
-                                incident = Some(later);
-                            } else {
-                                crate::host_attachment::retire_panic_contained(later);
-                            }
-                        }
-                        return Transaction::Fatal {
-                            disposition: PeerDisposition::Restore,
-                            incident,
-                            retirement_incident: false,
-                        };
-                    }
+                let (installer, preparation_failure) = match heap_scope
+                    .prepare_guarded_owned_term_term_build(
+                        term_lease,
+                        &mut owned,
+                        &mut plan,
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    ) {
+                    Ok(installer) => (Some(installer), None),
+                    Err(failure) => (None, Some(failure)),
                 };
+                if let Some(failure) = preparation_failure {
+                    // End the complete root loan before restoring process-owned state.
+                    drop(installer);
+                    drop(retained_zero_roots);
+                    match failure {
+                        PreparationFailure::Inventory(_)
+                        | PreparationFailure::RootScratchAllocationFailure => {
+                            let mut roles = owned.expect("retry retains the custom reply tag");
+                            let reply_tag = roles
+                                .pop()
+                                .expect("one spawn reply retains exactly one owned role");
+                            debug_assert!(roles.is_empty());
+                            resident
+                                .process_mut()
+                                .rare_mut()
+                                .dist_spawn_reply_state
+                                .insert(
+                                    request_ref.clone(),
+                                    dreamvm_process::DistSpawnReplyState {
+                                        peer_node,
+                                        connection_epoch,
+                                        reply_tag,
+                                        no_smsg,
+                                        no_emsg,
+                                        link,
+                                        monitor,
+                                        monitor_tag,
+                                    },
+                                );
+                            let _ = resident
+                                .process_mut()
+                                .inbox
+                                .cancel_message_insertion(reservation);
+                            return Transaction::Retry;
+                        }
+                        PreparationFailure::TermDomain(_) | PreparationFailure::Build(_) => {
+                            let _ = resident
+                                .process_mut()
+                                .inbox
+                                .cancel_message_insertion(reservation);
+                            let mut incident = None;
+                            if let Some(roles) = owned {
+                                incident = retire_selected_send_values(roles);
+                            }
+                            if let Some(plan) = plan.take()
+                                && let Some(later) = retire_selected_send_values(plan)
+                            {
+                                if incident.is_none() {
+                                    incident = Some(later);
+                                } else {
+                                    crate::host_attachment::retire_panic_contained(later);
+                                }
+                            }
+                            if let Some(tag) = monitor_tag
+                                && let Some(later) = retire_selected_send_values(tag)
+                            {
+                                if incident.is_none() {
+                                    incident = Some(later);
+                                } else {
+                                    crate::host_attachment::retire_panic_contained(later);
+                                }
+                            }
+                            return Transaction::Fatal {
+                                disposition: PeerDisposition::Restore,
+                                incident,
+                                retirement_incident: false,
+                            };
+                        }
+                    }
+                }
+                let installer = installer.expect("successful preparation retains its installer");
+
                 let retained_zero_roots = retained_zero_roots
                     .expect("a selected spawn reply admitted every requester root");
                 let commit = match installer.install_recoverable() {
@@ -86486,27 +86495,38 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, plan);
                 let mut retained_zero_roots = None;
-                let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
-                    term_lease,
-                    vec![source],
-                    import_plan,
-                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                    |admission| {
-                        let inventory = inventory.admit(admission).map_err(|_| ())?;
-                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, ()>(roots)
-                    },
-                ) {
-                    Ok(prepared) => prepared,
-                    Err(ImportPreparationFailure::Inventory(_))
-                    | Err(ImportPreparationFailure::Build(_))
-                    | Err(ImportPreparationFailure::TermDomain(_))
-                    | Err(ImportPreparationFailure::RootScratchAllocationFailure) => {
-                        process.clear_selected_taskless_introspect_source();
-                        return Err(SelectedIntrospectTargetBuildFailure::Retry);
-                    }
+                let (prepared, preparation_failure) = match heap_scope
+                    .prepare_same_vm_owned_term_term_build(
+                        term_lease,
+                        vec![source],
+                        import_plan,
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission).map_err(|_| ())?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, ()>(roots)
+                        },
+                    ) {
+                    Ok(prepared) => (Some(prepared), None),
+                    Err(failure) => (None, Some(failure)),
                 };
+                if let Some(failure) = preparation_failure {
+                    // End the complete root loan before restoring process-owned state.
+                    drop(prepared);
+                    drop(retained_zero_roots);
+                    match failure {
+                        ImportPreparationFailure::Inventory(_)
+                        | ImportPreparationFailure::Build(_)
+                        | ImportPreparationFailure::TermDomain(_)
+                        | ImportPreparationFailure::RootScratchAllocationFailure => {
+                            process.clear_selected_taskless_introspect_source();
+                            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                        }
+                    }
+                }
+                let prepared = prepared.expect("successful preparation retains its installer");
+
                 let retained_zero_roots = retained_zero_roots
                     .expect("a taskless introspection source import admitted its inventory");
                 let commit = match prepared.install() {
@@ -86789,27 +86809,38 @@ impl ProcessKernel {
                     RootScope::split_rust_host(process, authorities, native_owner.reborrow());
                 let inventory = RustHostRootInventory::new(scope, plan);
                 let mut retained_zero_roots = None;
-                let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
-                    term_lease,
-                    vec![source],
-                    import_plan,
-                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                    |admission| {
-                        let inventory = inventory.admit(admission).map_err(|_| ())?;
-                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, ()>(roots)
-                    },
-                ) {
-                    Ok(prepared) => prepared,
-                    Err(ImportPreparationFailure::Inventory(_))
-                    | Err(ImportPreparationFailure::Build(_))
-                    | Err(ImportPreparationFailure::TermDomain(_))
-                    | Err(ImportPreparationFailure::RootScratchAllocationFailure) => {
-                        process.clear_selected_taskless_introspect_source();
-                        return Err(SelectedIntrospectTargetBuildFailure::Retry);
-                    }
+                let (prepared, preparation_failure) = match heap_scope
+                    .prepare_same_vm_owned_term_term_build(
+                        term_lease,
+                        vec![source],
+                        import_plan,
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission).map_err(|_| ())?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, ()>(roots)
+                        },
+                    ) {
+                    Ok(prepared) => (Some(prepared), None),
+                    Err(failure) => (None, Some(failure)),
                 };
+                if let Some(failure) = preparation_failure {
+                    // End the complete root loan before restoring process-owned state.
+                    drop(prepared);
+                    drop(retained_zero_roots);
+                    match failure {
+                        ImportPreparationFailure::Inventory(_)
+                        | ImportPreparationFailure::Build(_)
+                        | ImportPreparationFailure::TermDomain(_)
+                        | ImportPreparationFailure::RootScratchAllocationFailure => {
+                            process.clear_selected_taskless_introspect_source();
+                            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                        }
+                    }
+                }
+                let prepared = prepared.expect("successful preparation retains its installer");
+
                 let retained_zero_roots = retained_zero_roots
                     .expect("a taskless introspection source import admitted its inventory");
                 let commit = match prepared.install() {
@@ -87115,7 +87146,7 @@ impl ProcessKernel {
                         );
                         let inventory = RunningRootInventory::new(roots, plan);
                         let mut retained_zero_roots = None;
-                        let prepared = match heap_scope.prepare_same_vm_owned_term_term_build(
+                        let (prepared, preparation_failure) = match heap_scope.prepare_same_vm_owned_term_term_build(
                             term_lease,
                             vec![source],
                             import_plan,
@@ -87128,17 +87159,26 @@ impl ProcessKernel {
                                 Ok::<_, ()>(roots)
                             },
                         ) {
-                            Ok(prepared) => prepared,
-                            Err(
+                            Ok(prepared) => (Some(prepared), None),
+                            Err(failure) => (None, Some(failure)),
+                        };
+                        if let Some(failure) = preparation_failure {
+                            // End the complete root loan before restoring process-owned state.
+                            drop(prepared);
+                            drop(retained_zero_roots);
+                            match failure {
                                 ImportPreparationFailure::Inventory(_)
                                 | ImportPreparationFailure::Build(_)
                                 | ImportPreparationFailure::TermDomain(_)
-                                | ImportPreparationFailure::RootScratchAllocationFailure,
-                            ) => {
-                                task.interp.clear_resident_introspect_source();
-                                return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                                | ImportPreparationFailure::RootScratchAllocationFailure => {
+                                    task.interp.clear_resident_introspect_source();
+                                    return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                                }
                             }
-                        };
+                        }
+                        let prepared = prepared
+                            .expect("successful preparation retains its installer");
+
                         let retained_zero_roots = retained_zero_roots
                             .expect("a parked introspection import admitted its inventory");
                         let commit = match prepared.install() {
