@@ -128,6 +128,15 @@ Measure the provider's CPU and execution-time overhead on committed source
 before default activation. An unexplained regression or failure of existing
 deadlines blocks activation; changing their oracles or limits is not evidence.
 
+The direct CLI default-off `allocation-origin-candidate` feature privately
+installs this same provider around the existing allocator backend to measure
+that join. It does not certify context coverage or enable memory queries.
+Compare matched executable classes on existing BEAM workloads, with a bounded
+CPU acceptance threshold of at most five percent overhead and unchanged
+correctness deadlines. Stop on a clear regression rather than expanding a
+measurement packet. Remove this feature after ordinary activation or rejection;
+it grants no new provider, heap, or root authority.
+
 The production cut joins the allocating contexts, accounting owner, retained
 query, failure terminals, and public memory contract together. Do not activate
 an always-running observer whose counters have no complete query consumer.

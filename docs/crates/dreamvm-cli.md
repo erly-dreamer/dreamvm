@@ -1,5 +1,11 @@
 # `dreamvm-cli`
 
+The direct, default-off `allocation-origin-candidate` feature wraps the selected
+CLI allocator in the sole allocation-origin provider for qualification. It
+preserves jemalloc/mimalloc mutual exclusion and wraps System when neither is
+selected. It does not certify VM context coverage or enable memory queries.
+The feature is removed after ordinary activation is accepted or rejected.
+
 Layer: 9
 
 `dreamvm-cli` is DREAM's process-level composition crate. It provides the
@@ -141,11 +147,12 @@ This crate owns:
   used by maintainer instrumentation, including its observation and outcome
   refusal boundary.
 
-Default BEAM startup reports both native import and typed app-env registration
-status. The selected term-kernel composition reports imports only and emits no
-app-env warnings because that public accessor surface is not available there.
-Its native-cost report reads the lexical stateless and process registration
-inventories without invoking those callbacks.
+BEAM startup validates registered native imports against callable exports.
+A missing export in a loaded module fails boot; an import whose module is not
+yet loaded is warned and deferred for validation when that module loads. This
+path does not report typed app-env registrations. `inspect native-costs`
+reads the lexical stateless and process registration inventories without
+invoking those callbacks.
 
 The following concerns belong elsewhere:
 
