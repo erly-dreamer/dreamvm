@@ -58,13 +58,24 @@ fn write_escript(tag: &str, body: &str) -> TempFile {
 }
 
 fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String {
+    let scratch = support::tempdir("observer-backend-probe");
     let mut cmd = Command::new(bin);
-    cmd.args(prefix_args).arg(script).env("RUST_LOG", "off");
+    cmd.args(prefix_args)
+        .arg(script)
+        .current_dir(&scratch)
+        .env("RUST_LOG", "off");
     // K-A chunk 6: scheduler-counter-sensitive suite -- pin the dream VM to a
     // single scheduler so the N=cores default does not perturb the counters
     // (DREAM_SCHEDULERS outranks the debug test-pin; OTP escript ignores it).
     cmd.env("DREAM_SCHEDULERS", "1");
     let out = cmd.output().expect("spawn escript");
+    assert!(
+        out.status.success(),
+        "escript {script:?} under {bin:?} exits {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 

@@ -153,14 +153,15 @@ fn results_only(stdout: &str) -> String {
 
 /// The concurrency battery. Each probe prints `RES: <label> => <inspect>`.
 /// Process-killing probes use `Task.start`/`Agent.start` (not `*_link`) or
-/// `trap_exit` so a crash never tears the runner down; `count_children` maps
-/// are sorted to dodge the known atom-keyed-flatmap order divergence.
+/// `trap_exit` so a crash never tears the runner down. Inspect sorts map keys
+/// so complete values compare independently of atom-table insertion order.
 const BATTERY: &str = r####"
 defmodule B do
   def t(label, fun) do
     res = try do
       v = fun.()
-      inspect(v, limit: :infinity, printable_limit: :infinity)
+      inspect(v, limit: :infinity, printable_limit: :infinity,
+        custom_options: [sort_maps: true])
     rescue
       e -> "RAISE " <> inspect(e.__struct__) <> " " <> Exception.message(e)
     catch
