@@ -84,11 +84,31 @@ process_info(NativePid, [status, message_queue_len, memory]).
 holding a large `Vec` looks small here, so instrument the Rust side for
 Rust-side allocation.
 
-VM-wide allocator categories are currently unavailable: `erlang:memory/0`
-and `erlang:memory/1` raise `error:notsup`. Process inspection and native
-logical statistics do not provide complete atom, binary, code, ETS, process
-and system allocation totals. OTP tools that catch `notsup`, including the
-`etop` memory-info collector, can therefore report unavailable memory data.
+The ordinary DREAM CLI supports VM-wide allocation categories through
+`erlang:memory/0` and `erlang:memory/1`:
+
+```erlang
+erlang:memory([total, processes, atom, binary, code, ets, system]).
+```
+
+These values count live requested allocation blocks attributed to the VM and
+the category that first allocated them. Shared backing is charged once to its
+original producer; importing or cloning it does not charge the receiving VM
+again. `total` is `processes + system`, and `system` includes atom, binary, code,
+ETS and other system allocations once. The values do not include allocator
+usable-size estimates or host allocations made before VM admission.
+
+`processes_used` equals `processes`, and `atom_used` equals `atom`. DREAM has no
+separately reserved fixed process pool or atom text arena from which to derive
+free-space deductions. Vacant heap words and table capacity therefore do not
+reduce these live-block totals.
+
+An embedded runtime returns `error:notsup` unless its adapter proves the actual
+global allocation provider is installed and certifies complete allocation
+contexts for its original VM account. Process inspection or native logical
+statistics alone cannot establish that capability. OTP tools that catch
+`notsup`, including the `etop` memory-info collector, can report unavailable
+memory data in that embedding configuration.
 
 For a snapshot of every native process, `dreamvm:native_info/0` paginates:
 

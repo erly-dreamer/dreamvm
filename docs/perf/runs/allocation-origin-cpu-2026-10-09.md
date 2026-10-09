@@ -355,3 +355,30 @@ Delete the private installation feature and leave memory activation closed.
 Do not chase the remaining fraction with another caller or index variant.
 The separate ordinary CLI run-account construction gap remains a correctness
 join to close before certification; fixing it cannot waive CPU qualification.
+
+## Complete canonical Fragment payload custody
+
+New canonical Fragment words, packed starts, sealed directories, roots,
+literal-origin sidecars and manifests retain the qualified allocator through
+sharing and final release. Imported standard buffers keep their original
+backing. Existing fault, privacy and ownership laws, actual-provider import
+and cross-thread retirement, strict affected lints and pinned provenance
+Miri pass before measurement.
+
+The unchanged matched release ring protocol returns `1562` throughout.
+Raw output and executables remain outside Git.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User task-clock | 2909.37 ms | 3017.24 ms | 3.71% |
+| User cycles | 14,635,692,588 | 15,208,233,668 | 3.91% |
+| User instructions | 29,332,940,094 | 30,767,555,704 | 4.89% |
+
+Every measured task-time pair stays below the unchanged five percent bound.
+The baseline is slightly slower than the preceding cut, while the observed
+executable is slightly faster; this establishes the matched activation bound,
+not an isolated attribution of execution-time gain. Remove the measurement
+selector and install the same provider around the ordinary selected backend.
+Certify only the original accounts supplied before CLI run and daemon
+construction. Ordinary memory, Observer, integrated tests and final preflight
+remain the acceptance requirements.

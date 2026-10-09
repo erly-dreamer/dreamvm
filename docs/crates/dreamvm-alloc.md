@@ -12,9 +12,11 @@ heaps, terms, processes, VM identity, relocation, or collection.
 ## Current boundary
 
 The qualified header-free provider is selected for safe runtime integration.
-The library exposes one provider without a qualification selector. Global
-application installation and the complete memory-query cut remain open; no
-partial accounting makes a memory query supported.
+The library exposes one provider without a qualification selector. The ordinary
+CLI installs it around the selected allocation backend and
+certifies complete contexts on the original VM account before construction.
+The retained memory-query consumer requires both actual global observation and
+that certification; no partial accounting makes a memory query supported.
 
 The provider returns the exact original allocator pointer and layout. A safe
 sharded index retains a dynamic atomic account through an `Arc` handle, keyed
@@ -88,9 +90,11 @@ process blocks equally to `processes` and `processes_used`, because DREAM has
 no separately reserved fixed-process pool. Atom table and exact shared name
 blocks likewise supply `atom` and `atom_used`, with no separate text arena.
 Vacant heap words and table capacity are not estimated deductions from live
-block extents. This implemented query remains unavailable on ordinary runtime
-paths until the actual global provider and allocating contexts are qualified;
-partial counters do not make it supported.
+block extents. The ordinary CLI supplies the actual global-provider capability
+and complete context
+certification to its original account. Embedding adapters do not gain
+that capability automatically; without both proofs their query remains
+`notsup`. Partial counters do not make it supported.
 
 ## Qualification and activation
 
@@ -106,22 +110,17 @@ consumer, shutdown/failure terminals, pinned Observer behavior and CPU overhead
 review selected by ADR 0052. Passing provider tests alone closes none of those
 runtime joins.
 
-The selected index still fails the unchanged CPU gate after the complete
-receiver Fragment import cut. The [matched release evidence](../perf/runs/allocation-origin-cpu-2026-10-09.md)
-keeps ordinary installation closed. Further activation work needs a qualified
-architectural reduction of observation cost. Close the current series of
-caller and index variants. A reusable planning workspace requires its complete consumer,
-source-lifetime, refusal and retained-capacity contract before implementation.
-Certification follows the complete qualified production join.
+The [matched release evidence](../perf/runs/allocation-origin-cpu-2026-10-09.md)
+records rejected installation candidates and the selected integrated boundary.
+The unchanged CPU gate applies to the whole installed provider, not individual
+container or callback improvements. Safety qualification alone never
+establishes acceptable runtime overhead.
 
-An allocator handle carried by private planning containers is not a qualified
-replacement for this boundary. `allocator-api2::Global` still forwards through
-the installed observer and its address index. `System` bypasses that observer;
-directly charging those buffers would require a new coordinated accounting
-contract, not an unobserved second ledger. Nested descriptor payloads and
-escaping standard-library owners also prevent a partial container migration
-from proving complete accounting. Do not open that implementation as another
-variant of the rejected installation.
+Allocator-aware buffers retain the provider that passed the actual global
+probe and their original allocation origin. They use its existing backend and
+counters, not a second accounting ledger. Standard-library imports retain
+their allocating owner without copying or reattribution. Arbitrary System
+allocation and direct charging do not substitute for this qualified seam.
 
 ADR 0052 selects the qualified provider-owned handle seam. A real global probe must
 bind its immutable handle to the exact installed provider instance. Private
@@ -132,22 +131,30 @@ no TLS, and before publication handles delegate to ordinary Global. The
 extension passes isolated Clippy, the actual wrapped and unwrapped allocator
 laws, and pinned strict-provenance Miri, including exact-layout resize, refusal,
 cross-thread final release and TLS teardown. Its direct qualification feature
-is retired for safe private-buffer integration. It establishes no CPU
-benefit or ordinary memory-query support.
+is retired for safe private-buffer integration. Its isolated safety
+qualification alone establishes neither CPU compliance nor memory-query
+support.
 
-The complete private Fragment planning, prepared-build, canonical map
-schedule, detach and B5 reachability controls retain these handles, but their
-matched installation still fails the unchanged CPU bound. Its private
-CLI installation feature is deleted. Keep the same provider and exact origin
-contract while resolving a complete remaining control-buffer boundary; do not
-infer activation from the seam's safety qualification.
+Private Fragment planning, prepared-build, canonical map schedule, detach and
+B5 reachability controls retain these handles. Canonical Fragment payloads and
+manifests carry the same qualified custody through final release. Imported std
+buffers and opaque shared backing retain their original allocation routes;
+clones and imports never recharge an existing allocation. These complete joins
+are part of the installed provider's unchanged CPU qualification.
 
-The ordinary CLI must install the qualified provider around its actual chosen
-backend, obtain the real global observation probe, and certify complete
-contexts on the original account supplied during VM construction. Its daemon
-future polling, cancellation and successful runtime teardown retain that same
-account. These context joins do not qualify provider CPU cost or authorize
-certification before installation and complete coverage.
+The ordinary CLI installs the sole qualified provider around its chosen
+backend, obtains the actual global observation probe, and certifies complete
+contexts on the original account before VM construction. Scheduler siblings,
+daemon future polling, cancellation and successful teardown retain that same
+account. Query publication follows the ordinary retained terminal and complete
+root contract. The integration remains subject to the existing provider,
+shutdown, failure and pinned Observer acceptance laws.
+
+An embedding adapter remains unsupported unless it independently supplies the
+actual global-provider capability and complete context certification. No
+ambient counter, library construction or imported value grants automatic
+certification. Backend selection and the accounting provider remain separate:
+installation does not select a different underlying allocator.
 
 ## Non-goals
 

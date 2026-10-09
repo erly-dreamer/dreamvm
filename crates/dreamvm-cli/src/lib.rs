@@ -62,34 +62,17 @@
 #[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
 compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
 
-#[cfg(all(
-    feature = "alloc-mimalloc",
-    not(feature = "allocation-origin-candidate")
-))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-#[cfg(all(
-    feature = "alloc-jemalloc",
-    not(feature = "allocation-origin-candidate")
-))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-#[cfg(all(feature = "alloc-mimalloc", feature = "allocation-origin-candidate"))]
+#[cfg(feature = "alloc-mimalloc")]
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<mimalloc::MiMalloc> =
     dreamvm_alloc::Allocator::from_allocator(mimalloc::MiMalloc);
 
-#[cfg(all(feature = "alloc-jemalloc", feature = "allocation-origin-candidate"))]
+#[cfg(feature = "alloc-jemalloc")]
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
     dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
 
-#[cfg(all(
-    feature = "allocation-origin-candidate",
-    not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))
-))]
+#[cfg(not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc")))]
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
 
@@ -1864,9 +1847,8 @@ fn run_with_bundle_inner(
     bundle: RuntimeBundle,
     native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> ExitCode {
-    #[cfg(feature = "allocation-origin-candidate")]
     if GLOBAL.observe_global().is_err() {
-        eprintln!("allocation-origin qualification cannot observe the installed provider");
+        eprintln!("cannot observe the installed allocation provider");
         return ExitCode::FAILURE;
     }
 
@@ -2578,6 +2560,14 @@ fn cmd_run(
 
     // 5. Load and run.
     let memory_accounting = dreamvm_alloc::VmAccounting::new();
+    let observation = match GLOBAL.observe_global() {
+        Ok(observation) => observation,
+        Err(_) => {
+            eprintln!("error: cannot observe the installed allocation provider");
+            return ExitCode::FAILURE;
+        }
+    };
+    memory_accounting.certify_complete_contexts(observation);
     let _run_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::System)
         .enter();

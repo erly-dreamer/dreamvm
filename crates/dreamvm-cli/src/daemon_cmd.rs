@@ -2162,6 +2162,10 @@ fn run_inner(
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
     let memory_limit = dreamvm_config::read_memory_limit();
     let memory_accounting = dreamvm_alloc::VmAccounting::new();
+    let observation = crate::GLOBAL
+        .observe_global()
+        .map_err(|_| DaemonError::exception("cannot observe the installed allocation provider"))?;
+    memory_accounting.certify_complete_contexts(observation);
     let _boot_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::System)
         .enter();
@@ -7608,10 +7612,14 @@ fn run_erl_shim_flags_scaled(
             let stop_sib = Arc::clone(&stop);
             let handle = handle.clone();
             let dynamic_dist = dynamic_dist.clone();
+            let accounting = sib
+                .vm_registries()
+                .memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::System);
             std::thread::Builder::new()
                 .name(format!("dreamvm-scheduler-{}", i + 2))
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-                .spawn(move || {
+                .spawn(move || accounting.with_scope(move || {
                     let _guard = handle.enter();
                     // #158: pin this scheduler thread to its assigned logical CPU
                     // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
@@ -7708,7 +7716,7 @@ fn run_erl_shim_flags_scaled(
                         }
                     }
                     stopped_runtime_observation(&sib)
-                })
+                }))
                 .expect("spawn sibling scheduler thread")
         })
         .collect();
@@ -11246,59 +11254,65 @@ async fn drive_scheduler_until_signal(
         .map(|(i, mut sib)| {
             let stop_sib = Arc::clone(&stop);
             let handle = tokio::runtime::Handle::current();
+            let accounting = sib
+                .vm_registries()
+                .memory_accounting
+                .context(dreamvm_alloc::AllocationCategory::System);
             std::thread::Builder::new()
                 .name(format!("dreamvm-scheduler-{}", i + 2))
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
                 .spawn(move || {
-                    let _guard = handle.enter();
-                    // #158: pin this scheduler thread to its assigned logical CPU
-                    // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
-                    // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                    let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(
-                        &sib.vm_registries(),
-                        i + 2,
-                    );
-                    loop {
-                        if forced_scheduler_stop_requested(&stop_sib, &sib) {
-                            break;
-                        }
-                        // Pinned residency requires one complete local slot on
-                        // every physical worker. `schedulers_online` remains
-                        // reporting state until complete owner transfer exists.
-                        match sib.run_one() {
-                            RunResult::ProcessCapacityWait(wait) => {
-                                sib.park_for_process_capacity(wait);
-                            }
-
-                            RunResult::ResidentActionWait(_)
-                            | RunResult::ProfileDeliveryWait
-                            | RunResult::TraceLifecycleWait => {
-                                sib.park_for_io_public(10);
-                            }
-                            // An empty process batch can retain native work.
-                            // Keep it on the busy cadence while preserving a
-                            // bounded park for cross-scheduler signals and stop.
-                            RunResult::Drained => {
-                                if forced_scheduler_stop_requested(&stop_sib, &sib) {
-                                    break;
-                                }
-                                sib.park_for_io_public(if sib.has_runnable_work() {
-                                    1
-                                } else {
-                                    10
-                                });
-                            }
-                            // The Heart owner must keep serving until the primary
-                            // finishes application shutdown and the retained stop.
-                            RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
-                            // A sibling that observes the final shared halt winds down.
-                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                    accounting.with_scope(move || {
+                        let _guard = handle.enter();
+                        // #158: pin this scheduler thread to its assigned logical CPU
+                        // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
+                        // scheduler `i + 2` (the primary is 1). No-op when unbound.
+                        let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(
+                            &sib.vm_registries(),
+                            i + 2,
+                        );
+                        loop {
+                            if forced_scheduler_stop_requested(&stop_sib, &sib) {
                                 break;
                             }
-                            _ => {}
+                            // Pinned residency requires one complete local slot on
+                            // every physical worker. `schedulers_online` remains
+                            // reporting state until complete owner transfer exists.
+                            match sib.run_one() {
+                                RunResult::ProcessCapacityWait(wait) => {
+                                    sib.park_for_process_capacity(wait);
+                                }
+
+                                RunResult::ResidentActionWait(_)
+                                | RunResult::ProfileDeliveryWait
+                                | RunResult::TraceLifecycleWait => {
+                                    sib.park_for_io_public(10);
+                                }
+                                // An empty process batch can retain native work.
+                                // Keep it on the busy cadence while preserving a
+                                // bounded park for cross-scheduler signals and stop.
+                                RunResult::Drained => {
+                                    if forced_scheduler_stop_requested(&stop_sib, &sib) {
+                                        break;
+                                    }
+                                    sib.park_for_io_public(if sib.has_runnable_work() {
+                                        1
+                                    } else {
+                                        10
+                                    });
+                                }
+                                // The Heart owner must keep serving until the primary
+                                // finishes application shutdown and the retained stop.
+                                RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
+                                // A sibling that observes the final shared halt winds down.
+                                RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
-                    }
-                    stopped_runtime_observation(&sib)
+                        stopped_runtime_observation(&sib)
+                    })
                 })
                 .expect("spawn sibling scheduler drive thread")
         })

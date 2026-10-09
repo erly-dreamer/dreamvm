@@ -1,18 +1,16 @@
 # `dreamvm-cli`
 
-Ordinary allocator installation remains unwrapped. The private direct
-`allocation-origin-candidate` feature wraps the selected executable backend
-with the sole qualified origin provider and probes that exact global instance.
-It certifies no VM coverage or memory query. Complete canonical Fragment
-payload and manifest custody now joins the retained graph controls for the
-bounded CPU comparison. Earlier installation attempts miss the activation gate;
+The ordinary CLI installs the sole qualified allocation-origin provider
+around its selected backend. The private measurement selector is removed;
 see the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
 
-The ordinary `run` path creates its original allocation account before facade
+The `run` path creates its original allocation account before facade
 construction and supplies it to every seeded scheduler. Loading, runtime drive,
 result formatting and teardown retain that owner. The daemon retains its own
-original construction account. Neither path certifies memory coverage while
-ordinary provider installation remains closed.
+original construction account through primary future polling and sibling
+thread drive, parking and final field destruction. Both certify their original
+account against the exact installed global instance before VM allocation.
+Library constructors alone certify no embedding adapter.
 
 Layer: 9
 
@@ -426,10 +424,10 @@ suspension. Health listeners and their connections, boot and shutdown signal
 watchers, and live signal handlers retain that same System context for each
 poll and cancellation drop. Successful runtime teardown enters the original
 context after the node future finishes; fatal boot preserves its existing
-destructor-skipping exit policy. This context join does not install a global
-allocation provider or certify complete category and used-block accounting.
-Memory queries remain
-unsupported until their complete runtime cut is qualified.
+destructor-skipping exit policy. The ordinary CLI observes its actual global
+provider and certifies this original owner before atom and runtime construction.
+Sibling threads enter the same System context around their complete drive,
+endpoint, parking and owned destruction lifetime.
 
 `+zdntgc SECONDS|infinity` sets the VM's node-entry retirement delay before
 startup work runs. The default is 60 seconds, and finite values range from zero
