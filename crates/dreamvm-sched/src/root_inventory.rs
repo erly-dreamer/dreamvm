@@ -8,6 +8,8 @@
 //! diagnostic reuses the provider schema.
 //! No caller maintains a parallel field list.
 
+use allocator_api2::vec::Vec as AllocatorVec;
+use dreamvm_alloc::{OriginAllocator, capture_allocator};
 use dreamvm_gc::Rootset;
 
 use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
@@ -307,7 +309,7 @@ trait RootSink<'roots, Word> {
 /// verified. The process inventory instantiates this seal with `ExecutionWord`.
 struct RootCategorySeal<'roots, Word> {
     plan: RootCountPlan,
-    slots: Vec<Option<&'roots mut Word>>,
+    slots: AllocatorVec<Option<&'roots mut Word>, OriginAllocator>,
     starts: [usize; RootCategory::COUNT],
     observed: [usize; RootCategory::COUNT],
     inbox_start: usize,
@@ -316,7 +318,7 @@ struct RootCategorySeal<'roots, Word> {
 }
 
 struct VerifiedRootCategorySeal<'roots, Word> {
-    slots: Vec<Option<&'roots mut Word>>,
+    slots: AllocatorVec<Option<&'roots mut Word>, OriginAllocator>,
     ranges: RootCategoryRanges,
     report: RootReport,
 }
@@ -339,7 +341,7 @@ impl<'roots> CollectorRootsetAdapter<'roots> {
             ranges,
             report,
         } = seal;
-        let roots = match Rootset::from_complete_slots(slots) {
+        let roots = match Rootset::from_complete_allocator_slots(slots) {
             Some(roots) => roots,
             None => unreachable!("a verified category seal cannot contain an empty slot"),
         };
@@ -2039,7 +2041,8 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             "category ranges must cover the exact root reservation"
         );
 
-        let mut slots = Vec::new();
+        // Retain the admitting owner through verification and collector release.
+        let mut slots = AllocatorVec::new_in(capture_allocator());
         slots
             .try_reserve_exact(capacity)
             .map_err(|_| RootInventoryAdmissionError::Allocation)?;

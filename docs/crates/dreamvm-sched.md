@@ -4191,6 +4191,13 @@ bank at a statepoint. `Task::interp` owns the register file continuously; a
 schedule boundary exposes that resident state. The counters make those current
 facts measurable without inventing the remaining protocol state.
 
+The root-category seal reserves its fresh mutable-slot control buffer with
+the qualified origin allocator captured at admission. Verification and the GC
+rootset retain that same allocation through final release. Existing supplied
+standard slot buffers remain imported without copying or reattribution. Both
+custody forms expose the same complete borrowed-root contract; category
+validation and allocation refusal precede collector publication.
+
 Ordinary running-process collection retains only the category seal's verified
 scalar report under `test-observability`. Its X, Y, other-slot, extent, and
 placement counts enter the scheduler observer only after the collection

@@ -71,6 +71,7 @@ test-observability = [
 unsafe-jit = ["beam", "dreamvm-interp/unsafe-jit"]
 
 [dependencies]
+allocator-api2 = "0.2.21"
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 arc-swap.workspace = true
 num-bigint.workspace = true

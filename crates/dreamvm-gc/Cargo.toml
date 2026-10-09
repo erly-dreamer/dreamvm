@@ -14,6 +14,8 @@ default = []
 test-observability = ["dreamvm-term/test-observability"]
 
 [dependencies]
+allocator-api2 = "0.2.21"
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
 
 [dev-dependencies]

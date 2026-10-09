@@ -30,7 +30,35 @@
 //! therefore a collectable root while the token is active or owned by an inbox
 //! entry.
 
+use allocator_api2::vec::Vec as AllocatorVec;
+use dreamvm_alloc::OriginAllocator;
 use dreamvm_term::ExecutionWord as RootWord;
+
+// These forms retain the supplied control allocation, not separate root authorities.
+enum RootSlotStorage<'a> {
+    Imported(Vec<Option<&'a mut RootWord>>),
+    Allocated(AllocatorVec<Option<&'a mut RootWord>, OriginAllocator>),
+}
+
+impl<'a> std::ops::Deref for RootSlotStorage<'a> {
+    type Target = [Option<&'a mut RootWord>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Imported(slots) => slots,
+            Self::Allocated(slots) => slots,
+        }
+    }
+}
+
+impl std::ops::DerefMut for RootSlotStorage<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Imported(slots) => slots,
+            Self::Allocated(slots) => slots,
+        }
+    }
+}
 
 /// The complete set of in-place-rewritable term-slot roots for one collection.
 ///
@@ -47,7 +75,7 @@ pub struct Rootset<'a> {
     // `&mut RootWord`. The complete-slot constructor lets the scheduler's typed
     // category seal place one mutable enumeration directly into its final
     // allocation before handing the view to the selected collector.
-    slots: Vec<Option<&'a mut RootWord>>,
+    slots: RootSlotStorage<'a>,
     post_rewrite: Option<crate::heap::ProcessRegionPostCollection<'a>>,
 }
 
@@ -55,7 +83,7 @@ impl<'a> Rootset<'a> {
     /// Create an empty rootset, pre-sized for `capacity` slots.
     pub fn with_capacity(capacity: usize) -> Self {
         Rootset {
-            slots: Vec::with_capacity(capacity),
+            slots: RootSlotStorage::Imported(Vec::with_capacity(capacity)),
             post_rewrite: None,
         }
     }
@@ -69,7 +97,21 @@ impl<'a> Rootset<'a> {
     #[doc(hidden)]
     pub fn from_complete_slots(slots: Vec<Option<&'a mut RootWord>>) -> Option<Self> {
         slots.iter().all(Option::is_some).then_some(Self {
-            slots,
+            slots: RootSlotStorage::Imported(slots),
+            post_rewrite: None,
+        })
+    }
+
+    /// Consume a complete slot allocation while retaining its original allocator.
+    ///
+    /// Returns `None` if any reserved slot is unfilled. The borrowed roots and
+    /// their ordering are unchanged; no slot storage is copied.
+    #[doc(hidden)]
+    pub fn from_complete_allocator_slots(
+        slots: AllocatorVec<Option<&'a mut RootWord>, OriginAllocator>,
+    ) -> Option<Self> {
+        slots.iter().all(Option::is_some).then_some(Self {
+            slots: RootSlotStorage::Allocated(slots),
             post_rewrite: None,
         })
     }
@@ -98,7 +140,10 @@ impl<'a> Rootset<'a> {
 
     /// Append a single root slot.
     pub fn push(&mut self, slot: &'a mut RootWord) {
-        self.slots.push(Some(slot));
+        match &mut self.slots {
+            RootSlotStorage::Imported(slots) => slots.push(Some(slot)),
+            RootSlotStorage::Allocated(slots) => slots.push(Some(slot)),
+        }
     }
 
     /// Append every slot yielded by an iterator of mutable execution words.
@@ -106,7 +151,11 @@ impl<'a> Rootset<'a> {
     where
         I: IntoIterator<Item = &'a mut RootWord>,
     {
-        self.slots.extend(slots.into_iter().map(Some));
+        let incoming = slots.into_iter().map(Some);
+        match &mut self.slots {
+            RootSlotStorage::Imported(slots) => slots.extend(incoming),
+            RootSlotStorage::Allocated(slots) => slots.extend(incoming),
+        }
     }
 
     /// Number of root slots.
