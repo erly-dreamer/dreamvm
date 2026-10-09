@@ -6,6 +6,11 @@ and the corrected safe address hash remain in place; the selected library
 provider has no global installation. Memory query activation stays closed.
 See the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
 
+The private direct default-off `allocation-origin-candidate` feature measures
+the combined publication allocation reductions with the selected provider and
+unchanged backend. It does not certify contexts or enable memory queries.
+Delete it after this bounded CPU qualification.
+
 Layer: 9
 
 `dreamvm-cli` is DREAM's process-level composition crate. It provides the
