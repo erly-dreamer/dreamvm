@@ -15220,6 +15220,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     /// Original-root match-spec test transaction, independent of call tracing
     /// at the same external-call instruction.
+    /// Its complete cold owner is fallibly allocated only for an admitted call.
     selected_match_spec_test: Option<SelectedMatchSpecOwner>,
 
     next_selected_match_spec_generation: Option<core::num::NonZeroU64>,
@@ -53096,6 +53097,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 let holder = self
                     .selected_match_spec_test
                     .as_ref()
+                    .map(SelectedMatchSpecOwner::holder)
                     .filter(|holder| {
                         holder.generation == generation
                             && holder.resume_ip == resume_ip
@@ -53206,6 +53208,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 let holder = self
                     .selected_match_spec_test
                     .as_mut()
+                    .map(SelectedMatchSpecOwner::holder_mut)
                     .filter(|holder| {
                         holder.generation == generation
                             && holder.resume_ip == resume_ip
@@ -53702,7 +53705,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 }
 
-                if let Some(holder) = self.selected_match_spec_test.as_mut() {
+                if let Some(holder) = self
+                    .selected_match_spec_test
+                    .as_mut()
+                    .map(SelectedMatchSpecOwner::holder_mut)
+                {
                     match &mut holder.stage {
                         SelectedMatchSpecStage::Detaching(detach) => {
                             detach.visit_roots_mut(|root| {
@@ -54181,8 +54188,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .expect("retained call primitive root geometry fits usize");
                     }
                     counts[InterpreterExecutionRootRole::ResidentMatchSpecTestSource as usize] =
-                        self.selected_match_spec_test.as_ref().map_or(0, |holder| {
-                            match &holder.stage {
+                        self.selected_match_spec_test
+                            .as_ref()
+                            .map(SelectedMatchSpecOwner::holder)
+                            .map_or(0, |holder| match &holder.stage {
                                 SelectedMatchSpecStage::Detaching(detach) => detach.root_count(),
                                 SelectedMatchSpecStage::Terminal {
                                     render:
@@ -54210,8 +54219,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     })
                                     .expect("match-spec primitive root geometry fits usize"),
                                 _ => 0,
-                            }
-                        });
+                            });
                     counts[InterpreterExecutionRootRole::ResidentLexicalSemantic as usize] =
                         self.resident_lexical_semantic.root_count();
                     counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = self

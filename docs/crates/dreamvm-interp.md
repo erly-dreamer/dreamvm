@@ -1410,6 +1410,12 @@ intentionally leaves them at the ordinary call baseline. The selected
 `match_spec_test/3` provider yields during bounded source detach, lint,
 compilation, evaluation, and diagnostic rendering. Its original arguments
 and result remain in one process-owned root cohort across retries.
+The complete match-spec transaction uses one lazy, fallibly admitted boxed
+owner. Admission reserves its storage before advancing the generation clock
+or publishing the call trace. Refusal leaves the original argument registers,
+source and clock unchanged. The same owner retains every detach, compiler,
+evaluator and terminal stage; root visitation and refresh project that owner
+without a second authority. Idle processes retain only its absent pointer.
 The canonical `binary_to_atom/1` and `binary_to_existing_atom/1` provider
 rows include two fixed reductions for the allocation and nested `/2` call
 performed by OTP's Erlang wrappers. Admission charges that work once,

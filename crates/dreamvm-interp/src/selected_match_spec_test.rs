@@ -133,13 +133,44 @@ pub(super) enum SelectedMatchSpecStage {
     },
 }
 
-pub(super) struct SelectedMatchSpecOwner {
+pub(super) struct SelectedMatchSpecHolder {
     pub(super) generation: core::num::NonZeroU64,
     pub(super) resume_ip: usize,
     pub(super) dispatch: ModuleInfoDispatchSite,
     pub(super) owner: ExecutionModuleDispatchBorrow,
     pub(super) dialect: SelectedMatchSpecLintDialect,
     pub(super) stage: SelectedMatchSpecStage,
+}
+
+// The complete cold transaction stays behind one fallibly admitted owner.
+// An absent operation retains no space for the largest compiler/evaluator stage.
+pub(super) struct SelectedMatchSpecOwner(Box<[SelectedMatchSpecHolder; 1]>);
+
+impl SelectedMatchSpecOwner {
+    pub(super) fn holder(&self) -> &SelectedMatchSpecHolder {
+        &self.0[0]
+    }
+
+    pub(super) fn holder_mut(&mut self) -> &mut SelectedMatchSpecHolder {
+        &mut self.0[0]
+    }
+
+    fn try_admit(holder: SelectedMatchSpecHolder) -> Result<Self, SelectedMatchSpecSourceFailure> {
+        let mut exact = Vec::new();
+        exact
+            .try_reserve_exact(1)
+            .map_err(|_| SelectedMatchSpecSourceFailure::Storage)?;
+        if exact.capacity() != 1 {
+            return Err(SelectedMatchSpecSourceFailure::Storage);
+        }
+        exact.push(holder);
+        // Exact capacity and length make boxing a transfer without shrinking.
+        let boxed: Box<[SelectedMatchSpecHolder; 1]> = exact
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| SelectedMatchSpecSourceFailure::Storage)?;
+        Ok(Self(boxed))
+    }
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
@@ -150,6 +181,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .ok_or(SelectedMatchSpecSourceFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -172,6 +204,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -191,6 +224,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(matches!(
             self.selected_match_spec_test
                 .as_ref()
+                .map(SelectedMatchSpecOwner::holder)
                 .expect("validated holder")
                 .stage,
             SelectedMatchSpecStage::Evaluating {
@@ -321,6 +355,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -344,6 +379,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -389,6 +425,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -432,6 +469,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -470,6 +508,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -510,6 +549,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -552,6 +592,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -588,6 +629,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -612,6 +654,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -644,6 +687,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -696,6 +740,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -730,6 +775,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let primitive = match &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         {
@@ -780,6 +826,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .filter(|holder| {
                 holder.generation == generation
                     && holder.resume_ip == resume_ip
@@ -816,6 +863,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .filter(|holder| {
                 holder.generation == generation
                     && holder.resume_ip == resume_ip
@@ -846,6 +894,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let SelectedMatchSpecStage::Terminal { render, .. } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -886,6 +935,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let SelectedMatchSpecStage::Terminal { render, .. } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -923,6 +973,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let SelectedMatchSpecStage::Terminal { render, .. } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -974,6 +1025,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let SelectedMatchSpecStage::Terminal { render, .. } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -1003,6 +1055,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let SelectedMatchSpecStage::Terminal { render, .. } = &self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder")
             .stage
         else {
@@ -1026,6 +1079,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let SelectedMatchSpecStage::Terminal { render, .. } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -1054,6 +1108,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .filter(|holder| {
                 holder.generation == generation
                     && holder.resume_ip == resume_ip
@@ -1085,11 +1140,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .ok_or(InterpError::SelectedMatchSpecSourceFailed(
                     SelectedMatchSpecSourceFailure::Storage,
                 ))?;
-        let holder = self.selected_match_spec_test.as_mut().ok_or(
-            InterpError::SelectedMatchSpecSourceFailed(
+        let holder = self
+            .selected_match_spec_test
+            .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
+            .ok_or(InterpError::SelectedMatchSpecSourceFailed(
                 SelectedMatchSpecSourceFailure::StaleRequest,
-            ),
-        )?;
+            ))?;
         let SelectedMatchSpecStage::Terminal { render, .. } = &mut holder.stage else {
             return Err(InterpError::SelectedMatchSpecSourceFailed(
                 SelectedMatchSpecSourceFailure::StaleRequest,
@@ -1124,7 +1181,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Request original-argument or primitive-result detachment without replay.
     #[doc(hidden)]
     pub fn selected_match_spec_source_request(&self) -> Option<SelectedMatchSpecSourceRequest> {
-        let holder = self.selected_match_spec_test.as_ref()?;
+        let holder = self
+            .selected_match_spec_test
+            .as_ref()
+            .map(SelectedMatchSpecOwner::holder)?;
         if matches!(
             &holder.stage,
             SelectedMatchSpecStage::Evaluating {
@@ -1193,6 +1253,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(matches!(
             self.selected_match_spec_test
                 .as_ref()
+                .map(SelectedMatchSpecOwner::holder)
                 .expect("validated holder")
                 .stage,
             SelectedMatchSpecStage::Terminal { .. }
@@ -1221,6 +1282,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -1262,6 +1324,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             } = &self
                 .selected_match_spec_test
                 .as_ref()
+                .map(SelectedMatchSpecOwner::holder)
                 .expect("validated holder")
                 .stage
             else {
@@ -1275,6 +1338,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(matches!(
             self.selected_match_spec_test
                 .as_ref()
+                .map(SelectedMatchSpecOwner::holder)
                 .expect("validated holder")
                 .stage,
             SelectedMatchSpecStage::Detaching(_)
@@ -1302,6 +1366,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder");
         let stage = core::mem::replace(&mut holder.stage, SelectedMatchSpecStage::AwaitingDetach);
         match stage {
@@ -1341,6 +1406,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_match_spec_test
             .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
             .expect("validated holder");
         if !matches!(holder.stage, SelectedMatchSpecStage::AwaitingDetach) {
             return Err(SelectedMatchSpecSourceFailure::StaleRequest);
@@ -1361,6 +1427,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         self.selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage = SelectedMatchSpecStage::Detaching(detach);
         Ok(Ok(()))
@@ -1385,6 +1452,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let SelectedMatchSpecStage::Detaching(detach) = &mut self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder")
             .stage
         else {
@@ -1415,6 +1483,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     &self
                         .selected_match_spec_test
                         .as_ref()
+                        .map(SelectedMatchSpecOwner::holder)
                         .expect("validated holder")
                         .stage,
                     SelectedMatchSpecStage::Evaluating {
@@ -1441,6 +1510,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             } = &mut self
                 .selected_match_spec_test
                 .as_mut()
+                .map(SelectedMatchSpecOwner::holder_mut)
                 .expect("validated holder")
                 .stage
             else {
@@ -1460,6 +1530,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(
             self.selected_match_spec_test
                 .as_ref()
+                .map(SelectedMatchSpecOwner::holder)
                 .expect("validated holder")
                 .stage,
             SelectedMatchSpecStage::AwaitingDetach
@@ -1473,6 +1544,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("validated holder");
         holder.stage = SelectedMatchSpecStage::Evaluating {
             against,
@@ -1494,6 +1566,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .process
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("admitted holder");
         let SelectedMatchSpecStage::Evaluating {
             workspace,
@@ -1609,7 +1682,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 SelectedMatchSpecSourceFailure::SourceProjection,
             )
         };
-        let Some(holder) = self.process.selected_match_spec_test.as_mut() else {
+        let Some(holder) = self
+            .process
+            .selected_match_spec_test
+            .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
+        else {
             return Err(source_error());
         };
         let SelectedMatchSpecStage::Terminal {
@@ -1864,7 +1942,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let dispatch: ModuleInfoDispatchSite = site.into();
         let owner = self.cur_module.owner().dispatch_borrow();
-        if let Some(holder) = self.process.selected_match_spec_test.as_ref() {
+        if let Some(holder) = self
+            .process
+            .selected_match_spec_test
+            .as_ref()
+            .map(SelectedMatchSpecOwner::holder)
+        {
             if holder.resume_ip != self.process.ip
                 || holder.dispatch != dispatch
                 || !holder.owner.same_dispatch_owner(&owner)
@@ -1926,6 +2009,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let generation = self.process.next_selected_match_spec_generation.ok_or(
                 InterpError::SelectedMatchSpecSourceFailed(SelectedMatchSpecSourceFailure::Storage),
             )?;
+            let admitted = SelectedMatchSpecOwner::try_admit(SelectedMatchSpecHolder {
+                generation,
+                resume_ip: self.process.ip,
+                dispatch,
+                owner,
+                dialect,
+                stage: SelectedMatchSpecStage::AwaitingDetach,
+            })
+            .map_err(InterpError::SelectedMatchSpecSourceFailed)?;
             self.process.next_selected_match_spec_generation = generation
                 .get()
                 .checked_add(1)
@@ -1936,14 +2028,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 "match_spec_test",
                 destination_arity,
             );
-            self.process.selected_match_spec_test = Some(SelectedMatchSpecOwner {
-                generation,
-                resume_ip: self.process.ip,
-                dispatch,
-                owner,
-                dialect,
-                stage: SelectedMatchSpecStage::AwaitingDetach,
-            });
+            self.process.selected_match_spec_test = Some(admitted);
         }
 
         if self
@@ -1959,6 +2044,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .process
             .selected_match_spec_test
             .as_mut()
+            .map(SelectedMatchSpecOwner::holder_mut)
             .expect("admitted holder");
         match &mut holder.stage {
             SelectedMatchSpecStage::AwaitingDetach | SelectedMatchSpecStage::Detaching(_) => {
