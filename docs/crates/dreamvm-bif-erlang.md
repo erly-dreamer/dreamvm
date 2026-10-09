@@ -1591,8 +1591,8 @@ its `true` result installs. A refused destination keeps the charge pending.
 ### Read-only binary payloads
 
 A BIF that only reads its binary argument reads it where it already is.
-`ReprView::Binary` hands back a byte slice, so copying it into an owned vector
-first buys nothing and costs the whole payload. `binary:split/2,3`,
+The qualified binary source lends its payload, so copying it into an owned
+vector first buys nothing and costs the whole payload. `binary:split/2,3`,
 `match/2,3`, `matches/2,3`, `decode_unsigned/1,2`,
 `copy/2`, `bin_to_list/2,3`, `erlang:binary_to_list/3`,
 `erlang:decode_packet/3`, and the streaming MD5 context readers all take the
@@ -2203,8 +2203,7 @@ necessary FFI under ADR 0021:
   optimization.
 
 The crate uses `unsafe_code = "deny"`; only those audited modules may open a
-local `allow(unsafe_code)`. The optional `unsafe-arena` feature forwards the
-workspace's alternate term representation and is not an additional FFI owner.
+local `allow(unsafe_code)`.
 
 ## Focused native-boundary observation
 
@@ -2621,11 +2620,10 @@ cargo --config 'build.rustdocflags=["-D","warnings"]' \
   doc --no-deps -p dreamvm-bif-erlang
 ```
 
-When changing optional representations or regex behavior, also run:
+When changing optional regex behavior, also run:
 
 ```console
 cargo test -p dreamvm-bif-erlang --features c-pcre2
-cargo test -p dreamvm-bif-erlang --features unsafe-arena
 ```
 
 Exact counters-boundary instrumentation additionally requires:
