@@ -6960,9 +6960,9 @@ impl ProcessState {
             Ok(route) => self
                 .prepare_selected_resolved_publication_route(route, false)
                 .map(|route| {
-                    Some(PreparedResidentDeliveryRoute(
-                        PreparedResidentDeliveryTarget::Routed(route),
-                    ))
+                    route.map(|route| {
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
+                    })
                 })
                 .map_err(|_| ()),
             Err(
@@ -6991,9 +6991,9 @@ impl ProcessState {
             Ok(route) => self
                 .prepare_selected_resolved_publication_route(route, false)
                 .map(|route| {
-                    Some(PreparedResidentDeliveryRoute(
-                        PreparedResidentDeliveryTarget::Routed(route),
-                    ))
+                    route.map(|route| {
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
+                    })
                 }),
             Err(
                 crate::PidMigrationError::ForeignPid
@@ -7031,9 +7031,9 @@ impl ProcessState {
             Ok(route) => self
                 .prepare_selected_resolved_publication_route(route, true)
                 .map(|route| {
-                    Some(PreparedResidentDeliveryRoute(
-                        PreparedResidentDeliveryTarget::Routed(route),
-                    ))
+                    route.map(|route| {
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
+                    })
                 })
                 .map_err(|_| ()),
             Err(
@@ -7224,7 +7224,6 @@ impl ProcessState {
             Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
         };
         self.prepare_selected_resolved_publication_route(route, transferable)
-            .map(Some)
     }
 
     // Reuse the coherent route observation and its generation pin. Opening
@@ -7233,7 +7232,7 @@ impl ProcessState {
         &self,
         route: ResolvedPidRoute,
         transferable: bool,
-    ) -> Result<SelectedOwnerExitPublicationRoute, SelectedOwnerExitRoutePrepareError> {
+    ) -> Result<Option<SelectedOwnerExitPublicationRoute>, SelectedOwnerExitRoutePrepareError> {
         let storage = crate::inbox::PreparedArrivalOwnerClaimStorage::try_new()
             .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
         let action = crate::PreparedArrivalOwnerAction::new(route.clone());
@@ -7277,10 +7276,14 @@ impl ProcessState {
             SelectedOwnerExitWake::Local { route, .. }
             | SelectedOwnerExitWake::Routed { route, .. } => route,
         };
-        let producer = ingress_route
-            .open_arrival_ingress()
-            .map_err(|_| SelectedOwnerExitRoutePrepareError::Unavailable)?;
-        Ok(SelectedOwnerExitPublicationRoute { producer, wake })
+        let producer = match ingress_route.open_arrival_ingress() {
+            Ok(producer) => producer,
+            Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
+                return Ok(None);
+            }
+            Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
+        };
+        Ok(Some(SelectedOwnerExitPublicationRoute { producer, wake }))
     }
 
     fn prepare_selected_owner_exit_suspend_release(
@@ -16788,6 +16791,39 @@ mod selected_tests {
             Arc::new(PendingWorkDefaultsStore::new()),
             crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
         )
+    }
+
+    #[test]
+    fn resolved_publication_route_closed_before_ingress_is_missing() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let (sender, _receiver) = Channel::<CrossSchedSignal>::new();
+        table.install_cross_sched_outbox(0, vec![sender], Box::new(|_| 0));
+        let directory = table.pid_directory_handle().enable_inbox_routes();
+        table.install_inbox_directory(directory);
+        let (sender, _receiver) = Channel::<crate::ArrivalWakeNotice>::new();
+        table.install_arrival_cross_sched_outbox(vec![sender]);
+        let reserved = table
+            .reserve_direct_process(SpawnOpts::default())
+            .expect("the target reserves one resident seat");
+        let target = reserved.pid().clone();
+        assert_eq!(reserved.publish(&mut table), target);
+        let route = table
+            .pid_directory
+            .resolve_route(&target)
+            .expect("the live target retains its exact route");
+        table.remove_process_halted(&target);
+        assert!(matches!(
+            route.open_arrival_ingress(),
+            Err(crate::PidMigrationError::NotLive)
+        ));
+        assert!(matches!(
+            table
+                .state
+                .prepare_selected_resolved_publication_route(route, false),
+            Ok(None)
+        ));
     }
 
     #[test]
