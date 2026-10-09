@@ -136,8 +136,16 @@ fn write_probe_escript() -> TempFile {
 fn run_otp(otp_root: &Path, script: &Path) -> String {
     let out = Command::new(otp_bin(otp_root, "escript"))
         .arg(script)
+        .current_dir(script.parent().expect("node probe has a scratch directory"))
         .output()
         .expect("spawn OTP escript");
+    assert!(
+        out.status.success(),
+        "OTP node probe exited {}:\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -147,10 +155,18 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
     let out = Command::new(dream_bin())
         .arg("escript")
         .arg(script)
+        .current_dir(script.parent().expect("node probe has a scratch directory"))
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");
+    assert!(
+        out.status.success(),
+        "DREAM node probe exited {}:\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
