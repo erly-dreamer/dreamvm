@@ -526,6 +526,15 @@ first, and then rebuild DREAM against the result.
   alone does not accept file 02. Do not turn proven selected verticals into
   separate migration arcs or reopen later process-home and generated execution
   work.
+- **Qualify ordinary disconnect backstops to their original relationships.**
+  Source review finds that an ordinary connection-close event still snapshots
+  non-spawn link and monitor backstops by node name when it drains. A peer can
+  reconnect and close again before that old event reaches the scheduler; the
+  absent current connection then cannot distinguish the later relationships.
+  Physical replacement and distributed-spawn cleanup retain their original
+  source facts and epochs. Reproduce the ordinary close/reconnect/close order
+  and capture its original relationship cohort before publication, following
+  OTP `dist.c::erts_do_net_exits`, rather than extending the node-name scan.
 - **Validate the joined runtime clock boundary.** One VM-owned `VmClock`
   supplies paired monotonic time, system time and offset observations,
   immutable startup policy, periodic correction and single-mode finalization.
