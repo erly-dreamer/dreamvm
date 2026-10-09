@@ -27,6 +27,166 @@ use super::{
     SegmentId, WordCount, WordOffset,
 };
 
+// Imported buffers keep their allocating owner; fresh canonical payloads retain
+// the qualified allocator through proof, publication, and final release.
+pub(crate) enum FragmentVec<T> {
+    Imported(Vec<T>),
+    Allocated(allocator_api2::vec::Vec<T, dreamvm_alloc::OriginAllocator>),
+}
+pub(crate) enum FragmentBox<T> {
+    Imported(Box<[T]>),
+    Allocated(allocator_api2::boxed::Box<[T], dreamvm_alloc::OriginAllocator>),
+}
+impl<T> From<Vec<T>> for FragmentVec<T> {
+    fn from(value: Vec<T>) -> Self {
+        Self::Imported(value)
+    }
+}
+impl<T> From<allocator_api2::vec::Vec<T, dreamvm_alloc::OriginAllocator>> for FragmentVec<T> {
+    fn from(value: allocator_api2::vec::Vec<T, dreamvm_alloc::OriginAllocator>) -> Self {
+        Self::Allocated(value)
+    }
+}
+impl<T> From<Box<[T]>> for FragmentBox<T> {
+    fn from(value: Box<[T]>) -> Self {
+        Self::Imported(value)
+    }
+}
+impl<T> From<allocator_api2::boxed::Box<[T], dreamvm_alloc::OriginAllocator>> for FragmentBox<T> {
+    fn from(value: allocator_api2::boxed::Box<[T], dreamvm_alloc::OriginAllocator>) -> Self {
+        Self::Allocated(value)
+    }
+}
+impl<T> FragmentVec<T> {
+    pub(crate) fn allocator(&self) -> dreamvm_alloc::OriginAllocator {
+        match self {
+            Self::Imported(_) => dreamvm_alloc::capture_allocator(),
+            Self::Allocated(v) => v.allocator().clone(),
+        }
+    }
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::Imported(v) => v.capacity(),
+            Self::Allocated(v) => v.capacity(),
+        }
+    }
+}
+impl<T: fmt::Debug> fmt::Debug for FragmentBox<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.deref_slice().fmt(f)
+    }
+}
+impl<T, const N: usize> From<Box<[T; N]>> for FragmentBox<T> {
+    fn from(value: Box<[T; N]>) -> Self {
+        let value: Box<[T]> = value;
+        Self::Imported(value)
+    }
+}
+impl<T> IntoIterator for FragmentBox<T> {
+    type Item = T;
+    type IntoIter = FragmentIntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+impl<T> FragmentBox<T> {
+    fn deref_slice(&self) -> &[T] {
+        self
+    }
+}
+impl<'a, T> IntoIterator for &'a mut FragmentBox<T> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+impl<T> core::ops::Deref for FragmentVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Imported(v) => v,
+            Self::Allocated(v) => v,
+        }
+    }
+}
+impl<T> core::ops::DerefMut for FragmentVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::Imported(v) => v,
+            Self::Allocated(v) => v,
+        }
+    }
+}
+impl<T> core::ops::Deref for FragmentBox<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Imported(v) => v,
+            Self::Allocated(v) => v,
+        }
+    }
+}
+impl<T> core::ops::DerefMut for FragmentBox<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::Imported(v) => v,
+            Self::Allocated(v) => v,
+        }
+    }
+}
+impl<T> FragmentBox<T> {
+    pub(crate) fn into_vec(self) -> FragmentVec<T> {
+        match self {
+            Self::Imported(v) => v.into_vec().into(),
+            Self::Allocated(v) => v.into_vec().into(),
+        }
+    }
+}
+pub(crate) enum FragmentIntoIter<T> {
+    Imported(std::vec::IntoIter<T>),
+    Allocated(allocator_api2::vec::IntoIter<T, dreamvm_alloc::OriginAllocator>),
+}
+impl<T> Iterator for FragmentIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::Imported(v) => v.next(),
+            Self::Allocated(v) => v.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Imported(v) => v.size_hint(),
+            Self::Allocated(v) => v.size_hint(),
+        }
+    }
+}
+impl<T> IntoIterator for FragmentVec<T> {
+    type Item = T;
+    type IntoIter = FragmentIntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Imported(v) => FragmentIntoIter::Imported(v.into_iter()),
+            Self::Allocated(v) => FragmentIntoIter::Allocated(v.into_iter()),
+        }
+    }
+}
+impl<'a, T> IntoIterator for &'a FragmentVec<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a, T> IntoIterator for &'a FragmentBox<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 const ROOT_SHAPE_BITS: u32 = 1;
 const ROOT_SEGMENT_SHIFT: u32 = ROOT_SHAPE_BITS;
 const ROOT_OFFSET_SHIFT: u32 = ROOT_SEGMENT_SHIFT + 28;
@@ -225,7 +385,7 @@ pub(super) struct FragmentFunProjection<'backing> {
     dead_code,
     reason = "the next bounded checkpoint consumes inline bytes in the B5 copy planner"
 )]
-pub(super) enum FragmentBinaryProjection<'backing> {
+pub(crate) enum FragmentBinaryProjection<'backing> {
     Inline {
         kind: ObjectKind,
         bit_len: u64,
@@ -297,7 +457,7 @@ pub(super) struct FragmentPersistentMapProjection {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum FragmentManifestProjection<'backing> {
+pub(crate) enum FragmentManifestProjection<'backing> {
     Binary(FragmentBinaryProjection<'backing>),
     Resource(FragmentResourceProjection),
     Magic(FragmentMagicProjection),
@@ -370,8 +530,8 @@ impl FragmentObjectStart {
 pub struct StructuralFragmentSegment {
     id: SegmentId,
     published_words: WordCount,
-    words: Vec<FragmentStorageWord>,
-    object_starts: Vec<FragmentObjectStart>,
+    words: FragmentVec<FragmentStorageWord>,
+    object_starts: FragmentVec<FragmentObjectStart>,
 }
 
 /// Thread-bound unpublished input to the structural Fragment seal.
@@ -379,8 +539,8 @@ pub struct StructuralFragmentSegment {
 /// Sealing consumes this value. Rejection never returns its storage.
 #[doc(hidden)]
 pub struct FragmentStorageSealCandidate {
-    segments: Vec<StructuralFragmentSegment>,
-    roots: Box<[FragmentRootLocation]>,
+    segments: FragmentVec<StructuralFragmentSegment>,
+    roots: FragmentBox<FragmentRootLocation>,
     _thread_bound: PhantomData<Rc<()>>,
     #[cfg(test)]
     drop_probe: Option<Arc<()>>,
@@ -390,26 +550,32 @@ impl StructuralFragmentSegment {
     pub(super) fn from_region_set_detach(
         id: SegmentId,
         published_words: WordCount,
-        words: Vec<FragmentStorageWord>,
-        object_starts: Vec<FragmentObjectStart>,
+        words: allocator_api2::vec::Vec<FragmentStorageWord, dreamvm_alloc::OriginAllocator>,
+        object_starts: allocator_api2::vec::Vec<
+            FragmentObjectStart,
+            dreamvm_alloc::OriginAllocator,
+        >,
     ) -> Self {
         Self {
             id,
             published_words,
-            words,
-            object_starts,
+            words: words.into(),
+            object_starts: object_starts.into(),
         }
     }
 }
 
 impl FragmentStorageSealCandidate {
     pub(super) fn from_region_set_detach(
-        segments: Vec<StructuralFragmentSegment>,
-        roots: Box<[FragmentRootLocation]>,
+        segments: allocator_api2::vec::Vec<
+            StructuralFragmentSegment,
+            dreamvm_alloc::OriginAllocator,
+        >,
+        roots: impl Into<FragmentBox<FragmentRootLocation>>,
     ) -> Self {
         Self {
-            segments,
-            roots,
+            segments: segments.into(),
+            roots: roots.into(),
             _thread_bound: PhantomData,
             #[cfg(test)]
             drop_probe: None,
@@ -794,7 +960,7 @@ impl PackedFragmentStartKind {
 }
 
 struct PackedFragmentStartIndex {
-    bytes: Box<[u8]>,
+    bytes: FragmentBox<u8>,
 }
 
 #[cfg(test)]
@@ -821,16 +987,21 @@ impl Drop for PackedFragmentStartIndex {
 }
 
 impl PackedFragmentStartIndex {
-    fn new(word_len: usize) -> Result<Self, StructuralFragmentSealRejection> {
+    fn new(
+        word_len: usize,
+        allocator: dreamvm_alloc::OriginAllocator,
+    ) -> Result<Self, StructuralFragmentSealRejection> {
         let byte_len = word_len
             .checked_add(START_KINDS_PER_BYTE - 1)
             .ok_or(StructuralFragmentSealRejection::CounterOverflow)?
             / START_KINDS_PER_BYTE;
-        let mut bytes = Vec::new();
-        reserve_exact(&mut bytes, byte_len)?;
+        let mut bytes = allocator_api2::vec::Vec::new_in(allocator);
+        bytes
+            .try_reserve_exact(byte_len)
+            .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)?;
         bytes.resize(byte_len, 0);
         Ok(Self {
-            bytes: bytes.into_boxed_slice(),
+            bytes: bytes.into_boxed_slice().into(),
         })
     }
 
@@ -883,7 +1054,7 @@ impl PackedFragmentStartIndex {
 struct SealedFragmentSegment {
     _id: SegmentId,
     _extent: WordCount,
-    words: Vec<FragmentStorageWord>,
+    words: FragmentVec<FragmentStorageWord>,
     start_index: PackedFragmentStartIndex,
 }
 
@@ -1462,7 +1633,7 @@ impl std::error::Error for FragmentBackingRejection {}
 /// without copying or rewriting payload words.
 #[doc(hidden)]
 pub struct FragmentBackingV1 {
-    segments: Box<[SealedFragmentSegment]>,
+    segments: FragmentBox<SealedFragmentSegment>,
     #[cfg(test)]
     _drop_probe: Option<Arc<()>>,
 }
@@ -1563,20 +1734,21 @@ pub(super) fn cyclic_tuple_fragment_test_projection(
             .expect("one-field tuple header is canonical"),
         proof.fragment_local(FragmentReferenceKind::Boxed, segment_id, offset),
     ];
-    let mut start_index = PackedFragmentStartIndex::new(words.len())
-        .expect("two-word test start index is representable");
+    let mut start_index =
+        PackedFragmentStartIndex::new(words.len(), dreamvm_alloc::capture_allocator())
+            .expect("two-word test start index is representable");
     start_index
         .record(words.len(), 0, FragmentObjectShape::Tuple)
         .expect("zero is the sole test object start");
     let segment = SealedFragmentSegment {
         _id: segment_id,
         _extent: WordCount::new(2).expect("two is a valid test extent"),
-        words,
+        words: words.into(),
         start_index,
     };
     (
         FragmentBackingV1 {
-            segments: vec![segment].into_boxed_slice(),
+            segments: vec![segment].into_boxed_slice().into(),
             _drop_probe: Some(drop_probe),
         },
         ResolvedFragmentRoot {
@@ -1642,14 +1814,14 @@ impl ResolvedFragmentRoot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FragmentProjectionRejection {
+pub(crate) enum FragmentProjectionRejection {
     CoordinateOutsideBacking,
     MalformedObject,
     NotTermContainer,
     NotBoxedNumeric,
 }
 
-pub(super) enum FragmentNumericProjection<'backing> {
+pub(crate) enum FragmentNumericProjection<'backing> {
     FloatBits(u64),
     BigInt {
         sign: FragmentBigIntSign,
@@ -2232,7 +2404,7 @@ impl FragmentNativeRecordProjection<'_> {
 }
 
 pub(super) struct ValidatedFragmentRootTable {
-    roots: Box<[FragmentRootLocation]>,
+    roots: FragmentBox<FragmentRootLocation>,
     count: NonZeroU32,
 }
 
@@ -2311,8 +2483,8 @@ impl FragmentProofParts {
 /// reconstruction, owner lookup, lifecycle, or runtime join.
 #[doc(hidden)]
 pub struct ValidatedFragmentStorageProof {
-    _segments: Box<[SealedFragmentSegment]>,
-    _roots: Box<[FragmentRootLocation]>,
+    _segments: FragmentBox<SealedFragmentSegment>,
+    _roots: FragmentBox<FragmentRootLocation>,
     #[cfg(test)]
     _drop_probe: Option<Arc<()>>,
 }
@@ -2544,8 +2716,8 @@ impl ExecutionWordProof {
         StructuralFragmentSegment {
             id,
             published_words,
-            words,
-            object_starts,
+            words: words.into(),
+            object_starts: object_starts.into(),
         }
     }
 
@@ -2557,8 +2729,8 @@ impl ExecutionWordProof {
         roots: Vec<FragmentRootLocation>,
     ) -> FragmentStorageSealCandidate {
         FragmentStorageSealCandidate {
-            segments,
-            roots: roots.into_boxed_slice(),
+            segments: segments.into(),
+            roots: roots.into_boxed_slice().into(),
             _thread_bound: PhantomData,
             #[cfg(test)]
             drop_probe: None,
@@ -2897,16 +3069,19 @@ impl FragmentStorageSealCandidate {
 }
 
 fn seal_validated_segments(
-    segments: Vec<StructuralFragmentSegment>,
+    segments: FragmentVec<StructuralFragmentSegment>,
     report: &mut StructuralFragmentSealReport,
     fault: SealFault,
-) -> Result<Box<[SealedFragmentSegment]>, StructuralFragmentSealRejection> {
-    let mut sealed = Vec::new();
+) -> Result<FragmentBox<SealedFragmentSegment>, StructuralFragmentSealRejection> {
+    let allocator = segments.allocator();
+    let mut sealed = allocator_api2::vec::Vec::new_in(allocator.clone());
     #[cfg(test)]
     if fault == SealFault::SealedSegmentAllocation {
         return Err(StructuralFragmentSealRejection::TemporaryAllocation);
     }
-    reserve_exact(&mut sealed, segments.len())?;
+    sealed
+        .try_reserve_exact(segments.len())
+        .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)?;
     for segment in segments {
         #[cfg(not(test))]
         let _ = fault;
@@ -2917,7 +3092,7 @@ fn seal_validated_segments(
         if fault == SealFault::StartIndexAllocation {
             return Err(StructuralFragmentSealRejection::TemporaryAllocation);
         }
-        let mut start_index = PackedFragmentStartIndex::new(published_words)?;
+        let mut start_index = PackedFragmentStartIndex::new(published_words, allocator.clone())?;
         for object in &segment.object_starts {
             let offset = usize::try_from(object.offset.get())
                 .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
@@ -2954,7 +3129,10 @@ fn seal_validated_segments(
         });
     }
     let sealed_len = sealed.len();
-    finish_exact_box(sealed, sealed_len)
+    if sealed.len() != sealed_len || sealed.capacity() != sealed_len {
+        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+    }
+    Ok(sealed.into_boxed_slice().into())
 }
 
 fn retained_backing_report(
@@ -5428,14 +5606,15 @@ mod tests {
             id: u32,
             extent: WordCount,
         ) -> SealedFragmentSegment {
-            let mut start_index = PackedFragmentStartIndex::new(1).unwrap();
+            let mut start_index =
+                PackedFragmentStartIndex::new(1, dreamvm_alloc::capture_allocator()).unwrap();
             start_index
                 .record(1, 0, FragmentObjectShape::Tuple)
                 .unwrap();
             SealedFragmentSegment {
                 _id: sid(id),
                 _extent: extent,
-                words: vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()],
+                words: vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()].into(),
                 start_index,
             }
         }
@@ -5448,8 +5627,8 @@ mod tests {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let storage_proof = ValidatedFragmentStorageProof {
-            _segments: segments,
-            _roots: vec![first_root, far_root].into_boxed_slice(),
+            _segments: segments.into(),
+            _roots: vec![first_root, far_root].into_boxed_slice().into(),
             _drop_probe: None,
         };
         let (backing, roots) = storage_proof.into_fragment_backing().unwrap().into_parts();
@@ -5470,8 +5649,9 @@ mod tests {
                 1,
                 WordCount::new(COMPACT_SEGMENT_WORDS + 1).unwrap(),
             )]
-            .into_boxed_slice(),
-            _roots: vec![first_root].into_boxed_slice(),
+            .into_boxed_slice()
+            .into(),
+            _roots: vec![first_root].into_boxed_slice().into(),
             _drop_probe: None,
         };
         assert_eq!(
@@ -5482,8 +5662,8 @@ mod tests {
         let mut forged = sealed_segment(&proof, 1, count(1));
         forged.words[0] = proof.fragment_nil();
         let storage_proof = ValidatedFragmentStorageProof {
-            _segments: vec![forged].into_boxed_slice(),
-            _roots: vec![first_root].into_boxed_slice(),
+            _segments: vec![forged].into_boxed_slice().into(),
+            _roots: vec![first_root].into_boxed_slice().into(),
             _drop_probe: None,
         };
         assert_eq!(
@@ -5763,7 +5943,8 @@ mod tests {
     #[test]
     fn packed_start_kind_rejects_forged_headers_and_cons_interiors_first() {
         let proof = super::super::execution_word_proof();
-        let mut start_index = PackedFragmentStartIndex::new(4).unwrap();
+        let mut start_index =
+            PackedFragmentStartIndex::new(4, dreamvm_alloc::capture_allocator()).unwrap();
         start_index.record(4, 0, FragmentObjectShape::Cons).unwrap();
         start_index
             .record(4, 2, FragmentObjectShape::Tuple)
@@ -5777,11 +5958,13 @@ mod tests {
                     proof.fragment_header(ObjectKind::Tuple, 0).unwrap(),
                     proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
                     proof.fragment_nil(),
-                ],
+                ]
+                .into(),
                 start_index,
             }]
-            .into_boxed_slice(),
-            _roots: Vec::new().into_boxed_slice(),
+            .into_boxed_slice()
+            .into(),
+            _roots: Vec::new().into_boxed_slice().into(),
             _drop_probe: None,
         };
 

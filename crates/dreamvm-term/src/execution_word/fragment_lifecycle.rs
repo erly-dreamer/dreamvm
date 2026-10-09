@@ -18,7 +18,9 @@
 //! cannot transfer at all. Slice 5c may open an attachment path later, but no
 //! attachment machinery exists for it today.
 
+use super::structural_fragment::FragmentBox;
 use core::marker::PhantomData;
+use dreamvm_alloc::capture_allocator;
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt;
@@ -268,9 +270,9 @@ fn inject_shared_root_publication_fault(published: usize) -> bool {
 )]
 enum FragmentLeaseOwner {
     Binary(BinaryOwnerLease),
-    Resource(Box<[ResourceRef]>),
-    Magic(Box<[FragmentMagicOwner]>),
-    ExternalIdentity(Box<[FragmentExternalIdentityOwner]>),
+    Resource(FragmentBox<ResourceRef>),
+    Magic(FragmentBox<FragmentMagicOwner>),
+    ExternalIdentity(FragmentBox<FragmentExternalIdentityOwner>),
     PersistentMap(Arc<PersistentMapStore>),
 }
 
@@ -323,26 +325,25 @@ struct FragmentMagicOwner {
 
 struct ContainedFragmentLeaseOwner(Option<FragmentLeaseOwner>);
 
-const _: () = {
-    assert!(core::mem::size_of::<ContainedFragmentLeaseOwner>() == 32);
-};
-
 impl ContainedFragmentLeaseOwner {
     fn binary(owner: BinaryOwnerLease) -> Self {
         Self(Some(FragmentLeaseOwner::Binary(owner)))
     }
 
-    fn resource(owner: Box<[ResourceRef]>) -> Self {
+    fn resource(owner: impl Into<FragmentBox<ResourceRef>>) -> Self {
+        let owner = owner.into();
         assert_eq!(owner.len(), 1, "one Resource locus owns one manifest entry");
         Self(Some(FragmentLeaseOwner::Resource(owner)))
     }
 
-    fn magic(owner: Box<[FragmentMagicOwner]>) -> Self {
+    fn magic(owner: impl Into<FragmentBox<FragmentMagicOwner>>) -> Self {
+        let owner = owner.into();
         assert_eq!(owner.len(), 1, "one MagicRef locus owns one manifest entry");
         Self(Some(FragmentLeaseOwner::Magic(owner)))
     }
 
-    fn external_identity(owner: Box<[FragmentExternalIdentityOwner]>) -> Self {
+    fn external_identity(owner: impl Into<FragmentBox<FragmentExternalIdentityOwner>>) -> Self {
+        let owner = owner.into();
         assert_eq!(
             owner.len(),
             1,
@@ -465,9 +466,9 @@ pub(super) struct RegionSetDetachBinaryManifestEntry {
 
 enum RegionSetDetachManifestOwner {
     Binary(BinaryOwnerLease),
-    Resource(Box<[ResourceRef]>),
-    Magic(Box<[FragmentMagicOwner]>),
-    ExternalIdentity(Box<[FragmentExternalIdentityOwner]>),
+    Resource(FragmentBox<ResourceRef>),
+    Magic(FragmentBox<FragmentMagicOwner>),
+    ExternalIdentity(FragmentBox<FragmentExternalIdentityOwner>),
     PersistentMap(Arc<PersistentMapStore>),
 }
 
@@ -1104,8 +1105,8 @@ pub(super) enum FragmentManifestAcquireRejection {
 
 fn exact_resource_owner_box(
     mut owner: ContainedResourceRef,
-) -> Result<Box<[ResourceRef]>, ContainedResourceRef> {
-    let mut owners = Vec::new();
+) -> Result<FragmentBox<ResourceRef>, ContainedResourceRef> {
+    let mut owners = allocator_api2::vec::Vec::new_in(capture_allocator());
     #[cfg(test)]
     let injected = RESOURCE_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
         || RESOURCE_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
@@ -1121,13 +1122,13 @@ fn exact_resource_owner_box(
         "one Resource locus owns one manifest entry"
     );
     assert_eq!(owners.capacity(), 1, "exact Resource owner box stays exact");
-    Ok(owners.into_boxed_slice())
+    Ok(owners.into_boxed_slice().into())
 }
 
 fn exact_magic_owner_box(
     mut owner: ContainedFragmentMagicOwner,
-) -> Result<Box<[FragmentMagicOwner]>, ContainedFragmentMagicOwner> {
-    let mut owners = Vec::new();
+) -> Result<FragmentBox<FragmentMagicOwner>, ContainedFragmentMagicOwner> {
+    let mut owners = allocator_api2::vec::Vec::new_in(capture_allocator());
     #[cfg(test)]
     let injected = MAGIC_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
         || MAGIC_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
@@ -1143,13 +1144,13 @@ fn exact_magic_owner_box(
         "one MagicRef locus owns one manifest entry"
     );
     assert_eq!(owners.capacity(), 1, "exact MagicRef owner box stays exact");
-    Ok(owners.into_boxed_slice())
+    Ok(owners.into_boxed_slice().into())
 }
 
 fn exact_external_identity_owner_box(
     owner: FragmentExternalIdentityOwner,
-) -> Result<Box<[FragmentExternalIdentityOwner]>, FragmentExternalIdentityOwner> {
-    let mut owners = Vec::new();
+) -> Result<FragmentBox<FragmentExternalIdentityOwner>, FragmentExternalIdentityOwner> {
+    let mut owners = allocator_api2::vec::Vec::new_in(capture_allocator());
     #[cfg(test)]
     let injected = EXTERNAL_IDENTITY_OWNER_BOX_RESERVE_FAULT.with(|armed| armed.replace(false))
         || EXTERNAL_IDENTITY_OWNER_BOX_CAPACITY_FAULT.with(|armed| armed.replace(false));
@@ -1169,7 +1170,7 @@ fn exact_external_identity_owner_box(
         1,
         "exact external identity owner box stays exact"
     );
-    Ok(owners.into_boxed_slice())
+    Ok(owners.into_boxed_slice().into())
 }
 
 pub(super) enum JoinedFragmentBinaryProjection<'backing> {
@@ -2271,7 +2272,10 @@ impl FragmentVmDomain {
 
     pub(super) fn region_set_detach_manifest(
         &self,
-        entries: Box<[RegionSetDetachBinaryManifestEntry]>,
+        entries: allocator_api2::boxed::Box<
+            [RegionSetDetachBinaryManifestEntry],
+            dreamvm_alloc::OriginAllocator,
+        >,
     ) -> Result<LocalFragmentManifest, FragmentBuildRejection> {
         let admission_open = self
             .0
@@ -2287,7 +2291,7 @@ impl FragmentVmDomain {
         let mut builder = self
             .0
             .manifest
-            .begin_manifest::<FragmentLeaseCarrier>()
+            .begin_manifest_in::<FragmentLeaseCarrier>(entries.allocator().clone())
             .map_err(FragmentBuildRejection::ManifestDomain)?;
         for (ordinal, entry) in entries.into_vec().into_iter().enumerate() {
             let owner_generation = self
@@ -2870,7 +2874,8 @@ impl FragmentVmDomain {
                 root_group,
                 manifest: Some(manifest),
                 module_literal_map_lineage: None,
-                detached_module_literal_origins: Box::new([]),
+                detached_module_literal_origins: Box::<[DetachedModuleLiteralOrigin]>::default()
+                    .into(),
                 activated_module_literal_origin: None,
                 registration,
             },
@@ -3133,7 +3138,7 @@ pub(super) struct SealedFragmentBacking {
     root_group: RootGroup,
     manifest: Option<LocalFragmentManifest>,
     module_literal_map_lineage: Option<ModuleLiteralMapLineageOwner>,
-    detached_module_literal_origins: Box<[DetachedModuleLiteralOrigin]>,
+    detached_module_literal_origins: FragmentBox<DetachedModuleLiteralOrigin>,
     activated_module_literal_origin: Option<ModuleLiteralSourceOrigin>,
     registration: FragmentRegistration,
 }
@@ -5221,8 +5226,9 @@ impl SealedUniqueFragment {
     /// Attach preallocated origin evidence before exposing this private owner.
     pub(super) fn install_detached_module_literal_origins(
         &mut self,
-        entries: Box<[DetachedModuleLiteralOrigin]>,
+        entries: impl Into<FragmentBox<DetachedModuleLiteralOrigin>>,
     ) -> Result<(), FragmentBuildRejection> {
+        let entries = entries.into();
         if !self.backing.detached_module_literal_origins.is_empty()
             || self.backing.activated_module_literal_origin.is_some()
         {

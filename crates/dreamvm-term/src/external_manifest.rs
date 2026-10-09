@@ -33,6 +33,8 @@
 //! carrier violates the destructor invariant or a double panic aborts the
 //! process.
 
+use allocator_api2::vec::Vec as ManifestVec;
+use dreamvm_alloc::{OriginAllocator, capture_allocator};
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -525,11 +527,26 @@ impl ExternalManifestDomain {
         &self,
         max_entries: u32,
     ) -> Result<ManifestBuilder<L>, ManifestDomainError> {
+        self.begin_manifest_with_limit_in(max_entries, capture_allocator())
+    }
+
+    pub(crate) fn begin_manifest_in<L>(
+        &self,
+        allocator: OriginAllocator,
+    ) -> Result<ManifestBuilder<L>, ManifestDomainError> {
+        self.begin_manifest_with_limit_in(u32::MAX, allocator)
+    }
+
+    fn begin_manifest_with_limit_in<L>(
+        &self,
+        max_entries: u32,
+        allocator: OriginAllocator,
+    ) -> Result<ManifestBuilder<L>, ManifestDomainError> {
         let generation = self.mint_generation()?;
         Ok(ManifestBuilder {
             generation,
             max_entries,
-            batch: Some(LeaseBatch::new(self.clone())),
+            batch: Some(LeaseBatch::new(self.clone(), allocator)),
         })
     }
 
@@ -678,18 +695,21 @@ struct LeaseEntry<L> {
 
 struct LeaseBatch<L> {
     domain: ExternalManifestDomain,
-    entries: Option<Vec<LeaseEntry<L>>>,
+    entries: Option<ManifestVec<LeaseEntry<L>, OriginAllocator>>,
 }
 
 impl<L> LeaseBatch<L> {
-    fn new(domain: ExternalManifestDomain) -> Self {
+    fn new(domain: ExternalManifestDomain, allocator: OriginAllocator) -> Self {
         Self {
             domain,
-            entries: Some(Vec::new()),
+            entries: Some(ManifestVec::new_in(allocator)),
         }
     }
 
-    fn from_entries(domain: ExternalManifestDomain, entries: Vec<LeaseEntry<L>>) -> Self {
+    fn from_entries(
+        domain: ExternalManifestDomain,
+        entries: ManifestVec<LeaseEntry<L>, OriginAllocator>,
+    ) -> Self {
         Self {
             domain,
             entries: Some(entries),
@@ -702,7 +722,7 @@ impl<L> LeaseBatch<L> {
             .expect("a live lease batch retains its entries")
     }
 
-    fn entries_mut(&mut self) -> &mut Vec<LeaseEntry<L>> {
+    fn entries_mut(&mut self) -> &mut ManifestVec<LeaseEntry<L>, OriginAllocator> {
         self.entries
             .as_mut()
             .expect("a live lease batch retains its entries")
@@ -721,7 +741,12 @@ impl<L> LeaseBatch<L> {
         })
     }
 
-    fn into_parts(mut self) -> (ExternalManifestDomain, Vec<LeaseEntry<L>>) {
+    fn into_parts(
+        mut self,
+    ) -> (
+        ExternalManifestDomain,
+        ManifestVec<LeaseEntry<L>, OriginAllocator>,
+    ) {
         let domain = self.domain.clone();
         let entries = self
             .entries
@@ -1042,8 +1067,15 @@ impl<L> ExternalManifest<L> {
             .filter(|entry| entry.disposition == ManifestDisposition::Keep)
             .count();
         let released_count = prepared.entries.len() - kept_count;
-        let mut kept = Vec::new();
-        let mut released = Vec::new();
+        let allocator = self
+            .batch
+            .entries
+            .as_ref()
+            .expect("live batch retains entries")
+            .allocator()
+            .clone();
+        let mut kept = ManifestVec::new_in(allocator.clone());
+        let mut released = ManifestVec::new_in(allocator);
         if kept.try_reserve_exact(kept_count).is_err()
             || released.try_reserve_exact(released_count).is_err()
         {

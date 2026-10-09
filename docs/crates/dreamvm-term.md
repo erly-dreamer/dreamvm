@@ -59,9 +59,22 @@ Private detach traversal retains its original allocator through graph discovery,
 hybrid preparation, suspended refresh, sealing and cancellation transfer.
 The B5 reachability scanner retains the same custody for mark vectors, pending
 work and allocation-identity deduplication through copy and collection.
-Supplied root vectors, semantic workspace owners and final Fragment payloads
-remain on their original routes. Hash-table capacity remains an opaque
+Supplied root vectors and semantic workspace owners remain on their original
+routes. Hash-table capacity remains an opaque
 entry-capacity observation, not an estimated allocator extent.
+Canonical Fragment payload production retains its qualified allocator through
+word buffers, structural proof, packed start indexes, sealed segment storage,
+root tables and literal-origin sidecars. Imported std vectors and boxed slices
+remain their original owners without copying or reattribution. These private
+custody forms share the same validation and final backing authority; they do
+not select an execution mode. Manifest lease batches retain their admitting
+allocator through acquisition, partition and final retirement. Newly allocated
+resource, magic and external-identity carrier arrays retain their allocator as
+well. Requested-byte observations use the actual element types and capacities.
+Allocator handles increase private carrier metadata size; the B5 header and
+direct-word geometry are unchanged. Shared backing control allocations and
+unrelated payload owners retain their existing routes. This does not install
+the global observer or certify memory.
 Incremental selected binary construction scopes its final byte reservation to
 Binary before retaining that same buffer through bounded copy and publication.
 Canonical atom-registry insertion scopes newly allocated text, entries, lookup
@@ -591,7 +604,7 @@ no additional allocation.
 Fragment storage has a separate move-only lifecycle. A detached root or
 immutable shared root retains its external manifests until the final owner
 retires. The manifest records binary, magic-reference, resource, and identity
-leases without storing a `Term` or `OffHeapTerm`. Rejected preparation leaves
+leases under the same final backing custody. Rejected preparation leaves
 the source authority intact; publication uses one no-fallible tail after all
 fallible work is complete. See the
 [term and heap design](../design/term/term-heap-kernel-migration.md) and the

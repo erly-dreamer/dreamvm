@@ -56335,7 +56335,8 @@ fn seal_region_set_detach_traversal(
                 .any(|entry| entry.word == node.word)
         })
         .count();
-    let mut literal_origins = Vec::new();
+    let allocator = nodes.allocator().clone();
+    let mut literal_origins = BuildVec::new_in(allocator.clone());
     literal_origins
         .try_reserve_exact(origin_count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -56371,14 +56372,14 @@ fn seal_region_set_detach_traversal(
             source_root: entry.source_root,
         });
     }
-    let literal_origins = finish_exact_box(literal_origins, origin_count)
+    let literal_origins = finish_exact_build_box(literal_origins, origin_count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    let mut words = Vec::new();
+    let mut words = BuildVec::new_in(allocator.clone());
     faults.check(RegionSetFragmentDetachFaultPoint::WordBackingAllocation)?;
     words
         .try_reserve_exact(word_count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    let mut starts = Vec::new();
+    let mut starts = BuildVec::new_in(allocator.clone());
     faults.check(RegionSetFragmentDetachFaultPoint::ObjectLedgerAllocation)?;
     starts
         .try_reserve_exact(object_count)
@@ -56991,7 +56992,7 @@ fn seal_region_set_detach_traversal(
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
     }
 
-    let mut manifest_entries = Vec::new();
+    let mut manifest_entries = BuildVec::new_in(allocator.clone());
     if manifest_lease_count != 0 {
         faults.check(RegionSetFragmentDetachFaultPoint::ManifestPlanAllocation)?;
         manifest_entries
@@ -57190,7 +57191,7 @@ fn seal_region_set_detach_traversal(
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
     }
     let binary_manifest_plan_capacity = manifest_entries.capacity();
-    let manifest_entries = finish_exact_box(manifest_entries, manifest_lease_count)
+    let manifest_entries = finish_exact_build_box(manifest_entries, manifest_lease_count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
 
     // Seal the exact active source slots before Fragment publication. The
@@ -57234,7 +57235,7 @@ fn seal_region_set_detach_traversal(
     let active_writable_slots = finish_exact_box(active_writable_slots, active_writable_slot_count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
 
-    let mut fragment_roots = Vec::new();
+    let mut fragment_roots = BuildVec::new_in(allocator.clone());
     faults.check(RegionSetFragmentDetachFaultPoint::RootBackingAllocation)?;
     fragment_roots
         .try_reserve_exact(roots.len())
@@ -57302,7 +57303,7 @@ fn seal_region_set_detach_traversal(
         ));
     }
     let root_capacity = fragment_roots.capacity();
-    let fragment_roots = finish_exact_box(fragment_roots, roots.len())
+    let fragment_roots = finish_exact_build_box(fragment_roots, roots.len())
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     let published_words = WordCount::new(
         u64::try_from(word_count).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
@@ -57312,7 +57313,7 @@ fn seal_region_set_detach_traversal(
     let object_ledger_capacity = starts.capacity();
     let segment_input =
         StructuralFragmentSegment::from_region_set_detach(segment, published_words, words, starts);
-    let mut segments = Vec::new();
+    let mut segments = BuildVec::new_in(allocator.clone());
     faults.check(RegionSetFragmentDetachFaultPoint::SegmentBackingAllocation)?;
     segments
         .try_reserve_exact(1)
