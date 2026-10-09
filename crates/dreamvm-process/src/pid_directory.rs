@@ -1083,6 +1083,9 @@ impl PidMigration {
         Ok(PreparedPidMigrationActivation {
             inner,
             active: &mut self.active,
+            owner: &self.owner,
+            pid: &self.pid,
+            expected: &self.migration,
             #[cfg(feature = "test-observability")]
             counters: &self.owner.migration_counters,
         })
@@ -1115,6 +1118,9 @@ impl PidMigration {
         Ok(PreparedPidMigrationRestoration {
             inner,
             active: &mut self.active,
+            owner: &self.owner,
+            pid: &self.pid,
+            expected: &self.migration,
             #[cfg(feature = "test-observability")]
             counters: &self.owner.migration_counters,
         })
@@ -1158,11 +1164,51 @@ impl Drop for PidMigration {
 pub struct PreparedPidMigrationActivation<'a> {
     inner: PreparedRouteMigrationActivation<'a>,
     active: &'a mut bool,
+    owner: &'a PidDirectory,
+    pid: &'a Pid,
+    expected: &'a StartedRouteMigration,
     #[cfg(feature = "test-observability")]
     counters: &'a PidMigrationCounters,
 }
 
 impl PreparedPidMigrationActivation<'_> {
+    /// Exact original PID pinned by this destination publication guard.
+    pub fn pid(&self) -> &Pid {
+        self.pid
+    }
+
+    /// Non-reusable directory generation pinned by this guard.
+    pub fn generation(&self) -> DirectoryGeneration {
+        self.expected.generation
+    }
+
+    /// Incremented route epoch pinned by this guard.
+    pub fn epoch(&self) -> RouteEpoch {
+        self.expected.epoch
+    }
+
+    /// Actual destination home qualified by this guard.
+    pub fn destination(&self) -> usize {
+        usize::from(self.expected.destination)
+    }
+
+    /// Qualify the exact target seat without reacquiring the pinned shard.
+    /// This is private seating input, not an Active route or execution grant.
+    pub fn matches_destination_seat(
+        &self,
+        directory: &PidDirectory,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        epoch: RouteEpoch,
+        home: usize,
+    ) -> bool {
+        core::ptr::eq(self.owner, directory)
+            && pid.exact_local_identity_key() == self.pid.exact_local_identity_key()
+            && generation == self.expected.generation
+            && epoch == self.expected.epoch
+            && home == usize::from(self.expected.destination)
+    }
+
     /// Publish the exact source phase at the destination route.
     ///
     /// # Panics
@@ -1181,11 +1227,35 @@ impl PreparedPidMigrationActivation<'_> {
 pub struct PreparedPidMigrationRestoration<'a> {
     inner: PreparedRouteMigrationRestoration<'a>,
     active: &'a mut bool,
+    owner: &'a PidDirectory,
+    pid: &'a Pid,
+    expected: &'a StartedRouteMigration,
     #[cfg(feature = "test-observability")]
     counters: &'a PidMigrationCounters,
 }
 
 impl PreparedPidMigrationRestoration<'_> {
+    /// Incremented route epoch retained by exact source restoration.
+    pub fn epoch(&self) -> RouteEpoch {
+        self.expected.epoch
+    }
+
+    /// Qualify the original source seat without reacquiring the pinned shard.
+    pub fn matches_source_seat(
+        &self,
+        directory: &PidDirectory,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        epoch: RouteEpoch,
+        home: usize,
+    ) -> bool {
+        core::ptr::eq(self.owner, directory)
+            && pid.exact_local_identity_key() == self.pid.exact_local_identity_key()
+            && generation == self.expected.generation
+            && epoch == self.expected.epoch
+            && home == usize::from(self.expected.source)
+    }
+
     /// Publish the exact source phase at the retained source route.
     ///
     /// # Panics

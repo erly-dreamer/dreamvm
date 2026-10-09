@@ -810,7 +810,7 @@ is selected and implemented in production by `resident_store.rs`. This layer
 owns one
 `HashMap<ResidentKey, SlotId>` plus a stable slot-id arena whose slots contain
 one `Option<Box<ResidentBody>>`, slot generation, intrusive queue links, and
-the exhaustive parked, queued, leased, closing, vacant, or `RecoveryPending`
+the exhaustive parked, queued, migrating, leased, closing, vacant, or `RecoveryPending`
 membership. `ResidentKey(u64)` is this layer's private packed `(id, serial)`
 coordinate.
 The store derives it only after its one `VmIdentityDomain` accepts the pid; it
@@ -821,6 +821,18 @@ Dequeue and relink use slot ids; PID-targeted work uses the single identity
 index. The arena, resident body, membership, execution union, `RunLease`, and
 `ResidentQuiescence` all belong here at layer 7 because only this crate may
 compose layer-6 `Process` with tasks, run lanes, hosts, and fibers.
+
+An inactive owner-transfer boundary retains a nonrunnable `Migrating` seat
+in the same arena and intrusive lane. The original source worker continues
+servicing other residents while adjacency changes update this exact rollback
+seat. Pending locators remain in their canonical indices and are skipped until
+source restoration or target acknowledgement. Restoration reseats the original
+box and restamps these retained locators under the prepared source route guard.
+Only actual destination seating followed by pinned route publication mints the
+move-only acknowledgement that frees the source placeholder. These primitives
+do not enable movement: complete original task and heap custody, preadmitted
+inverse rollback storage, and source timer/effect forwarding remain prerequisites.
+No `RunLease` travels between workers.
 
 `RunLease<'store>` owns the extracted box and exclusively borrows the whole
 resident store rather than one arena or map entry. Normal dispositions

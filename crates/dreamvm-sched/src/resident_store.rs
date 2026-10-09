@@ -199,6 +199,10 @@ enum LeaseOrigin {
 enum Membership {
     Parked,
     Queued(QueueGap),
+    Migrating {
+        transfer: LeaseGeneration,
+        origin: LeaseOrigin,
+    },
     Leased {
         lease: LeaseGeneration,
         origin: LeaseOrigin,
@@ -217,11 +221,37 @@ enum Membership {
 }
 
 impl Membership {
+    fn linked_gap(self) -> Option<QueueGap> {
+        match self {
+            Self::Queued(gap)
+            | Self::Migrating {
+                origin: LeaseOrigin::Queued(gap),
+                ..
+            } => Some(gap),
+            _ => None,
+        }
+    }
+
+    fn replace_linked_gap(&mut self, gap: QueueGap) {
+        match self {
+            Self::Queued(current)
+            | Self::Migrating {
+                origin: LeaseOrigin::Queued(current),
+                ..
+            } => *current = gap,
+            _ => panic!("only canonical linked membership carries a queue gap"),
+        }
+    }
+
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Parked => {}
             Self::Queued(gap) => {
                 let _: &QueueGap = gap;
+            }
+            Self::Migrating { transfer, origin } => {
+                let _: &LeaseGeneration = transfer;
+                let _: &LeaseOrigin = origin;
             }
             Self::Leased { lease, origin }
             | Self::Closing { lease, origin }
@@ -1279,6 +1309,122 @@ pub(crate) struct ResidentAddress {
     slot_generation: SlotGeneration,
 }
 
+/// Original source seat retained while its unique body travels separately.
+/// This token owns no heap, roots, execution state or destination authority.
+#[must_use = "the original migration seat must restore or commit"]
+pub(crate) struct ResidentMigrationSource {
+    directory: Arc<PidDirectory>,
+    pid: Pid,
+    home: usize,
+    address: ResidentAddress,
+    transfer: LeaseGeneration,
+    membership: ResidentMigrationMembership,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResidentMigrationMembership {
+    queued: bool,
+    pending: [bool; 6],
+}
+
+impl ResidentMigrationMembership {
+    const KINDS: [PendingResidentKind; 6] = [
+        PendingResidentKind::Spawn,
+        PendingResidentKind::Introspect,
+        PendingResidentKind::Trap,
+        PendingResidentKind::OwnerExit,
+        PendingResidentKind::Service,
+        PendingResidentKind::Action,
+    ];
+}
+
+impl ResidentMigrationSource {
+    pub(crate) fn membership(&self) -> ResidentMigrationMembership {
+        self.membership
+    }
+}
+
+/// Acknowledgement minted only by installation in the actual destination Store.
+pub(crate) struct ResidentMigrationDestinationAck {
+    directory: Arc<PidDirectory>,
+    pid: Pid,
+    home: usize,
+    address: ResidentAddress,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct PreparedMigrationResidentSeat<'store> {
+    seat: PreparedResidentSeat<'store>,
+    enqueue: Option<EnqueuePlan>,
+    membership: ResidentMigrationMembership,
+    pid: Pid,
+}
+
+#[cfg(feature = "beam")]
+impl PreparedMigrationResidentSeat<'_> {
+    /// Install the already requalified complete original body, then publish
+    /// the pinned route. No fallible step follows body ownership publication.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains original body and route guard"
+    )]
+    pub(crate) fn publish<'route>(
+        self,
+        body: Box<ResidentBody>,
+        activation: dreamvm_process::PreparedPidMigrationActivation<'route>,
+    ) -> Result<
+        ResidentMigrationDestinationAck,
+        (
+            ResidentSeatError,
+            Self,
+            Box<ResidentBody>,
+            dreamvm_process::PreparedPidMigrationActivation<'route>,
+        ),
+    > {
+        if !activation.matches_destination_seat(
+            &self.seat.store.directory,
+            &body.process.pid,
+            self.seat.address.directory,
+            self.seat.address.route.expect("movement has a route epoch"),
+            self.seat.store.home,
+        ) || !body.execution.attachments_match(
+            &self.seat.store.identity_domain,
+            &self.pid,
+            self.seat.address.directory,
+        ) || body.process.scheduler_binding().is_some()
+            || !matches!(
+                body.execution,
+                ResidentExecution::Active(ActiveExecution::Beam(_))
+            )
+        {
+            return Err((ResidentSeatError::AdmissionMismatch, self, body, activation));
+        }
+        let directory = Arc::clone(&self.seat.store.directory);
+        let home = self.seat.store.home;
+        let address = self.seat.address;
+        for (kind, present) in ResidentMigrationMembership::KINDS
+            .into_iter()
+            .zip(self.membership.pending)
+        {
+            if present {
+                self.seat
+                    .store
+                    .pending_index_mut(kind)
+                    .insert_prepared(address);
+            }
+        }
+        self.seat.publish_validated(body, self.enqueue);
+        activation.publish();
+        Ok(ResidentMigrationDestinationAck {
+            directory,
+            pid: self.pid,
+            home,
+            address,
+        })
+    }
+}
+
 impl ResidentAddress {
     pub(crate) const fn directory_generation(self) -> DirectoryGeneration {
         self.directory
@@ -1422,40 +1568,17 @@ impl PendingResidentIndex {
         std::mem::take(&mut self.order)
     }
 
-    /// Return an emptied drain buffer as allocation-complete publication
-    /// storage before any drained candidate can request reinsertion.
+    /// Return original drain storage, retaining only canonical migration seats.
+    /// Their pending memberships remain discoverable for source rollback.
     fn restore_drained_storage(&mut self, drained: Vec<ResidentAddress>) {
-        assert!(
-            drained.is_empty(),
-            "only an empty drained pending buffer can return as insertion capacity"
-        );
         assert!(
             self.order.is_empty() && self.members.is_empty(),
             "a pending drain restores its allocation before another publication"
         );
+        for address in &drained {
+            assert!(self.members.insert(address.slot));
+        }
         self.order = drained;
-    }
-
-    fn take_front(&mut self) -> Option<ResidentAddress> {
-        if self.order.is_empty() {
-            return None;
-        }
-        self.order.rotate_left(1);
-        let address = self
-            .order
-            .pop()
-            .expect("a nonempty pending order retains its front address");
-        assert!(
-            self.members.remove(&address.slot),
-            "a pending-order address retains set membership"
-        );
-        Some(address)
-    }
-
-    fn rotate_front_to_back(&mut self) {
-        if self.order.len() > 1 {
-            self.order.rotate_left(1);
-        }
     }
 }
 
@@ -1766,7 +1889,6 @@ impl PreparedResidentSeat<'_> {
         Ok(self.publish_validated(body, enqueue))
     }
 
-    #[cfg(test)]
     fn publish_validated(
         self,
         body: Box<ResidentBody>,
@@ -1876,6 +1998,349 @@ pub(crate) struct ResidentStore {
 }
 
 impl ResidentStore {
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_migration_seat(
+        &mut self,
+        activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
+        body: &ResidentBody,
+        membership: ResidentMigrationMembership,
+    ) -> Result<PreparedMigrationResidentSeat<'_>, ResidentSeatError> {
+        self.require_home()?;
+        if !activation.matches_destination_seat(
+            &self.directory,
+            &body.process.pid,
+            activation.generation(),
+            activation.epoch(),
+            self.home,
+        ) || !body.execution.attachments_match(
+            &self.identity_domain,
+            activation.pid(),
+            activation.generation(),
+        ) || body.process.scheduler_binding().is_some()
+            || !matches!(
+                body.execution,
+                ResidentExecution::Active(ActiveExecution::Beam(_))
+            )
+        {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        let enqueue = if membership.queued {
+            Some(self.prevalidate_enqueue(body.execution.priority(&body.process), false)?)
+        } else {
+            None
+        };
+        let live_bound = self.index.len().saturating_add(1);
+        for (kind, present) in ResidentMigrationMembership::KINDS
+            .into_iter()
+            .zip(membership.pending)
+        {
+            if present {
+                self.pending_index_mut(kind)
+                    .prepare_live_resident_bound(live_bound)?;
+            }
+        }
+        let pid = activation.pid().clone();
+        let seat = self.prepare_seat_inner(
+            &pid,
+            activation.generation(),
+            Some(activation.epoch()),
+            &body.process.pid,
+            !body.process.pending_work_limits().is_empty(),
+        )?;
+        Ok(PreparedMigrationResidentSeat {
+            seat,
+            enqueue,
+            membership,
+            pid,
+        })
+    }
+
+    fn is_migration_address(&self, address: ResidentAddress) -> bool {
+        self.arena.get(address.slot.index()).is_some_and(|slot| {
+            slot.key == address.key
+                && slot.directory_generation == Some(address.directory)
+                && slot.resident_generation == address.resident
+                && slot.slot_generation == address.slot_generation
+                && matches!(slot.membership, Membership::Migrating { .. })
+        })
+    }
+
+    fn first_local_pending(&self, pending: &PendingResidentIndex) -> Option<ResidentAddress> {
+        pending
+            .order
+            .iter()
+            .copied()
+            .find(|address| !self.is_migration_address(*address))
+    }
+
+    fn rotate_local_pending(&mut self, kind: PendingResidentKind) {
+        let address = {
+            let pending = match kind {
+                PendingResidentKind::Spawn => &self.pending_spawn,
+                PendingResidentKind::Introspect => &self.pending_introspect,
+                PendingResidentKind::Trap => &self.pending_trap,
+                PendingResidentKind::OwnerExit => &self.pending_owner_exit,
+                PendingResidentKind::Service => &self.pending_service,
+                PendingResidentKind::Action => &self.pending_action,
+            };
+            self.first_local_pending(pending)
+        };
+        if let Some(address) = address {
+            let pending = self.pending_index_mut(kind);
+            let index = pending
+                .order
+                .iter()
+                .position(|item| *item == address)
+                .expect("the selected local pending owner remains indexed");
+            pending.order[index..].rotate_left(1);
+        }
+    }
+
+    /// Withdraw one unbound body while retaining its canonical linked seat.
+    /// Arrival fencing and whole-body transfer qualification precede transport.
+    #[cfg(feature = "beam")]
+    pub(crate) fn withdraw_migration(
+        &mut self,
+        route: &ResolvedPidRoute,
+    ) -> Result<(ResidentMigrationSource, Box<ResidentBody>), ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let pid = route.key().pid();
+        let address = self
+            .observe(pid)?
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if !matches!(route.state(), ResolvedPidRouteState::Active { home } if home == self.home)
+            || self.validate_route(pid, address.directory, Some(route))? != address.route
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let slot = &self.arena[address.slot.index()];
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if body.process.scheduler_binding().is_some()
+            || !matches!(
+                body.execution,
+                ResidentExecution::Active(ActiveExecution::Beam(_))
+            )
+        {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        let origin = match slot.membership {
+            Membership::Parked => LeaseOrigin::Parked,
+            Membership::Queued(gap) => {
+                self.prevalidate_gap(address.slot, gap)?;
+                LeaseOrigin::Queued(gap)
+            }
+            _ => return Err(ResidentSeatError::StaleDirectory),
+        };
+        let transfer = self.next_lease_generation;
+        let next = LeaseGeneration(
+            transfer
+                .0
+                .checked_add(1)
+                .ok_or(ResidentSeatError::LeaseGenerationExhausted)?,
+        );
+        let source = ResidentMigrationSource {
+            directory: Arc::clone(&self.directory),
+            pid: pid.clone(),
+            home: self.home,
+            address,
+            transfer,
+            membership: ResidentMigrationMembership {
+                queued: matches!(origin, LeaseOrigin::Queued(_)),
+                pending: ResidentMigrationMembership::KINDS
+                    .map(|kind| self.pending_index(kind).members.contains(&address.slot)),
+            },
+            _thread_bound: PhantomData,
+        };
+        let body = self.arena[address.slot.index()]
+            .body
+            .take()
+            .expect("the original migration seat owns its unique body");
+        self.arena[address.slot.index()].membership = Membership::Migrating { transfer, origin };
+        if matches!(origin, LeaseOrigin::Queued(_)) {
+            let previous = self.queued_depth.fetch_sub(1, Ordering::Release);
+            assert!(previous > 0, "a migration withdraws one runnable owner");
+        }
+        self.next_lease_generation = next;
+        Ok((source, body))
+    }
+
+    fn migration_origin(
+        &self,
+        source: &ResidentMigrationSource,
+    ) -> Result<LeaseOrigin, ResidentSeatError> {
+        self.require_home()?;
+        if source.home != self.home || !Arc::ptr_eq(&source.directory, &self.directory) {
+            return Err(ResidentSeatError::WrongHome);
+        }
+        let slot = self
+            .arena
+            .get(source.address.slot.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if self.index.get(&source.address.key) != Some(&source.address.slot)
+            || slot.key != source.address.key
+            || slot.directory_generation != Some(source.address.directory)
+            || slot.route_epoch != source.address.route
+            || slot.resident_generation != source.address.resident
+            || slot.slot_generation != source.address.slot_generation
+            || slot.body.is_some()
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let Membership::Migrating { transfer, origin } = slot.membership else {
+            return Err(ResidentSeatError::StaleDirectory);
+        };
+        if transfer != source.transfer {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        if let LeaseOrigin::Queued(gap) = origin {
+            self.prevalidate_gap(source.address.slot, gap)?;
+        }
+        Ok(origin)
+    }
+
+    /// Reseat the original complete body at its evolving source queue position.
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains original seat and unique body"
+    )]
+    pub(crate) fn restore_migration(
+        &mut self,
+        source: ResidentMigrationSource,
+        body: Box<ResidentBody>,
+        restoration: &dreamvm_process::PreparedPidMigrationRestoration<'_>,
+    ) -> Result<
+        (),
+        (
+            ResidentSeatError,
+            ResidentMigrationSource,
+            Box<ResidentBody>,
+        ),
+    > {
+        let validate = || {
+            let origin = self.migration_origin(&source)?;
+            if body.process.pid != source.pid {
+                return Err(ResidentSeatError::ProcessIdentity);
+            }
+            let epoch = Some(restoration.epoch());
+            if !restoration.matches_source_seat(
+                &self.directory,
+                &source.pid,
+                source.address.directory,
+                restoration.epoch(),
+                self.home,
+            ) || !body.execution.attachments_match(
+                &self.identity_domain,
+                &source.pid,
+                source.address.directory,
+            ) {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            Ok((origin, epoch))
+        };
+        let (origin, epoch) = match validate() {
+            Ok(validated) => validated,
+            Err(error) => return Err((error, source, body)),
+        };
+        let slot = &mut self.arena[source.address.slot.index()];
+        slot.body = Some(body);
+        slot.route_epoch = epoch;
+        slot.membership = match origin {
+            LeaseOrigin::Parked => Membership::Parked,
+            LeaseOrigin::Queued(gap) => Membership::Queued(gap),
+        };
+        if matches!(origin, LeaseOrigin::Queued(_)) {
+            self.queued_depth.fetch_add(1, Ordering::Release);
+        }
+        for pending in [
+            &mut self.pending_spawn,
+            &mut self.pending_introspect,
+            &mut self.pending_trap,
+            &mut self.pending_owner_exit,
+            &mut self.pending_service,
+            &mut self.pending_action,
+        ] {
+            for address in &mut pending.order {
+                if address.slot == source.address.slot {
+                    address.route = epoch;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Release the source placeholder after the actual destination seats the body.
+    #[cfg(feature = "beam")]
+    pub(crate) fn commit_migration(
+        &mut self,
+        source: ResidentMigrationSource,
+        ack: ResidentMigrationDestinationAck,
+    ) -> Result<
+        (),
+        (
+            ResidentSeatError,
+            ResidentMigrationSource,
+            ResidentMigrationDestinationAck,
+        ),
+    > {
+        let validate = || {
+            let origin = self.migration_origin(&source)?;
+            if !Arc::ptr_eq(&ack.directory, &self.directory)
+                || ack.pid != source.pid
+                || ack.address.directory != source.address.directory
+                || ack.home == self.home
+                || ack.address.route.is_none_or(|epoch| {
+                    source
+                        .address
+                        .route
+                        .is_none_or(|old| epoch.get() <= old.get())
+                })
+            {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            Ok(origin)
+        };
+        let origin = match validate() {
+            Ok(origin) => origin,
+            Err(error) => return Err((error, source, ack)),
+        };
+        if matches!(origin, LeaseOrigin::Queued(_)) {
+            self.unlink_queued_prevalidated(source.address.slot);
+        }
+        self.index.remove(&source.address.key);
+        self.limited_residents.remove(&source.address.slot);
+        self.remove_pending_slot(source.address.slot);
+        let slot = &mut self.arena[source.address.slot.index()];
+        slot.directory_generation = None;
+        slot.route_epoch = None;
+        slot.membership = Membership::Vacant {
+            free_next: self.free_head,
+        };
+        self.free_head = source.address.slot;
+        Ok(())
+    }
+
+    fn first_queued_in_lane(&self, lane: QueueLane) -> Option<SlotId> {
+        let mut slot = self.lanes[lane.index()].head;
+        while slot != SlotId::NONE {
+            let membership = self.arena[slot.index()].membership;
+            if matches!(membership, Membership::Queued(_)) {
+                return Some(slot);
+            }
+            slot = membership
+                .linked_gap()
+                .expect("a linked migration placeholder retains its gap")
+                .next;
+        }
+        None
+    }
+
     pub(crate) fn new(
         identity_domain: VmIdentityDomain,
         directory: Arc<PidDirectory>,
@@ -1958,9 +2423,13 @@ impl ResidentStore {
             let mut next = lane.head;
             while next != SlotId::NONE {
                 let slot = &self.arena[next.index()];
-                let Membership::Queued(gap) = slot.membership else {
+                let Some(gap) = slot.membership.linked_gap() else {
                     unreachable!("a run lane contains only queued residents")
                 };
+                if matches!(slot.membership, Membership::Migrating { .. }) {
+                    next = gap.next;
+                    continue;
+                }
                 let body = slot
                     .body
                     .as_ref()
@@ -2047,7 +2516,8 @@ impl ResidentStore {
                 self.wake_observation.record_enqueue();
                 Ok(true)
             }
-            Membership::Leased { .. }
+            Membership::Migrating { .. }
+            | Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => Err(ResidentSeatError::StaleDirectory),
@@ -2760,6 +3230,12 @@ impl ResidentStore {
         let Some(slot) = self.index.get(&key).copied() else {
             return Ok(None);
         };
+        if matches!(
+            self.arena[slot.index()].membership,
+            Membership::Migrating { .. }
+        ) {
+            return Ok(None);
+        }
         self.current_address(slot).map(Some)
     }
 
@@ -2964,6 +3440,9 @@ impl ResidentStore {
                         .arena
                         .get(slot_id.index())
                         .ok_or(ResidentSeatError::StaleDirectory)?;
+                    if matches!(slot.membership, Membership::Migrating { .. }) {
+                        return Ok(None);
+                    }
                     let body = slot
                         .body
                         .as_ref()
@@ -3115,7 +3594,7 @@ impl ResidentStore {
     /// front without moving its retained owned roles.
     #[cfg(feature = "beam")]
     pub(crate) fn pending_beam_intent_front(&self) -> Option<(Pid, PendingBeamIntentHeader)> {
-        let address = *self.pending_spawn.order.first()?;
+        let address = self.first_local_pending(&self.pending_spawn)?;
         self.prevalidate_address(address).ok()?;
         let body = self.resident_body(address);
         let ResidentExecutionView::PendingSpawn(PendingPlan::Beam(intent, _)) =
@@ -3915,17 +4394,7 @@ impl ResidentStore {
 
     /// Whether any resident is indexed under `kind`.
     pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
-        match kind {
-            PendingResidentKind::Spawn => !self.pending_spawn.order.is_empty(),
-            PendingResidentKind::Introspect => !self.pending_introspect.order.is_empty(),
-            PendingResidentKind::Trap => !self.pending_trap.order.is_empty(),
-
-            PendingResidentKind::OwnerExit => !self.pending_owner_exit.order.is_empty(),
-
-            PendingResidentKind::Service => !self.pending_service.order.is_empty(),
-
-            PendingResidentKind::Action => !self.pending_action.order.is_empty(),
-        }
+        self.first_local_pending(self.pending_index(kind)).is_some()
     }
 
     /// Reserve a pending-index insertion for one resident, with no lease held.
@@ -4212,7 +4681,7 @@ impl ResidentStore {
                 pids.push(self.resident_body(address).process.pid.clone());
             }
         }
-        published.clear();
+        published.retain(|address| self.is_migration_address(*address));
         self.pending_index_mut(kind)
             .restore_drained_storage(published);
         pids
@@ -4232,7 +4701,7 @@ impl ResidentStore {
 
     /// Observe the exact-generation resident at the owner-action FIFO front.
     pub(crate) fn pending_action_front_pid(&self) -> Option<Pid> {
-        let address = *self.pending_action.order.first()?;
+        let address = self.first_local_pending(&self.pending_action)?;
         self.prevalidate_address(address)
             .expect("an indexed resident Action retains its exact generation");
         Some(self.resident_body(address).process.pid.clone())
@@ -4241,7 +4710,7 @@ impl ResidentStore {
     /// Observe the FIFO front of the owner-exit retry index without claiming
     /// either resident half.
     pub(crate) fn pending_owner_exit_front(&self) -> Option<(Pid, u64)> {
-        let address = *self.pending_owner_exit.order.first()?;
+        let address = self.first_local_pending(&self.pending_owner_exit)?;
         self.prevalidate_pending_owner_exit_address(address)
             .expect("an indexed owner-exit retry retains its exact authority");
         let body = self.resident_body(address);
@@ -4322,7 +4791,7 @@ impl ResidentStore {
 
     /// Whether the indexed owner-exit front already owns its directory close.
     pub(crate) fn pending_owner_exit_front_is_closing(&self) -> Result<bool, ResidentSeatError> {
-        let Some(address) = self.pending_owner_exit.order.first().copied() else {
+        let Some(address) = self.first_local_pending(&self.pending_owner_exit) else {
             return Ok(false);
         };
         let closing = self.prevalidate_pending_owner_exit_address(address)?;
@@ -4352,6 +4821,7 @@ impl ResidentStore {
         self.pending_owner_exit
             .order
             .iter()
+            .filter(|address| !self.is_migration_address(**address))
             .map(|address| {
                 self.prevalidate_pending_owner_exit_address(*address)
                     .expect("an indexed owner-exit retry retains its exact authority");
@@ -4643,7 +5113,7 @@ impl ResidentStore {
     /// Observe the exact FIFO front without withdrawing its retry authority.
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_service_front(&self) -> Option<PendingResidentServiceObservation> {
-        let address = *self.pending_service.order.first()?;
+        let address = self.first_local_pending(&self.pending_service)?;
         self.prevalidate_address(address)
             .expect("an indexed service retry retains a live address");
         let body = self.resident_body(address);
@@ -4663,6 +5133,7 @@ impl ResidentStore {
         self.pending_service
             .order
             .iter()
+            .filter(|address| !self.is_migration_address(**address))
             .map(|address| {
                 self.prevalidate_address(*address)
                     .expect("an indexed service retry retains a live address");
@@ -4677,7 +5148,7 @@ impl ResidentStore {
     /// Rotate one not-yet-due resident-service retry behind its FIFO peers.
     #[cfg(any(feature = "beam", test))]
     pub(crate) fn rotate_pending_service_front(&mut self) {
-        self.pending_service.rotate_front_to_back();
+        self.rotate_local_pending(PendingResidentKind::Service);
     }
 
     /// Re-arm and rotate the still-indexed resident-service front.
@@ -4688,10 +5159,8 @@ impl ResidentStore {
         attempt: u8,
         retry_not_before_ms: u64,
     ) -> Result<(), ResidentSeatError> {
-        let address = *self
-            .pending_service
-            .order
-            .first()
+        let address = self
+            .first_local_pending(&self.pending_service)
             .ok_or(ResidentSeatError::StaleDirectory)?;
         if address != observed.address {
             return Err(ResidentSeatError::StaleDirectory);
@@ -4710,7 +5179,7 @@ impl ResidentStore {
             retry_not_before_ms,
         });
         lease.restore_origin()?;
-        self.pending_service.rotate_front_to_back();
+        self.rotate_local_pending(PendingResidentKind::Service);
         Ok(())
     }
 
@@ -4720,7 +5189,7 @@ impl ResidentStore {
         &mut self,
         observed: &PendingResidentServiceObservation,
     ) -> Result<bool, ResidentSeatError> {
-        let Some(address) = self.pending_service.order.first().copied() else {
+        let Some(address) = self.first_local_pending(&self.pending_service) else {
             return Ok(false);
         };
         if address != observed.address {
@@ -4742,7 +5211,7 @@ impl ResidentStore {
 
     /// Rotate one not-yet-due owner-exit retry behind its FIFO peers.
     pub(crate) fn rotate_pending_owner_exit_front(&mut self) {
-        self.pending_owner_exit.rotate_front_to_back();
+        self.rotate_local_pending(PendingResidentKind::OwnerExit);
     }
 
     /// Claim one pending owner-exit resident and its retained reinsert capacity.
@@ -4757,7 +5226,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let Some(address) = self.pending_owner_exit.order.first().copied() else {
+        let Some(address) = self.first_local_pending(&self.pending_owner_exit) else {
             return Ok(None);
         };
         self.prevalidate_pending_owner_exit_address(address)?;
@@ -4812,6 +5281,17 @@ impl ResidentStore {
             insert: true,
         };
         Ok(Some((lease, retry)))
+    }
+
+    fn pending_index(&self, kind: PendingResidentKind) -> &PendingResidentIndex {
+        match kind {
+            PendingResidentKind::Spawn => &self.pending_spawn,
+            PendingResidentKind::Introspect => &self.pending_introspect,
+            PendingResidentKind::Trap => &self.pending_trap,
+            PendingResidentKind::OwnerExit => &self.pending_owner_exit,
+            PendingResidentKind::Service => &self.pending_service,
+            PendingResidentKind::Action => &self.pending_action,
+        }
     }
 
     fn pending_index_mut(&mut self, kind: PendingResidentKind) -> &mut PendingResidentIndex {
@@ -4869,7 +5349,7 @@ impl ResidentStore {
         }
         let Some(lane) = [QueueLane::Max, QueueLane::High, QueueLane::Normal]
             .into_iter()
-            .find(|lane| self.lanes[lane.index()].head != SlotId::NONE)
+            .find(|lane| self.first_queued_in_lane(*lane).is_some())
         else {
             return Ok(None);
         };
@@ -4879,7 +5359,7 @@ impl ResidentStore {
             .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
         let plan = self.prevalidate_dequeue(lane)?;
         self.apply_rotations(plan.rotations);
-        debug_assert_eq!(self.lanes[lane.index()].head, plan.address.slot);
+        debug_assert_eq!(self.first_queued_in_lane(lane), Some(plan.address.slot));
         Ok(Some(self.lease_prevalidated(plan.address)))
     }
 
@@ -4908,13 +5388,18 @@ impl ResidentStore {
             let mut eligible_count = 0_usize;
             // Validate the complete inspected lane before changing countdowns.
             while next != SlotId::NONE {
-                let Membership::Queued(gap) = self.arena[next.index()].membership else {
+                let membership = self.arena[next.index()].membership;
+                let Some(gap) = membership.linked_gap() else {
                     return Err(ResidentSeatError::StaleDirectory);
                 };
                 if gap.lane != lane || gap.schedule_count == 0 {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(next, gap)?;
+                if matches!(membership, Membership::Migrating { .. }) {
+                    next = gap.next;
+                    continue;
+                }
                 let address = self.current_address(next)?;
                 let body = self.arena[next.index()]
                     .body
@@ -4945,10 +5430,18 @@ impl ResidentStore {
                 let tail = self.lanes[lane.index()].tail;
                 let mut slot = self.lanes[lane.index()].head;
                 while slot != SlotId::NONE {
-                    let Membership::Queued(gap) = self.arena[slot.index()].membership else {
+                    let membership = self.arena[slot.index()].membership;
+                    let Some(gap) = membership.linked_gap() else {
                         unreachable!("the inspected run lane remains queued")
                     };
                     let next = gap.next;
+                    if matches!(membership, Membership::Migrating { .. }) {
+                        if slot == tail {
+                            break;
+                        }
+                        slot = next;
+                        continue;
+                    }
                     let body = self.arena[slot.index()].body.as_ref().unwrap();
                     if body
                         .process
@@ -4990,13 +5483,18 @@ impl ResidentStore {
         for lane in [QueueLane::Max, QueueLane::High, QueueLane::Normal] {
             let mut next = self.lanes[lane.index()].head;
             while next != SlotId::NONE {
-                let Membership::Queued(gap) = self.arena[next.index()].membership else {
+                let membership = self.arena[next.index()].membership;
+                let Some(gap) = membership.linked_gap() else {
                     return Err(ResidentSeatError::StaleDirectory);
                 };
                 if gap.lane != lane {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(next, gap)?;
+                if matches!(membership, Membership::Migrating { .. }) {
+                    next = gap.next;
+                    continue;
+                }
                 let address = self.current_address(next)?;
                 let body = self.arena[next.index()]
                     .body
@@ -5029,7 +5527,8 @@ impl ResidentStore {
         let origin = match self.arena[address.slot.index()].membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
-            Membership::Leased { .. }
+            Membership::Migrating { .. }
+            | Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => {
@@ -5261,11 +5760,13 @@ impl ResidentStore {
 
     #[cfg(any(test, feature = "beam"))]
     fn prevalidate_dequeue(&self, lane: QueueLane) -> Result<DequeuePlan, ResidentSeatError> {
-        let head = self.lanes[lane.index()].head;
+        let head = self
+            .first_queued_in_lane(lane)
+            .ok_or(ResidentSeatError::StaleDirectory)?;
         let Membership::Queued(head_gap) = self.arena[head.index()].membership else {
             return Err(ResidentSeatError::StaleDirectory);
         };
-        if head_gap.lane != lane || head_gap.prev != SlotId::NONE {
+        if head_gap.lane != lane {
             return Err(ResidentSeatError::StaleDirectory);
         }
         let head_address = self.current_address(head)?;
@@ -5289,9 +5790,10 @@ impl ResidentStore {
         let mut rotations = 0_usize;
         for selected_count in 1..=RESCHEDULE_LOW {
             let mut slot = head;
-            let mut previous = SlotId::NONE;
+            let mut previous = head_gap.prev;
             loop {
-                let Membership::Queued(gap) = self.arena[slot.index()].membership else {
+                let membership = self.arena[slot.index()].membership;
+                let Some(gap) = membership.linked_gap() else {
                     return Err(ResidentSeatError::StaleDirectory);
                 };
                 if gap.lane != lane
@@ -5302,6 +5804,14 @@ impl ResidentStore {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(slot, gap)?;
+                if matches!(membership, Membership::Migrating { .. }) {
+                    if gap.next == SlotId::NONE {
+                        break;
+                    }
+                    previous = slot;
+                    slot = gap.next;
+                    continue;
+                }
                 let address = if selected_count == 1 && slot == head {
                     head_address
                 } else {
@@ -5310,7 +5820,7 @@ impl ResidentStore {
                 if gap.schedule_count == selected_count {
                     if rotations > 0 {
                         let tail = self.lanes[lane.index()].tail;
-                        let Membership::Queued(tail_gap) = self.arena[tail.index()].membership
+                        let Some(tail_gap) = self.arena[tail.index()].membership.linked_gap()
                         else {
                             return Err(ResidentSeatError::StaleDirectory);
                         };
@@ -5452,7 +5962,8 @@ impl ResidentStore {
         let origin = match slot.membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
-            Membership::Leased { .. }
+            Membership::Migrating { .. }
+            | Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => {
@@ -5555,7 +6066,9 @@ impl ResidentStore {
     #[cfg(any(test, feature = "beam"))]
     fn apply_rotations(&mut self, rotations: usize) {
         for _ in 0..rotations {
-            let slot_id = self.lanes[QueueLane::Normal.index()].head;
+            let slot_id = self
+                .first_queued_in_lane(QueueLane::Normal)
+                .expect("a dry-validated rotation retains eligible work");
             let Membership::Queued(gap) = self.arena[slot_id.index()].membership else {
                 panic!("a dry-validated run lane head remains queued")
             };
@@ -5592,7 +6105,7 @@ impl ResidentStore {
             lane_state.tail
         };
         if endpoint != SlotId::NONE {
-            let Membership::Queued(gap) = self.arena[endpoint.index()].membership else {
+            let Some(gap) = self.arena[endpoint.index()].membership.linked_gap() else {
                 return Err(ResidentSeatError::StaleDirectory);
             };
             if gap.lane != lane
@@ -5630,11 +6143,11 @@ impl ResidentStore {
         if tail == SlotId::NONE {
             self.lanes[lane.index()].head = slot_id;
         } else {
-            let Membership::Queued(mut gap) = self.arena[tail.index()].membership else {
+            let Some(mut gap) = self.arena[tail.index()].membership.linked_gap() else {
                 panic!("a run lane tail must be queued")
             };
             gap.next = slot_id;
-            self.arena[tail.index()].membership = Membership::Queued(gap);
+            self.arena[tail.index()].membership.replace_linked_gap(gap);
         }
         self.arena[slot_id.index()].membership = Membership::Queued(QueueGap {
             lane,
@@ -5657,11 +6170,11 @@ impl ResidentStore {
         if head == SlotId::NONE {
             self.lanes[lane.index()].tail = slot_id;
         } else {
-            let Membership::Queued(mut gap) = self.arena[head.index()].membership else {
+            let Some(mut gap) = self.arena[head.index()].membership.linked_gap() else {
                 panic!("a run lane head must be queued")
             };
             gap.prev = slot_id;
-            self.arena[head.index()].membership = Membership::Queued(gap);
+            self.arena[head.index()].membership.replace_linked_gap(gap);
         }
         self.arena[slot_id.index()].membership = Membership::Queued(QueueGap {
             lane,
@@ -5674,7 +6187,7 @@ impl ResidentStore {
     }
 
     fn prevalidate_gap(&self, slot_id: SlotId, gap: QueueGap) -> Result<(), ResidentSeatError> {
-        if self.arena[slot_id.index()].membership != Membership::Queued(gap) {
+        if self.arena[slot_id.index()].membership.linked_gap() != Some(gap) {
             return Err(ResidentSeatError::StaleDirectory);
         }
         let lane = &self.lanes[gap.lane.index()];
@@ -5683,7 +6196,7 @@ impl ResidentStore {
                 return Err(ResidentSeatError::StaleDirectory);
             }
         } else {
-            let Membership::Queued(previous) = self.arena[gap.prev.index()].membership else {
+            let Some(previous) = self.arena[gap.prev.index()].membership.linked_gap() else {
                 return Err(ResidentSeatError::StaleDirectory);
             };
             if previous.lane != gap.lane || previous.next != slot_id {
@@ -5695,7 +6208,7 @@ impl ResidentStore {
                 return Err(ResidentSeatError::StaleDirectory);
             }
         } else {
-            let Membership::Queued(next) = self.arena[gap.next.index()].membership else {
+            let Some(next) = self.arena[gap.next.index()].membership.linked_gap() else {
                 return Err(ResidentSeatError::StaleDirectory);
             };
             if next.lane != gap.lane || next.prev != slot_id {
@@ -5706,25 +6219,35 @@ impl ResidentStore {
     }
 
     fn unlink_queued_prevalidated(&mut self, slot_id: SlotId) {
-        let Membership::Queued(gap) = self.arena[slot_id.index()].membership else {
+        let counted = matches!(
+            self.arena[slot_id.index()].membership,
+            Membership::Queued(_)
+        );
+        let Some(gap) = self.arena[slot_id.index()].membership.linked_gap() else {
             panic!("only prevalidated queued membership can be unlinked")
         };
         let lane = gap.lane.index();
         if gap.prev == SlotId::NONE {
             self.lanes[lane].head = gap.next;
-        } else if let Membership::Queued(mut previous) = self.arena[gap.prev.index()].membership {
+        } else if let Some(mut previous) = self.arena[gap.prev.index()].membership.linked_gap() {
             previous.next = gap.next;
-            self.arena[gap.prev.index()].membership = Membership::Queued(previous);
+            self.arena[gap.prev.index()]
+                .membership
+                .replace_linked_gap(previous);
         }
         if gap.next == SlotId::NONE {
             self.lanes[lane].tail = gap.prev;
-        } else if let Membership::Queued(mut next) = self.arena[gap.next.index()].membership {
+        } else if let Some(mut next) = self.arena[gap.next.index()].membership.linked_gap() {
             next.prev = gap.prev;
-            self.arena[gap.next.index()].membership = Membership::Queued(next);
+            self.arena[gap.next.index()]
+                .membership
+                .replace_linked_gap(next);
         }
         self.arena[slot_id.index()].membership = Membership::Parked;
-        let previous = self.queued_depth.fetch_sub(1, Ordering::Release);
-        assert!(previous > 0, "queued depth cannot underflow");
+        if counted {
+            let previous = self.queued_depth.fetch_sub(1, Ordering::Release);
+            assert!(previous > 0, "queued depth cannot underflow");
+        }
     }
 
     fn restore_recovery_body(
@@ -5800,7 +6323,7 @@ impl ResidentStore {
                 return Err(ResidentSeatError::StaleDirectory);
             }
         } else {
-            let Membership::Queued(previous) = self.arena[gap.prev.index()].membership else {
+            let Some(previous) = self.arena[gap.prev.index()].membership.linked_gap() else {
                 return Err(ResidentSeatError::StaleDirectory);
             };
             if previous.lane != gap.lane || previous.next != gap.next {
@@ -5812,7 +6335,7 @@ impl ResidentStore {
                 return Err(ResidentSeatError::StaleDirectory);
             }
         } else {
-            let Membership::Queued(next) = self.arena[gap.next.index()].membership else {
+            let Some(next) = self.arena[gap.next.index()].membership.linked_gap() else {
                 return Err(ResidentSeatError::StaleDirectory);
             };
             if next.lane != gap.lane || next.prev != gap.prev {
@@ -5843,7 +6366,7 @@ impl ResidentStore {
                 return Err(ResidentSeatError::StaleDirectory);
             }
         } else {
-            let Membership::Queued(previous) = self.arena[gap.prev.index()].membership else {
+            let Some(previous) = self.arena[gap.prev.index()].membership.linked_gap() else {
                 return Err(ResidentSeatError::StaleDirectory);
             };
             if previous.lane != gap.lane || previous.next != gap.next {
@@ -5855,7 +6378,7 @@ impl ResidentStore {
                 return Err(ResidentSeatError::StaleDirectory);
             }
         } else {
-            let Membership::Queued(next) = self.arena[gap.next.index()].membership else {
+            let Some(next) = self.arena[gap.next.index()].membership.linked_gap() else {
                 return Err(ResidentSeatError::StaleDirectory);
             };
             if next.lane != gap.lane || next.prev != gap.prev {
@@ -5878,15 +6401,19 @@ impl ResidentStore {
     fn restore_gap(&mut self, slot_id: SlotId, gap: QueueGap) {
         if gap.prev == SlotId::NONE {
             self.lanes[gap.lane.index()].head = slot_id;
-        } else if let Membership::Queued(mut previous) = self.arena[gap.prev.index()].membership {
+        } else if let Some(mut previous) = self.arena[gap.prev.index()].membership.linked_gap() {
             previous.next = slot_id;
-            self.arena[gap.prev.index()].membership = Membership::Queued(previous);
+            self.arena[gap.prev.index()]
+                .membership
+                .replace_linked_gap(previous);
         }
         if gap.next == SlotId::NONE {
             self.lanes[gap.lane.index()].tail = slot_id;
-        } else if let Membership::Queued(mut next) = self.arena[gap.next.index()].membership {
+        } else if let Some(mut next) = self.arena[gap.next.index()].membership.linked_gap() {
             next.prev = slot_id;
-            self.arena[gap.next.index()].membership = Membership::Queued(next);
+            self.arena[gap.next.index()]
+                .membership
+                .replace_linked_gap(next);
         }
         self.arena[slot_id.index()].membership = Membership::Queued(gap);
         self.queued_depth.fetch_add(1, Ordering::Release);
@@ -6288,17 +6815,14 @@ impl<'store> RunLease<'store> {
     /// lease has made every fallible ownership check.
     fn take_pending_current(&mut self, kind: PendingResidentKind) -> PreparedPendingResident {
         let address = self.address;
-        let pending = self.store_mut().pending_index_mut(kind);
         assert_eq!(
-            pending.order.first(),
-            Some(&address),
-            "a current pending claim retains the observed FIFO front"
-        );
-        assert_eq!(
-            pending.take_front(),
+            self.store()
+                .first_local_pending(self.store().pending_index(kind)),
             Some(address),
-            "a current pending claim withdraws its exact address"
+            "a current pending claim retains the observed eligible FIFO front"
         );
+        let pending = self.store_mut().pending_index_mut(kind);
+        pending.remove(address.slot);
         PreparedPendingResident {
             address,
             kind,
@@ -8613,7 +9137,7 @@ impl ActiveBeamResidentScope<'_> {
                 pids.push(self.read_peer_body(address).process.pid.clone());
             }
         }
-        published.clear();
+        published.retain(|address| self.store.is_migration_address(*address));
         self.store
             .pending_index_mut(kind)
             .restore_drained_storage(published);
@@ -9019,7 +9543,8 @@ impl<'store> PeerPairWithdrawal<'store> {
         match store.arena[address.slot.index()].membership {
             Membership::Parked => Ok(()),
             Membership::Queued(gap) => store.prevalidate_gap(address.slot, gap),
-            Membership::Leased { .. }
+            Membership::Migrating { .. }
+            | Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => Err(ResidentSeatError::StaleDirectory),
@@ -9181,7 +9706,8 @@ impl<'store> PeerWithdrawal<'store> {
                 store.prevalidate_gap(address.slot, gap)?;
                 LeaseOrigin::Queued(gap)
             }
-            Membership::Leased { .. }
+            Membership::Migrating { .. }
+            | Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => {
@@ -9976,6 +10502,130 @@ mod tests {
             home,
         );
         (state, store)
+    }
+
+    #[cfg(feature = "beam")]
+    fn route_fixture_residents(fixture: &mut Fixture) -> Arc<PidDirectory> {
+        let directory = fixture.table.pid_directory_handle();
+        directory.enable_inbox_routes();
+        for (pid, generation) in fixture.store.stopped_resident_routes() {
+            let route = directory
+                .prepare_initial_route(&pid, generation, fixture.store.home())
+                .unwrap();
+            let seat = fixture
+                .store
+                .install_initial_route(&pid, generation, fixture.store.home())
+                .unwrap();
+            route.publish();
+            seat.commit();
+        }
+        directory
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn migration_placeholder_restores_original_slot_after_neighbors_run() {
+        let mut fixture = Fixture::new();
+        let (first, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (moving, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (last, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let directory = route_fixture_residents(&mut fixture);
+        let address = fixture.store.observe(&moving).unwrap().unwrap();
+        let pending = fixture
+            .store
+            .prepare_pending_pid(&moving, PendingResidentKind::Action)
+            .unwrap();
+        fixture.store.commit_prepared_pending(pending);
+        let route = directory.resolve_route(&moving).unwrap();
+        let ingress = route.open_arrival_ingress().unwrap();
+        let fence = ingress.prepare_owner_transfer(None).unwrap();
+        let (source, body) = fixture.store.withdraw_migration(&route).unwrap();
+        let original_body = &*body as *const ResidentBody;
+        let mut migration = directory
+            .begin_owner_migration(route, 1, fence)
+            .unwrap_or_else(|_| panic!("the exact owner fence permits movement"));
+        assert!(fixture.store.observe(&moving).unwrap().is_none());
+        assert!(
+            fixture
+                .store
+                .pending_pids(PendingResidentKind::Action)
+                .is_empty()
+        );
+        assert!(fixture.store.pending_action.members.contains(&address.slot));
+        for expected in [first, last] {
+            let lease = fixture.store.dequeue().unwrap().unwrap();
+            assert_eq!(lease.process().pid, expected);
+            lease.finish_parked();
+        }
+        assert!(fixture.store.dequeue().unwrap().is_none());
+        let restoration = migration.prepare_source_restoration().unwrap();
+        fixture
+            .store
+            .restore_migration(source, body, &restoration)
+            .unwrap_or_else(|_| panic!("the original placeholder accepts its body"));
+        restoration.publish();
+        migration.finish_arrival_transfer(None).unwrap();
+        let restored = fixture.store.observe(&moving).unwrap().unwrap();
+        assert_eq!(restored.slot, address.slot);
+        assert_eq!(
+            &**fixture.store.arena[restored.slot.index()]
+                .body
+                .as_ref()
+                .unwrap() as *const ResidentBody,
+            original_body
+        );
+        assert_eq!(
+            fixture.store.pending_pids(PendingResidentKind::Action),
+            vec![moving.clone()]
+        );
+        let lease = fixture.store.dequeue().unwrap().unwrap();
+        assert_eq!(lease.process().pid, moving);
+        lease.finish_parked();
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn migration_ack_retires_source_only_after_actual_target_seating() {
+        let mut fixture = Fixture::new();
+        let (moving, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let directory = route_fixture_residents(&mut fixture);
+        let route = directory.resolve_route(&moving).unwrap();
+        let ingress = route.open_arrival_ingress().unwrap();
+        let fence = ingress.prepare_owner_transfer(None).unwrap();
+        let (source, body) = fixture.store.withdraw_migration(&route).unwrap();
+        let original_body = &*body as *const ResidentBody;
+        let membership = source.membership();
+        let mut migration = directory
+            .begin_owner_migration(route, 1, fence)
+            .unwrap_or_else(|_| panic!("the exact owner fence permits movement"));
+        let mut target = ResidentStore::new(
+            fixture.table.identity_domain().clone(),
+            directory.clone(),
+            1,
+        );
+        target.claim_current_thread().unwrap();
+        let activation = migration.prepare_activation().unwrap();
+        let seat = target
+            .prepare_migration_seat(&activation, &body, membership)
+            .unwrap();
+        let ack = seat
+            .publish(body, activation)
+            .unwrap_or_else(|_| panic!("the exact target seat publishes the original body"));
+        migration.finish_arrival_transfer(None).unwrap();
+        fixture
+            .store
+            .commit_migration(source, ack)
+            .unwrap_or_else(|_| panic!("actual target installation retires the placeholder"));
+        assert!(fixture.store.observe(&moving).unwrap().is_none());
+        assert!(fixture.store.dequeue().unwrap().is_none());
+        let address = target.observe(&moving).unwrap().unwrap();
+        assert_eq!(
+            &**target.arena[address.slot.index()].body.as_ref().unwrap() as *const ResidentBody,
+            original_body
+        );
+        let lease = target.dequeue().unwrap().unwrap();
+        assert_eq!(lease.process().pid, moving);
+        lease.finish_parked();
     }
 
     #[cfg(feature = "beam")]
