@@ -29,11 +29,11 @@ mod float_fmt;
 mod fun_kind;
 mod identity;
 mod magic;
-mod migration_term_family;
 mod native_resource;
 #[allow(dead_code)]
 mod otp_hamt;
 pub mod resource;
+mod term_family;
 mod vm_identity;
 
 /// The fixnum (small-integer) tag scheme used by the JIT.
@@ -210,7 +210,6 @@ pub use identity::{
     next_ref_counter, ref_counter_words, ref_counter_words_with_thread_id,
 };
 pub use magic::{MagicPayload, MagicReferenceRecovery, MagicReferenceSaveError};
-pub use migration_term_family::{MigrationTermFamily, OwnerDescriptorFamilyCode};
 #[doc(hidden)]
 pub use native_resource::{
     NativeResourceAllocationLease, NativeResourceAllocationManifest, NativeResourceBinaryLease,
@@ -224,6 +223,7 @@ pub use otp_hamt::{
 #[doc(hidden)]
 pub use otp_hamt::{exact_hash_atom, exact_hash_atom_tuple3};
 pub use resource::{ErasedResource, ResourceRef};
+pub use term_family::{OwnerDescriptorFamilyCode, TermFamily};
 #[doc(hidden)]
 pub use vm_identity::{
     ExternalNodeLease, IdentityClassificationError, LocalTextRef, LocalTextRefError,

@@ -71,8 +71,8 @@ use crate::binary_storage::{
     arm_active_writable_allocation_fault, arm_prepared_owner_allocation_fault,
 };
 use crate::{
-    AtomIndex, FunKind, MagicPayload, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port,
-    Ref, ResourceRef, VmIdentityDomain,
+    AtomIndex, FunKind, MagicPayload, OwnerDescriptorFamilyCode, Pid, Port, Ref, ResourceRef,
+    TermFamily, VmIdentityDomain,
 };
 use crate::{BinaryBuilder, BuildError, BuildFlags};
 
@@ -1531,70 +1531,62 @@ enum B5FamilyAdmission {
     ResidentDescriptor(DescriptorRecordKind),
 }
 
-const fn b5_family_admission(family: MigrationTermFamily) -> B5FamilyAdmission {
+const fn b5_family_admission(family: TermFamily) -> B5FamilyAdmission {
     match family {
-        MigrationTermFamily::Immediate => B5FamilyAdmission::Immediate,
-        MigrationTermFamily::Cons => B5FamilyAdmission::DirectCons,
-        MigrationTermFamily::BigInt => {
+        TermFamily::Immediate => B5FamilyAdmission::Immediate,
+        TermFamily::Cons => B5FamilyAdmission::DirectCons,
+        TermFamily::BigInt => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt)
         }
-        MigrationTermFamily::Float => {
+        TermFamily::Float => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFloat)
         }
-        MigrationTermFamily::Ref => {
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef)
-        }
-        MigrationTermFamily::MagicRef => {
+        TermFamily::Ref => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef),
+        TermFamily::MagicRef => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef)
         }
-        MigrationTermFamily::Fun => {
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFun)
-        }
-        MigrationTermFamily::Port => {
+        TermFamily::Fun => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFun),
+        TermFamily::Port => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort)
         }
-        MigrationTermFamily::Resource => {
+        TermFamily::Resource => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentResource)
         }
-        MigrationTermFamily::Pid => {
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid)
-        }
-        MigrationTermFamily::Tuple => B5FamilyAdmission::DirectTuple,
-        MigrationTermFamily::FlatMap => {
+        TermFamily::Pid => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
+        TermFamily::Tuple => B5FamilyAdmission::DirectTuple,
+        TermFamily::FlatMap => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap)
         }
-        MigrationTermFamily::HamtMap => {
+        TermFamily::HamtMap => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap)
         }
-        MigrationTermFamily::Binary | MigrationTermFamily::BitBinary => {
-            B5FamilyAdmission::DirectBinaryWindow
-        }
-        MigrationTermFamily::MatchContext => {
+        TermFamily::Binary | TermFamily::BitBinary => B5FamilyAdmission::DirectBinaryWindow,
+        TermFamily::MatchContext => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMatchContext)
         }
-        MigrationTermFamily::NativeRecord => {
+        TermFamily::NativeRecord => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentNativeRecord)
         }
     }
 }
 
-const fn object_family(kind: ObjectKind) -> MigrationTermFamily {
+const fn object_family(kind: ObjectKind) -> TermFamily {
     match kind {
-        ObjectKind::Tuple => MigrationTermFamily::Tuple,
-        ObjectKind::Float => MigrationTermFamily::Float,
-        ObjectKind::BigInt => MigrationTermFamily::BigInt,
-        ObjectKind::Ref => MigrationTermFamily::Ref,
-        ObjectKind::MagicRef => MigrationTermFamily::MagicRef,
-        ObjectKind::Fun => MigrationTermFamily::Fun,
-        ObjectKind::Port => MigrationTermFamily::Port,
-        ObjectKind::Resource => MigrationTermFamily::Resource,
-        ObjectKind::Pid => MigrationTermFamily::Pid,
-        ObjectKind::FlatMap => MigrationTermFamily::FlatMap,
-        ObjectKind::HamtMap => MigrationTermFamily::HamtMap,
-        ObjectKind::Binary => MigrationTermFamily::Binary,
-        ObjectKind::BitBinary => MigrationTermFamily::BitBinary,
-        ObjectKind::MatchContext => MigrationTermFamily::MatchContext,
-        ObjectKind::NativeRecord => MigrationTermFamily::NativeRecord,
+        ObjectKind::Tuple => TermFamily::Tuple,
+        ObjectKind::Float => TermFamily::Float,
+        ObjectKind::BigInt => TermFamily::BigInt,
+        ObjectKind::Ref => TermFamily::Ref,
+        ObjectKind::MagicRef => TermFamily::MagicRef,
+        ObjectKind::Fun => TermFamily::Fun,
+        ObjectKind::Port => TermFamily::Port,
+        ObjectKind::Resource => TermFamily::Resource,
+        ObjectKind::Pid => TermFamily::Pid,
+        ObjectKind::FlatMap => TermFamily::FlatMap,
+        ObjectKind::HamtMap => TermFamily::HamtMap,
+        ObjectKind::Binary => TermFamily::Binary,
+        ObjectKind::BitBinary => TermFamily::BitBinary,
+        ObjectKind::MatchContext => TermFamily::MatchContext,
+        ObjectKind::NativeRecord => TermFamily::NativeRecord,
     }
 }
 
@@ -20970,7 +20962,7 @@ pub enum RegionSetFragmentDetachRejection {
     /// A checked representation bound was exceeded.
     Capacity,
     /// The current bounded inverse copier does not yet admit this term family.
-    UnsupportedFamily(MigrationTermFamily),
+    UnsupportedFamily(TermFamily),
     /// One source term could not be represented as canonical Fragment storage.
     Word(FragmentStorageWordError),
     /// Structural sealing rejected the unpublished inverse-copy candidate.
@@ -24068,7 +24060,7 @@ enum B5RelocationRejection {
     DirectFamilyRequiresDescriptor {
         space: DirectSpace,
         index: usize,
-        family: MigrationTermFamily,
+        family: TermFamily,
         descriptor: DescriptorRecordKind,
     },
     InvalidDirectStart {
@@ -54623,22 +54615,22 @@ impl RegionSetFragmentDetachSession {
     }
 }
 
-fn detach_descriptor_family(kind: DescriptorRecordKind) -> MigrationTermFamily {
+fn detach_descriptor_family(kind: DescriptorRecordKind) -> TermFamily {
     match kind {
-        DescriptorRecordKind::ResidentBigInt => MigrationTermFamily::BigInt,
-        DescriptorRecordKind::ResidentFloat => MigrationTermFamily::Float,
-        DescriptorRecordKind::ResidentRef => MigrationTermFamily::Ref,
-        DescriptorRecordKind::ResidentMagicRef => MigrationTermFamily::MagicRef,
-        DescriptorRecordKind::ResidentFun => MigrationTermFamily::Fun,
-        DescriptorRecordKind::ResidentPort => MigrationTermFamily::Port,
-        DescriptorRecordKind::ResidentResource => MigrationTermFamily::Resource,
-        DescriptorRecordKind::ResidentPid => MigrationTermFamily::Pid,
-        DescriptorRecordKind::ResidentFlatMap => MigrationTermFamily::FlatMap,
-        DescriptorRecordKind::HamtMap => MigrationTermFamily::HamtMap,
-        DescriptorRecordKind::ResidentMapOrigin => MigrationTermFamily::HamtMap,
-        DescriptorRecordKind::ResidentBinaryLease => MigrationTermFamily::Binary,
-        DescriptorRecordKind::ResidentMatchContext => MigrationTermFamily::MatchContext,
-        DescriptorRecordKind::ResidentNativeRecord => MigrationTermFamily::NativeRecord,
+        DescriptorRecordKind::ResidentBigInt => TermFamily::BigInt,
+        DescriptorRecordKind::ResidentFloat => TermFamily::Float,
+        DescriptorRecordKind::ResidentRef => TermFamily::Ref,
+        DescriptorRecordKind::ResidentMagicRef => TermFamily::MagicRef,
+        DescriptorRecordKind::ResidentFun => TermFamily::Fun,
+        DescriptorRecordKind::ResidentPort => TermFamily::Port,
+        DescriptorRecordKind::ResidentResource => TermFamily::Resource,
+        DescriptorRecordKind::ResidentPid => TermFamily::Pid,
+        DescriptorRecordKind::ResidentFlatMap => TermFamily::FlatMap,
+        DescriptorRecordKind::HamtMap => TermFamily::HamtMap,
+        DescriptorRecordKind::ResidentMapOrigin => TermFamily::HamtMap,
+        DescriptorRecordKind::ResidentBinaryLease => TermFamily::Binary,
+        DescriptorRecordKind::ResidentMatchContext => TermFamily::MatchContext,
+        DescriptorRecordKind::ResidentNativeRecord => TermFamily::NativeRecord,
     }
 }
 
@@ -57111,7 +57103,7 @@ fn seal_region_set_detach_traversal(
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::Nil => {
                 return Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                    MigrationTermFamily::Immediate,
+                    TermFamily::Immediate,
                 ));
             }
         };
@@ -64988,7 +64980,7 @@ mod tests {
                 .owner
                 .detach_fragment_root_batch(&domain.lease, &[external_word(3)])
                 .unwrap_err(),
-            RegionSetFragmentDetachRejection::UnsupportedFamily(MigrationTermFamily::MatchContext,)
+            RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::MatchContext,)
         );
         assert_eq!(owner_projection_state(&fixture.owner), source_before);
 
@@ -76035,7 +76027,7 @@ mod tests {
     #[test]
     fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
         assert_eq!(
-            MigrationTermFamily::ALL.map(b5_family_admission),
+            TermFamily::ALL.map(b5_family_admission),
             [
                 B5FamilyAdmission::Immediate,
                 B5FamilyAdmission::DirectCons,
@@ -91465,7 +91457,7 @@ mod tests {
             B5RelocationRejection::DirectFamilyRequiresDescriptor {
                 space: DirectSpace::Young,
                 index: 0,
-                family: MigrationTermFamily::Float,
+                family: TermFamily::Float,
                 descriptor: DescriptorRecordKind::ResidentFloat,
             }
         ));
@@ -91504,62 +91496,62 @@ mod tests {
         for (kind, family, descriptor) in [
             (
                 ObjectKind::BigInt,
-                MigrationTermFamily::BigInt,
+                TermFamily::BigInt,
                 DescriptorRecordKind::ResidentBigInt,
             ),
             (
                 ObjectKind::Float,
-                MigrationTermFamily::Float,
+                TermFamily::Float,
                 DescriptorRecordKind::ResidentFloat,
             ),
             (
                 ObjectKind::Ref,
-                MigrationTermFamily::Ref,
+                TermFamily::Ref,
                 DescriptorRecordKind::ResidentRef,
             ),
             (
                 ObjectKind::MagicRef,
-                MigrationTermFamily::MagicRef,
+                TermFamily::MagicRef,
                 DescriptorRecordKind::ResidentMagicRef,
             ),
             (
                 ObjectKind::Fun,
-                MigrationTermFamily::Fun,
+                TermFamily::Fun,
                 DescriptorRecordKind::ResidentFun,
             ),
             (
                 ObjectKind::Port,
-                MigrationTermFamily::Port,
+                TermFamily::Port,
                 DescriptorRecordKind::ResidentPort,
             ),
             (
                 ObjectKind::Resource,
-                MigrationTermFamily::Resource,
+                TermFamily::Resource,
                 DescriptorRecordKind::ResidentResource,
             ),
             (
                 ObjectKind::Pid,
-                MigrationTermFamily::Pid,
+                TermFamily::Pid,
                 DescriptorRecordKind::ResidentPid,
             ),
             (
                 ObjectKind::FlatMap,
-                MigrationTermFamily::FlatMap,
+                TermFamily::FlatMap,
                 DescriptorRecordKind::ResidentFlatMap,
             ),
             (
                 ObjectKind::HamtMap,
-                MigrationTermFamily::HamtMap,
+                TermFamily::HamtMap,
                 DescriptorRecordKind::ResidentFlatMap,
             ),
             (
                 ObjectKind::MatchContext,
-                MigrationTermFamily::MatchContext,
+                TermFamily::MatchContext,
                 DescriptorRecordKind::ResidentMatchContext,
             ),
             (
                 ObjectKind::NativeRecord,
-                MigrationTermFamily::NativeRecord,
+                TermFamily::NativeRecord,
                 DescriptorRecordKind::ResidentNativeRecord,
             ),
         ] {

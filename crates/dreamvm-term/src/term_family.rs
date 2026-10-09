@@ -1,6 +1,6 @@
 //! Closed term-family metadata used by the selected B5 storage kernel.
 //!
-//! This module owns no term, child slot, manifest, or migration adapter. Its
+//! This module owns no term, child slot, manifest, or conversion adapter. Its
 //! enums only keep the selected B5 family's exhaustive admission mapping and
 //! descriptor record codes in one place.
 
@@ -12,7 +12,7 @@ const OWNER_DESCRIPTOR_FAMILY_DESIGN_ANCHOR: &str = "owner-descriptor-families-v
 /// `Immediate` is deliberately separate because its word owns no storage.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MigrationTermFamily {
+pub enum TermFamily {
     /// Small integer, atom, nil, or the internal non-value sentinel.
     Immediate,
     /// Cons cell.
@@ -49,7 +49,7 @@ pub enum MigrationTermFamily {
     NativeRecord,
 }
 
-impl MigrationTermFamily {
+impl TermFamily {
     /// Every family in stable B5 admission order.
     pub const ALL: [Self; 17] = [
         Self::Immediate,
@@ -183,11 +183,11 @@ mod tests {
             .map(OwnerDescriptorFamilyCode::code)
             .collect::<Vec<_>>();
         assert_eq!(codes, (0x80_u8..=0x8f).collect::<Vec<_>>());
-        assert_eq!(MigrationTermFamily::Immediate.owner_descriptor_code(), None);
+        assert_eq!(TermFamily::Immediate.owner_descriptor_code(), None);
 
-        let families = MigrationTermFamily::ALL
+        let families = TermFamily::ALL
             .into_iter()
-            .filter(|family| *family != MigrationTermFamily::Immediate)
+            .filter(|family| *family != TermFamily::Immediate)
             .collect::<Vec<_>>();
         assert_eq!(families.len(), OwnerDescriptorFamilyCode::ALL.len());
         for (family, code) in families.into_iter().zip(OwnerDescriptorFamilyCode::ALL) {
