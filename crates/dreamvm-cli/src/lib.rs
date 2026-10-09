@@ -62,37 +62,13 @@
 #[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
 compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
 
-#[cfg(all(
-    feature = "alloc-mimalloc",
-    not(feature = "allocation-origin-candidate")
-))]
+#[cfg(feature = "alloc-mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(all(
-    feature = "alloc-jemalloc",
-    not(feature = "allocation-origin-candidate")
-))]
+#[cfg(feature = "alloc-jemalloc")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-// Private CPU qualification does not certify contexts or enable memory queries.
-#[cfg(all(feature = "allocation-origin-candidate", feature = "alloc-mimalloc"))]
-#[global_allocator]
-static GLOBAL: dreamvm_alloc::Allocator<mimalloc::MiMalloc> =
-    dreamvm_alloc::Allocator::from_allocator(mimalloc::MiMalloc);
-
-#[cfg(all(feature = "allocation-origin-candidate", feature = "alloc-jemalloc"))]
-#[global_allocator]
-static GLOBAL: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
-    dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
-
-#[cfg(all(
-    feature = "allocation-origin-candidate",
-    not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))
-))]
-#[global_allocator]
-static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};

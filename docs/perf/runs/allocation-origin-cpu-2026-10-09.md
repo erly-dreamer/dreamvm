@@ -76,3 +76,26 @@ self time to index admission and removal, and 4.8% to origin capture. Address
 sharding no longer appears above the profile's one percent display threshold.
 These samples locate remaining callback work; they do not prove a precise cost
 split or justify removing required final-release accounting.
+
+## Release execution after Host resize forwarding
+
+The next frozen installation includes direct backend resize for untracked Host
+backing. Its actual-provider regression and strict-provenance Miri pass. A new
+matched release pair uses the default optimized release profile, the same
+jemalloc backend, host, affinity, scheduler count, warm cache, fixture and
+inputs. An initial pair warms execution before the interleaved measured pairs.
+Every result is `1562`; raw counters and binaries remain outside Git.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User CPU time | 2991.68 ms | 3387.20 ms | 13.22% |
+| User cycles | 15,059,543,135 | 17,072,070,294 | 13.36% |
+| User instructions | 32,115,660,730 | 35,874,907,133 | 11.71% |
+
+Baseline measured CPU spans 2968.19 to 3025.59 ms and observer CPU spans 3380.48
+to 3416.34 ms. All pairs exceed the gate. Release execution therefore also
+rejects global installation. Stop this attempt without building another
+test-profile packet or activating the query. Remove its private installation
+feature. The Host resize correction preserves the backend contract, but this
+workload establishes no acceptable whole-provider overhead. Earlier results
+use different executable classes and cannot establish a cross-profile gain.

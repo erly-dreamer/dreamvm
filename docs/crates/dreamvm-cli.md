@@ -1,16 +1,10 @@
 # `dreamvm-cli`
 
-Ordinary allocator installation remains unwrapped. Both private origin
+Ordinary allocator installation remains unwrapped. The private origin
 installation attempts miss the CPU gate and are deleted. Runtime context joins
 and the corrected safe address hash remain in place; the selected library
 provider has no global installation. Memory query activation stays closed.
 See the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
-
-A renewed private direct default-off `allocation-origin-candidate` wraps the
-same backend for matched release and test-profile CPU qualification after the
-Host resize correction. It enables neither context certification nor memory
-queries, and is removed after the bounded decision. Earlier rejections remain
-valid for their measured executable classes.
 
 Layer: 9
 
