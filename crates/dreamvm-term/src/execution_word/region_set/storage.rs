@@ -73403,6 +73403,7 @@ mod tests {
         .unwrap();
         let source = LiveB5Source::open(&owner).unwrap();
         let before = source.descriptor;
+        let before_base = source.base;
         let young = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
@@ -73424,8 +73425,11 @@ mod tests {
         };
         let after = LiveB5Source::open(&success.owner).unwrap();
         assert_eq!(success.existing_roots.len(), 3);
-        assert_ne!(success.existing_roots[0], young);
-        assert_ne!(success.existing_roots[1], old);
+        // The ordinary same-VM tuple fits the already vacant tail. Publishing
+        // it must preserve both the original backing and every retained root.
+        assert_eq!(after.base, before_base);
+        assert_eq!(success.existing_roots[0], young);
+        assert_eq!(success.existing_roots[1], old);
         assert_eq!(success.existing_roots[2], cold);
         assert!(after.descriptor.young_capacity >= before.young_capacity);
         assert_eq!(after.descriptor.old_capacity, before.old_capacity);
