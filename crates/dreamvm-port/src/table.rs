@@ -1738,7 +1738,7 @@ pub struct PreparedOwnedPortCommand {
     port: DreamPort,
     attributed: Option<DreamPid>,
     suspended: bool,
-    write: crate::port::PreparedSelectedPortWrite,
+    write: PreparedOwnedPortWrite,
 }
 
 impl PreparedOwnedPortCommand {
@@ -1752,8 +1752,11 @@ impl PreparedOwnedPortCommand {
     ///
     /// # Panics
     /// Panics if the original completion was already withdrawn.
-    pub fn take_trap(&mut self) -> dreamvm_error::TrapFuture {
-        self.write.take_trap()
+    pub fn take_trap(&mut self) -> Option<dreamvm_error::TrapFuture> {
+        match &mut self.write {
+            PreparedOwnedPortWrite::Awaited(write) => Some(write.take_trap()),
+            PreparedOwnedPortWrite::Accepted(_) => None,
+        }
     }
 
     /// Preserve the single original busy snapshot.
@@ -1763,7 +1766,7 @@ impl PreparedOwnedPortCommand {
     }
 
     /// Release the original admitted worker against its unchanged Home table.
-    pub fn commit(self, table: &mut PortTable) -> SelectedPortRetirement {
+    pub fn commit(self, table: &mut PortTable) -> (bool, SelectedPortRetirement) {
         let Self {
             port,
             attributed,
@@ -1773,7 +1776,14 @@ impl PreparedOwnedPortCommand {
         if suspended && let Some(pid) = attributed {
             table.record_busy_suspend(pid, port);
         }
-        write.commit()
+        match write {
+            PreparedOwnedPortWrite::Awaited(write) => (true, write.commit()),
+            PreparedOwnedPortWrite::Accepted(write) => {
+                let outcome = write.commit_contained();
+                let delivered = outcome.delivered;
+                (delivered, SelectedPortRetirement::accepted_command(outcome))
+            }
+        }
     }
 
     /// Retire the dormant original command outside table and resident loans.
@@ -1787,8 +1797,16 @@ impl PreparedOwnedPortCommand {
             suspended: _,
             write,
         } = self;
-        write.retire()
+        match write {
+            PreparedOwnedPortWrite::Awaited(write) => write.retire(),
+            PreparedOwnedPortWrite::Accepted(write) => write.retire(),
+        }
     }
+}
+
+enum PreparedOwnedPortWrite {
+    Awaited(crate::port::PreparedSelectedPortWrite),
+    Accepted(crate::port::PreparedSelectedTraceOsWrite),
 }
 
 /// Actual installed flat output callback, retained on its original Home request.
@@ -2374,7 +2392,7 @@ impl PreparedPortCommand<'_> {
             port,
             attributed,
             suspended,
-            write,
+            write: PreparedOwnedPortWrite::Awaited(write),
         }
     }
 
@@ -2415,9 +2433,10 @@ impl PreparedPortCommand<'_> {
             port,
             attributed,
             suspended,
-            write,
+            write: PreparedOwnedPortWrite::Awaited(write),
         }
         .commit(table)
+        .1
     }
 }
 
@@ -3103,6 +3122,7 @@ enum SelectedPortDriverRetirement {
     IpCommandFrame(crate::ip_tracer::PreparedEncodedIpTrace),
     RefusedCommandStart(crate::port::SelectedPortWriteStart),
     DormantCommand(crate::port::PreparedSelectedPortWrite),
+    AcceptedCommand(SelectedTracePortCommitOutcome),
 }
 
 impl SelectedPortDriverRetirement {
@@ -3124,6 +3144,7 @@ impl SelectedPortDriverRetirement {
             }
             Self::RefusedCommandStart(source) => source.retire(),
             Self::DormantCommand(source) => source.retire(),
+            Self::AcceptedCommand(source) => source.retire(),
             Self::IpCommandFrame(frame) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(frame)))
             }
@@ -3148,6 +3169,18 @@ impl SelectedPortDriverRetirement {
 }
 
 impl SelectedPortRetirement {
+    fn accepted_command(source: SelectedTracePortCommitOutcome) -> Self {
+        Self {
+            driver_retirement: Some(SelectedPortDriverRetirement::AcceptedCommand(source)),
+            closing_name_route: None,
+            port_data: None,
+            classic_resource: None,
+            close_incident: None,
+            observer_incident: None,
+            observer_activity: None,
+        }
+    }
+
     fn classic_accept_preparation(source: ClassicAcceptPreparation) -> Self {
         Self {
             driver_retirement: Some(SelectedPortDriverRetirement::ClassicAcceptPreparation(
@@ -7227,6 +7260,7 @@ impl PortTable {
         port: &DreamPort,
         bytes: &[u8],
         policy: crate::ResidentPortCommandPolicy,
+        bang: bool,
     ) -> Result<Option<SelectedFlatPortCommandDriver>, crate::ResidentPortCommandError> {
         use crate::ResidentPortCommandError as Error;
         let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
@@ -7255,6 +7289,22 @@ impl PortTable {
             .try_reserve_exact(bytes.len())
             .map_err(|_| Error::SystemLimit)?;
         owned.extend_from_slice(bytes);
+        if bang && !already_busy {
+            let write = port_object
+                .prepare_selected_trace_write(owned)
+                .map_err(|(error, _)| match error {
+                    crate::SelectedPortWriteError::Badarg => Error::Badarg,
+                    crate::SelectedPortWriteError::SystemLimit => Error::SystemLimit,
+                })?;
+            commands.push(PreparedOwnedPortCommand {
+                port: port.clone(),
+                attributed: dreamvm_resources::async_bif::current_pid(),
+                suspended: false,
+                write: PreparedOwnedPortWrite::Accepted(write),
+            });
+            return Ok(Some(SelectedFlatPortCommandDriver::Os(commands)));
+        }
+
         match self.prepare_os_command_with_busy_snapshot(port, owned, already_busy)? {
             SelectedPortCommandPreparation::Busy => Ok(None),
             SelectedPortCommandPreparation::Prepared(command) => {

@@ -5882,14 +5882,24 @@ impl Scheduler {
                 assert!(commands.is_empty(), "one original command source seat");
                 let future = prepared.take_trap();
                 let suspended = prepared.suspended();
-                let plan = Ok(Plan::Write {
-                    outcome: dreamvm_port::SelectedPortWriteOutcome::Command(
-                        dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future),
+                let (delivered, sources) = prepared.commit(&mut self.io.port_table);
+                let outcome = match future {
+                    Some(future) => {
+                        dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future)
+                    }
+                    None => dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
+                        if delivered {
+                            dreamvm_port::PortWriteCompletion::Success
+                        } else {
+                            dreamvm_port::PortWriteCompletion::Error
+                        },
                     ),
+                };
+                let plan = Ok(Plan::Write {
+                    outcome: dreamvm_port::SelectedPortWriteOutcome::Command(outcome),
                     suspended,
                     return_role,
                 });
-                let sources = prepared.commit(&mut self.io.port_table);
                 crate::process_kernel::retain_first_panic(sources.retire(), &mut incident);
                 plan
             }
@@ -6238,7 +6248,7 @@ impl Scheduler {
                         let driver = match self
                             .io
                             .port_table
-                            .prepare_flat_port_command(port, &decoded, policy)
+                            .prepare_flat_port_command(port, &decoded, policy, bang)
                         {
                             Ok(Some(driver)) => driver,
                             Ok(None) => {

@@ -153,6 +153,10 @@ the dormant OS worker starts or the RAM/IP driver body parses the retained
 bytes. RAM/IP preparation refusal restores that same phase without repeating
 RECEIVE; accepted completion owns the original result and first incident.
 Incapable driver rows and busy `nosuspend` commands admit no fabricated event.
+The original bang purpose selects an accepted idle OS write at preparation;
+its Home callback releases the dormant worker once and publishes an immediate
+receipt. Only an already-busy bang retains the completion trap, so the next
+command can observe actual queue pressure instead of waiting for pipe flush.
 Public masks remain held pending the remaining trace producer acceptance.
 
 

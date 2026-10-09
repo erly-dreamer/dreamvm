@@ -30,16 +30,23 @@ Direct consumer and real callback evidence remain open. Public trace masks
 remain held.
 
 Flat command admission preserves the original OS busy snapshot and dormant
-worker when releasing the preparation's table loan. The owned command remains
-in one operation-admitted cold source seat through its Home input callback;
-`nosuspend` refusal admits no RECEIVE event. RAM and IP driver decoding stays
-after RECEIVE, preserving the callback's original failure ordering. Observer
-activation is contained independently from the accepted RAM/IP body and OS
-start-latch publication, so an observer incident cannot discard that body.
-The same existing retirement carrier retains the original observer, refused
-start or unpublished dormant worker until table and resident loans end. No
-additional inline retirement fields or event queue are introduced.
-Linked inet rows without an output callback remain incapable targets.
+worker when releasing the preparation's table loan. An idle bang command
+uses the original detached start-latch worker and returns its accepted
+receipt without awaiting pipe flush. Already-busy bang commands retain the
+original completion trap and busy-suspend attribution, as in OTP io.c port
+output. The same owned command seat retains either dormant source until
+callback admission; refused start sources retire through the existing
+carrier. The owned command remains in one operation-admitted cold source
+seat through its Home input callback; `nosuspend` refusal admits no RECEIVE
+event. RAM and IP driver decoding stays after RECEIVE, preserving the
+callback's original failure ordering. Observer activation is contained
+independently from the accepted RAM/IP body and OS start-latch publication,
+so an observer incident cannot discard that body. The same existing
+retirement carrier retains the original observer, refused start or
+unpublished dormant worker until table and resident loans end. No additional
+inline retirement fields or event queue are introduced. Linked inet rows
+without an output callback remain incapable targets.
+
 
 
 The original shared Live index retains each original full Port and its actual
