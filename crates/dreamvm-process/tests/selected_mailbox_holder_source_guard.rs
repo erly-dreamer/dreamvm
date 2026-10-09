@@ -154,7 +154,7 @@ fn scheduler_built_message_reserves_exact_shape_before_install() {
     assert!(reservation.contains("credit: ResidentInboxPublicationCredit"));
     assert!(reservation.contains("token: InboxMessageTokenPurpose"));
     assert!(reservation.contains("root_count: usize"));
-    for forbidden in ["Term", "OffHeapTerm", "ExecutionWord", "Vec<"] {
+    for forbidden in ["Term", "ExecutionWord", "Vec<"] {
         assert!(!reservation.contains(forbidden));
     }
 

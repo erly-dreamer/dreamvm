@@ -1521,7 +1521,7 @@ pub enum ResidentPortBang {
 
 /// One complete selected lexical port call.
 ///
-/// This protocol contains no `Term`, `OffHeapTerm`, execution word, raw word,
+/// This protocol contains no execution word, unqualified raw word,
 /// or table borrow. `Close` and `Exit` are only decoded intentions; the upper
 /// settlement frame must keep `PreparedPortClose<'_>` borrowed from the exact
 /// `PortTable` until commit.

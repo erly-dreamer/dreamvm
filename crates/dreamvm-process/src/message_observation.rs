@@ -245,17 +245,17 @@ impl MessageSnapshot {
             .fold(0, u64::saturating_add)
     }
 
-    /// Payload `Term::copy_into` calls made for the observed send path.
+    /// Payload copies recorded at resident mailbox admission.
     pub const fn payload_copy_operations(self) -> u64 {
         self.payload_copy_operations
     }
 
-    /// Live sequence-token label `Term::copy_into` calls made with a payload.
+    /// Sequence-token label copies recorded with a resident payload.
     pub const fn token_label_copy_operations(self) -> u64 {
         self.token_label_copy_operations
     }
 
-    /// `OffHeapTerm::detach` calls made for an observed transfer or I/O slot.
+    /// Detached payload admissions recorded at an observed I/O reply slot.
     pub const fn off_heap_detach_operations(self) -> u64 {
         self.off_heap_detach_operations
     }

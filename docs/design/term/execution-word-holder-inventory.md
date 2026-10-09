@@ -27,10 +27,11 @@ bridge on the path to the private `ExecutionWord`. It complements
 and the
 [term and heap migration design](term-heap-kernel-migration.md).
 
-The inventory records current code, not an assertion that the selected
-architecture is already integrated. A row leaves this file only when its old
-holder or bridge is deleted. If a holder remains but changes authority, update
-the row in the same commit.
+The selected production ownership law below describes current authority.
+Pre-cutover holder tables and implementation notes retain the deletion
+rationale as history; their old source paths and selectors are not live APIs.
+Current connected producer and consumer contracts are recorded in the
+production cutover inventory and owning crate scopes.
 
 The exact atomic Slice 5b code cut and its selected B5 physical disposition
 are recorded in the
@@ -67,14 +68,13 @@ covered by the durable holder or boundary that supplies them.
 
 The compile-time tripwires are:
 
-- [`Boxed`](../../../crates/dreamvm-term/src/tagged.rs), which exhaustively
-  names legacy owning-Term physical families, and `MigrationTermFamily`, which
-  exhaustively names the selected B5 admission families;
+- `MigrationTermFamily`, which exhaustively names the selected B5 admission
+  families; the old `Boxed` owning-term classifier is retired;
 - `RootCategory::ALL` and `RootInventory`, which classify process roots;
 - the exhaustive process, task, inbox, and timer owner splits used to build a
   `RootScope`;
-- the generated-native feature matrix, which rejects the legacy owning ABI
-  under term migration; and
+- the generated-native feature matrix, which checks the ordinary selected ABI;
+  and
 - the family and bridge tables below, which name deletion prerequisites.
 
 Adding a term-bearing field, detached owner, owner slot, manifest kind, native
@@ -84,13 +84,8 @@ exemption from this inventory.
 
 ## Current ownership law
 
-The current [`Term`](../../../crates/dreamvm-term/src/term.rs) is an eight-byte
-owning word. Its manual `Clone` and `Drop` dispatch through the tagged family.
-[`OffHeapTerm`](../../../crates/dreamvm-term/src/off_heap.rs) certifies a graph
-that was copied into detached storage and is safe for cross-thread ownership.
-Neither type is the selected execution-storage or Fragment endpoint.
-
-Under `execution-word-v1`, every running and stopped term slot instead holds a
+The old owning `Term`, generic `OffHeapTerm`, and migration selector are
+deleted. Every running and stopped term slot holds a
 private inert `Copy`, no-drop, `Send + Sync` `ExecutionWord`.
 `ObjectStorageWord` has the same inert auto-trait law. Neither word grants
 projection, provenance, lifetime, root, or mutation authority. One
@@ -99,7 +94,15 @@ spaces, attachments, descriptors, roots, and manifests. Fragments and exact
 literal owners own detached storage. A deferred family survives only in an
 owner-level descriptor.
 
-Current migration state stops before that physical join. Completed Slice 4
+The ordinary `ProcessHeap` embeds the sole B5 `RegionSetOwner`; the scheduler
+qualifies execution roots through `RootInventory` and the original `RunLease`.
+Canonical Fragment and named owners govern escaped values.
+
+## Historical precursor and holder dispositions
+
+The following notes retain the pre-cutover progression and deletion rationale.
+They do not describe current production admission, ownership, or selectors.
+The historical migration state stopped before that physical join. Completed Slice 4
 contains the private term-only owner core and its publication marker. The
 Slice-4 attachment carrier is deleted, along with its prototype direct spaces,
 lazy cold directory, guarded append-only attachment, borrowed projection, and
@@ -236,7 +239,7 @@ portable immediate or shared sealed Fragment root. `DetachedTerm` is a
 move-only portable immediate or unique sealed Fragment root. Neither is an
 execution holder or an `OffHeapTerm` wrapper.
 
-## Running and stopped execution holders
+## Historical running and stopped execution holders
 
 | Current holder | Current ownership and root law | Selected authority | Deletion or conversion prerequisite |
 | --- | --- | --- | --- |

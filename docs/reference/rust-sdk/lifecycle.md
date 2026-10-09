@@ -123,7 +123,7 @@ module as a canonical `Atom`, ready to compare or reuse without parsing display
 text. Match the variants and inspect or decode the returned term; display text
 is only a human-readable summary.
 
-In the selected term-kernel runtime, `ResolveError::ResultUnavailable` retains
+`ResolveError::ResultUnavailable` retains
 the exact result when bounded projection or capacity preparation fails before
 the value can be classified. It is distinct from `NotPid`.
 

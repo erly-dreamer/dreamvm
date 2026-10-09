@@ -81255,7 +81255,7 @@ impl LexicalOperandRef<'_> {
 /// The callback is higher-ranked, so neither owner-relative view can escape.
 /// Classification and scalar child projection allocate nothing. Complex
 /// comparison runs only through the Task-cold operand-local semantic workspace,
-/// never by broadening this view into `Term`, `OffHeapTerm`, or a raw word.
+/// without creating an owning value or exposing a raw word.
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
 fn with_lexical_operand<P: SchedulingPolicy, R>(

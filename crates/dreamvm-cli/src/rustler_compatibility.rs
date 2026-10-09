@@ -462,7 +462,7 @@ fn permanent_decline_ledger() -> Vec<LedgerItem> {
         LedgerItem {
             id: "handleless-owned-env",
             summary: "OwnedEnv and SavedTerm are incompatible with DREAM's explicit multi-VM ownership model.",
-            guidance: "Use an explicit Vm, Node, or ProcessHandle and detached OffHeapTerm values.",
+            guidance: "Use an explicit Vm, Node, or ProcessHandle and canonical OwnedTerm values.",
         },
         LedgerItem {
             id: "arbitrary-thread-send",

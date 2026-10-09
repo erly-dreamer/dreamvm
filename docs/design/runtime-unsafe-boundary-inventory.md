@@ -26,8 +26,11 @@ ownership to a binding, extends the legacy bridge until P4, or converts every
 route is superseded by this split.
 
 This is the C0 ledger for unsafe runtime seams that C1, C3, C4, and C5 must
-delete or recertify. It records current code, not permission to add unsafe
-code. Current measurements, Miri runs, and accepted ADRs do not certify a
+delete or recertify. Its pre-cutover records retain historical source evidence
+and deletion obligations, not permission to add unsafe code. U01-U04 and
+U06-U08 describe retired owning-term and arena seams; their source paths and
+feature defaults are historical. Current selected foundation authority is
+recorded in U05B and the owning term, GC, process, and scheduler scopes. Current measurements, Miri runs, and accepted ADRs do not certify a
 replacement operation. Every replacement performance-unsafe path must pass
 [ADR 0009](../decisions/0009-feature-gated-unsafe-performance.md) afresh before
 production adoption.
@@ -35,7 +38,7 @@ production adoption.
 This ledger deliberately does not repeat normal safe entry routes:
 
 - The [execution-word holder and detachment inventory](term/execution-word-holder-inventory.md)
-  owns ordinary `Term`, `OwnedTerm`, `OffHeapTerm`, message, task, and root
+  owns ordinary execution words, canonical owned values, message, task, and root
   holders. This page records only the unsafe kernels under those routes.
 - The integrated
   [process ingress and control frontier inventory](process/process-ingress-control-frontier-inventory.md)
@@ -88,7 +91,7 @@ separate process and OS sandbox would be required for hostile workloads.
 
 ## Term words, ownership, and regions
 
-### U01: current tagged-pointer and owning-word kernel
+### Retired U01: tagged-pointer and owning-word kernel
 
 Flags: `UNGATED`.
 
@@ -124,7 +127,7 @@ Flags: `UNGATED`.
   `deep_copy_word`), and
   `crates/dreamvm-term/Cargo.toml` (`default = []`).
 
-### U02: default cons slab pool and cross-thread reclamation
+### Retired U02: cons slab pool and cross-thread reclamation
 
 Flags: `UNGATED`, `INVERTED-GATE`.
 
@@ -162,7 +165,7 @@ Flags: `UNGATED`, `INVERTED-GATE`.
   "Default slab-backed cons pool", and
   [C4 cons arena](term/c4-cons-arena.md).
 
-### U03: detached `OffHeapTerm` thread-safety assertion
+### Retired U03: detached `OffHeapTerm` thread-safety assertion
 
 Flags: `UNGATED`.
 
@@ -194,7 +197,7 @@ Flags: `UNGATED`.
   `crates/dreamvm-term/src/lib.rs` (unconditional `off_heap` module), and
   `crates/dreamvm-term/Cargo.toml`.
 
-### U04: legacy process arena, TLS installation, and region kernel
+### Retired U04: process arena, TLS installation, and region kernel
 
 Flags: `GATED`.
 

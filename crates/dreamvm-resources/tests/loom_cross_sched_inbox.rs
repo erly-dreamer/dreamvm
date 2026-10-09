@@ -47,8 +47,10 @@
 
 #![cfg(loom)]
 
-use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
-use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
+use dreamvm_resources::cross_sched::{
+    Channel, CrossSchedSignal, OwnedMessageEnvelope, SelectedMessageFrom, StagedToken,
+};
+use dreamvm_term::{OwnedTerm, Pid};
 
 /// Construct a minimal `Pid` for test use. Loom executes no BEAM bytecode, so
 /// any syntactically-valid pid is fine.
@@ -57,14 +59,17 @@ fn test_pid(serial: u32) -> Pid {
     Pid::external(erly_symbols::Pid::new(node, serial, 0, 0))
 }
 
-/// A `Send` signal whose `msg` term is the integer `n`, so the drained order is
+/// A `Send` signal whose canonical payload is the integer `n`, so the drained order is
 /// observable.
 fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
     CrossSchedSignal::Send {
         target: test_pid(target),
-        msg: OffHeapTerm::detach(&Term::int(n)),
-        token: dreamvm_resources::cross_sched::StagedToken::Preserve,
-        priority: false,
+        message: OwnedMessageEnvelope::new(
+            OwnedTerm::portable_small(n).expect("small sequence marker"),
+            StagedToken::Preserve,
+            false,
+            SelectedMessageFrom::Process(test_pid(target)),
+        ),
     }
 }
 
@@ -72,10 +77,10 @@ fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
 /// marker), for FIFO assertions.
 fn send_payload(sig: &CrossSchedSignal) -> i64 {
     match sig {
-        CrossSchedSignal::Send { msg, .. } => match msg.view() {
-            ReprView::Int(i) => i,
-            other => panic!("expected Int payload, got {other:?}"),
-        },
+        CrossSchedSignal::Send { message, .. } => message
+            .payload()
+            .as_portable_small()
+            .expect("integer sequence marker"),
         other => panic!("expected Send signal, got {other:?}"),
     }
 }

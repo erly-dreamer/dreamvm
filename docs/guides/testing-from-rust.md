@@ -23,12 +23,12 @@ the code that ships. The companion guide for BEAM-side test suites is
 Load a compiled module and call one exported function:
 
 ```rust
-use dreamvm_test::{Term, Vm};
+use dreamvm_test::{OwnedTerm, Vm};
 
 let mut vm = Vm::new();
 let beam = std::fs::read("tests/fixtures/math.beam")?;
 vm.load_beam(&beam)?;
-let result = vm.call("math", "double", &[Term::int(21)])?;
+let result = vm.call("math", "double", &[OwnedTerm::portable_small(21).unwrap()])?;
 assert_eq!(vm.decode::<i64>(&result)?, 42);
 ```
 
@@ -66,7 +66,7 @@ vm.node().spawn_service_blocking(
 vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;
 
 let approved = vm.eval_erl("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
-assert_eq!(approved, Term::atom(atom("approve")));
+assert_eq!(approved.as_portable_atom(), Some(&atom("approve")));
 ```
 
 The Erlang module makes an ordinary `gen_server:call/2`; the process answering

@@ -51,18 +51,16 @@ during selected result consumption.
 ## Dispatch and result routing
 
 The handle and scheduler share a pending map keyed by a scheduler-wide token.
-The map keeps the move-only Tokio one-shot sender out of `HostOp`; the default
-runtime additionally keeps its `HostOp` carrier `Clone + Eq`.
+The map keeps the move-only Tokio one-shot sender out of `HostOp`. The
+ordinary runtime uses the selected source-owned request path.
 
 The request path is:
 
 - For selected MFA requests, compile ETF arguments into rootless semantic
   recipes before queueing. The scheduler builds at most one argument per
-  service pass and retains the exact source on refusal. The default runtime
-  converts those arguments into inherited `OffHeapTerm` values.
+  service pass and retains the exact source on refusal.
 - For selected fun requests, prepare rootless semantic recipes before queueing;
-  the scheduler builds the owned fun and arguments after admission. The default
-  runtime converts those ETF values directly into DREAM terms.
+  the scheduler builds the canonical owned fun and arguments after admission.
 - Insert the result sender into `NativeApplyPending` before queueing the host
   operation.
 - Queue `HostOp::ApplyMfaNative` or `HostOp::ApplyFunNative` with the token.

@@ -1,6 +1,13 @@
 # C4 cons-cell arena implementation playbook (the sieve lever)
 
-Status: LANDED + DEFAULT ON. The slab pool is the default cons path; the safe
+Status: Historical implementation playbook. The owning cons slab and arena
+collector described below are retired. The ordinary runtime uses the B5
+RegionSet and selected ProcessHeap collector; see
+[dreamvm-term](../../crates/dreamvm-term.md) and
+[dreamvm-gc](../../crates/dreamvm-gc.md). The following status and measurements
+record the original implementation, not current feature defaults.
+
+Historical status: LANDED + DEFAULT ON. The slab pool is the default cons path; the safe
 `Box` path is behind an opt-out `safe-cons-box` feature. The cross-thread
 teardown UAF that blocked the first default-on attempt (section 9) is RESOLVED:
 slab storage is now `Arc`-owned and live-cell-counted, so a slab outlives its

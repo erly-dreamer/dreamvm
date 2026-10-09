@@ -1747,7 +1747,7 @@ pending send after the sender collects without retaining a word into the
 sender's movable heap.
 
 A delayed distributed-spawn link outcome follows the same ownership rule. Its
-exit reason is an `OffHeapTerm`, because an abandoned request or a requester
+exit reason is an `OwnedTerm`, because an abandoned request or a requester
 exit can leave the action queued after the producing process heap collects or
 disappears. The node driver consumes that existing detached owner directly; it
 does not defer the detach until the queue is drained.
@@ -2152,9 +2152,9 @@ a producer handoff, scheduler-channel handoff, and queued distributed send all
 return before their distinct owners finish. Actual resident mailbox enqueues
 and I/O reply interceptions are separate counters. Mailbox enqueues carry the
 target's exact lifecycle-state bucket, with mailbox-eligible and ordinary I/O
-trap waits separated. Payload `copy_into`, live sequence-token label
-`copy_into`, and `OffHeapTerm::detach` calls are counted only at the observed
-legacy send-path call sites that actually invoke them. The selected coupled
+trap waits separated. Copy-operation counters record the actual resident
+mailbox admission and sequence-token label copy sites. They do not describe
+the retired owning-term conversion or detachment API. The selected coupled
 detachment path retains its own typed lifecycle evidence rather than being
 inferred from those copy counters. The counters do not inspect term contents
 or infer scheduler placement.

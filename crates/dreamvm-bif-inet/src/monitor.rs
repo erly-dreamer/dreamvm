@@ -284,7 +284,6 @@ mod selected_source_tests {
         assert!(envelope.contains("pub socket: ResourceRef"));
         assert!(envelope.contains("pub reason: OwnedTerm"));
         assert!(!envelope.contains("pub reason: Term"));
-        assert!(!envelope.contains("OffHeapTerm"));
         assert!(!envelope.contains("NativeMessageInbox"));
 
         let queue = source
@@ -296,7 +295,6 @@ mod selected_source_tests {
             .0;
         assert!(queue.contains("reason: reason.clone()"));
         assert!(queue.contains("state.pending_downs.push"));
-        assert!(!queue.contains("OffHeapTerm"));
         assert!(!queue.contains("detach"));
         assert!(!queue.contains("inbox.push"));
     }
