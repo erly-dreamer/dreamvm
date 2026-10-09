@@ -352,54 +352,41 @@ before interpreter replay. Repeated deopts eventually demote the region, which
 avoids spending compilation and guard cost on a shape that consistently misses
 the native path.
 
-### Memory and native stack
+### Historical memory and native-stack constraints
 
-Native execution uses the same process register banks and thread-local term
-arena as the interpreter. Garbage collection remains a slot-boundary activity;
-heap checks return to that boundary rather than collecting through the native
-ABI. Live values needed at a native yield or unwind boundary must be stored in
-process-owned roots or an explicit continuation record before returning.
+The following constraints describe the retired execution product; they do
+not expose a current generated entry or scheduler hook. Native execution used
+the same process register banks and thread-local term arena as the interpreter.
+Garbage collection remained a slot-boundary activity; heap checks returned to
+that boundary rather than collecting through the native ABI. Live values at
+a native yield or unwind boundary required process-owned roots or an explicit
+continuation record before returning.
 
-Recursive native execution is bounded in bursts and guarded by a native-stack
-headroom check. If the host stack is too low, execution falls back before a
-valid BEAM program can overflow the scheduler thread's machine stack.
+Recursive native execution was bounded in bursts and guarded by a native-stack
+headroom check. Low host-stack headroom forced fallback before a valid BEAM
+program could overflow the scheduler thread's machine stack.
 
 ### Unsafe boundary and compiler failure
 
-The crate selects the term heap kernel by default and builds without unsafe
-code. This profile omits the schedulerless owning-term `run_or_interpret` entry
-while retaining Cranelift IR lowering, object emission, and artifact
-inspection. Generated execution requires a later resident binding. The older
-owning-term profile can enable `unsafe-jit` for raw register access and
-transfer of control to generated machine code; that feature cannot coexist
-with the selected term heap kernel.
+The ordinary crate build forbids unsafe code and retains Cranelift IR
+lowering, object emission, and artifact inspection. It has no schedulerless
+owning-term entry, runtime helper address table, or callable native binding.
+Generated execution requires the later resident binding and execution-product
+cutover; object inspection does not activate it.
 
-The selected profile still lowers the pinned real `arith.beam` fixture and
-exercises object planning and inspection in the crate's compiler tests. The
-legacy interpreter-versus-JIT execution suites are excluded from the selected
-profile until generated execution has a resident binding. The former native
-execution benches and bit-match completion probe are retired with that
-owning-term entry; the selected profile retains the tool-only register-storage
-projection example.
+The `unsafe-jit` feature remains only as forwarding for object-inspection
+consumers. It supplies no generated execution entry and does not select an
+owning-term backend or the deleted `legacy-owning-term-abi` witness.
+`LegacyOwningAbi12` remains recognizable as historical artifact metadata and
+a typed unavailable execution product.
 
-Every `unsafe-jit` composition also selects the term crate's temporary
-`legacy-owning-term-abi` requirement. `CraneliftLeafJit` owns that zero-sized
-witness and lends it to the one raw invocation kernel used by dynamic and
-retained static entries. The term-kernel migration build rejects the witness
-globally. Cranelift IR lowering, object emission, and object inspection remain
-available because they do not enter generated text. See the
-[build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
-
-Cranelift construction and runtime binding use safe APIs. Generated code
-is placed in one contiguous arena reservation per compiler, sized under
-PC-rel32 reach, so colocated JIT-to-JIT calls cannot produce the relocation
-overflow that cranelift's finalize pass turns into a panic; host shim and
-libcall targets are non-colocated indirect calls and were never
-distance-limited. Module finalization is still not panic-safe upstream, so the
-crate keeps its catch at that boundary as a backstop: a caught panic marks the
-compiler unusable and execution falls back to the interpreter. A compiler is
-not reused after such a panic because Cranelift may have left its internal
-module in a partial state.
+Compiler tests lower the pinned real `arith.beam` fixture and exercise object
+planning and inspection. The old interpreter-versus-JIT execution suites,
+native execution benches, and bit-match completion probe are retired with
+the owning-term entry. The retained register-storage projection example is
+tool-only. Historical raw invocation evidence is recorded in the
+[build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md);
+it does not authorize current execution or an alternative runtime authority.
 
 ### Selected per-artifact ownership boundary
 
@@ -407,8 +394,9 @@ ADR 0044 assigns this crate the concrete mapping half of
 `TextArtifact`. P1 consumes one complete `StaticModuleArtifact` emitted by the
 existing generic `ObjectModule` adapter. The private loader is implemented in
 safe Rust and adds no unsafe feature. No caller or re-export reaches it, and it
-grants no authority from `unsafe-jit`, whose current default-on evidence covers
-only `LegacyPerHookBindingV1`.
+grants no publication or invocation authority from `unsafe-jit`. The retired
+`LegacyPerHookBindingV1` evidence is historical and selects no executable
+replacement.
 
 The loader requires the exact 64-bit little-endian x86_64 ELF target and joins
 the object to its manifest before mapping anything. A raw pass through the
