@@ -1001,7 +1001,16 @@ mod tests {
                     link_pairs: vec![],
                     local_monitors: vec![],
                 });
-            let _ = scheduler.run_one();
+        }
+        // One original cleanup retirement advances only one fanout cursor.
+        // Drive the existing FIFO until every Home acknowledges the new cohort.
+        for _ in 0..32 {
+            for scheduler in &mut set.schedulers {
+                let _ = scheduler.run_one();
+            }
+            if !set.schedulers[0].dist_spawn_cleanup_peer_quarantined(&peer) {
+                break;
+            }
         }
         assert!(!set.schedulers[0].dist_spawn_cleanup_peer_quarantined(&peer));
     }

@@ -11921,7 +11921,11 @@ async fn run_until_signal(
             // scheduler around them (see `maybe_pump_dial`). Default dials await
             // directly, unchanged.
             let pump = distribution.node().dials_via_epmd_module();
-            let quarantined = scheduler.dist_spawn_cleanup_quarantined_peers();
+            let quarantined: Vec<_> = scheduler
+                .dist_spawn_cleanup_quarantined_peers()
+                .into_iter()
+                .map(|(peer, _)| peer)
+                .collect();
             let eligible_seeds: Vec<_> = seeds
                 .iter()
                 .filter(|seed| !quarantined.contains(*seed))

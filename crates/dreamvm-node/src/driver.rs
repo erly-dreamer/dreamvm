@@ -3979,7 +3979,12 @@ async fn flush_dist_spawn_link(
                 deliver_noconnection_link_exit(&entry.requester, &entry.child, scheduler);
             }
             DetachedDistSpawnLinkOutcome::Exit(reason) => {
-                retire_selected_owned(reason);
+                if retire_selected_owned(reason) {
+                    tracing::error!(
+                        target: "dreamvm_node::dist_spawn_link",
+                        "displaced spawn link cleanup contains a retirement panic"
+                    );
+                }
             }
         }
         return;

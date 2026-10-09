@@ -102,7 +102,11 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
         "the reconnect fence remains armed until scheduler node-down application"
     );
 
-    let excluded = scheduler.dist_spawn_cleanup_quarantined_peers();
+    let excluded: Vec<_> = scheduler
+        .dist_spawn_cleanup_quarantined_peers()
+        .into_iter()
+        .map(|(peer, _)| peer)
+        .collect();
     let reconnect = node
         .reconnect_dropped_excluding(Instant::now(), &excluded)
         .await;
