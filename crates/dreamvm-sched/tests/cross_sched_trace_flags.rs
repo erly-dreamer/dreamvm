@@ -221,7 +221,15 @@ fn run_trace_fixture(
             }
         }
     }
-    panic!("trace caller did not return within 400 slots");
+    let snapshots = scheds
+        .iter_mut()
+        .enumerate()
+        .map(|(index, scheduler)| {
+            format!("scheduler {index}:\n{}", scheduler.render_process_snapshot())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    panic!("trace caller did not return within 400 slots\n{snapshots}");
 }
 
 /// The core repro: tracing a process homed on a sibling must report one match.
