@@ -104,6 +104,8 @@ static OS_CMD_TRAP_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/os_cmd_trap_
 // Public-MFA differential oracle for lists:min/max numeric representatives,
 // concat exception classes, and flatten/2 improper-tail preservation.
 static LISTS_PARITY_EDGES_BEAM: &[u8] = include_bytes!("../fixtures/lists_parity_edges.beam");
+// Structural allocator query and private error-frame differential.
+static MEMORY_QUERY_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/memory_query_parity.beam");
 // Remote-monitor differential on an unnamed node: external pid returns a ref
 // plus immediate noconnection, while {Name, RemoteNode} raises badarg.
 static SELECTED_MESH_MONITOR_BEAM: &[u8] = include_bytes!("../fixtures/selected_mesh_monitor.beam");
@@ -2220,6 +2222,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bounded_io_parity" => BOUNDED_IO_PARITY_BEAM,
         "os_cmd_trap_parity" => OS_CMD_TRAP_PARITY_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
+        "memory_query_parity" => MEMORY_QUERY_PARITY_BEAM,
         "remote_monitor_unnamed" => REMOTE_MONITOR_UNNAMED_BEAM,
         "selected_mesh_monitor" => SELECTED_MESH_MONITOR_BEAM,
         "removed_get_stacktrace_probe" => REMOVED_GET_STACKTRACE_PROBE_BEAM,
@@ -3127,6 +3130,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_monitor_down",
         "max_heap_size_offheap_mailbox",
         "meck_apply_fun_trap_test",
+        "memory_query_parity",
         "named_boot_probe",
         "native_app_env_facade_probe",
         "native_get_state_probe",
