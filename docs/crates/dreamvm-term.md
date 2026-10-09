@@ -1001,3 +1001,9 @@ Exact node connection epochs retain the original directory identity and qualify
 the reusable entry slot, nonwrapping entry generation and connection serial.
 They retain no active controller and grant no transport or root authority.
 The wrapping OTP-facing connection identifier is not an epoch.
+
+Transient-pin build preparation retains the checked contiguous suffix bounds
+of the complete root inventory instead of allocating an ordinal array. Root
+arity, overflow, source retention and ordered cohort qualification stay on
+the existing preparation path; arbitrary root maps retain their explicit
+ordinals. The fitting and moving writers consume the same prepared values.

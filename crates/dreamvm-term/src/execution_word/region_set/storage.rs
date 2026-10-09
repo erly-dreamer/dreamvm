@@ -19994,22 +19994,10 @@ impl PreparedTermBuildPlan {
         complete_root_count: usize,
         transient_pin_count: usize,
     ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
-        let binding = (|| {
-            let combined_root_count = complete_root_count
-                .checked_add(transient_pin_count)
-                .ok_or(TermBuildPlanPreparationRejection::Allocation)?;
-            let mut pin_ordinals = Vec::new();
-            pin_ordinals
-                .try_reserve_exact(transient_pin_count)
-                .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
-            if !has_exact_capacity(&pin_ordinals, transient_pin_count) {
-                return Err(TermBuildPlanPreparationRejection::Allocation);
-            }
-            pin_ordinals.extend(complete_root_count..combined_root_count);
-            let pin_ordinals = finish_exact_box(pin_ordinals, transient_pin_count)
-                .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
-            Ok(PreparedTermBuildRootBinding::ExistingScratch(pin_ordinals))
-        })();
+        let binding = complete_root_count
+            .checked_add(transient_pin_count)
+            .ok_or(TermBuildPlanPreparationRejection::Allocation)
+            .map(|end| PreparedTermBuildRootBinding::ExistingRange(complete_root_count..end));
         match binding {
             Ok(binding) => self.prepare_with_root_binding_recovering(resolve_atom, binding),
             Err(rejection) => Err((self, rejection)),
@@ -20589,6 +20577,7 @@ impl PreparedTermBuildPlan {
             && !matches!(
                 &root_binding,
                 PreparedTermBuildRootBinding::ExistingScratch(_)
+                    | PreparedTermBuildRootBinding::ExistingRange(_)
             )
         {
             return Err((
@@ -20705,6 +20694,9 @@ impl PreparedTermBuildPlan {
 
 enum PreparedTermBuildRootBinding {
     ExistingScratch(Box<[usize]>),
+    // Transient pins occupy one checked suffix of the complete inventory.
+    // Keeping its bounds avoids allocating a disposable ordinal array.
+    ExistingRange(std::ops::Range<usize>),
     ImportedRoles(usize),
     ExistingThenImported {
         ordinals: Box<[usize]>,
@@ -20716,6 +20708,7 @@ impl PreparedTermBuildRootBinding {
     fn len(&self) -> usize {
         match self {
             Self::ExistingScratch(ordinals) => ordinals.len(),
+            Self::ExistingRange(ordinals) => ordinals.len(),
             Self::ImportedRoles(count) => *count,
             Self::ExistingThenImported { ordinals, imported } => {
                 ordinals.len().saturating_add(*imported)
@@ -20729,6 +20722,11 @@ impl PreparedTermBuildRootBinding {
                 .get(local)
                 .copied()
                 .map(PreparedTermBuildValue::ExistingRoot),
+            Self::ExistingRange(ordinals) if local < ordinals.len() => ordinals
+                .start
+                .checked_add(local)
+                .map(PreparedTermBuildValue::ExistingRoot),
+            Self::ExistingRange(_) => None,
             Self::ImportedRoles(count) if local < *count => {
                 Some(PreparedTermBuildValue::ImportedRole(local))
             }
