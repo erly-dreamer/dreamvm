@@ -168,6 +168,22 @@ main(_) ->
     print("match_test_table", erlang:match_spec_test(a, [{'_', [], [true]}], table)),
     print("match_test_no_match", erlang:match_spec_test(a, [{b, [], [true]}], table)),
     print("match_test_bad_type", outcome(fun() -> erlang:match_spec_test(a, [], bogus) end)),
+    print("match_test_diagnostic",
+          erlang:match_spec_test(a, [{'_', [{'bad fun', {a,1}}], [true]}], table)),
+    TcBefore = erlang:match_spec_test([a], [{['_'], [], [{message, {get_tcw}}]}], trace),
+    SeqBefore = seq_trace:get_token(),
+    SetTcw = erlang:match_spec_test([a], [{['_'], [], [{message, {set_tcw, 123}}]}], trace),
+    SetSeq = erlang:match_spec_test([a],
+                                    [{['_'], [], [{message, {set_seq_token, label, 42}}]}],
+                                    trace),
+    TcAfter = erlang:match_spec_test([a], [{['_'], [], [{message, {get_tcw}}]}], trace),
+    SeqAfter = seq_trace:get_token(),
+    print("match_test_fake_actions",
+          {TcBefore, SetTcw, SetSeq, TcAfter, SeqBefore, SeqAfter}),
+    print("match_test_graph",
+          erlang:match_spec_test({{a,1}, [x,{y,<<1,2>>}]},
+                                 [{{'$1','$2'}, [], [{{'$2','$1', #{key => '$1'}}}]}],
+                                 table)),
     print("trace_reasonable",
           outcome(fun() -> erlang:trace_pattern(TraceMFA, TraceReasonable, []) end)),
     TraceBefore = erlang:trace_info(TraceMFA, match_spec),
@@ -265,6 +281,9 @@ fn result_lines(output: &str) -> Vec<&str> {
                         | "match_test_table"
                         | "match_test_no_match"
                         | "match_test_bad_type"
+                        | "match_test_diagnostic"
+                        | "match_test_fake_actions"
+                        | "match_test_graph"
                         | "trace_reasonable"
                         | "trace_excessive"
                         | "trace_preserved"
@@ -343,6 +362,9 @@ fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
             "match_test_table|{ok,true,[],[]}",
             "match_test_no_match|{ok,false,[],[]}",
             "match_test_bad_type|badarg",
+            "match_test_diagnostic|{error,[{error,\"Function 'bad fun'/1 does_not_exist.\"}]}",
+            "match_test_fake_actions|{{ok,0,[],[]},{ok,0,[],[]},{ok,[],[],[]},{ok,0,[],[]},[],[]}",
+            "match_test_graph|{ok,{[x,{y,<<1,2>>}],{a,1},#{key => {a,1}}},[],[]}",
             "trace_reasonable|compiled",
             "trace_excessive|compiled",
             "trace_preserved|false",
