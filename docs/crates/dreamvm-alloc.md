@@ -106,6 +106,14 @@ consumer, shutdown/failure terminals, pinned Observer behavior and CPU overhead
 review selected by ADR 0052. Passing provider tests alone closes none of those
 runtime joins.
 
+The selected index still fails the unchanged CPU gate after the complete
+receiver Fragment import cut. The [matched release evidence](../perf/runs/allocation-origin-cpu-2026-10-09.md)
+keeps ordinary installation closed. Further activation work needs a qualified
+architectural reduction of observation cost. Close the current series of
+caller and index variants. A reusable planning workspace requires its complete consumer,
+source-lifetime, refusal and retained-capacity contract before implementation.
+Certification follows the complete qualified production join.
+
 ## Non-goals
 
 - A second heap, root, value or process owner.
