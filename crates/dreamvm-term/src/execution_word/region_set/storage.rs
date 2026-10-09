@@ -71680,7 +71680,9 @@ mod tests {
             let owner = RegionSetOwner::build(
                 &domain.lease,
                 FreshB5Input {
-                    young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
+                    // Keep the destination full so this exercises replacement,
+                    // rather than the fitting ordinary Fragment append.
+                    young: direct_input_with_capacity(3, 3, DirectStartShape::Boxed),
                     old: direct_input(2, DirectStartShape::Cons),
                     resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
                     hamt_descriptors: Box::new([]),
