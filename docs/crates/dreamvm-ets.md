@@ -151,6 +151,18 @@ backtrace-depth option at compilation and lower current-stacktrace expressions
 into depth-qualified recipes, matching OTP's compile-time clamp. Runtime
 metadata providers and canonical term builders execute these recipes.
 
+The separate `match_spec_test/3` lint prerequisite indexes the same retained
+owned source with the selected compiler's bounded source-index builder. Its
+diagnostic records carry OTP templates, severity, and rootless node ordinals
+for term-bearing messages. The report retains source-free parent links so an
+upper formatter can resolve one link per charged step; no process word or
+second term owner enters ETS. OTP 29
+defines warning severity but has no active warning producer in
+`erl_db_util.c`. This lower traversal is not a `match_spec_test/3` BIF: the
+complete OTP special-form diagnostic mapping, interpreter term rendering,
+one-input evaluation, and destination-owned result terminal must join before
+the BIF is registered.
+
 Expression validation permits at most 4096 recursive descents per guard or
 body expression and reports `system_limit` beyond that resource bound.
 Sibling expressions and literal graphs inside `const` do not consume this

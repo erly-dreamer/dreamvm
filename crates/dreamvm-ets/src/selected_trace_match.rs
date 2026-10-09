@@ -17,6 +17,13 @@ use dreamvm_term::{
 };
 use erly_symbols::Atom;
 
+#[path = "selected_match_spec_lint.rs"]
+mod selected_match_spec_lint;
+pub use selected_match_spec_lint::{
+    SelectedMatchSpecLintDiagnostic, SelectedMatchSpecLintDialect, SelectedMatchSpecLintProgress,
+    SelectedMatchSpecLintReport, SelectedMatchSpecLintSeverity, SelectedMatchSpecLintWorkspace,
+};
+
 /// Maximum selected trace-pattern syntax nodes admitted by one program.
 ///
 /// The bound is a correctness limit for the program index and every later
