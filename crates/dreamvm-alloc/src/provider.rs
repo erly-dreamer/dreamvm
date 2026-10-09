@@ -224,6 +224,15 @@ mod handles {
     /// converting ownership into a container that loses this allocator is not
     /// supported. The handle exposes no origin replacement, counter or
     /// tracking-disable controls.
+    ///
+    /// Allocator-aware conversions retain the handle:
+    ///
+    /// ```
+    /// let mut values = allocator_api2::vec::Vec::new_in(dreamvm_alloc::capture_allocator());
+    /// values.extend_from_slice(&[11_u64, 22, 33]);
+    /// let values = values.into_boxed_slice();
+    /// assert_eq!(&*values, &[11, 22, 33]);
+    /// ```
     #[derive(Clone)]
     pub struct OriginAllocator {
         provider: Option<&'static dyn DirectProvider>,
