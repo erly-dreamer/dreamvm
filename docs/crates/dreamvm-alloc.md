@@ -83,9 +83,14 @@ partial counters alone implement the BEAM memory query.
 
 Allocated snapshots read categories independently and check all sums.
 `system` includes atom, binary, code, ETS and other-system once;
-`total = processes + system`. Used process and atom extents are not exposed:
-their actual block and pool ownership remains a required integration proof.
-There is no estimated occupied-word deduction or fabricated used value.
+`total = processes + system`. The selected VM query maps live requested
+process blocks equally to `processes` and `processes_used`, because DREAM has
+no separately reserved fixed-process pool. Atom table and exact shared name
+blocks likewise supply `atom` and `atom_used`, with no separate text arena.
+Vacant heap words and table capacity are not estimated deductions from live
+block extents. This implemented query remains unavailable on ordinary runtime
+paths until the actual global provider and allocating contexts are qualified;
+partial counters do not make it supported.
 
 ## Qualification and activation
 

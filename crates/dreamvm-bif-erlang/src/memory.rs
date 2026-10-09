@@ -1,8 +1,11 @@
 //! Selected memory result construction from one complete per-VM snapshot.
 //!
 //! OTP checks the top-level shape of memory/1 before allocator availability,
-//! and checks categories only after obtaining a snapshot. The current VM
-//! supplies no complete snapshot until both used values are authoritative.
+//! and checks categories only after obtaining a snapshot. The selected VM
+//! snapshot uses live process and atom block extents for their allocated and
+//! used fields, without a separate fixed-process pool or atom text arena.
+//! Ordinary runtime paths report notsup until global observation and complete
+//! allocating-context coverage are qualified.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::{
