@@ -9,7 +9,7 @@
 // base applications:
 //
 //   cargo bench -p dreamvm-cli --bench embedded_cold_start \
-//     --no-default-features --features unsafe-arena,embedded-otp
+//     --no-default-features --features embedded-otp
 //
 // The four stable rows share the public `Vm::start_blocking` readiness
 // boundary:
@@ -72,7 +72,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
     assert!(
         is_otp_only_build(),
         "embedded_cold_start requires --no-default-features \
-         --features unsafe-arena,embedded-otp"
+         --features embedded-otp"
     );
 
     let otp = OtpInstallation::discover().unwrap_or_else(|error| {

@@ -204,18 +204,12 @@ fn elixir_profile() -> RuntimeBundle {
 /// The scoped `slow-timeout` in `.config/nextest.toml` keeps the whole test
 /// bounded either way.
 ///
-/// The 45s was attributed rather than left as a mystery, because it looks like
-/// a compiler problem and is not one. The same compile takes 293ms in the
-/// shipped release build. What separates the two is mostly this crate's feature
-/// set: `dreamvm-host-runtime` defaults to `["beam"]`, so its test binaries run
-/// the safe snapshot collector arm, where `Term::clone` deep-copies rather than
-/// sharing -- and a compiler passes large nested terms between every pass. With
-/// the JIT off on both sides, dropping `unsafe-arena` costs 56x instructions and
-/// 30x task-clock on exactly this workload; `opt-level = 0` supplies the rest.
-/// The embedded-bytes path is not implicated (zlib is 1.3% of the profile) and
-/// neither is first-load of the compiler chain (1.4s of the 45s, measured by
-/// making a cold VM's first compile a three-line module). Counters in
+/// These measurements predate the production heap cutover. The old standalone
+/// feature composition selected a snapshot collector whose deep copies made
+/// nested compiler terms expensive. That collector and its feature selector
+/// are retired; the historical attribution remains in
 /// `docs/perf/runs/erlang-compile-forms-attribution-2026-08-19.md`.
+/// Current timeout diagnosis must use the current runtime composition.
 const EMBEDDED_COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const SHUTDOWN_ORDER_PROBE: &str = r#"

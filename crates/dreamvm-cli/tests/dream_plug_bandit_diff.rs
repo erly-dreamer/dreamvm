@@ -176,8 +176,8 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     //
     // These budgets are sized from a SATURATED host, because that is the one
     // the test runs on and the difference is not a margin, it is an order of
-    // magnitude. Debug build, arena collector with the JIT on
-    // (`dreamvm-cli` defaults to `unsafe-arena` + `unsafe-jit`), per leg:
+    // magnitude. Historical debug build with the retired arena collector
+    // and JIT enabled, per leg:
     //
     //                    isolated   saturated
     //   mix deps.get       0.5-1.1s     29.6s

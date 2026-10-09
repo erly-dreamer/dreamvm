@@ -17,7 +17,7 @@
 //! the wall-clock, real win on the isolated read). This focused bench makes
 //! the per-`get` cost legible for A/B.
 //!
-//! Run with `--features unsafe-arena` to measure the shipped (flip-ON) path.
+//! Run with the default features to measure the production process layout.
 
 use std::hint::black_box;
 use std::sync::Arc;

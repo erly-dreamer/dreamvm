@@ -3,30 +3,18 @@
 %%
 %% arc-A ASan matrix -- TRACE-CONFIG-ENABLED slice.
 %%
-%% Guards the class of arc-A shared-source UAF that NEITHER the compute
-%% (mscheduler/parscale) NOR the serving/ETS/spawn rigs reach: a boxed `Term`
-%% stored in a process-INDEPENDENT Rust `static` by a trace/system-config BIF,
-%% then read back after the SETTER's arena has been freed. Two prior UAFs of
-%% exactly this class shipped and hid here -- ETS `tid_term` and
-%% `system_monitor`/`system_profile` -- because no rig ever ENABLED a system
-%% monitor / profiler / logger. This rig does, for all five stores.
+%% Preserves the historical shared-source lifetime regression: a configuration
+%% value is stored by a child process, which exits before the parent reads it.
+%% The retired arena collector once allowed a process-local boxed value to
+%% escape into a process-independent store. Its historical repair copied the
+%% value into independent storage. The current runtime instead retains an
+%% explicitly owned source through its canonical configuration publication.
 %%
-%% The hazard (moving-collector / `unsafe-arena` default): the setter stores the
-%% RAW process-heap box; when the setter process EXITS its arena is freed to the
-%% allocator, and the read-back then dereferences freed memory ->
-%% heap-use-after-free. (Process exit is the definitive arena-free -- a bare
-%% `garbage_collect/0` only RESETS the bump arena for reuse and leaves the stale
-%% box readable, so it does not surface the dangle.) The fix at every such site
-%% is `value.copy_into(&mut Arena::off_heap())` before the store
-%% (heap-independent + atomic) -- the ETS / persistent_term rule.
-%%
-%% Each probe: a CHILD process stores a BOXED value and exits (freeing its
-%% arena); the parent allocates to encourage the freed slab to be reused/poisoned
-%% and then reads the value back and DEREFERENCES it. Under ASan pre-fix a site
-%% that stored the raw box aborts on the read-back deref; post-fix the value
-%% survives, equals what was stored, and the run is 0-ASan. The logic-level
-%% `survived` boolean is the ASan-unavailable fallback: pre-fix it reads garbage
-%% (=> false), post-fix the off-heap copy (=> true).
+%% Each probe stores a compound value, exits the setter, encourages allocator
+%% reuse, then reads and inspects the value. The observable value must survive
+%% setter retirement regardless of collector representation. ASan additionally
+%% detects accidental dangling storage; the survived boolean checks the same
+%% value preservation when sanitizer instrumentation is unavailable.
 %%
 %% Run under the nightly `-Zsanitizer=address` binary:
 %%   ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \

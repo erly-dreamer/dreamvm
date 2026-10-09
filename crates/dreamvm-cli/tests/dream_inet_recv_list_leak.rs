@@ -1,19 +1,10 @@
 //! Regression for the P0 list-mode trap-result leak (task #47).
 //!
-//! Under the C4 copying-collector flip (`unsafe-arena`, the default release
-//! build) a cons cell's `Drop` is a total no-op: cons cells are reclaimed ONLY
-//! by the Cheney GC when they live inside a process's young `Region`. A cons
-//! spine built with NO process arena installed -- on a tokio worker inside a
-//! socket trap future, or by the resume-side `copy_into(Arena::off_heap())` --
-//! takes the immortal `Box`-RAII fallback and is NEVER reclaimed. A binary
-//! payload is `Arc`-boxed and freed on drop, so it is the flat control; only the
-//! CONS spine of a `{mode, list}` recv leaks.
-//!
-//! So a program that loops `gen_tcp:recv` on a `{mode, list}` socket, discarding
-//! each payload and `erlang:garbage_collect()`-ing every round, LEAKS its whole
-//! payload per round: `VmRSS` climbs without bound even though no term stays
-//! reachable. In binary mode the same loop is flat. Every real consumer
-//! (ranch/cowboy/Phoenix/ssh) uses binary mode, which is why this stayed latent.
+//! The retired arena collector leaked list-mode socket results when a trap
+//! worker built a cons spine outside the process heap. The current runtime
+//! carries owned results into the process heap through the resume boundary.
+//! This regression checks that repeated receives and collections release
+//! discarded payloads. Binary mode provides a flat control for the list case.
 //!
 //! This test drives `dreamvm escript` looping a `{mode, list}` recv, samples
 //! `VmRSS` at a mid-run checkpoint and at the end, and asserts the WITHIN-RUN

@@ -243,7 +243,7 @@ echo "perf-cold-start: running integrated disk/archive Criterion rows..."
 if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
   DREAM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
   cargo bench -p dreamvm-cli --bench embedded_cold_start \
-    --no-default-features --features unsafe-arena,embedded-otp) \
+    --no-default-features --features embedded-otp) \
     >"$INTEGRATED_OUT" 2>&1; then
   cat "$INTEGRATED_OUT" >&2
   fail "integrated embedded_cold_start bench failed"
@@ -329,7 +329,7 @@ subject = {
     "cpu_count": os.cpu_count(),
     "cpu": json.loads(cpu_provenance),
     "criterion_profile": "bench",
-    "integrated_features": ["unsafe-arena", "embedded-otp"],
+    "integrated_features": ["embedded-otp"],
     "integrated_default_features": False,
     "wall_repetitions": int(reps),
     "wall_pair_schedule": "AB/BA alternating per repetition, enabled first",
@@ -352,7 +352,7 @@ subject = {
     "command_descriptions": {
         "low_level": "cargo bench -p dreamvm --bench cold_start",
         "release_build": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
-        "integrated": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp",
+        "integrated": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp",
         "embedded_cli": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 dreamvm erl -noshell -eval halt(0).",
         "embedded_cli_image_disabled": "env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE dreamvm erl -noshell -eval halt(0).",
         "disk_cli": "env -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",

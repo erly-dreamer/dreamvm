@@ -18,7 +18,7 @@
 # USAGE
 #   cargo build --release -p dreamvm-cli && cp target/release/dreamvm /tmp/dreamvm-jit
 #   cargo build --release -p dreamvm-cli --no-default-features \
-#     --features unsafe-arena,embedded-otp,embedded-elixir && \
+#     --features embedded-otp,embedded-elixir && \
 #     cp target/release/dreamvm /tmp/dreamvm-nojit
 #   BIN=/tmp/dreamvm-jit NOJIT_BIN=/tmp/dreamvm-nojit OUT=/tmp/a0-counters \
 #     bash scripts/perf-rigs/a0-dispatch-slot-counters.sh

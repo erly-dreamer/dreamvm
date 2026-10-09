@@ -386,7 +386,7 @@ def _validate_spot_subject(subject: Any) -> dict[str, Any]:
         "integrated": (
             f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli "
             "--bench embedded_cold_start --no-default-features "
-            "--features unsafe-arena,embedded-otp -- " + SPOT_INTEGRATED_ROW
+            "--features embedded-otp -- " + SPOT_INTEGRATED_ROW
         ),
         "process": (
             f"env -u DREAM_OTP_ROOT {scrub} dreamvm erl -noshell -eval halt(0)."

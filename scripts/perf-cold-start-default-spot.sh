@@ -158,7 +158,7 @@ DREAM_BIN="$(realpath -e "$SNAPSHOT_DREAM_BIN")" \
 echo "perf-cold-start: production-default spot: running one integrated row..." >&2
 if ! (cd "$ROOT" && env "${SPOT_UNSET_ARGS[@]}" DREAM_OTP_ROOT="$OTP_ROOT" \
   cargo bench -p dreamvm-cli --bench embedded_cold_start \
-    --no-default-features --features unsafe-arena,embedded-otp -- \
+    --no-default-features --features embedded-otp -- \
     "$INTEGRATED_ROW") >"$INTEGRATED_OUT" 2>&1; then
   cat "$INTEGRATED_OUT" >&2
   fail "integrated production row failed"
@@ -233,7 +233,7 @@ subject = {
     "dream_binary_bytes": measured_binary["bytes"],
     "command_descriptions": {
         "release_build": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo build --release -p dreamvm-cli",
-        "integrated": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp -- cold_start_integrated/embedded_otp_boot_to_ready_image_disabled",
+        "integrated": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp -- cold_start_integrated/embedded_otp_boot_to_ready_image_disabled",
         "process": f"env -u DREAM_OTP_ROOT {scrub} dreamvm erl -noshell -eval halt(0).",
     },
 }

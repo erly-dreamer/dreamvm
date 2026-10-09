@@ -8897,7 +8897,6 @@ impl Scheduler {
                     // at the collection that the over-limit allocation forces), i.e. at
                     // the pre-collection high-water -- so the peak is the faithful figure.
                     let gc_peak_cell = std::cell::Cell::new(0usize);
-                    let _ = &gc_peak_cell; // (read only under `unsafe-arena`)
 
                     let full_max_heap_block = std::cell::Cell::new(None);
 

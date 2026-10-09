@@ -5,8 +5,8 @@
 //! block in the max-heap check itself, so a parked receiver dies at an
 //! explicit collection once roughly TWICE its queued words exceed the limit,
 //! while an off-heap queue stays outside the limit entirely. The committed
-//! real BEAM fixture pins that observable kill threshold against the shipped
-//! `unsafe-arena` default: its middle probe (6000 queued words, 8192-word
+//! real BEAM fixture pins that observable kill threshold against the production
+//! heap: its middle probe (6000 queued words, 8192-word
 //! limit) is killed by C BEAM and by DREAM's usage-plus-walk charge, and
 //! would survive under a usage-only ("count once, charge once") model.
 

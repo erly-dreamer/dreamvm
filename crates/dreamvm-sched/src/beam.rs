@@ -1754,7 +1754,7 @@ impl Drop for Scheduler {
 // mutable owner. New Scheduler fields must be either part of this exclusive
 // graph or independently `Send`; cross-thread shared fields must store detached
 // terms. `scheduler_ownership_graph_survives_exclusive_thread_move` is the
-// unsafe-arena maintenance tripwire for the move-out/use/move-back lifecycle.
+// regression test for the move-out/use/move-back lifecycle.
 #[allow(unsafe_code)]
 unsafe impl Send for Scheduler {}
 

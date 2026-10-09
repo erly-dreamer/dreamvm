@@ -848,11 +848,10 @@ fn cmd_preflight() -> Result<(), String> {
             &["nextest", "run", "--workspace", "--no-fail-fast"],
             None,
         ),
-        // The workspace enables `dreamvm-process/unsafe-arena` through the
-        // top-level VM. Cargo feature unification therefore cannot prove that
-        // the process crate's own documented default test command works. Keep
-        // one isolated invocation so representation-sensitive assertions and
-        // cfg branches cannot hide behind the workspace feature set.
+        // Workspace feature unification cannot prove that the process crate
+        // builds and tests with its own documented defaults. Keep an isolated
+        // invocation so its tests cannot depend on features enabled only by
+        // another workspace consumer.
         (
             "dreamvm-process standalone default tests",
             &["test", "-p", "dreamvm-process", "--lib"],

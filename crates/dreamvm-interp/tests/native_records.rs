@@ -14,7 +14,7 @@
 //!
 //! The record opcodes are interpreter-only (the JIT deopts a record-bearing
 //! function, per the v0.7 native-record scope), so this validates the interp
-//! path in both GC configurations (default + `unsafe-arena`). The `gc_stress`
+//! path with the production heap and root inventory. The `gc_stress`
 //! case constructs 1000 records and forces a collection to prove the moving
 //! collector traces record field values (arc-A discipline).
 

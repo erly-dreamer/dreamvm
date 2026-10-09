@@ -56746,16 +56746,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// through the `_` arm to [`Self::dispatch_cold`], a `#[cold] #[inline(never)]`
     /// sibling that holds the ~105 rare opcode arms.
     ///
-    /// WHY the split exists: `Dispatcher::run` inlines this match into one ~70KB
-    /// function. The `unsafe-arena` copying-collector flip grows the term
-    /// Drop/Clone glue, which lands in the COLD opcode arms and nudged the whole
-    /// monolith larger, perturbing the hot loop's code layout and regressing fib.
-    /// Hoisting the cold arms into a separate function keeps
-    /// the hot dispatcher small and its codegen INSULATED from cold-arm growth:
-    /// the flip can no longer perturb the hot loop's layout.
-    ///
-    /// Behaviour is byte-identical to the pre-split monolith -- the cold arms call
-    /// the exact same `op_*` methods, just from a different (non-inlined) home.
+    /// Hoisting cold arms into a separate function keeps the hot dispatcher
+    /// small and reduces sensitivity to code growth in uncommon opcodes. Both
+    /// arms call the same opcode methods.
     fn dispatch_instr(
         &mut self,
         instr: &Instruction,

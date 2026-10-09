@@ -262,7 +262,7 @@ fn memsup_largest_process_spans_every_scheduler() {
     // wait expired and what the VM had printed.
     //
     // Sized from measurement rather than from caution. Three runs of this test
-    // on the arena collector (`dreamvm` defaults to `unsafe-arena`), debug
+    // on the retired arena collector, in a debug
     // build, on a host at load average 54-58 across 32 cores: boot 2.8-3.1s
     // (untimed), admission 0.003-2.5ms, probe 0.84-1.15s, drain 0.15-0.28s.
     // Each budget below is at least 25x its leg's loaded maximum, and the three

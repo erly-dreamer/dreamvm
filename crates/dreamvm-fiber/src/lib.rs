@@ -85,8 +85,8 @@
 // thread identity on poll, and safely contains a wrong-thread drop.
 //
 // The level is `deny` rather than `forbid` because that `unsafe impl` is
-// unconditional: unlike `dreamvm-gc`'s `unsafe-arena` or
-// `dreamvm-jit-cranelift`'s `unsafe-jit`, there is no feature whose absence
+// unconditional: unlike `dreamvm-jit-cranelift`'s `unsafe-jit`,
+// there is no feature whose absence
 // leaves a build with no unsafe item at all, so ADR 0009 section 4's
 // `cfg_attr(not(feature = ...), forbid(unsafe_code))` shape has nothing to
 // switch on. This is the audited-kernel posture ADR 0013 sanctions and

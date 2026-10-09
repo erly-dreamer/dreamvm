@@ -26,7 +26,7 @@
 //! any per-call-site overhead. The relative curve is sound on powersave; the
 //! per-probe cost at fixed N is the directional signal for the lever.
 //!
-//! Run with `--features unsafe-arena` to match the shipped build.
+//! Run with the default features to match the production build.
 
 use std::collections::HashSet;
 use std::hint::black_box;
