@@ -38,6 +38,18 @@ product and its resident runtime material projection remain typed blockers.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
+The execution-word compiler draft now emits cold publication operations for
+the existing fused recursion selection. A bounded must-initialized pass uses
+the semantic CFG's exact outcome transfers, rejects unproved argument or Y
+term roles, and excludes allocation's NonValue definitions. Actual Cranelift
+stores copy the proven current argument prefix and Y frame into explicit
+word slots, followed by reduction, interrupt and source coordinates. A passing
+call poll performs no copies. Real fib and tail-chain fixtures exercise this
+draft through CLIF verification and object emission. It has no persistent
+product, statepoint certificate, runtime root provider, binding or invocation
+surface. Per-site reconstruction and reload evidence, complete parent spills,
+and the independent runtime verifier remain necessary before product selection.
+
 Pointer-free object lowering describes the historical owning-term ABI through
 private scalar layout records. Literal and select materials are external ETF
 artifacts rather than owning VM terms. Canonical integer tags, bit padding,

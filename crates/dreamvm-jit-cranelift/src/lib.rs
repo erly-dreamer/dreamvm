@@ -24,7 +24,11 @@ mod code_lifetime_tournament;
 #[cfg(feature = "test-observability")]
 mod code_observation;
 mod compiler;
+// The first real execution-word publication emitter is an inspectable compiler
+// draft. Runtime invocation waits for complete statepoint and lease joins.
 mod context;
+#[allow(dead_code)]
+mod execution_word_lowering;
 mod legacy_layout;
 #[allow(dead_code)]
 mod native_code_service;

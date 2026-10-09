@@ -12427,6 +12427,34 @@ fn scc_members_reaching_head(
     reached
 }
 
+/// Lower actual execution-word call publication operations for the existing
+/// fused recursion selection. This draft has no native product, mapping,
+/// binding or invocation path; its exact initialization and emitted storage
+/// facts are the next inputs to the statepoint verifier port.
+#[allow(dead_code)]
+pub(crate) fn lower_execution_word_recursion_publications(
+    module: &DreamModule,
+    head: &FunctionIr,
+    bif_table: &BifTable,
+    call_conv: CallConv,
+) -> Result<
+    Vec<crate::execution_word_lowering::RecursiveCallPublicationDraft>,
+    crate::execution_word_lowering::RecursiveCallPublicationError,
+> {
+    use crate::execution_word_lowering::{
+        RecursiveCallPublicationError, lower_member_call_publications,
+    };
+    let members = recursion_scc(module, head, bif_table)
+        .ok_or(RecursiveCallPublicationError::NotRecursion)?;
+    if !fused_non_tail_scc_admitted(module, &members)
+        && !fused_tail_cycle_admitted(module, &members)
+    {
+        return Err(RecursiveCallPublicationError::NotRecursion);
+    }
+    let entries: Vec<_> = members.iter().map(|member| member.func_ir.entry).collect();
+    lower_member_call_publications(module, &entries, call_conv)
+}
+
 fn recursion_scc(
     module: &DreamModule,
     head: &FunctionIr,
