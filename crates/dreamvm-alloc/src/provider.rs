@@ -222,7 +222,8 @@ mod handles {
     /// backend and counters without an opaque address-index entry. Clones and
     /// allocator-aware containers preserve the handle through final release;
     /// converting ownership into a container that loses this allocator is not
-    /// supported. The handle has no public counter or raw-allocation controls.
+    /// supported. The handle exposes no origin replacement, counter or
+    /// tracking-disable controls.
     #[derive(Clone)]
     pub struct OriginAllocator {
         provider: Option<&'static dyn DirectProvider>,
