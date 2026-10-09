@@ -1072,3 +1072,7 @@ rather than detaching it, so operation-owned accept membership and other
 host sources retire on the runtime. Started blocking operations retain their
 existing cooperative cancellation token and result-slot protocol. No
 process-local term or scheduler loan enters the worker.
+
+Node-down events and their scheduler-shard projections retain the displaced
+connection epoch. The token qualifies cleanup without retaining a controller
+or granting transport authority; synthetic events may carry no epoch.

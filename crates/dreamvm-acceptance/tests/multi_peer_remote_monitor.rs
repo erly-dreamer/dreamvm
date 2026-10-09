@@ -635,6 +635,7 @@ async fn pending_reconnect_case() {
         Some(1)
     );
     a.scheduler.dist_inbox_sender().push(DistEvent::NodeDown {
+        connection_epoch: None,
         node: b.name.clone(),
         cause: DistInboxNodeDownCause::ConnectionClosed,
         is_hidden: false,

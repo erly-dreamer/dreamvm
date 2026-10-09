@@ -244,6 +244,7 @@ enum SelectedDistSpawnStage {
 pub(crate) struct SelectedDistSpawnHead {
     requester: DreamPid,
     request_ref: dreamvm_term::Ref,
+    connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     stage: Option<SelectedDistSpawnStage>,
 }
 
@@ -1054,6 +1055,7 @@ impl SelectedDistSendHead {
 impl SelectedDistSpawnHead {
     fn new(request: PendingDistSpawnRequest) -> Self {
         let PendingDistSpawnRequest {
+            connection_epoch,
             target_node,
             from,
             group_leader,
@@ -1065,6 +1067,7 @@ impl SelectedDistSpawnHead {
             options,
         } = request;
         Self {
+            connection_epoch,
             requester: from.clone(),
             request_ref: request_ref.clone(),
             stage: Some(SelectedDistSpawnStage::Initial {
@@ -1084,6 +1087,46 @@ impl SelectedDistSpawnHead {
     }
 
     fn drive(mut self, node: &mut DreamNode, scheduler: &mut Scheduler) -> SelectedDistSpawnDrive {
+        let stage_ref = self
+            .stage
+            .as_ref()
+            .expect("a selected spawn retains its stage");
+        if !matches!(stage_ref, SelectedDistSpawnStage::Installed { .. }) {
+            let peer = match stage_ref {
+                SelectedDistSpawnStage::Initial { identity, .. }
+                | SelectedDistSpawnStage::EncodingOptions { identity, .. }
+                | SelectedDistSpawnStage::EncodingArguments { identity, .. }
+                | SelectedDistSpawnStage::Encoded { identity, .. } => &identity.peer,
+                SelectedDistSpawnStage::FrameSource { peer, .. }
+                | SelectedDistSpawnStage::Prepared { peer, .. } => peer,
+                SelectedDistSpawnStage::Installed { .. } => unreachable!(),
+            };
+            let Some(current) = node.selected_dist_spawn_connection_epoch(peer) else {
+                return self.fail_noconnection(scheduler);
+            };
+            if let Some(bound) = &self.connection_epoch {
+                if bound != &current {
+                    return self.fail_noconnection(scheduler);
+                }
+            } else {
+                self.connection_epoch = Some(current);
+            }
+            match scheduler.bind_selected_dist_spawn_connection_epoch(
+                &self.requester,
+                &self.request_ref,
+                self.connection_epoch
+                    .as_ref()
+                    .expect("the original epoch is bound"),
+            ) {
+                dreamvm_sched::SelectedDistSpawnConnectionBinding::Bound => {}
+                dreamvm_sched::SelectedDistSpawnConnectionBinding::Retired => {
+                    return SelectedDistSpawnDrive::Complete;
+                }
+                dreamvm_sched::SelectedDistSpawnConnectionBinding::Changed => {
+                    return self.fail_noconnection(scheduler);
+                }
+            }
+        }
         let stage = self
             .stage
             .take()
@@ -1094,21 +1137,6 @@ impl SelectedDistSpawnHead {
                 options,
                 arguments,
             } => {
-                if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
-                    static EVENTS: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(0);
-                    if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                        eprintln!(
-                            "R5_RPC spawn_out peer={:?} request={:?} from={:?} mfa={:?}:{:?}/{}",
-                            identity.peer,
-                            identity.request_id,
-                            identity.from,
-                            identity.module,
-                            identity.function,
-                            identity.arity
-                        );
-                    }
-                }
                 let term_budget = match node.selected_dist_spawn_request_term_budget(
                     &identity.peer,
                     &identity.request_id,
@@ -1351,7 +1379,13 @@ impl SelectedDistSpawnHead {
                 peer,
                 request,
                 retained,
-            } => match node.prepare_selected_dist_spawn_request(&peer, request) {
+            } => match node.prepare_selected_dist_spawn_request(
+                &peer,
+                self.connection_epoch
+                    .as_ref()
+                    .expect("the original epoch is bound"),
+                request,
+            ) {
                 Ok(frame) => SelectedDistSpawnStage::Prepared {
                     peer,
                     frame,
@@ -1396,9 +1430,15 @@ impl SelectedDistSpawnHead {
                 frame,
                 mut retained,
             } => {
-                let commit = node.commit_selected_dist_send(&peer, frame, &self.requester, || {
-                    retained.publish_one_magic_reference()
-                });
+                let commit = node.commit_selected_dist_spawn_request(
+                    &peer,
+                    self.connection_epoch
+                        .as_ref()
+                        .expect("the original epoch is bound"),
+                    frame,
+                    &self.requester,
+                    || retained.publish_one_magic_reference(),
+                );
                 match commit {
                     Ok(()) => {
                         tracing::trace!(
@@ -1628,16 +1668,6 @@ impl SelectedDistSpawnReplyHead {
                 );
                 match commit {
                     Ok(()) => {
-                        if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
-                            static EVENTS: std::sync::atomic::AtomicUsize =
-                                std::sync::atomic::AtomicUsize::new(0);
-                            if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                                eprintln!(
-                                    "R5_RPC reply_installed peer={:?} request={:?} child={:?} monitor={} requester={:?}",
-                                    peer, request_ref, entry.result, entry.monitor_setup, requester
-                                );
-                            }
-                        }
                         SelectedDistSpawnReplyStage::Installed { peer }
                     },
                     Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::NoConnection {

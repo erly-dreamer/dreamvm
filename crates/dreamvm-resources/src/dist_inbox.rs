@@ -781,6 +781,8 @@ pub enum DistEvent {
     NodeDownShard {
         /// The peer whose scheduler-owned state can no longer complete.
         node: NodeName,
+        /// Exact displaced connection incarnation, absent for synthetic events.
+        connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
         /// The disconnect cause used for process exits and observer messages.
         cause: DistInboxNodeDownCause,
         /// Whether the disconnected peer was hidden.
@@ -881,6 +883,8 @@ pub enum DistEvent {
     NodeDown {
         /// The node name that went down.
         node: NodeName,
+        /// Exact displaced connection incarnation, absent for synthetic events.
+        connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
         /// The disconnect cause; maps to the OTP `nodedown_reason` atom.
         cause: DistInboxNodeDownCause,
         /// Whether the peer was a HIDDEN node (did not negotiate
@@ -1263,6 +1267,7 @@ impl DistInboxRouter {
         } else if let DistEvent::NodeDown {
             node,
             cause,
+            connection_epoch,
             is_hidden,
             notify_node_observers,
             link_pairs,
@@ -1272,6 +1277,7 @@ impl DistInboxRouter {
             let shard_event = DistEvent::NodeDownShard {
                 node: node.clone(),
                 cause: *cause,
+                connection_epoch: connection_epoch.clone(),
                 is_hidden: *is_hidden,
                 notify_node_observers: *notify_node_observers,
                 connection_links: Arc::from(link_pairs.clone()),
@@ -1416,6 +1422,7 @@ mod tests {
         let (tx2, rx2) = DistInbox::new_in_domain(VmIdentityDomain::new());
         let router = DistInboxRouter::new(vec![tx1, tx2]);
         router.route(DistEvent::NodeDown {
+            connection_epoch: None,
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
@@ -1456,6 +1463,7 @@ mod tests {
         let node = erly_symbols::Atom::from_utf8(b"other@host").expect("atom");
         let ref_ = Ref::external(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
         router.route(DistEvent::NodeDown {
+            connection_epoch: None,
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,

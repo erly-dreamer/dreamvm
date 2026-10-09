@@ -862,3 +862,10 @@ and allocation retry. Busy notifications, transport flushing, inbound polling
 and peer teardown continue. Worker collection publishes replies before explicit
 exits; the existing worker FIFO stops at staged replies and preserves later
 terminal sources until the same admission settles or the peer is lost.
+
+Selected distributed spawn requests bind once to the exact VM connection epoch
+before encoding. Preparation and final frame admission recheck that original
+controller; a replacement cannot adopt its pending work. Every physical peer
+replacement publishes the displaced epoch for pending-request cleanup, even
+without established links or monitors. Same-incarnation replacement does not
+notify node observers.

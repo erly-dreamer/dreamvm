@@ -831,6 +831,15 @@ impl DreamNode {
             .map(|budget| (budget, connection.connection_id()))
     }
 
+    pub(crate) fn selected_dist_spawn_connection_epoch(
+        &self,
+        peer: &NodeName,
+    ) -> Option<dreamvm_term::VmNodeConnectionEpoch> {
+        self.pool
+            .get(peer)
+            .map(|connection| connection.node_entry.epoch())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn selected_dist_spawn_request_term_budget(
         &self,
@@ -883,11 +892,15 @@ impl DreamNode {
     pub(crate) fn prepare_selected_dist_spawn_request(
         &mut self,
         peer: &NodeName,
+        epoch: &dreamvm_term::VmNodeConnectionEpoch,
         request: erly_erldist::PreparedDistSpawnRequest,
     ) -> Result<erly_erldist::PreparedDistFrame, SelectedNodePreparedSpawnRequestFailure> {
         let Some(connection) = self.pool.get_mut(peer) else {
             return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection { request });
         };
+        if &connection.node_entry.epoch() != epoch {
+            return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection { request });
+        }
         if connection
             .conn
             .preflight_selected_preencoded_send()
@@ -934,6 +947,27 @@ impl DreamNode {
         let Some(connection) = self.pool.get_mut(peer) else {
             return Err(SelectedNodePreparedCommitFailure::NoConnection { frame });
         };
+        connection
+            .conn
+            .commit_selected_prepared_send(frame, Some(from), publish)
+            .map_err(SelectedNodePreparedCommitFailure::Peer)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn commit_selected_dist_spawn_request<PublicationError>(
+        &mut self,
+        peer: &NodeName,
+        epoch: &dreamvm_term::VmNodeConnectionEpoch,
+        frame: erly_erldist::PreparedDistFrame,
+        from: &DreamPid,
+        publish: impl FnOnce() -> Result<(), PublicationError>,
+    ) -> Result<(), SelectedNodePreparedCommitFailure<PublicationError>> {
+        let Some(connection) = self.pool.get_mut(peer) else {
+            return Err(SelectedNodePreparedCommitFailure::NoConnection { frame });
+        };
+        if &connection.node_entry.epoch() != epoch {
+            return Err(SelectedNodePreparedCommitFailure::NoConnection { frame });
+        }
         connection
             .conn
             .commit_selected_prepared_send(frame, Some(from), publish)
@@ -2785,17 +2819,8 @@ impl DreamNode {
             DistInboxNodeDownCause::ConnectionClosed,
             incarnation_changed,
         )?;
-        let has_relationships = match &events[0] {
-            DistEvent::NodeDown {
-                link_pairs,
-                local_monitors,
-                ..
-            } => !link_pairs.is_empty() || !local_monitors.is_empty(),
-            _ => unreachable!("prepared teardown begins with node-down"),
-        };
-        if !incarnation_changed && !has_relationships && events.len() == 1 {
-            return Ok(None);
-        }
+        // Every displaced controller must retire its own pending spawn requests,
+        // even when it carried no established link or monitor relationship.
         if incarnation_changed {
             events
                 .try_reserve(1)
@@ -4028,12 +4053,6 @@ impl DreamNode {
         reason: OwnedTerm,
         trace_token: Option<OwnedSeqTraceToken>,
     ) -> Result<ReverseExitPeerFailures, NodeCoordError> {
-        if !self.pool.is_empty() && std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
-            static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                eprintln!("R5_RPC exit_fanout pid={:?} peers={}", pid, self.pool.len());
-            }
-        }
         let reason_etf = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
         let generation = trace_token
             .as_ref()
@@ -4608,6 +4627,7 @@ impl DreamNode {
             )
             .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
         events.push(DistEvent::NodeDown {
+            connection_epoch: peer.map(|peer| peer.node_entry.epoch()),
             node: node.clone(),
             cause,
             is_hidden: peer.is_some_and(|peer| {

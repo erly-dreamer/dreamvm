@@ -67,6 +67,7 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
         .mint_pid(1, 0)
         .expect("scheduler test pid");
     let cleanup = || DistSpawnCleanupState {
+        connection_epoch: None,
         peer_node: peer_name.clone(),
         link: true,
         monitor: true,
