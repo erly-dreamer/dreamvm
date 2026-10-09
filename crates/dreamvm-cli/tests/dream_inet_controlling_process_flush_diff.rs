@@ -295,14 +295,20 @@ udp_sctp() ->
     Parent = self(),
     Child = spawn(fun() ->
         Seen = receive {sctp, U, _, _, _} -> sctp after 2000 -> missing end,
+        %% inet:udp_sync_input forwards before port_connect completes.
+        receive udp_transfer_complete -> ok end,
         Owner = case erlang:port_info(U, connected) of
             {connected, Pid} when Pid =:= self() -> new_owner;
             _ -> wrong_owner
         end,
-        Parent ! {udp_sctp_seen, Seen, Owner}
+        Parent ! {udp_sctp_seen, Seen, Owner},
+        %% OTP io.c:erts_deliver_port_exit closes on the connected owner's
+        %% normal exit, so retain that owner until restoration completes.
+        receive stop -> ok end
     end),
     self() ! {sctp, U, {127,0,0,1}, 5002, payload},
     Result = gen_udp:controlling_process(U, Child),
+    Child ! udp_transfer_complete,
     {Seen, Owner} = receive {udp_sctp_seen, Value, Who} -> {Value, Who}
                     after 3000 -> {timeout, timeout} end,
     Child ! stop,
