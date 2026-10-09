@@ -29,11 +29,11 @@ use super::{
 
 // Imported buffers keep their allocating owner; fresh canonical payloads retain
 // the qualified allocator through proof, publication, and final release.
-pub(crate) enum FragmentVec<T> {
+pub(super) enum FragmentVec<T> {
     Imported(Vec<T>),
     Allocated(allocator_api2::vec::Vec<T, dreamvm_alloc::OriginAllocator>),
 }
-pub(crate) enum FragmentBox<T> {
+pub(super) enum FragmentBox<T> {
     Imported(Box<[T]>),
     Allocated(allocator_api2::boxed::Box<[T], dreamvm_alloc::OriginAllocator>),
 }
@@ -149,7 +149,7 @@ impl<T> FragmentBox<T> {
         }
     }
 }
-pub(crate) enum FragmentIntoIter<T> {
+pub(super) enum FragmentIntoIter<T> {
     Imported(std::vec::IntoIter<T>),
     Allocated(allocator_api2::vec::IntoIter<T, dreamvm_alloc::OriginAllocator>),
 }
@@ -391,7 +391,7 @@ pub(super) struct FragmentFunProjection<'backing> {
     dead_code,
     reason = "the next bounded checkpoint consumes inline bytes in the B5 copy planner"
 )]
-pub(crate) enum FragmentBinaryProjection<'backing> {
+pub(super) enum FragmentBinaryProjection<'backing> {
     Inline {
         kind: ObjectKind,
         bit_len: u64,
@@ -463,7 +463,7 @@ pub(super) struct FragmentPersistentMapProjection {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum FragmentManifestProjection<'backing> {
+pub(super) enum FragmentManifestProjection<'backing> {
     Binary(FragmentBinaryProjection<'backing>),
     Resource(FragmentResourceProjection),
     Magic(FragmentMagicProjection),
@@ -1820,14 +1820,14 @@ impl ResolvedFragmentRoot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FragmentProjectionRejection {
+pub(super) enum FragmentProjectionRejection {
     CoordinateOutsideBacking,
     MalformedObject,
     NotTermContainer,
     NotBoxedNumeric,
 }
 
-pub(crate) enum FragmentNumericProjection<'backing> {
+pub(super) enum FragmentNumericProjection<'backing> {
     FloatBits(u64),
     BigInt {
         sign: FragmentBigIntSign,

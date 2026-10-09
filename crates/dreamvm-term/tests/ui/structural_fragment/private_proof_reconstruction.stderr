@@ -3,13 +3,19 @@ error[E0451]: fields `_segments` and `_roots` of struct `dreamvm_term::Validated
   |
 4 |     let _proof = ValidatedFragmentStorageProof {
   |                  ----------------------------- in this type
-5 |         _segments: Vec::new().into_boxed_slice(),
+5 |         _segments: Vec::new().into_boxed_slice().into(),
   |         ^^^^^^^^^ private field
-6 |         _roots: Vec::new().into_boxed_slice(),
+6 |         _roots: Vec::new().into_boxed_slice().into(),
   |         ^^^^^^ private field
 
-error: type `dreamvm_term::execution_word::structural_fragment::SealedFragmentSegment` is private
+error: type `dreamvm_term::execution_word::structural_fragment::FragmentBox<dreamvm_term::execution_word::structural_fragment::SealedFragmentSegment>` is private
  --> tests/ui/structural_fragment/private_proof_reconstruction.rs:5:20
   |
-5 |         _segments: Vec::new().into_boxed_slice(),
-  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private type
+5 |         _segments: Vec::new().into_boxed_slice().into(),
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private type
+
+error: type `dreamvm_term::execution_word::structural_fragment::FragmentBox<dreamvm_term::FragmentRootLocation>` is private
+ --> tests/ui/structural_fragment/private_proof_reconstruction.rs:6:17
+  |
+6 |         _roots: Vec::new().into_boxed_slice().into(),
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private type

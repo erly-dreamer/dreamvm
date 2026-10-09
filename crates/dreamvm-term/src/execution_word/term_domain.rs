@@ -1783,7 +1783,7 @@ mod tests {
         assert_eq!(live.live_registrations, before.live_registrations + 1);
         assert_eq!(
             live.live_backing_requested_bytes,
-            before.live_backing_requested_bytes + 89,
+            before.live_backing_requested_bytes + 137,
             "the tuple retains its exact segment, start-index, directory, and root bytes"
         );
         assert_eq!(

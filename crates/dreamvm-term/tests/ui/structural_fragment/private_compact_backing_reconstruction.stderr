@@ -3,11 +3,11 @@ error[E0451]: field `segments` of struct `dreamvm_term::FragmentBackingV1` is pr
   |
 4 |     let _backing = FragmentBackingV1 {
   |                    ----------------- in this type
-5 |         segments: Vec::new().into_boxed_slice(),
+5 |         segments: Vec::new().into_boxed_slice().into(),
   |         ^^^^^^^^ private field
 
-error: type `dreamvm_term::execution_word::structural_fragment::SealedFragmentSegment` is private
+error: type `dreamvm_term::execution_word::structural_fragment::FragmentBox<dreamvm_term::execution_word::structural_fragment::SealedFragmentSegment>` is private
  --> tests/ui/structural_fragment/private_compact_backing_reconstruction.rs:5:19
   |
-5 |         segments: Vec::new().into_boxed_slice(),
-  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private type
+5 |         segments: Vec::new().into_boxed_slice().into(),
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private type

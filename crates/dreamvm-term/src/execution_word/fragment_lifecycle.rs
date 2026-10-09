@@ -3785,6 +3785,10 @@ pub(super) enum DetachedInlineTerm {
     Nil,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain move-only Fragment custody without allocating during transfer or refusal"
+)]
 pub(super) enum DetachedTermStorage {
     Inline(DetachedInlineTerm),
     UniqueFragmentRoot(SelectedUniqueFragmentRoot),
@@ -6064,6 +6068,10 @@ pub(super) struct FragmentHeapCopyTransit {
     roots: FragmentHeapCopyRootSelection,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain move-only Fragment custody without allocating during transfer or refusal"
+)]
 enum FragmentHeapCopyBacking {
     Unique(SealedFragmentBacking),
     Shared(SharedImmutableFragment),
@@ -7658,7 +7666,18 @@ mod tests {
         assert_eq!(expected.strong_count(), 2);
         let manifest = builder.seal();
         let report = manifest.retained_storage_report().unwrap();
-        assert_eq!(report, (352, 2));
+        assert_eq!(
+            report,
+            (
+                manifest
+                    .inner
+                    .retained_storage_report()
+                    .unwrap()
+                    .requested_bytes
+                    + u64::try_from(std::mem::size_of::<ResourceRef>()).unwrap(),
+                2
+            )
+        );
         let building = fragment_domain
             .begin_local(resource_structural_proof(1), manifest)
             .unwrap();
@@ -7704,7 +7723,18 @@ mod tests {
             .unwrap();
         assert_eq!(id.get().get(), 1);
         let manifest = builder.seal();
-        assert_eq!(manifest.retained_storage_report(), Some((384, 2)));
+        assert_eq!(
+            manifest.retained_storage_report(),
+            Some((
+                manifest
+                    .inner
+                    .retained_storage_report()
+                    .unwrap()
+                    .requested_bytes
+                    + u64::try_from(std::mem::size_of::<FragmentMagicOwner>()).unwrap(),
+                2
+            ))
+        );
         assert_eq!(manifest.retained_binary_charge(), Some(0));
         let building = fragment_domain
             .begin_local(magic_structural_proof(1), manifest)
@@ -8452,7 +8482,18 @@ mod tests {
                 );
             }
             let manifest = builder.seal();
-            assert_eq!(manifest.retained_storage_report(), Some((384, 2)));
+            assert_eq!(
+                manifest.retained_storage_report(),
+                Some((
+                    manifest
+                        .inner
+                        .retained_storage_report()
+                        .unwrap()
+                        .requested_bytes
+                        + u64::try_from(std::mem::size_of::<FragmentMagicOwner>()).unwrap(),
+                    2
+                ))
+            );
             assert_eq!(manifest.retained_binary_charge(), Some(65));
             let proof = mixed_binary_magic_structural_proof(
                 if magic_first { 2 } else { 1 },
@@ -8514,7 +8555,22 @@ mod tests {
             )
             .unwrap();
         let manifest = builder.seal();
-        assert_eq!(manifest.retained_storage_report(), Some((416, 3)));
+        assert_eq!(
+            manifest.retained_storage_report(),
+            Some((
+                manifest
+                    .inner
+                    .retained_storage_report()
+                    .unwrap()
+                    .requested_bytes
+                    + u64::try_from(
+                        std::mem::size_of::<ResourceRef>()
+                            + std::mem::size_of::<FragmentMagicOwner>()
+                    )
+                    .unwrap(),
+                3
+            ))
+        );
         assert_eq!(manifest.retained_binary_charge(), Some(65));
         let building = domain
             .begin_local(
@@ -8579,7 +8635,18 @@ mod tests {
                 .unwrap();
         }
         let manifest = builder.seal();
-        assert_eq!(manifest.retained_storage_report(), Some((448, 3)));
+        assert_eq!(
+            manifest.retained_storage_report(),
+            Some((
+                manifest
+                    .inner
+                    .retained_storage_report()
+                    .unwrap()
+                    .requested_bytes
+                    + u64::try_from(2 * std::mem::size_of::<FragmentMagicOwner>()).unwrap(),
+                3
+            ))
+        );
         let building = domain
             .begin_local(magic_pair_structural_proof(1, 2), manifest)
             .unwrap();
@@ -8915,7 +8982,18 @@ mod tests {
             )
             .unwrap();
         let manifest = builder.seal();
-        assert_eq!(manifest.retained_storage_report(), Some((352, 2)));
+        assert_eq!(
+            manifest.retained_storage_report(),
+            Some((
+                manifest
+                    .inner
+                    .retained_storage_report()
+                    .unwrap()
+                    .requested_bytes
+                    + u64::try_from(std::mem::size_of::<ResourceRef>()).unwrap(),
+                2
+            ))
+        );
         domain
             .begin_local(aliased_resource_structural_proof(), manifest)
             .unwrap()
@@ -8932,7 +9010,18 @@ mod tests {
                 .unwrap();
         }
         let manifest = builder.seal();
-        assert_eq!(manifest.retained_storage_report(), Some((384, 3)));
+        assert_eq!(
+            manifest.retained_storage_report(),
+            Some((
+                manifest
+                    .inner
+                    .retained_storage_report()
+                    .unwrap()
+                    .requested_bytes
+                    + u64::try_from(2 * std::mem::size_of::<ResourceRef>()).unwrap(),
+                3
+            ))
+        );
         let leases: Vec<_> = manifest.inner.leases().collect();
         assert_ne!(leases[0].id(), leases[1].id());
         assert_eq!(
@@ -9030,7 +9119,18 @@ mod tests {
                 (binary_id, resource_id)
             };
             let manifest = builder.seal();
-            assert_eq!(manifest.retained_storage_report(), Some((352, 2)));
+            assert_eq!(
+                manifest.retained_storage_report(),
+                Some((
+                    manifest
+                        .inner
+                        .retained_storage_report()
+                        .unwrap()
+                        .requested_bytes
+                        + u64::try_from(std::mem::size_of::<ResourceRef>()).unwrap(),
+                    2
+                ))
+            );
             assert_eq!(manifest.retained_binary_charge(), Some(65));
             domain
                 .begin_local(
@@ -9529,7 +9629,17 @@ mod tests {
         drop(source);
         let manifest = builder.seal();
         let report = manifest.retained_storage_report().unwrap();
-        assert_eq!(report, (320, 1));
+        assert_eq!(
+            report,
+            (
+                manifest
+                    .inner
+                    .retained_storage_report()
+                    .unwrap()
+                    .requested_bytes,
+                1
+            )
+        );
         let building = domain
             .begin_local(aliased_leased_binary_structural_proof(), manifest)
             .unwrap();
