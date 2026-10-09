@@ -149,6 +149,62 @@ an always-running observer whose counters have no complete query consumer.
 Until that cut is ready, keep the current explicit unsupported result and the
 existing selected C1 heap, execution-word, and root authority.
 
+## Provider-owned allocation handles
+
+The indexed installation still exceeds the CPU activation bound after the
+receiver transaction cut. Close caller and index tuning. Qualify one narrower
+extension of the same allocator boundary: private allocator-aware containers
+may retain an immutable original-origin handle to the actual installed
+provider. Opaque standard-library allocations continue to use its address
+index. Both routes use the same inner backend and checked origin counters;
+neither introduces a second accounting owner or value owner.
+
+Bind publication of handles to an actual global allocation probe. While the
+probe allocation is live, the selected provider instance must contain its
+exact address, original account and requested extent. Check final retirement
+before publishing an immutable provider reference. A probe through another
+provider, replacement publication or missing observation refuses capability.
+Before publication, container allocation delegates to ordinary Global without
+direct charges. A counter, feature or direct provider call is not installation
+evidence.
+
+An observed handle captures the original origin once and retains it through
+container moves and clones. Only its sealed allocator implementation calls
+the provider's known-origin forwarding entry points. Return exactly the
+requested extent, so the allocator trait's fitting final layout is the
+original layout. Zero-sized storage charges nothing. Allocate and zeroed
+allocate preserve the original backend and alignment; checked charge refusal
+frees only the unpublished candidate. Growth and shrink prepare a replacement,
+copy only the authorized extent and retire the original afterward. Refusal
+leaves its pointer, initialized bytes and charge intact. Final release uses
+the retained origin without TLS, across threads and after VM shutdown.
+
+This extends only the private audited allocation forwarding boundary. No
+unsafe enters term planning or container consumers. No raw known-origin
+allocation, release, direct-charge or observation-disable API is exposed.
+Container conversion must preserve the allocator handle; raw conversion into
+a standard Box cannot discard custody. Source imports and shared opaque
+allocations retain their existing ownership and indexed origin. A TLS request
+cannot implement this contract because final release may follow TLS teardown.
+
+Qualify the extension first behind the direct default-off
+`dreamvm-alloc/origin-handles-qualification` feature, without facade forwarding
+or runtime consumers. Commit source before evidence. Require actual-provider
+identity and fallback checks, exact container layout conservation, refused
+growth, cross-thread and TLS final release, property and fault checks, and
+strict-provenance Miri on the same kernel. Delete a rejected extension; remove
+the qualification feature only after those safety requirements close. This
+does not reopen object headers, allocator arenas or a second backend.
+
+After safety qualification, a complete private planning-buffer producer and
+consumer may use these handles. Preserve all nested and escaping owners;
+buffers that retain their standard allocator remain indexed. This is not a
+claim that every planning allocation avoids the index. Commit the complete
+consumer cut before measuring the existing bounded matched CPU workload. The
+unchanged five percent limit decides ordinary installation. Stop on a clear
+regression, delete the measurement selector, and retain explicit unsupported
+memory behavior unless the complete activation cut qualifies.
+
 ## Rejected header mechanism
 
 The first qualification kernel prepends an origin header. Strict-provenance
