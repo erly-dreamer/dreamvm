@@ -21,36 +21,50 @@ use dreamvm_term::OwnedTerm;
 /// One bounded work request or terminal from the original match-spec test.
 pub enum SelectedMatchSpecTestProgress {
     /// Retained lint, compilation, or evaluation has more work.
-    Pending { work_charged: usize },
+    Pending {
+        /// Units already consumed by this resume call.
+        work_charged: usize,
+    },
     /// The source-free lint or compiler workspace needs host scratch.
     NeedCompileCapacity {
+        /// Units consumed before the capacity request.
         work_charged: usize,
+        /// Exact host scratch required by the lint or compile stage.
         required: SelectedTraceMatchCompileCapacity,
     },
     /// The evaluator needs host scratch.
     NeedEvaluationCapacity {
+        /// Units consumed before the capacity request.
         work_charged: usize,
+        /// Exact host scratch required by the evaluator.
         required: SelectedTraceMatchEvaluationCapacity,
     },
     /// Settle one qualified semantic request against the original input.
     NeedSemantic {
+        /// Units consumed before yielding the request.
         work_charged: usize,
+        /// One source-qualified semantic operation awaiting its original input.
         request: SelectedTraceSemanticRequest,
     },
     /// Compilation failed. The report retains the original source for bounded
     /// `%T` rendering and the original ordered diagnostics.
     Error {
+        /// Units consumed through the rejecting compile step.
         work_charged: usize,
         /// The exact compiler rejection. A syntax rejection returns OTP lint
         /// diagnostics; resource and source failures retain their own terminal.
         rejection: SelectedTraceMatchCompileRejection,
+        /// Ordered diagnostics and their original retained source.
         report: SelectedMatchSpecLintReport,
     },
     /// Evaluation finished. The upper owner retains the materialized return
     /// term from its accepted semantic reply and this original-source report.
     Ready {
+        /// Units consumed through the final evaluation step.
         work_charged: usize,
+        /// One matched or unmatched body outcome and its trace flags.
         outcome: SelectedTraceBodyOutcome,
+        /// Ordered diagnostics and their original retained source.
         report: SelectedMatchSpecLintReport,
     },
 }

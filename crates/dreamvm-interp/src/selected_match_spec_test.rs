@@ -267,6 +267,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.with_selected_match_spec_semantic(request, |semantic| {
             semantic.finish_map_lookup(lease)
         })?
+        .map(Some)
         .map_err(|_| SelectedMatchSpecSourceFailure::SourceProjection)
     }
 
@@ -488,7 +489,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| SelectedMatchSpecSourceFailure::SourceProjection)
     }
 
-    /// OTP's fake setter reads only its second operand with seq_trace:info/1.
+    /// OTP's fake setter reads the Name operand with seq_trace:info/1.
+    /// The selected evaluator gathers operands in source order, even though
+    /// OTP evaluates Value before Name and reads Name from its stack top.
     #[doc(hidden)]
     pub fn selected_match_spec_fake_seq_operation(
         &self,
@@ -512,7 +515,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let word = *primitive
             .arguments
-            .get(1)
+            .first()
             .ok_or(SelectedMatchSpecSourceFailure::StaleRequest)?;
         let arguments = [word];
         let backend = ResidentStatelessBifTermBackend {
@@ -1427,7 +1430,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             semantic
                 .finish_expression_primitive(Ok(source))
-                .expect("a completed native result matches its evaluator request");
+                .unwrap_or_else(|_| {
+                    unreachable!("a completed native result matches its evaluator request")
+                });
             *primitive = None;
             return Ok(());
         }
@@ -1638,18 +1643,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         work_charged,
                         required,
                     } => {
+                        let retry = cursor.reserve_capacity(required).is_err();
                         self.process
                             .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                        let retry = cursor.reserve_capacity(required).is_err();
                         Err(service(retry))
                     }
                     SelectedMatchSpecDiagnosticNodeProgress::Ready {
                         work_charged,
                         source,
                     } => {
+                        render.phase = MatchSpecDiagnosticPhase::Source(source);
                         self.process
                             .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                        render.phase = MatchSpecDiagnosticPhase::Source(source);
                         Err(service(false))
                     }
                 }
@@ -1746,7 +1751,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if owned.is_none() && plan.is_none() {
                     let mut sources = Vec::new();
                     let success = outcome.is_some();
-                    sources.try_reserve_exact(if success { 2 } else { 1 }).map_err(|_| service(true))?;
+                    sources
+                        .try_reserve_exact(if success { 2 } else { 1 })
+                        .map_err(|_| service(true))?;
                     let value = if let Some(outcome) = outcome.as_ref() {
                         if outcome.emit {
                             result.clone().unwrap_or_else(|| {
@@ -1766,9 +1773,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let exception_trace = outcome.as_ref().is_some_and(|o| o.exception_trace);
                     let built = PreparedTermBuildPlan::build(sources.len(), |builder, roots| {
                         let value = if success {
-                            Some(builder.existing(
-                                roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                            )?)
+                            Some(
+                                builder.existing(
+                                    roots
+                                        .first()
+                                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                                )?,
+                            )
                         } else {
                             None
                         };
@@ -1790,7 +1801,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 flags = builder.cons(flag, flags)?;
                             }
                             let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
-                            builder.tuple(&[ok, value.expect("successful result has value"), flags, diagnostics])?
+                            builder.tuple(&[
+                                ok,
+                                value.expect("successful result has value"),
+                                flags,
+                                diagnostics,
+                            ])?
                         } else {
                             let error = builder.atom(erly_symbols::Atom::known("error"))?;
                             builder.tuple(&[error, diagnostics])?
@@ -1814,7 +1830,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    fn try_intercept_selected_match_spec_test(
+    pub(super) fn try_intercept_selected_match_spec_test(
         &mut self,
         site: DispatchSite,
         destination_arity: u32,

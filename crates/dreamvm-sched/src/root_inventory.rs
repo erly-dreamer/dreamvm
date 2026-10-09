@@ -118,6 +118,7 @@ define_root_categories! {
     ResidentPersistentTermDetach => (MutableSlots, "resident_persistent_term_detach"),
     ResidentTracePatternDetach => (MutableSlots, "resident_trace_pattern_detach"),
     ResidentCallTraceSource => (MutableSlots, "resident_call_trace_source"),
+    ResidentMatchSpecTestSource => (MutableSlots, "resident_match_spec_test_source"),
     ResidentLexicalSemantic => (MutableSlots, "resident_lexical_semantic"),
     ResidentNifInit => (MutableSlots, "resident_nif_init"),
     ResidentEts => (MutableSlots, "resident_ets"),
@@ -1795,6 +1796,10 @@ impl RootCountPlan {
             (
                 InterpreterExecutionRootRole::ResidentCallTraceSource,
                 RootCategory::ResidentCallTraceSource,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
+                RootCategory::ResidentMatchSpecTestSource,
             ),
             (
                 InterpreterExecutionRootRole::ResidentLexicalSemantic,
@@ -6133,6 +6138,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 }
                 InterpreterExecutionRootRole::ResidentCallTraceSource => {
                     RootCategory::ResidentCallTraceSource
+                }
+                InterpreterExecutionRootRole::ResidentMatchSpecTestSource => {
+                    RootCategory::ResidentMatchSpecTestSource
                 }
                 InterpreterExecutionRootRole::ResidentLexicalSemantic => {
                     RootCategory::ResidentLexicalSemantic

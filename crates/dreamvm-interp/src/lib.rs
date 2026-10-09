@@ -12429,7 +12429,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -12449,6 +12449,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentPersistentTermDetach,
         Self::ResidentTracePatternDetach,
         Self::ResidentCallTraceSource,
+        Self::ResidentMatchSpecTestSource,
         Self::ResidentNifInit,
         Self::ResidentEts,
         Self::ResidentPortSource,
@@ -41795,7 +41796,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
-        *fcalls = *fcalls.saturating_sub(scaled);
+        *fcalls = fcalls.saturating_sub(scaled);
         primitive.invoked = true;
         let mut call_backend = ResidentStatelessBifCallBackend::new(true);
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
@@ -41806,7 +41807,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
-        *fcalls = *fcalls.saturating_sub(extra);
+        *fcalls = fcalls.saturating_sub(extra);
         let asynchronous = match dispatch {
             Ok(SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_)) => None,
             Ok(SelectedNativeOutcome::YieldingBifStart(start)) => {

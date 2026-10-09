@@ -3145,7 +3145,10 @@ pub fn selected_match_trace_start(
             // publication failure, never as a semantic body EXIT.
             return Err(ExceptionSpec::RustPanic);
         }
-        let row = sessions.get(session_id).ok_or(ExceptionSpec::RustPanic)?;
+        let row = sessions.get(session_id);
+        if row.is_none() && session_id != SESSION_DEFAULT {
+            return Err(ExceptionSpec::RustPanic);
+        }
         let pin = sessions.selected_session_handle(session_id);
         let configured = pin
             .as_ref()
@@ -3154,15 +3157,19 @@ pub fn selected_match_trace_start(
                     .destination()
             })
             .or_else(|| {
-                row.session_tracer
-                    .as_ref()
-                    .map(|pid| SelectedTraceDestination::Process(pid.clone()))
+                row.and_then(|row| {
+                    row.session_tracer
+                        .as_ref()
+                        .map(|pid| SelectedTraceDestination::Process(pid.clone()))
+                })
             });
         let has_tracer = configured.is_some();
         let destination = configured.or_else(|| {
-            row.selected_tracees
-                .get(caller)
-                .and_then(|(_, association, _)| association.destination())
+            row.and_then(|row| {
+                row.selected_tracees
+                    .get(caller)
+                    .and_then(|(_, association, _)| association.destination())
+            })
         });
         (pin, destination, has_tracer)
     };

@@ -21753,7 +21753,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .install_selected_match_spec_primitive_yielding(request, start)?;
                 return Ok(None);
             }
-            Invocation::Trap(_) => return Err(Failure::SourceProjection),
+            Invocation::NotHandled
+            | Invocation::Trap(_)
+            | Invocation::MailboxAwait(_)
+            | Invocation::ExitBuild(_) => return Err(Failure::SourceProjection),
         };
         match terminal {
             Terminal::Exception {

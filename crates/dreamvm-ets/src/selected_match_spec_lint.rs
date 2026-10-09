@@ -210,15 +210,22 @@ pub enum SelectedMatchSpecDiagnosticNodeRejection {
 /// One charged step or exact node owner from diagnostic projection.
 pub enum SelectedMatchSpecDiagnosticNodeProgress {
     /// More original-source traversal remains.
-    Pending { work_charged: usize },
+    Pending {
+        /// Original-source visit events consumed by this resume call.
+        work_charged: usize,
+    },
     /// Reserve this host-only cursor capacity before retrying.
     NeedCapacity {
+        /// Events consumed before the capacity request.
         work_charged: usize,
+        /// Host cursor entries needed to visit the next node.
         required: usize,
     },
     /// The canonical source node was found.
     Ready {
+        /// Events consumed through the selected node.
         work_charged: usize,
+        /// The original-source node owner for diagnostic term printing.
         source: OwnedTermNodeSource,
     },
 }
