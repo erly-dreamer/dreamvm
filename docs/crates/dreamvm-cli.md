@@ -6,6 +6,13 @@ and the corrected safe address hash remain in place; the selected library
 provider has no global installation. Memory query activation stays closed.
 See the [CPU qualification](../perf/runs/allocation-origin-cpu-2026-10-09.md).
 
+The direct default-off `allocation-origin-candidate` feature now qualifies the
+selected provider after traced tuple caller simplification. It wraps the same
+chosen backend, preserves allocator mutual exclusion, and uses System if no
+backend feature is selected. It does not certify contexts or enable queries.
+Remove this qualification feature after accepting or rejecting the measured
+installation; prior rejected provider metadata variants stay deleted.
+
 Layer: 9
 
 `dreamvm-cli` is DREAM's process-level composition crate. It provides the
