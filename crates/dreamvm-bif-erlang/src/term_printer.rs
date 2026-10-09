@@ -136,32 +136,6 @@ pub fn format_match_spec_diagnostic_bytes(
     Ok(out)
 }
 
-#[cfg(test)]
-mod match_spec_diagnostic_tests {
-    use super::format_match_spec_diagnostic_bytes;
-
-    #[test]
-    fn c_buffer_cap_keeps_split_utf8_as_bytes() {
-        let template = format!("{}%T", "x".repeat(98));
-        let message =
-            format_match_spec_diagnostic_bytes(&template, Some("€".as_bytes()), None).unwrap();
-        assert_eq!(message.as_bytes().len(), 99);
-        assert_eq!(message.as_bytes()[98], 0xe2);
-        assert!(std::str::from_utf8(message.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn mixed_otp_placeholders_keep_original_byte_order() {
-        let message = format_match_spec_diagnostic_bytes(
-            "Function %T/%d does_not_exist.",
-            Some(b"'foo'"),
-            Some(2),
-        )
-        .unwrap();
-        assert_eq!(message.as_bytes(), b"Function 'foo'/2 does_not_exist.");
-    }
-}
-
 pub(crate) fn start(precision: i64) -> YieldingBifStart {
     YieldingBifStart::new(PrinterSeed {
         precision,
@@ -1305,4 +1279,30 @@ pub(crate) fn format_pid_identity(channel: u32, pid: &dreamvm_term::Pid) -> Vec<
 /// Canonical OTP port spelling.
 pub(crate) fn format_port_identity(channel: u32, port: &dreamvm_term::Port) -> Vec<u8> {
     format!("#Port<{channel}.{}>", port.id()).into_bytes()
+}
+
+#[cfg(test)]
+mod match_spec_diagnostic_tests {
+    use super::format_match_spec_diagnostic_bytes;
+
+    #[test]
+    fn c_buffer_cap_keeps_split_utf8_as_bytes() {
+        let template = format!("{}%T", "x".repeat(98));
+        let message =
+            format_match_spec_diagnostic_bytes(&template, Some("€".as_bytes()), None).unwrap();
+        assert_eq!(message.as_bytes().len(), 99);
+        assert_eq!(message.as_bytes()[98], 0xe2);
+        assert!(std::str::from_utf8(message.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn mixed_otp_placeholders_keep_original_byte_order() {
+        let message = format_match_spec_diagnostic_bytes(
+            "Function %T/%d does_not_exist.",
+            Some(b"'foo'"),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(message.as_bytes(), b"Function 'foo'/2 does_not_exist.");
+    }
 }
