@@ -12,6 +12,8 @@ use std::sync::Arc;
 #[doc(hidden)]
 pub struct PreparedClassicSetopts {
     pub(crate) resource: ResourceRef,
+    // The canonical Home lends this exact allocation, not a provider lookup.
+    datagram_source: Option<dreamvm_resources::Resource<crate::udp::UdpSocketState>>,
     pub(crate) entries: Vec<(O, Option<PreparedSocketNotice>)>,
     pub(crate) datagram: bool,
     pub(crate) malformed: bool,
@@ -19,6 +21,7 @@ pub struct PreparedClassicSetopts {
 impl PreparedClassicSetopts {
     pub(crate) fn prepare(
         resource: ResourceRef,
+        datagram_source: Option<dreamvm_resources::Resource<crate::udp::UdpSocketState>>,
         deliveries: Arc<SocketDeliveryRegistry>,
         port: &dreamvm_term::Port,
         owner: Option<Pid>,
@@ -65,6 +68,7 @@ impl PreparedClassicSetopts {
         // inet_set_opts accepts the incomplete ordinary suffix (len < 5).
         Ok(Self {
             resource,
+            datagram_source,
             entries,
             datagram,
             malformed,
@@ -94,12 +98,22 @@ impl PreparedClassicSetopts {
                         if *count as i32 <= 0 {
                             return Err(einval);
                         }
-                        crate::udp::apply_selected_udp_setopt(&self.resource, option)?;
+                        crate::udp::apply_original_udp_setopt_with_passive(
+                            self.datagram_source
+                                .as_ref()
+                                .expect("canonical UDP Home allocation"),
+                            &self.resource,
+                            option,
+                            None,
+                        )?;
                     }
                 }
                 O::Action(A::Active(update)) => {
                     if self.datagram {
-                        crate::udp::apply_selected_udp_setopt_with_passive(
+                        crate::udp::apply_original_udp_setopt_with_passive(
+                            self.datagram_source
+                                .as_ref()
+                                .expect("canonical UDP Home allocation"),
                             &self.resource,
                             option,
                             Some(notice),
@@ -115,9 +129,14 @@ impl PreparedClassicSetopts {
                 O::Udp(multicast) if !self.datagram => {
                     apply_stream_multicast(&self.resource, multicast)?
                 }
-                option if self.datagram => {
-                    crate::udp::apply_selected_udp_setopt(&self.resource, option)?
-                }
+                option if self.datagram => crate::udp::apply_original_udp_setopt_with_passive(
+                    self.datagram_source
+                        .as_ref()
+                        .expect("canonical UDP Home allocation"),
+                    &self.resource,
+                    option,
+                    None,
+                )?,
                 option => crate::tcp::selected_tcp_setopt_apply(&self.resource, option)?,
             }
         }
@@ -386,6 +405,10 @@ impl crate::classic_port::ClassicPortResource {
         let datagram = self.driver_metadata().ok_or(())?.0 == "udp_inet";
         let callback = PreparedClassicSetopts::prepare(
             self.as_resource_ref(),
+            match self.original_resource() {
+                crate::classic_port::ClassicResource::Datagram(resource) => Some(resource.clone()),
+                _ => None,
+            },
             self.control_deliveries(),
             self.control_port(),
             self.owner(),

@@ -1839,7 +1839,11 @@ linger and host options, rather than the unopened driver placeholder state.
 Classic raw SETOPTS retains parsed wire records and callback activity on the
 same Home operation. Numeric-active records preadmit their passive notices
 before mutation; execution reuses the original reader and resource option
-paths. A malformed suffix preserves the accepted prefix and its driver reply.
+paths. Datagram Home callbacks retain the exact canonical typed allocation
+through preparation and execution, including after controlling-process
+transfer. They do not repeat executing-provider TLS lookup. Resource-facing
+setters still perform their original route qualification. A malformed suffix
+preserves the accepted prefix and its driver reply.
 Canonical wrapper activation requires complete wire-value representation and
 host option coverage at this consumer boundary.
 

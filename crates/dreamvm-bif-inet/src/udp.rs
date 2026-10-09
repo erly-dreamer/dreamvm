@@ -4143,9 +4143,32 @@ pub(crate) fn apply_selected_udp_setopt(
 pub(crate) fn apply_selected_udp_setopt_with_passive(
     resource: &dreamvm_term::ResourceRef,
     option: &crate::tcp::SelectedInetSetOpt,
-    mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+    passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
 ) -> Result<(), erly_symbols::Atom> {
     let socket = lookup_udp(resource).ok_or(atom_einval())?;
+    if let crate::tcp::SelectedInetSetOpt::Sctp(option) = option {
+        return crate::sctp::with_sctp_socket(resource, |descriptor| {
+            crate::sctp_opts::apply_selected_open_option(descriptor, option)
+        })
+        .ok_or(atom_einval())?
+        .map_err(|_| atom_einval());
+    }
+    if matches!(
+        option,
+        crate::tcp::SelectedInetSetOpt::Action(crate::tcp::SetoptsEntry::Active(_))
+    ) && crate::sctp::is_live_sctp_socket(resource)
+    {
+        return Err(atom_einval());
+    }
+    apply_original_udp_setopt_with_passive(&socket, resource, option, passive)
+}
+
+pub(crate) fn apply_original_udp_setopt_with_passive(
+    socket: &Resource<UdpSocketState>,
+    resource: &dreamvm_term::ResourceRef,
+    option: &crate::tcp::SelectedInetSetOpt,
+    mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+) -> Result<(), erly_symbols::Atom> {
     let inner = socket
         .with_value(|state| state.clone_inner())
         .map_err(|_| atom_einval())?;
@@ -4232,13 +4255,7 @@ pub(crate) fn apply_selected_udp_setopt_with_passive(
                 }
             }
         }
-        crate::tcp::SelectedInetSetOpt::Sctp(option) => {
-            return crate::sctp::with_sctp_socket(resource, |descriptor| {
-                crate::sctp_opts::apply_selected_open_option(descriptor, option)
-            })
-            .ok_or(atom_einval())?
-            .map_err(|_| atom_einval());
-        }
+        crate::tcp::SelectedInetSetOpt::Sctp(_) => return Err(atom_einval()),
         crate::tcp::SelectedInetSetOpt::Kernel(kernel, soft) => {
             // These IP-level options propagate the kernel's rejection in
             // inet_drv. The shared best-effort setters cannot represent it.
@@ -4318,11 +4335,6 @@ pub(crate) fn apply_selected_udp_setopt_with_passive(
                     .map_err(|_| atom_einval())?;
             }
             crate::tcp::SetoptsEntry::Active(update) => {
-                // The SCTP reader owns a different publication protocol. Its
-                // typed active transition is the remaining selected seam.
-                if crate::sctp::is_live_sctp_socket(resource) {
-                    return Err(atom_einval());
-                }
                 let (owner, delivery) = socket
                     .with_value(|state| (state.owner(), state.delivery_id()))
                     .map_err(|_| atom_einval())?;
