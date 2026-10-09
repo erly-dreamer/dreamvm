@@ -7207,25 +7207,6 @@ impl ProcessState {
         })
     }
 
-    fn prepare_selected_owner_exit_publication_route(
-        &self,
-        target: &Pid,
-        transferable: bool,
-    ) -> Result<Option<SelectedOwnerExitPublicationRoute>, SelectedOwnerExitRoutePrepareError> {
-        let route = match self.pid_directory.resolve_route(target) {
-            Ok(route) => route,
-            Err(
-                crate::PidMigrationError::ForeignPid
-                | crate::PidMigrationError::NotLive
-                | crate::PidMigrationError::StaleGeneration,
-            ) => {
-                return Ok(None);
-            }
-            Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
-        };
-        self.prepare_selected_resolved_publication_route(route, transferable)
-    }
-
     // Reuse the coherent route observation and its generation pin. Opening
     // ingress below still revalidates the exact cell and epoch before admission.
     fn prepare_selected_resolved_publication_route(
