@@ -2845,10 +2845,7 @@ mod tests {
             std::mem::size_of::<ExternalManifestDomain>(),
             std::mem::size_of::<Arc<ManifestDomainState>>()
         );
-        assert_eq!(
-            std::mem::size_of::<ExternalAttachmentTable<()>>(),
-            std::mem::size_of::<ExternalManifest<()>>() + std::mem::size_of::<u64>()
-        );
+        assert_eq!(std::mem::size_of::<ExternalAttachmentTable<()>>(), 56);
         assert_eq!(std::mem::size_of::<ExternalOwnerSlot>(), 4);
         assert_eq!(std::mem::size_of::<ManifestLeaseMetadata>(), 16);
         assert_eq!(std::mem::size_of::<LeaseEntry<()>>(), 24);

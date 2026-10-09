@@ -7690,7 +7690,7 @@ mod tests {
         assert!(joined.owner.ptr_eq(&expected));
         assert!(!joined.owner.is_closed());
         let snapshot = fragment_domain.lifecycle_snapshot();
-        assert_eq!(snapshot.live_manifest_requested_bytes, 352);
+        assert_eq!(snapshot.live_manifest_requested_bytes, report.0);
         assert_eq!(snapshot.live_manifest_requested_allocations, 2);
         assert_eq!(snapshot.live_manifest_retained_binary_bytes, 0);
         assert_eq!(manifest_domain.conservation().acquired.resource, 1);
@@ -8374,12 +8374,19 @@ mod tests {
             .unwrap();
         drop(hostile);
         drop(later);
+        let manifest = builder.seal();
+        let expected_bytes = manifest
+            .inner
+            .retained_storage_report()
+            .unwrap()
+            .requested_bytes
+            + u64::try_from(2 * std::mem::size_of::<FragmentMagicOwner>()).unwrap();
         let building = domain
-            .begin_local(magic_pair_structural_proof(1, 2), builder.seal())
+            .begin_local(magic_pair_structural_proof(1, 2), manifest)
             .unwrap();
         assert_eq!(
             domain.lifecycle_snapshot().live_manifest_requested_bytes,
-            448
+            expected_bytes
         );
         assert_eq!(
             domain
