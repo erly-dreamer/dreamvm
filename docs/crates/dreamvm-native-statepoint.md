@@ -47,6 +47,17 @@ carry no statepoint certificate and do not open this crate's production path.
 - Exact structural counters and requested-memory evidence for the schema and
   bounded backend-dataflow producer.
 
+## Shared integer term initialization
+
+The actual integer recursion emitter and call-publication planner consume one
+sealed, bounded must-initialized producer in this crate. It follows exact
+semantic CFG outcome transfers, clears new Y frames despite Allocate's
+syntactic definitions, propagates Move and Swap roles, and intersects joins.
+The proof owns its exact complete execution IR; source lookup rejects a foreign
+member or offset. It grants no liveness exclusion, runtime root loan, native
+entry or persistent identity. The independent current-frame join must still
+verify actual stores, reloads and the exact paid reduction phase.
+
 ## Integer recursion parked-parent component
 
 The actual integer recursion compiler now joins its emitted two-word parent

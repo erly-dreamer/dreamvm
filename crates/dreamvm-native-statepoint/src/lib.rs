@@ -42,6 +42,11 @@ use dreamvm_ir::{
 };
 use thiserror::Error;
 
+mod integer_recursion_initialization;
+pub use integer_recursion_initialization::{
+    InitializedIntegerWords, IntegerRecursionInitialization,
+    IntegerRecursionInitializationRejection, prove_integer_recursion_initialization,
+};
 mod integer_recursion_parents;
 mod liveness;
 pub use integer_recursion_parents::{

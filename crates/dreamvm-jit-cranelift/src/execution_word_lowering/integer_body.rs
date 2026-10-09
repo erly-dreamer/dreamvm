@@ -315,8 +315,8 @@ pub(crate) fn lower_integer_body(
         executions
             .try_reserve(1)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
-        for (local, node) in execution.instructions().iter().enumerate() {
-            let Some(initialized) = initialization.states[local] else {
+        for node in execution.instructions() {
+            let Some(initialized) = initialization.proof.at(node.source) else {
                 continue;
             };
             let InstructionReachability::Reachable(state) = &node.reachability else {

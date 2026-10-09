@@ -16,11 +16,11 @@ use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use std::collections::VecDeque;
+use dreamvm_native_statepoint::InitializedIntegerWords as InitializedWords;
 
 use dreamvm_ir::{
-    DreamModule, FrameState, FrameTransfer, FunctionFacts, FunctionIr, Instruction,
-    InstructionOffset, InstructionReachability, Label, Operand, Register, XRegisterClobber,
+    DreamModule, FrameState, FunctionFacts, FunctionIr, Instruction, InstructionOffset,
+    InstructionReachability, Label, Register,
 };
 
 mod integer_body;
@@ -29,8 +29,6 @@ pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};
 // Initial publication support is bounded independently of the later native
 // admission policy. These limits keep this exact dataflow proof small.
 const REGISTER_LIMIT: usize = 128;
-const INSTRUCTION_LIMIT: usize = 4096;
-const WORK_LIMIT: usize = 1_000_000;
 
 /// Emitted publication and its actual physical copy inventory.
 pub(crate) struct RecursiveCallPublicationDraft {
@@ -317,50 +315,6 @@ impl RecursiveCallPublicationPlan {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct InitializedWords {
-    x: [u64; 2],
-    y: [u64; 2],
-}
-
-impl InitializedWords {
-    fn contains(self, register: Register) -> bool {
-        let (bank, index) = match register {
-            Register::X(index) => (self.x, usize::from(index)),
-            Register::Y(index) => (self.y, usize::from(index)),
-        };
-        index < REGISTER_LIMIT && bank[index / 64] & (1 << (index % 64)) != 0
-    }
-
-    fn set(
-        &mut self,
-        register: Register,
-        valid: bool,
-    ) -> Result<(), RecursiveCallPublicationError> {
-        let (bank, index) = match register {
-            Register::X(index) => (&mut self.x, usize::from(index)),
-            Register::Y(index) => (&mut self.y, usize::from(index)),
-        };
-        if index >= REGISTER_LIMIT {
-            return Err(RecursiveCallPublicationError::ProofLimit);
-        }
-        let mask = 1 << (index % 64);
-        if valid {
-            bank[index / 64] |= mask;
-        } else {
-            bank[index / 64] &= !mask;
-        }
-        Ok(())
-    }
-
-    fn intersection(self, other: Self) -> Self {
-        Self {
-            x: [self.x[0] & other.x[0], self.x[1] & other.x[1]],
-            y: [self.y[0] & other.y[0], self.y[1] & other.y[1]],
-        }
-    }
-}
-
 /// Prove valid term words across the initial plain integer-call CFG.
 /// Allocate's syntactic Y definitions are explicitly excluded: newly allocated
 /// NonValue cells cannot become a term-root fact merely through allocation.
@@ -373,7 +327,7 @@ fn initialized_call_words(
 }
 
 struct FunctionInitialization {
-    states: Vec<Option<InitializedWords>>,
+    proof: dreamvm_native_statepoint::IntegerRecursionInitialization,
     calls: Vec<InitializedCallWords>,
 }
 
@@ -382,144 +336,24 @@ fn initialized_function_words(
     function: &FunctionIr,
     facts: &FunctionFacts,
 ) -> Result<FunctionInitialization, RecursiveCallPublicationError> {
+    let proof = dreamvm_native_statepoint::prove_integer_recursion_initialization(module, function)
+        .map_err(|error| match error {
+            dreamvm_native_statepoint::IntegerRecursionInitializationRejection::Storage => RecursiveCallPublicationError::Storage,
+            dreamvm_native_statepoint::IntegerRecursionInitializationRejection::ProofLimit => RecursiveCallPublicationError::ProofLimit,
+            dreamvm_native_statepoint::IntegerRecursionInitializationRejection::UnsupportedInitialization => RecursiveCallPublicationError::UnsupportedInitialization,
+            dreamvm_native_statepoint::IntegerRecursionInitializationRejection::Semantic => RecursiveCallPublicationError::Semantic,
+        })?;
+    if proof.execution() != &facts.compiler_execution_ir() {
+        return Err(RecursiveCallPublicationError::Semantic);
+    }
     let range = facts.instruction_range();
     let start = range.start.index();
     let count = facts.instructions().len();
-    if count > INSTRUCTION_LIMIT || function.arity as usize > REGISTER_LIMIT {
-        return Err(RecursiveCallPublicationError::ProofLimit);
-    }
-    let entry = module
-        .label_offsets
-        .get(&function.entry)
-        .and_then(|offset| offset.checked_sub(start))
-        .filter(|local| *local < count)
-        .ok_or(RecursiveCallPublicationError::Semantic)?;
-    let mut states = Vec::new();
-    states
-        .try_reserve_exact(count)
-        .map_err(|_| RecursiveCallPublicationError::Storage)?;
-    states.resize(count, None);
-    let mut queue = VecDeque::new();
-    queue
-        .try_reserve(count)
-        .map_err(|_| RecursiveCallPublicationError::Storage)?;
-    let mut queued = Vec::new();
-    queued
-        .try_reserve_exact(count)
-        .map_err(|_| RecursiveCallPublicationError::Storage)?;
-    queued.resize(count, false);
-    let mut initial = InitializedWords {
-        x: [0; 2],
-        y: [0; 2],
-    };
-    for index in 0..function.arity {
-        initial.set(Register::X(index as u16), true)?;
-    }
-    states[entry] = Some(initial);
-    queued[entry] = true;
-    queue.push_back(entry);
-    let mut work = 0usize;
-    while let Some(local) = queue.pop_front() {
-        queued[local] = false;
-        let before = states[local].expect("only initialized worklist nodes are queued");
-        let source = InstructionOffset::new(start + local);
-        let opcode = &module.instructions[source.index()];
-        if !matches!(
-            opcode,
-            Instruction::Label { .. }
-                | Instruction::Line { .. }
-                | Instruction::DebugLine { .. }
-                | Instruction::FuncInfo { .. }
-                | Instruction::Move { .. }
-                | Instruction::Swap { .. }
-                | Instruction::Allocate { .. }
-                | Instruction::AllocateHeap { .. }
-                | Instruction::Deallocate { .. }
-                | Instruction::InitYregs { .. }
-                | Instruction::Call { .. }
-                | Instruction::CallOnly { .. }
-                | Instruction::Return
-                | Instruction::IsInteger { .. }
-                | Instruction::IsEqExact { .. }
-                | Instruction::IsNeExact { .. }
-                | Instruction::IsGe { .. }
-                | Instruction::IsLt { .. }
-                | Instruction::GcBif2 { .. }
-                | Instruction::Bif2 { .. }
-                | Instruction::SelectVal { .. }
-                | Instruction::Jump { .. }
-                | Instruction::TestHeap { .. }
-        ) {
-            return Err(RecursiveCallPublicationError::UnsupportedInitialization);
-        }
-        for edge in facts.edges() {
-            work = work
-                .checked_add(1)
-                .filter(|work| *work <= WORK_LIMIT)
-                .ok_or(RecursiveCallPublicationError::ProofLimit)?;
-            if edge.source != source {
-                continue;
-            }
-            let Some(target) = edge.target else {
-                continue;
-            };
-            let target_local = target
-                .index()
-                .checked_sub(start)
-                .filter(|local| *local < count)
-                .ok_or(RecursiveCallPublicationError::Semantic)?;
-            let mut after = before;
-            if let XRegisterClobber::From(first) = edge.transfer.x_clobber {
-                for index in first as usize..REGISTER_LIMIT {
-                    after.set(Register::X(index as u16), false)?;
-                }
-            }
-            match &edge.transfer.frame {
-                FrameTransfer::Preserve => {}
-                FrameTransfer::Open { slots } => {
-                    if usize::from(*slots) > REGISTER_LIMIT {
-                        return Err(RecursiveCallPublicationError::ProofLimit);
-                    }
-                    after.y = [0; 2];
-                }
-                FrameTransfer::Close { .. } => after.y = [0; 2],
-                _ => return Err(RecursiveCallPublicationError::UnsupportedInitialization),
-            }
-            match opcode {
-                Instruction::Allocate { .. } | Instruction::AllocateHeap { .. } => {}
-                Instruction::Move { src, dst } => {
-                    let valid = match src {
-                        Operand::Register(register) => before.contains(*register),
-                        Operand::Literal(_) => true,
-                    };
-                    after.set(*dst, valid)?;
-                }
-                Instruction::Swap { a, b } => {
-                    after.set(*a, before.contains(*b))?;
-                    after.set(*b, before.contains(*a))?;
-                }
-                _ => {
-                    for register in edge.transfer.term_definitions() {
-                        after.set(*register, true)?;
-                    }
-                }
-            }
-            let merged =
-                states[target_local].map_or(after, |old: InitializedWords| old.intersection(after));
-            if states[target_local] != Some(merged) {
-                states[target_local] = Some(merged);
-                if !queued[target_local] {
-                    queue.push_back(target_local);
-                    queued[target_local] = true;
-                }
-            }
-        }
-    }
     let mut proofs = Vec::new();
     proofs
         .try_reserve_exact(count)
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
-    for (local, initialized) in states.iter().enumerate() {
+    for (local, initialized) in proof.states().iter().enumerate() {
         let Some(initialized) = *initialized else {
             continue;
         };
@@ -554,7 +388,7 @@ fn initialized_function_words(
         });
     }
     Ok(FunctionInitialization {
-        states,
+        proof,
         calls: proofs,
     })
 }

@@ -40,7 +40,7 @@ activated module binds them for the legacy product.
 
 The execution-word compiler draft emits complete fused small-integer recursion
 bodies and cold publication operations for the existing recursion selection.
-A bounded must-initialized pass uses exact semantic CFG outcome transfers,
+The shared native-statepoint must-initialized producer uses exact semantic CFG outcome transfers,
 rejects unproved argument or Y term roles, and excludes allocation's NonValue
 definitions. Generated bodies keep unboxed integers in SSA, guard canonical
 small-integer bounds, charge call and return reductions before polling, and
