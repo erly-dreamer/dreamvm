@@ -93,14 +93,13 @@ it as the ordinary application allocator or make memory queries supported until
 the complete producer/context/query/retirement cut and CPU evidence close.
 
 The private kernel forwards the original allocation and retains its origin in
-a safe sharded object index keyed by allocation address. An address is never converted
+a safe sharded index keyed only by object address. An address is never converted
 back into a pointer. Metadata uses an explicit System allocator and a fixed
 nonallocating hasher. Index reservation and counter admission are fallible and
 complete before publication; refusal frees the unpublished candidate and
 preserves existing allocations. Remove an entry before freeing its object so
-address reuse cannot collide with an old charge. Sealed nonallocating counter
-withdrawal may occur under an index guard. Final account drops and inner
-deallocation occur outside index guards.
+address reuse cannot collide with an old charge. Counter retirement, final
+account drops and inner deallocation occur outside index guards.
 
 Tracked resize prepares a separately admitted replacement with the original
 origin, copies only the authorized minimum extent, and then retires the old
@@ -149,43 +148,6 @@ query, failure terminals, and public memory contract together. Do not activate
 an always-running observer whose counters have no complete query consumer.
 Until that cut is ready, keep the current explicit unsupported result and the
 existing selected C1 heap, execution-word, and root authority.
-
-## Bounded grouped-origin qualification
-
-The rejected installations attribute material CPU work to origin capture and
-index admission/retirement. Qualify one safe substitution: each existing shard
-retains one original account handle per active origin and counts its entries.
-Object records keep an opaque equality key and requested extent. A group keeps
-its account alive until its last entry retires. Account address keys are never
-reconstructed or dereferenced; full-key comparison and the retained original
-handle prevent address reuse while a group exists. This does not define a VM
-identity or retain a runtime root.
-
-Admission reserves both metadata containers and checks group and byte arithmetic
-before publication. Final entry withdrawal updates the sealed byte counter and
-group count under the original shard lock, then moves a last account handle out
-for off-guard retirement. Backend free also stays off-guard. Resize retains the
-original handle explicitly before preparing its replacement. Metadata remains
-System allocated and one header-free provider remains selected.
-
-Borrowing the current original account avoids a per-object strong-handle update
-only when the backend cannot mutate or reenter Rust accounting scopes. Restrict
-this qualification to a sealed catalogue of System, jemalloc and mimalloc, the
-actual supported application backends, plus the controlled test allocator.
-Their allocation methods delegate to the system or backend FFI, rather than
-invoking Rust accounting callbacks. Do not silently borrow across an arbitrary
-`GlobalAlloc` implementation. A custom observing backend requires a separately
-reviewed contract; an unobserved embedded host keeps its unsupported query.
-
-This changes no unsafe permission or runtime allocation backend. Backend
-features expose implementations for the existing allocator choices, rather
-than another observer or runtime selector. Ordinary global installation remains
-closed. Preserve refusal, sharing, concurrent release, TLS teardown and original
-account retirement proof. Commit the source before the same direct CLI CPU
-qualification. The five percent gate and correctness deadlines stay unchanged.
-Stop on a clear regression, delete grouped metadata and the backend restriction
-after rejection, and keep the previously qualified provider. No wider packet or
-new census is authorized by this qualification.
 
 ## Rejected header mechanism
 

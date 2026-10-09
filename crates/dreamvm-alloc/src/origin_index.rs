@@ -1,6 +1,6 @@
 use crate::origin::{self, Origin};
 use allocator_api2::alloc::System;
-use hashbrown::{HashMap, hash_map::Entry as MapEntry};
+use hashbrown::HashMap;
 use std::{
     hash::{BuildHasherDefault, Hasher},
     sync::{Mutex, MutexGuard},
@@ -41,39 +41,24 @@ impl Hasher for AddressHasher {
     }
 }
 
-type AccountMap<T> = HashMap<usize, T, BuildHasherDefault<AddressHasher>, System>;
-struct Entry {
-    origin_key: usize,
-    bytes: usize,
-}
-struct Group {
-    origin: Origin,
-    count: usize,
-}
-struct Shard {
-    entries: AccountMap<Entry>,
-    groups: AccountMap<Group>,
-}
-impl Shard {
-    const fn new() -> Self {
-        Self {
-            entries: HashMap::with_hasher_in(BuildHasherDefault::new(), System),
-            groups: HashMap::with_hasher_in(BuildHasherDefault::new(), System),
-        }
-    }
+type Entries = HashMap<usize, Entry, BuildHasherDefault<AddressHasher>, System>;
+pub(crate) struct Entry {
+    pub(crate) origin: Origin,
+    pub(crate) bytes: usize,
 }
 pub(crate) struct Index {
-    shards: [Mutex<Shard>; SHARDS],
+    shards: [Mutex<Entries>; SHARDS],
 }
 
 impl Index {
     pub(crate) const fn new() -> Self {
         Self {
-            shards: [const { Mutex::new(Shard::new()) }; SHARDS],
+            shards: [const { Mutex::new(HashMap::with_hasher_in(BuildHasherDefault::new(), System)) };
+                SHARDS],
         }
     }
 
-    fn shard(&self, address: usize) -> MutexGuard<'_, Shard> {
+    fn shard(&self, address: usize) -> MutexGuard<'_, Entries> {
         let index = (mix_address(address) as usize) % SHARDS;
         match self.shards[index].lock() {
             Ok(guard) => guard,
@@ -81,116 +66,41 @@ impl Index {
         }
     }
 
-    // Both maps allocate observer metadata directly through System. Admit all
-    // metadata and count growth before charging or publishing an entry.
-    pub(crate) fn admit(&self, address: usize, origin: &Origin, bytes: usize) -> Result<(), ()> {
-        let mut shard = self.shard(address);
+    // System is the map's explicit allocator, so reservation cannot recurse
+    // through the global observer. The Origin is returned on every refusal,
+    // then retired by the caller after this original guard has dropped.
+    pub(crate) fn admit(&self, address: usize, origin: Origin, bytes: usize) -> Result<(), Origin> {
+        let mut entries = self.shard(address);
         #[cfg(test)]
-        if refuse_reservation() {
-            return Err(());
+        if FAIL_RESERVATION.with(|armed| armed.replace(false)) {
+            return Err(origin);
         }
-        shard.entries.try_reserve(1).map_err(|_| ())?;
-        let Shard { entries, groups } = &mut *shard;
-        let entry = match entries.entry(address) {
-            MapEntry::Vacant(entry) => entry,
-            MapEntry::Occupied(_) => std::process::abort(),
-        };
-        let key = origin.key();
-        if let Some(group) = groups.get_mut(&key) {
-            let count = group.count.checked_add(1).ok_or(())?;
-            if !origin::allocated(Some(origin), bytes) {
-                return Err(());
-            }
-            group.count = count;
-        } else {
-            #[cfg(test)]
-            if refuse_reservation() {
-                return Err(());
-            }
-            groups.try_reserve(1).map_err(|_| ())?;
-            let group = match groups.entry(key) {
-                MapEntry::Vacant(group) => group,
-                MapEntry::Occupied(_) => std::process::abort(),
-            };
-            if !origin::allocated(Some(origin), bytes) {
-                return Err(());
-            }
-            group.insert(Group {
-                origin: origin.clone(),
-                count: 1,
-            });
+        if entries.try_reserve(1).is_err() {
+            return Err(origin);
         }
-        entry.insert(Entry {
-            origin_key: key,
-            bytes,
-        });
+        if !origin::allocated(Some(&origin), bytes) {
+            return Err(origin);
+        }
+        if entries.insert(address, Entry { origin, bytes }).is_some() {
+            std::process::abort();
+        }
         Ok(())
     }
 
     pub(crate) fn origin(&self, address: usize) -> Option<Origin> {
-        let shard = self.shard(address);
-        let entry = shard.entries.get(&address)?;
-        Some(
-            shard
-                .groups
-                .get(&entry.origin_key)
-                .unwrap_or_else(|| std::process::abort())
-                .origin
-                .clone(),
-        )
+        self.shard(address)
+            .get(&address)
+            .map(|entry| entry.origin.clone())
     }
 
-    // The sealed counter cannot allocate or invoke a runtime callback. The last
-    // retained account moves out before releasing its Arc outside this loan.
-    pub(crate) fn remove(&self, address: usize) -> Option<Origin> {
-        let mut shard = self.shard(address);
-        let entry = shard.entries.remove(&address)?;
-        let group = shard
-            .groups
-            .get_mut(&entry.origin_key)
-            .unwrap_or_else(|| std::process::abort());
-        origin::released(Some(&group.origin), entry.bytes);
-        group.count = group
-            .count
-            .checked_sub(1)
-            .unwrap_or_else(|| std::process::abort());
-        let retired = if group.count == 0 {
-            Some(
-                shard
-                    .groups
-                    .remove(&entry.origin_key)
-                    .unwrap_or_else(|| std::process::abort())
-                    .origin,
-            )
-        } else {
-            None
-        };
-        drop(shard);
-        retired
+    pub(crate) fn remove(&self, address: usize) -> Option<Entry> {
+        self.shard(address).remove(&address)
     }
 }
 
 #[cfg(test)]
-thread_local! { static FAIL_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
-#[cfg(test)]
-fn refuse_reservation() -> bool {
-    FAIL_RESERVATION.with(|armed| match armed.get() {
-        Some(0) => {
-            armed.set(None);
-            true
-        }
-        Some(left) => {
-            armed.set(Some(left - 1));
-            false
-        }
-        None => false,
-    })
-}
+thread_local! { static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 #[cfg(test)]
 pub(crate) fn refuse_next_reservation() {
-    FAIL_RESERVATION.with(|armed| armed.set(Some(0)));
-}
-#[cfg(test)]
-pub(crate) fn refuse_next_group_reservation() {
-    FAIL_RESERVATION.with(|armed| armed.set(Some(1)));
+    FAIL_RESERVATION.with(|armed| armed.set(true));
 }

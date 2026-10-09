@@ -16,24 +16,21 @@ The library exposes one provider without a qualification selector. Global
 application installation and the complete memory-query cut remain open; no
 partial accounting makes a memory query supported.
 
-The grouped-origin qualification retains one original account handle per
-active origin in each existing shard. Object entries retain an opaque equality
-key and requested extent, rather than another strong handle. The group keeps
-the original account alive through final entry retirement, cross-thread release
-and VM shutdown. Neither object nor account keys reconstruct pointers or VM
-identities. Fallible System-backed entry and group reservation and checked
-admission precede publication. A last group handle and backend deallocation
-retire outside the original index guard; sealed nonallocating byte withdrawal
-and group counting may occur under it.
+The provider returns the exact original allocator pointer and layout. A safe
+sharded index retains a dynamic atomic account through an `Arc` handle, keyed
+only by allocation address. Neither keys nor metadata reconstruct a pointer.
+Account and index metadata originate in Host scope; index storage uses the
+System allocator explicitly. This is observer metadata, not a new owner of the
+allocated runtime value.
 
-The observing wrapper supports only System and the optional `backend-jemalloc`
-and `backend-mimalloc` backends. A sealed backend catalogue permits borrowing
-the current account during allocation: these backends do not mutate or reenter
-Rust accounting scopes. Arbitrary custom allocator callbacks are not supported
-by this qualification. The existing CLI allocator choices retain their same
-backend; no global observation or memory-query activation follows from this
-source. Rejected grouping deletes both this representation and its restriction,
-as specified by ADR 0052.
+The index uses the same deterministic address-mixing function for shard
+selection and map hashing. Its keys come from the allocator, not user-selected
+protocol input, so cryptographic hashing is unnecessary. Collisions still
+compare the complete address key; mixing grants no pointer provenance.
+Final release uses one atomic subtraction after
+exact entry withdrawal. The returned previous extent detects an internal
+underflow and aborts; no valid release can subtract an uncharged extent.
+Allocation still uses checked admission before publishing a charge.
 
 Tracked resize admits a separate replacement before retiring its original
 allocation. Host allocations have no origin entry and delegate resize to the
@@ -54,8 +51,7 @@ new charge; pre-admission host backing remains host origin.
 
 Fallible index reservation and checked charge admission precede publication.
 Refusal releases only the unpublished candidate. Remove the exact index entry
-before freeing its object; retire a last group account outside all index
-guards. Tracked
+before freeing its object; retire its account outside all index guards. Tracked
 resize prepares a replacement under the original origin and preserves the old
 pointer, bytes and charge on every refusal. There is no arbitrary callback or
 reset API.
@@ -75,8 +71,8 @@ requested extents. Accounts and their context metadata are constructed in
 explicit Host scope. Captured contexts retain the same owner and category
 across threads and shutdown. Synchronous entry and original pinned-future
 polling restore the preceding context on return or unwind, without allocation;
-the scope ends before a poll suspends. Provider groups retain the exact category account
-until their last entry releases.
+the scope ends before a poll suspends. Provider index entries retain the exact
+category account until final release.
 
 An explicit global observation probe enters a fresh origin and checks the
 exact requested extent of a black-boxed live allocation and its final release.

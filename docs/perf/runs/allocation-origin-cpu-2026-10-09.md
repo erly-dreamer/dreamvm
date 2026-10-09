@@ -144,3 +144,23 @@ this qualification provides no measured benefit that warrants retaining it.
 Keep the simpler exact atomic subtraction, with its focused correctness and
 strict-provenance Miri proof, but assert no speed gain. No ordinary installation
 or query activation is authorized by these results.
+
+## Grouped original-account retention
+
+The matched release candidate borrows the current account across admitted
+built-in backends and retains one account handle per active origin and shard.
+Object entries carry an equality key and requested extent. The same inputs,
+backend, CPU affinity and warm-pair protocol apply. Every result is `1562`.
+Allocation tests, supported-backend Clippy and strict-provenance Miri pass.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User CPU time | 2930.61 ms | 3290.23 ms | 12.27% |
+| User cycles | 14,748,358,506 | 16,563,453,603 | 12.31% |
+| User instructions | 32,114,743,144 | 36,265,362,565 | 12.92% |
+
+Baseline measured CPU spans 2912.93 to 2937.56 ms; observer CPU spans 3269.14 to
+3373.54 ms. Every pair exceeds the gate. Reject grouping and delete its metadata,
+borrowed capture, sealed backend restriction and private installation feature.
+Restore the previously qualified header-free provider. This result does not
+justify retaining more complex metadata or opening ordinary memory queries.

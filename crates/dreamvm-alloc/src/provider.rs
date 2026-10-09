@@ -14,38 +14,12 @@ use crate::{
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for std::alloc::System {}
-    #[cfg(feature = "backend-jemalloc")]
-    impl Sealed for tikv_jemallocator::Jemalloc {}
-    #[cfg(feature = "backend-mimalloc")]
-    impl Sealed for mimalloc::MiMalloc {}
-    #[cfg(test)]
-    impl Sealed for super::tests::Observed {}
-}
-
-/// Supported inner allocator with no Rust accounting-scope reentry.
-///
-/// This sealed boundary supports System and the explicitly enabled jemalloc
-/// and mimalloc backends. Arbitrary callback-bearing GlobalAlloc implementations
-/// are excluded: allocation admission borrows the current accounting origin
-/// until the supported backend and original index admission return.
-pub trait AllocationBackend: GlobalAlloc + sealed::Sealed {}
-impl AllocationBackend for System {}
-#[cfg(feature = "backend-jemalloc")]
-impl AllocationBackend for tikv_jemallocator::Jemalloc {}
-#[cfg(feature = "backend-mimalloc")]
-impl AllocationBackend for mimalloc::MiMalloc {}
-#[cfg(test)]
-impl AllocationBackend for tests::Observed {}
-
 /// Allocation-origin observer forwarding to the original allocator.
-pub struct Allocator<A: AllocationBackend> {
+pub struct Allocator<A> {
     inner: A,
     index: Index,
 }
-impl<A: AllocationBackend> Allocator<A> {
+impl<A> Allocator<A> {
     /// Wraps an existing allocator without changing its ownership contract.
     pub const fn from_allocator(inner: A) -> Self {
         Self {
@@ -60,8 +34,8 @@ impl Allocator<System> {
         Self::from_allocator(System)
     }
 }
-impl<A: AllocationBackend> Allocator<A> {
-    unsafe fn allocate(&self, requested: Layout, origin: Option<&Origin>, zeroed: bool) -> *mut u8 {
+impl<A: GlobalAlloc> Allocator<A> {
+    unsafe fn allocate(&self, requested: Layout, origin: Option<Origin>, zeroed: bool) -> *mut u8 {
         // SAFETY: the caller supplies a valid nonzero allocation layout.
         let pointer = if zeroed {
             unsafe { self.inner.alloc_zeroed(requested) }
@@ -72,15 +46,13 @@ impl<A: AllocationBackend> Allocator<A> {
             return pointer;
         }
         if let Some(origin) = origin
-            && self
-                .index
-                .admit(pointer.addr(), origin, requested.size())
-                .is_err()
+            && let Err(rejected) = self.index.admit(pointer.addr(), origin, requested.size())
         {
             // SAFETY: unpublished candidate is still exclusively owned here.
             unsafe {
                 self.inner.dealloc(pointer, requested);
             }
+            drop(rejected);
             return std::ptr::null_mut();
         }
         pointer
@@ -88,12 +60,12 @@ impl<A: AllocationBackend> Allocator<A> {
 }
 // SAFETY: forwards unchanged pointer, layout, alignment, zeroing and final free.
 // Resize failure leaves the original live pointer and origin entry intact.
-unsafe impl<A: AllocationBackend> GlobalAlloc for Allocator<A> {
+unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        origin::with_current(|origin| unsafe { self.allocate(layout, origin, false) })
+        unsafe { self.allocate(layout, origin::current(), false) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        origin::with_current(|origin| unsafe { self.allocate(layout, origin, true) })
+        unsafe { self.allocate(layout, origin::current(), true) }
     }
     unsafe fn dealloc(&self, pointer: *mut u8, requested: Layout) {
         let retired = self.index.remove(pointer.addr());
@@ -101,7 +73,10 @@ unsafe impl<A: AllocationBackend> GlobalAlloc for Allocator<A> {
         unsafe {
             self.inner.dealloc(pointer, requested);
         }
-        drop(retired);
+        if let Some(entry) = retired {
+            origin::released(Some(&entry.origin), entry.bytes);
+            drop(entry);
+        }
     }
     unsafe fn realloc(&self, pointer: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
         let Ok(new) = Layout::from_size_align(new_size, old.align()) else {
@@ -115,7 +90,7 @@ unsafe impl<A: AllocationBackend> GlobalAlloc for Allocator<A> {
             // the new layout retains alignment; the caller requires nonzero size.
             return unsafe { self.inner.realloc(pointer, old, new_size) };
         }
-        let replacement = unsafe { self.allocate(new, origin.as_ref(), false) };
+        let replacement = unsafe { self.allocate(new, origin, false) };
         if replacement.is_null() {
             return replacement;
         }
@@ -145,7 +120,7 @@ mod tests {
     #[global_allocator]
     static GLOBAL: Allocator<System> = Allocator::system();
 
-    pub(super) struct Observed {
+    struct Observed {
         refuse: AtomicBool,
         allocated: AtomicUsize,
         released: AtomicUsize,
@@ -392,41 +367,6 @@ mod tests {
         drop(account);
         assert!(weak.upgrade().is_some());
         std::thread::spawn(move || drop(imported)).join().unwrap();
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn group_reservation_refusal_and_multiple_blocks_preserve_origin_lifetime() {
-        let allocator = Allocator::from_allocator(Observed::new());
-        let account = OriginAccount::new();
-        let weak = account_weak(&account);
-        let layout = Layout::from_size_align(37, 8).unwrap();
-        crate::origin_index::refuse_next_group_reservation();
-        assert!(
-            account
-                .origin()
-                .with_scope(|| unsafe { allocator.alloc(layout) })
-                .is_null()
-        );
-        assert_eq!(account.snapshot().live_bytes, 0);
-        assert_eq!(
-            allocator.inner.allocated.load(Ordering::Relaxed),
-            allocator.inner.released.load(Ordering::Relaxed)
-        );
-        let (first, second) = account
-            .origin()
-            .with_scope(|| unsafe { (allocator.alloc(layout), allocator.alloc(layout)) });
-        assert!(!first.is_null() && !second.is_null());
-        assert_eq!(account.snapshot().live_bytes, 74);
-        unsafe {
-            allocator.dealloc(first, layout);
-        }
-        assert_eq!(account.snapshot().live_bytes, 37);
-        drop(account);
-        assert!(weak.upgrade().is_some());
-        unsafe {
-            allocator.dealloc(second, layout);
-        }
         assert!(weak.upgrade().is_none());
     }
 

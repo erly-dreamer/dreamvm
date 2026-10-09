@@ -69,11 +69,6 @@ thread_local! {
 }
 
 impl Origin {
-    // Identity only. The index's group retains the original Arc while in use.
-    pub(crate) fn key(&self) -> usize {
-        Arc::as_ptr(&self.0).addr()
-    }
-
     /// Runs a synchronous closure in this origin, restoring its predecessor.
     ///
     /// Return and unwind both restore the original scope. End the closure before
@@ -129,27 +124,20 @@ impl Drop for AccountingScopeGuard {
     }
 }
 
-// Supported inner backends do not reenter Rust accounting scopes. Borrow the
-// original TLS origin through allocation admission instead of cloning per block.
+// The allocator is monomorphized in the executable crate. Expose this compact
+// TLS leaf to that optimizer without forcing the larger index operations.
 #[inline]
-pub(crate) fn with_current<R>(f: impl FnOnce(Option<&Origin>) -> R) -> R {
-    let mut f = Some(f);
-    match CURRENT.try_with(|current| {
-        let Ok(loan) = current.try_borrow() else {
-            std::process::abort();
-        };
-        f.take().expect("origin callback runs once")(loan.as_ref().map(|current| &current.origin))
-    }) {
-        Ok(result) => result,
-        Err(_) => f.take().expect("destroyed TLS leaves callback uncalled")(None),
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn current() -> Option<Origin> {
-    with_current(|origin| origin.cloned())
+    CURRENT
+        .try_with(|current| {
+            let Ok(loan) = current.try_borrow() else {
+                std::process::abort();
+            };
+            loan.as_ref().map(|current| current.origin.clone())
+        })
+        .ok()
+        .flatten()
 }
-
 // This immutable per-origin sink is sealed: no callback can allocate, unwind,
 // inspect a value, or release a charged runtime owner. No reset is available.
 #[inline]
