@@ -71012,27 +71012,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 table,
                                 route,
                                 candidate,
-                                ..
+                                collision_insertion,
                             },
                             PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Less),
-                        ) => ResidentEtsStage::MissingHashInsert {
+                        ) => ResidentEtsStage::HashCandidates {
                             table,
                             route,
-                            collision_insertion: candidate,
+                            candidate: candidate + 1,
+                            // Retain the first insertion seat, but prove every
+                            // candidate distinct. Mutable identity ordering can
+                            // leave an equal key later in the original bucket.
+                            collision_insertion,
                         },
                         (
                             ResidentEtsStage::HashCandidates {
                                 table,
                                 route,
                                 candidate,
-                                ..
+                                collision_insertion,
                             },
                             PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Greater),
                         ) => ResidentEtsStage::HashCandidates {
                             table,
                             route,
                             candidate: candidate + 1,
-                            collision_insertion: candidate + 1,
+                            collision_insertion: if collision_insertion == candidate {
+                                candidate + 1
+                            } else {
+                                collision_insertion
+                            },
                         },
                         (
                             ResidentEtsStage::OrderedCandidates { table, step },

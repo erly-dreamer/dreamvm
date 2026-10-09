@@ -41,6 +41,14 @@ this same resident registry. The isolated logger seed likewise publishes its
 complete `$primary_config$` row before the table name becomes visible and
 removes only the helper-owned synthetic table when OTP's logger starts.
 
+Hash insertion compares every same-hash candidate before proving absence,
+matching OTP's bucket equality search. A total-order comparison may record the
+first insertion seat, but cannot terminate the equality scan: an internal
+identity's node ordering can change while the retained bucket stays in place.
+An equal candidate anywhere wins and uses the original replacement route.
+Candidate imports, yielded comparisons and publication refusal retain the same
+root, ordinal and immutable bucket; no re-sort or second index is introduced.
+
 ## Selected operations
 
 `slot/2` freezes one call-local backend version. Hash slots name the existing
