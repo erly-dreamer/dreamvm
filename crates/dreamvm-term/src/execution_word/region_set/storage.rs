@@ -3877,14 +3877,14 @@ impl PreparedTermBuild {
         &mut self,
         prefix: usize,
     ) -> Result<(), RegionSetTermBuildRejection> {
-        for value in &self.values {
+        for value in self.values.iter() {
             if let PreparedTermBuildValue::ExistingRoot(ordinal) = value {
                 ordinal
                     .checked_add(prefix)
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
             }
         }
-        for value in &mut self.values {
+        for value in self.values.iter_mut() {
             if let PreparedTermBuildValue::ExistingRoot(ordinal) = value {
                 *ordinal += prefix;
             }
@@ -20832,7 +20832,7 @@ impl PreparedModuleLiteralTermBuild {
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        for value in &mut self.imported.plan.values {
+        for value in self.imported.plan.values.iter_mut() {
             if let PreparedTermBuildValue::ExistingRoot(index) = value {
                 *index = ordinals[*index];
             }
@@ -21481,6 +21481,10 @@ struct MultiFragmentHeapCopyFailure {
     retirement_incident: Option<B5RetirementIncident>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "transaction-local plans retain allocator custody without another allocation"
+)]
 enum MultiFragmentOutputPlan {
     ExportSelectedRoots {
         expected: usize,
@@ -27460,7 +27464,7 @@ impl RegionSetOwner {
                         )
                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                     );
-                    for value in fields {
+                    for value in fields.iter() {
                         let index = descriptor
                             .young_len
                             .checked_add(words.len())
@@ -27795,7 +27799,7 @@ impl RegionSetOwner {
         resolved
             .try_reserve_exact(fields.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for value in fields {
+        for value in fields.iter() {
             let word = match plan.values.get(*value) {
                 Some(PreparedTermBuildValue::Inline(word)) => *word,
                 Some(PreparedTermBuildValue::ExistingRoot(index)) => *roots
