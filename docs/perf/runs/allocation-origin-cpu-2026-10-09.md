@@ -330,3 +330,28 @@ overhead is not evidence of an isolated execution-time improvement. Delete
 the private installation feature. Keep ordinary memory activation closed.
 Further work needs evidence for a complete remaining ownership boundary,
 rather than another caller or index variant or repeated qualification packet.
+
+## Complete remaining graph-control custody
+
+Canonical Fragment map discovery, retained map schedules, detach traversal
+and B5 reachability controls now retain their original allocator through
+construction, refresh, consumption and cancellation. Full graph validation,
+including non-map roots, remains unchanged. Independent review, strict
+affected lints and existing term and GC ownership tests pass.
+
+The same committed-source matched release protocol returns `1562` on every
+execution. Raw output and executables remain outside Git.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User task-clock | 2881.73 ms | 3050.77 ms | 5.87% |
+| User cycles | 14,523,941,467 | 15,391,894,431 | 5.98% |
+| User instructions | 29,307,173,718 | 30,960,908,284 | 5.64% |
+
+Every measured pair exceeds the unchanged five percent bound. Baseline
+execution is slower than before these control migrations; the smaller
+relative overhead supplies no isolated execution-time improvement proof.
+Delete the private installation feature and leave memory activation closed.
+Do not chase the remaining fraction with another caller or index variant.
+The separate ordinary CLI run-account construction gap remains a correctness
+join to close before certification; fixing it cannot waive CPU qualification.
