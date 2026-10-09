@@ -34,6 +34,12 @@ holder using the original nonce. The declined tuple candidate contains only
 nonowning root coordinates and a scalar recipe; its retirement precedes that
 promotion while the original opcode lender remains alive.
 
+Canonical data-construction fallback selects its argument roots as the logical
+prefix `0..root_count`, without allocating a duplicate ordinal array. The same
+resident build terminal retains explicit ordered selections for native and BIF
+recipes, including duplicates. Both selections pin words from the original
+holder and preserve the plan's local-root ordering and retry protocol.
+
 Selected `prim_file:open/2` receives the same original code-path virtual-reader
 projection as selected loader reads. Its file continuation owns that snapshot;
 no new registry or file-server dispatch is introduced.

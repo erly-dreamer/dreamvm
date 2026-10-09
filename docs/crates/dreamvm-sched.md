@@ -75,6 +75,9 @@ Ordinary tuple fitting uses the same slot and the existing general nonmoving
 term-tail transaction. It preserves source-before-destination ordering and
 retires an unpublished capacity-miss candidate before admitting the canonical
 full-inventory holder with the same operation nonce.
+The retained build consumer reads logical argument ordinals from that same
+holder. Contiguous data-construction prefixes and explicit ordered selections
+share pinning and full-root publication; neither creates another build terminal.
 
 Clock finalization prepares its original prior-state return and every persistent
 CHANGE destination before offset publication. The canonical cohort generation

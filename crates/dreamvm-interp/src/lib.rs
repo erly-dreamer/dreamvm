@@ -8209,6 +8209,50 @@ fn selected_port_atom_list(
     .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?
 }
 
+/// Ordered argument roots selected by an existing resident build terminal.
+///
+/// Explicit selections preserve arbitrary order and duplicate ordinals. A
+/// contiguous prefix retains only its count; the original holder still owns
+/// every selected execution word and validates each ordinal when pinned.
+#[doc(hidden)]
+pub enum ResidentBuildArgumentSelection {
+    /// Original explicitly selected ordinals in semantic-plan order.
+    Explicit(Box<[usize]>),
+    /// The original argument prefix `0..count` in semantic-plan order.
+    Prefix(usize),
+}
+
+impl ResidentBuildArgumentSelection {
+    /// Number of argument roots preceding the retained-pin roots.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Explicit(ordinals) => ordinals.len(),
+            Self::Prefix(count) => *count,
+        }
+    }
+
+    /// Whether this build selects no argument roots.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Iterate the original argument ordinals, preserving order and duplicates.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.len()).filter_map(|index| match self {
+            Self::Explicit(ordinals) => ordinals.get(index).copied(),
+            Self::Prefix(_) => Some(index),
+        })
+    }
+}
+
+impl From<Box<[usize]>> for ResidentBuildArgumentSelection {
+    fn from(ordinals: Box<[usize]>) -> Self {
+        Self::Explicit(ordinals)
+    }
+}
+
 /// Synchronous terminal recipe staged by one selected BIF body.
 #[doc(hidden)]
 pub enum ResidentStatelessBifStagedTerminal {
@@ -8227,7 +8271,7 @@ pub enum ResidentStatelessBifStagedTerminal {
     /// Construct a value over selected arguments and retained pins.
     ReturnBuild {
         /// Argument ordinals in local semantic-plan order.
-        arguments: Box<[usize]>,
+        arguments: ResidentBuildArgumentSelection,
         /// Retained-pin ordinals following the argument roots.
         pins: Box<[usize]>,
         /// Destination-scoped semantic build plan.
@@ -8503,7 +8547,7 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
             .map_err(|_| NativeCallBackendRejection::Allocation)?;
         owned_pins.extend_from_slice(pins);
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnBuild {
-            arguments: owned_arguments.into_boxed_slice(),
+            arguments: owned_arguments.into_boxed_slice().into(),
             pins: owned_pins.into_boxed_slice(),
             plan,
         });
@@ -43871,9 +43915,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 | ResidentBifTarget::ErlDebuggerBreakpointVerdict
                 | ResidentBifTarget::ErlDebuggerRerouteArgs
         ) {
-            let (arguments, plan): (Box<[usize]>, PreparedTermBuildPlan) = match holder.target {
+            let (arguments, plan) = match holder.target {
                 ResidentBifTarget::InitGetArgument => (
-                    Box::new([]),
+                    ResidentBuildArgumentSelection::Explicit(Box::new([])),
                     holder
                         .init_get_argument
                         .clone()
@@ -43882,7 +43926,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                 ),
                 ResidentBifTarget::SystemInfoSequentialTracer => (
-                    Box::new([]),
+                    ResidentBuildArgumentSelection::Explicit(Box::new([])),
                     holder
                         .system_info_sequential_tracer
                         .clone()
@@ -43891,7 +43935,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                 ),
                 ResidentBifTarget::NetKernelStartStopResult => (
-                    Box::new([]),
+                    ResidentBuildArgumentSelection::Explicit(Box::new([])),
                     holder
                         .net_kernel_result
                         .clone()
@@ -43929,7 +43973,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             .prepare_plan()
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                     };
-                    (Box::new([]), plan)
+                    (ResidentBuildArgumentSelection::Explicit(Box::new([])), plan)
                 }
                 ResidentBifTarget::RuntimeDebuggerNotify => {
                     let plan = holder
@@ -43938,7 +43982,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    (Box::new([0, 1, 2]), plan)
+                    (
+                        ResidentBuildArgumentSelection::Explicit(Box::new([0, 1, 2])),
+                        plan,
+                    )
                 }
                 ResidentBifTarget::MakeFun3 => {
                     let answer = holder
@@ -43957,7 +44004,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         return Err(ResidentStatelessBifFailure::HolderAllocation);
                     }
                     arguments.extend(0..root_count);
-                    (arguments.into_boxed_slice(), plan)
+                    (arguments.into_boxed_slice().into(), plan)
                 }
                 ResidentBifTarget::DataConstruction => {
                     let answer = holder
@@ -43967,15 +44014,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let plan = answer
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    let mut arguments = Vec::new();
-                    arguments
-                        .try_reserve_exact(root_count)
-                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                    if arguments.capacity() != root_count {
-                        return Err(ResidentStatelessBifFailure::HolderAllocation);
-                    }
-                    arguments.extend(0..root_count);
-                    (arguments.into_boxed_slice(), plan)
+                    (ResidentBuildArgumentSelection::Prefix(root_count), plan)
                 }
                 ResidentBifTarget::BinaryMatch => {
                     let answer = holder
@@ -43992,7 +44031,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 return Err(ResidentStatelessBifFailure::HolderAllocation);
                             }
                             arguments.push(0);
-                            (arguments.into_boxed_slice(), plan.into_transaction_plan())
+                            (
+                                arguments.into_boxed_slice().into(),
+                                plan.into_transaction_plan(),
+                            )
                         }
                         PreparedResidentBinaryMatchPlan::Mismatch => {
                             return Ok(ResidentStatelessBifInvocation::Synchronous {
@@ -44016,10 +44058,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         builder.select_result(result)
                     })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    (Box::new([]), plan)
+                    (ResidentBuildArgumentSelection::Explicit(Box::new([])), plan)
                 }
                 ResidentBifTarget::ErlDebuggerBreakpointVerdict => (
-                    Box::new([]),
+                    ResidentBuildArgumentSelection::Explicit(Box::new([])),
                     holder
                         .erl_debugger_breakpoint
                         .clone()
@@ -44050,7 +44092,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         return Err(ResidentStatelessBifFailure::HolderAllocation);
                     }
                     arguments.extend(0..root_count);
-                    (arguments.into_boxed_slice(), plan)
+                    (arguments.into_boxed_slice().into(), plan)
                 }
                 ResidentBifTarget::Stateless(_)
                 | ResidentBifTarget::InitConfigFd { .. }

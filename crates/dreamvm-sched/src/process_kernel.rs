@@ -21321,7 +21321,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         {
             Some(plan) => Invocation::Synchronous {
                 terminal: Terminal::ReturnBuild {
-                    arguments: Box::new([]),
+                    arguments: dreamvm_interp::ResidentBuildArgumentSelection::Explicit(Box::new(
+                        [],
+                    )),
                     pins: Box::new([]),
                     plan,
                 },
@@ -21451,7 +21453,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .ok_or(Failure::Publication)?,
                         )
                         .map_err(|_| Failure::Publication)?;
-                    for index in arguments {
+                    for index in arguments.iter() {
                         selected.push(task.interp.pin_selected_call_trace_primitive_operand(
                             request, heap_scope, index,
                         )?);
@@ -21752,7 +21754,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         {
             Some(plan) => Invocation::Synchronous {
                 terminal: Terminal::ReturnBuild {
-                    arguments: Box::new([]),
+                    arguments: dreamvm_interp::ResidentBuildArgumentSelection::Explicit(Box::new(
+                        [],
+                    )),
                     pins: Box::new([]),
                     plan,
                 },
@@ -21882,7 +21886,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .ok_or(Failure::SourceProjection)?,
                         )
                         .map_err(|_| Failure::Storage)?;
-                    for index in arguments {
+                    for index in arguments.iter() {
                         selected.push(task.interp.pin_selected_match_spec_primitive_operand(
                             request, heap_scope, index,
                         )?);
@@ -35884,7 +35888,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     once_terminal_retry = true;
                     ResidentStatelessBifInvocation::Synchronous {
                         terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
-                            arguments: Box::new([]),
+                            arguments: dreamvm_interp::ResidentBuildArgumentSelection::Explicit(
+                                Box::new([]),
+                            ),
                             pins: Box::new([]),
                             plan,
                         },
@@ -36018,7 +36024,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         ResidentStatelessBifInvocation::Synchronous {
                                             terminal:
                                                 ResidentStatelessBifStagedTerminal::ReturnBuild {
-                                                    arguments: Box::new([]),
+                                                    arguments: dreamvm_interp::ResidentBuildArgumentSelection::Explicit(Box::new([])),
                                                     pins: Box::new([]),
                                                     plan,
                                                 },
@@ -36181,7 +36187,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         selected
                             .try_reserve_exact(arguments.len().saturating_add(pins.len()))
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        for index in arguments {
+                        for index in arguments.iter() {
                             selected.push(
                                 task.interp.pin_resident_stateless_bif_argument(
                                     target, heap_scope, index,
@@ -37044,7 +37050,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         Ok((
             ResidentStatelessBifStagedTerminal::ReturnBuild {
-                arguments: Box::new([]),
+                arguments: dreamvm_interp::ResidentBuildArgumentSelection::Explicit(Box::new([])),
                 pins: Box::new([]),
                 plan,
             },
@@ -44863,7 +44869,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         selected
                             .try_reserve_exact(arguments.len().saturating_add(pins.len()))
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        for index in arguments {
+                        for index in arguments.iter() {
                             selected.push(
                                 task.interp
                                     .pin_direct_process_bif_argument(&call, heap_scope, index)?,
