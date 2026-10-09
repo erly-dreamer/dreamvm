@@ -57,7 +57,7 @@ supersede older ones.
 - [0049: Coallocate the production RegionSet](0049-coallocate-the-production-region-set.md) (accepted; supersedes 0046 and amends 0009, 0013, 0024, and 0041; selects B5, closes every reachable durable holder and generic `OffHeapTerm` path in heap-copy-only 5b, and keeps attachment for a separate 5c opening)
 - [0050: Use one VM-local native code authority](0050-one-vm-local-native-code-authority.md) (accepted; amends 0024, 0038, 0042, and 0044; selects one VM-local P3 store and P4 binding directory, permits their proofs while unreachable, and opens the default-off product only after C1, completed C3 with production `RunLease`, and minimum C5; the code server retains generation lifecycle and exact module/literal ownership, activations retain binding leases, every other form routes to the interpreter, and later AOT consumes the same service)
 - [0051: Put production authority before reversible policy](0051-production-before-reversible-policy.md) (accepted; amends 0048, makes safe production cuts precede reversible policy, and constrains new tournaments to decision-changing direct-crate evidence)
-- [0052: Observe VM allocation origins without replacing value owners](0052-observe-vm-allocation-origins.md) (proposed; defines complete allocation-origin accounting without changing shared backing or granting a new unsafe exception)
+- [0052: Observe VM allocation origins without replacing value owners](0052-observe-vm-allocation-origins.md) (accepted for production-unreachable provider qualification; complete accounting and production activation remain open)
 
 ## How to add an ADR
 

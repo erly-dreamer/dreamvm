@@ -1,6 +1,6 @@
 # 0052: Observe VM allocation origins without replacing value owners
 
-Status: Proposed
+Status: Accepted for provider qualification; production activation remains open
 Date: 2026-10-09
 
 Relates to: ADRs 0008, 0009, 0041, 0048, 0049, and 0051.
@@ -17,7 +17,7 @@ identity and sharing behavior. An extent API in another shared-owner library
 cannot observe that existing allocation. Copying imports or replacing every
 container solely for accounting would change unrelated ownership and costs.
 
-## Proposed decision
+## Decision
 
 Observe allocation origin at the application's selected allocator boundary.
 The observer receives the original requested layout, actual wrapped extent,
@@ -69,11 +69,39 @@ reported values needs that ownership proof; it cannot come from an estimate.
 
 ## Activation requirements
 
-This proposal grants no new unsafe exception and opens no tournament. A
-dependency adaptation does not bypass ADR 0009 or the foundation review bar.
-Review its allocator kernel, provenance, null/overflow behavior, callback
-reentrancy, and teardown attribution before selecting a provider. Existing
-foundation exceptions cannot be reused for this observer.
+### Narrow qualification authority
+
+Exact observation of an opaque standard-library allocation's origin and final
+release has no safe physical peer: the safe APIs of `Arc` and `HashMap` do not
+expose their allocator headers or original complete allocation layouts. A
+payload-size estimate or host-global allocator total does not meet the contract.
+The allocator boundary itself is necessary; it does not replace a value owner
+or optimize a swappable heap algorithm.
+
+Authorize one production-unreachable candidate in
+`dreamvm-alloc/src/provider.rs`, behind the direct, default-off
+`allocation-origin-qualification` feature. No facade forwarding or runtime
+consumer may enable it during qualification. This is a fresh narrow amendment
+to ADR 0009; it reuses neither the tagged-word nor the B5 exception. It selects
+no production provider and grants no unsafe permission elsewhere.
+
+The private kernel may wrap the original allocation layout with an origin
+header, recover that header for final release and preserve it through realloc.
+Its safety review must prove layout arithmetic, alignment, zeroing, pointer
+provenance, null and overflow propagation, and exactly-once release. Safe
+code owns origin registration, scoped restoration and counter publication.
+Use immutable one-time tracker publication; omit tracker replacement and
+tracking-disable APIs. Callback execution must neither allocate nor retire
+charged runtime owners. Scope admission must not allocate.
+
+Qualify this fixed candidate with Miri, property and injected-fault CI,
+shared-import conservation, cross-thread release and TLS teardown. The tests
+exercise the actual allocator boundary, rather than simulating byte counters.
+No representation tournament or heap-density comparison is opened. Reject and
+delete the candidate if it cannot preserve those contracts; source history
+retains the attempt. Commit its controlling source before overhead measurement.
+A passing qualification can support a later production-selection amendment;
+it cannot by itself enable a runtime consumer.
 
 Validate nested VM/category scopes, allocation refusal, shared imports,
 cross-thread final release, TLS teardown, and multiple embedded VMs against
@@ -91,7 +119,7 @@ existing selected C1 heap, execution-word, and root authority.
 
 ## Consequences
 
-This supplies a concrete accounting seam that preserves opaque shared backing
+This defines a concrete accounting seam that preserves opaque shared backing
 and the production runtime ownership model. It requires coordinated allocator
 and runtime-context work; a query-body patch cannot close it. It does not
 reopen heap layout, collector policy, generated execution, or file 03.
