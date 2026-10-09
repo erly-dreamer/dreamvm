@@ -35,6 +35,12 @@ Current profiles identify repeated term validation, allocation, call-trace
 preparation and resident/message work alongside interpreter dispatch. Restoring
 a compatible JIT and reducing these costs belong to the remaining work.
 
+The first recovery cut lowers matched fib command time by 13.0%, from 16.736
+to 14.559 seconds, but remains 104.74 times above the larger pre-arc or OTP
+reference. Ring moves from 3.119 to 3.070 seconds, a preliminary small gain;
+gen_server's change overlaps variation. The linked current report records the
+exact references and checks. No measured row meets the recovery target yet.
+
 ## Historical baseline
 
 The following complete baseline compares the release defaults at capture with

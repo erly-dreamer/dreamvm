@@ -196,3 +196,36 @@ pre-arc interpreter and current default. The historical Mix comparison uses
 `ROUNDS=3 SCHEDULERS=1 taskset -c 2 bash scripts/perf-macro.sh` with
 `DREAM_CLI_BIN` pointing to the reconstructed default. Build and measurement
 identities and the exact labelled replay commands remain outside Git.
+
+## First runtime recovery cut
+
+A matched quiet-host release comparison uses the same fixture bytes, inputs,
+CPU 2, Rust 1.95.0 build class and interleaved runner as the historical
+comparison. Three rounds include the frozen original C1/C3 executable, the
+new cut, reconstructed pre-arc default and pinned OTP 29.0.5. The cut removes
+inactive local-call preparation, duplicate lexical word decoding, disabled
+accounting clock reads and repeated routed-delivery resolution. A closure-race
+regression preserves missing destinations through exact ingress revalidation.
+
+| Command time | Original C1/C3 median | New median | Pre-arc median | OTP median | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fib 35 | 16.736 s | 14.559 s | 0.098 s | 0.139 s | 0.139 s |
+| Ring, processes 1000, hops 100000 | 3.119 s | 3.070 s | 0.162 s | 0.110 s | 0.162 s |
+| Gen_server, requests 10000 | 1.770 s | 1.756 s | 0.204 s | 0.098 s | 0.204 s |
+
+The ceiling is the larger qualified reference time. Fib improves 13.0% but
+remains 104.74 times above its ceiling. Ring improves 1.6% and remains 18.95
+times above its ceiling; that small improvement is preliminary. Gen_server's
+0.8% change overlaps run variation and does not establish an improvement.
+These are full command times, including startup, with no boot subtraction.
+All four subjects return the same expected answer on each selected workload;
+all three comparison commands finish successfully. No native execution is
+restored in this cut. The recovery objective remains open.
+
+The affected interpreter, trace/profile and NIF checks pass, as do focused
+word-projection and route-publication laws. This checkpoint reuses unaffected
+compatibility evidence and does not claim another full preflight. The frozen
+new executable's SHA-256 is
+`52568e5f14605eb431457f94cd104a53ecd4476194f6820e70d24740a8311c17`.
+Exact labelled commands, build/test logs and all timing samples remain in the
+same external evidence directory under the `hot-path` names.
