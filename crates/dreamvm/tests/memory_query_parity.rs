@@ -93,3 +93,48 @@ fn memory_query_structure_and_errors_match_pinned_otp() {
         "memory categories, same-snapshot values, retained list traversal, and error terminals"
     );
 }
+
+#[test]
+fn supplied_account_covers_facade_construction_calls_and_code_retirement() {
+    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
+    let erl = otp.executable("erl").expect("pinned erl must exist");
+    let fixture_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+    let expected = otp_result(&erl, &fixture_dir);
+    let account = dreamvm_alloc::VmAccounting::new();
+    account.certify_complete_contexts(
+        ALLOCATOR
+            .observe_global()
+            .expect("the test's actual global provider must be observed"),
+    );
+    let mut vm =
+        dreamvm::Vm::with_atom_limit_and_accounting(dreamvm::AtomLimit::default(), account.clone());
+    let mut code_path = dreamvm::CodePath::default();
+    for ebin in otp.ebin_dirs().expect("pinned OTP code path") {
+        code_path.add_pathz(ebin);
+    }
+    vm.configure_code_path(code_path);
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("memory_query_parity"))
+        .expect("load pinned fixture under the original Code account");
+    let constructed = account.snapshot().expect("qualified test accounting");
+    assert!(
+        constructed.atom > 0,
+        "atom construction uses the supplied account"
+    );
+    assert!(
+        constructed.code > 0,
+        "loaded code uses the supplied account"
+    );
+    for _ in 0..2 {
+        let actual = vm
+            .run_scheduled_etf("memory_query_parity", "run", &[])
+            .expect("every seeded scheduler retains the qualified original account");
+        assert_eq!(selected_value::into_etf(actual), expected);
+    }
+    drop(vm);
+    assert_eq!(
+        account.snapshot().expect("retained accounting owner").code,
+        0,
+        "the facade's code owners retire after its last seeded call"
+    );
+}
