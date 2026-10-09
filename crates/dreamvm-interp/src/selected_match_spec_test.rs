@@ -1163,6 +1163,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.stage,
                 SelectedMatchSpecStage::AwaitingDetach | SelectedMatchSpecStage::Detaching(_)
             )
+            // After the evaluator's primitive is moved into the rooted
+            // holder, its semantic request is no longer pending. Keep
+            // servicing operand admission and the retained once-only result.
+            || matches!(&holder.stage,
+                SelectedMatchSpecStage::Evaluating { primitive: Some(_), .. })
             || matches!(&holder.stage,
                 SelectedMatchSpecStage::Evaluating { semantic: Some(semantic), .. }
                     if semantic.expression_service_pending()
