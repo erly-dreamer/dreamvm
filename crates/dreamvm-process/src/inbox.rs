@@ -9161,6 +9161,7 @@ struct ArrivalIngressState {
     high_priority_signals: usize,
     system_task_requests: usize,
     closed: bool,
+    owner_transfer: bool,
     wake: ArrivalWakeState,
 }
 
@@ -9177,6 +9178,7 @@ impl ArrivalIngressState {
             high_priority_signals: 0,
             system_task_requests: 0,
             closed,
+            owner_transfer: false,
             wake: if closed {
                 ArrivalWakeState::Terminal(0)
             } else {
@@ -9350,6 +9352,70 @@ enum ArrivalOwnerClaimKind {
 #[doc(hidden)]
 pub struct ArrivalOwnerClaim {
     storage: PreparedArrivalOwnerClaimStorage,
+}
+
+/// Sole consumer fence while the exact resident changes physical owner.
+///
+/// Producers continue appending to the canonical ingress. The integrator must
+/// retain this fence until the resident and its claim are seated and restamped.
+#[doc(hidden)]
+#[must_use = "retain the fence through exact route and resident publication"]
+pub struct ArrivalOwnerTransferFence {
+    ingress: Arc<ArrivalIngress>,
+    armed: bool,
+}
+
+impl ArrivalOwnerTransferFence {
+    pub(crate) fn matches(&self, ingress: &Arc<ArrivalIngress>) -> bool {
+        self.armed && Arc::ptr_eq(&self.ingress, ingress)
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        route: crate::ResolvedPidRoute,
+        owner: Option<&mut ArrivalOwnerClaim>,
+    ) -> Result<(), ()> {
+        if !route.same_arrival_ingress(&self.ingress) {
+            return Err(());
+        }
+        let mut state = self
+            .ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.owner_transfer || state.borrowed != 0 {
+            return Err(());
+        }
+        if let Some(owner) = owner {
+            let Some(ArrivalOwnerClaimKind::Routed(held)) = owner.storage.0[0].as_mut() else {
+                return Err(());
+            };
+            if !Arc::ptr_eq(&held.ingress, &self.ingress)
+                || !matches!(state.wake, ArrivalWakeState::OwnerClaimed(generation) if generation == held.generation)
+            {
+                return Err(());
+            }
+            held.route = route.clone();
+            held.action.route = route;
+        } else if matches!(state.wake, ArrivalWakeState::OwnerClaimed(_)) {
+            return Err(());
+        }
+        state.owner_transfer = false;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for ArrivalOwnerTransferFence {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ingress
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owner_transfer = false;
+        }
+    }
 }
 
 /// Exact-route proof that one live resident owns an `Action` seat.
@@ -9776,30 +9842,66 @@ impl ArrivalWakeNotice {
     /// # Panics
     ///
     /// Panics if the validated notice loses its prepared action proof before
-    /// transferring the posted generation to its resident owner.
-    pub fn into_owner_claim(mut self) -> Option<RoutedArrivalOwnerClaim> {
-        let claim = self.claim.as_ref()?;
-        let action = self.action.as_ref()?;
+    /// transferring the posted generation to its resident owner, or if the
+    /// caller uses this consuming adapter during an owner transfer.
+    pub fn into_owner_claim(self) -> Option<RoutedArrivalOwnerClaim> {
+        match self.into_owner_claim_recover() {
+            Ok(owner) => Some(owner),
+            Err(notice) => {
+                assert!(
+                    !notice.claim.as_ref().is_some_and(|claim| claim
+                        .ingress
+                        .staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .owner_transfer),
+                    "a transferring owner requires recoverable notice admission"
+                );
+                None
+            }
+        }
+    }
+
+    /// Admit a posted notice, returning its exact sources while ownership is fenced.
+    ///
+    /// # Errors
+    /// Returns the original notice for a fenced ingress or invalid exact claim.
+    ///
+    /// # Panics
+    /// Panics if validated notice storage loses its prepared action or owner slot.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original posted notice"
+    )]
+    pub fn into_owner_claim_recover(mut self) -> Result<RoutedArrivalOwnerClaim, Self> {
+        let Some(claim) = self.claim.as_ref() else {
+            return Err(self);
+        };
+        let Some(action) = self.action.as_ref() else {
+            return Err(self);
+        };
         if action.route != self.route {
-            drop(self.retire_posted());
-            return None;
+            return Err(self);
         }
         if !self.route.same_arrival_ingress(&claim.ingress) {
-            drop(self.retire_posted());
-            return None;
+            return Err(self);
         }
         let mut state = claim
             .ingress
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.owner_transfer {
+            drop(state);
+            return Err(self);
+        }
         if !matches!(
             state.wake,
             ArrivalWakeState::Posted(generation) if generation == claim.generation
         ) {
             drop(state);
-            drop(self.retire_posted());
-            return None;
+            return Err(self);
         }
         state.wake = ArrivalWakeState::OwnerClaimed(claim.generation);
         let generation = claim.generation;
@@ -9814,7 +9916,7 @@ impl ArrivalWakeNotice {
             .storage
             .take()
             .expect("a posted notice retains admitted owner storage");
-        Some(RoutedArrivalOwnerClaim {
+        Ok(RoutedArrivalOwnerClaim {
             owner: storage.install(ArrivalOwnerClaimKind::Routed(RoutedArrivalOwnerState {
                 ingress,
                 generation,
@@ -11403,6 +11505,10 @@ impl GuardedResidentStagedDrain {
             .expect("an active arrival drain retains its owner claim");
         let generation = owner.generation();
         let claimed = owner.with_state(|state| {
+            assert!(
+                !state.owner_transfer,
+                "an arrival owner drains only after completed handoff"
+            );
             assert!(matches!(
                 state.wake,
                 ArrivalWakeState::OwnerClaimed(current) if current == generation
@@ -11569,6 +11675,50 @@ impl Drop for GuardedResidentStagedDrain {
 }
 
 impl ArrivalIngress {
+    /// Fence owner consumption before an exact resident handoff.
+    ///
+    /// The caller holds the withdrawn resident. An existing owner claim must
+    /// be supplied as proof; the caller retains it with the complete body.
+    /// No accepted source, wake generation, or frontier changes on refusal.
+    ///
+    /// # Errors
+    /// Returns refusal for closed, already fenced, borrowed, or mismatched ownership.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the integrator retains the entire source on refusal"
+    )]
+    pub fn prepare_owner_transfer(
+        self: &Arc<Self>,
+        owner: Option<&ArrivalOwnerClaim>,
+    ) -> Result<ArrivalOwnerTransferFence, ()> {
+        let mut state = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed || state.owner_transfer || state.borrowed != 0 {
+            return Err(());
+        }
+        match (state.wake, owner) {
+            (ArrivalWakeState::OwnerClaimed(generation), Some(owner)) => {
+                let Some(ArrivalOwnerClaimKind::Routed(held)) = owner.storage.0[0].as_ref() else {
+                    return Err(());
+                };
+                if held.generation != generation || !Arc::ptr_eq(&held.ingress, self) {
+                    return Err(());
+                }
+            }
+            (ArrivalWakeState::OwnerClaimed(_) | ArrivalWakeState::Terminal(_), _)
+            | (_, Some(_)) => return Err(()),
+            _ => {}
+        }
+        state.owner_transfer = true;
+        Ok(ArrivalOwnerTransferFence {
+            ingress: Arc::clone(self),
+            armed: true,
+        })
+    }
+
     fn publish_wake_claim(
         self: &Arc<Self>,
         state: &mut ArrivalIngressState,
@@ -15953,6 +16103,118 @@ mod migration_tests {
             front.commit();
         }
         assert!(drain.claim_front().is_none());
+    }
+
+    #[test]
+    fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
+        let (directory, ingress, route) = arrival_route_fixture();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(81, 0).unwrap();
+        let second = domain.mint_pid(82, 0).unwrap();
+        let wake = ingress
+            .begin_prepared_resident_signal_commit(
+                PreparedResidentSignalBatch::try_identity(link_signal(first.clone())).unwrap(),
+            )
+            .unwrap_or_else(|_| panic!("open ingress"))
+            .commit()
+            .unwrap();
+        let notice = wake
+            .into_notice(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route.clone()),
+                PreparedArrivalOwnerClaimStorage::try_new().unwrap(),
+            )
+            .unwrap();
+        let fence = ingress.prepare_owner_transfer(None).unwrap();
+        let (refusal, fence) = directory
+            .begin_owner_migration(route.clone(), 0, fence)
+            .err()
+            .expect("same-home refusal returns the unchanged source fence");
+        assert_eq!(refusal, crate::PidMigrationError::SameDestination);
+        let mut migration = directory
+            .begin_owner_migration(route.clone(), 1, fence)
+            .unwrap_or_else(|_| panic!("exact fenced source"));
+        let notice = notice
+            .into_owner_claim_recover()
+            .err()
+            .expect("movement returns the original posted notice");
+        assert!(
+            ingress
+                .begin_prepared_resident_signal_commit(
+                    PreparedResidentSignalBatch::try_identity(link_signal(second.clone())).unwrap(),
+                )
+                .unwrap_or_else(|_| panic!("producers remain admitted while moving"))
+                .commit()
+                .is_none()
+        );
+        migration.prepare_activation().unwrap().publish();
+        migration.finish_arrival_transfer(None).unwrap();
+        let current = directory.resolve_route(route.key().pid()).unwrap();
+        let notice = notice
+            .restamp(current)
+            .unwrap_or_else(|_| panic!("same canonical ingress"));
+        let owner = notice
+            .into_owner_claim_recover()
+            .unwrap_or_else(|_| panic!("published owner"));
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        for expected in [first, second] {
+            let mut front = drain.claim_front().unwrap();
+            let Signal::Link { from, .. } = front.take_rootless_identity_after_prevalidation()
+            else {
+                panic!("original link source");
+            };
+            assert_eq!(from, expected);
+            front.commit();
+        }
+        assert!(drain.claim_front().is_none());
+        let state = ingress.staged.lock().unwrap();
+        assert_eq!(
+            (state.accepted, state.observed, state.retained_len()),
+            (2, 2, 0)
+        );
+    }
+
+    #[test]
+    fn owner_transfer_requires_exact_claim_and_restamps_source_rollback() {
+        let (directory, ingress, route) = arrival_route_fixture();
+        let from = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(83, 0)
+            .unwrap();
+        let wake = ingress
+            .begin_prepared_resident_signal_commit(
+                PreparedResidentSignalBatch::try_identity(link_signal(from)).unwrap(),
+            )
+            .unwrap_or_else(|_| panic!("open ingress"))
+            .commit()
+            .unwrap();
+        let mut owner: ArrivalOwnerClaim = wake
+            .into_notice(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route.clone()),
+                PreparedArrivalOwnerClaimStorage::try_new().unwrap(),
+            )
+            .and_then(ArrivalWakeNotice::into_owner_claim)
+            .unwrap()
+            .into();
+        assert!(ingress.prepare_owner_transfer(None).is_err());
+        let fence = ingress.prepare_owner_transfer(Some(&owner)).unwrap();
+        let mut migration = directory
+            .begin_owner_migration(route.clone(), 1, fence)
+            .unwrap_or_else(|_| panic!("exact fenced owner"));
+        migration.prepare_source_restoration().unwrap().publish();
+        assert!(migration.finish_arrival_transfer(None).is_err());
+        migration.finish_arrival_transfer(Some(&mut owner)).unwrap();
+        let ArrivalOwnerClaimKind::Routed(held) = owner.storage.0[0].as_ref().unwrap() else {
+            panic!("retained routed owner");
+        };
+        assert_eq!(held.route.key().route_epoch(), migration.epoch());
+        assert_eq!(held.action.route, held.route);
+        let state = ingress.staged.lock().unwrap();
+        assert_eq!(
+            (state.accepted, state.observed, state.retained_len()),
+            (1, 0, 1)
+        );
+        assert!(!state.owner_transfer);
     }
 
     #[test]

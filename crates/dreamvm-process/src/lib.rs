@@ -197,8 +197,8 @@ pub use dreamvm_bif_traits::KernelMask;
 
 #[doc(hidden)]
 pub use inbox::{
-    ArrivalIngress, ArrivalOwnerClaim, ArrivalWakeClaim, ArrivalWakeNotice,
-    GuardedResidentRootlessStagedPublication, GuardedResidentStagedDrain,
+    ArrivalIngress, ArrivalOwnerClaim, ArrivalOwnerTransferFence, ArrivalWakeClaim,
+    ArrivalWakeNotice, GuardedResidentRootlessStagedPublication, GuardedResidentStagedDrain,
     GuardedResidentStagedFront, GuardedResidentStagedPublication, OwnerLocalArrivalCommit,
     PreparedArrivalOwnerAction, PreparedOwnerLocalArrivalBatch, PreparedOwnerLocalArrivalStorage,
     ResidentRootlessStagedFrontPreparation, ResidentStagedFrontPreparation,
@@ -258,7 +258,8 @@ pub use pending_work_limits::{
 #[doc(hidden)]
 pub use pid_directory::{
     ExactRouteKey, FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory,
-    PidLifecycleReserveFailure, PidMigrationError, PidReserveError, PidRouteUpdateError,
+    PidLifecycleReserveFailure, PidMigration, PidMigrationError, PidReserveError,
+    PidRouteUpdateError, PreparedPidMigrationActivation, PreparedPidMigrationRestoration,
     PreparedRuntimeInitialRoute, ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteSourcePhase,
     ResolvedPidRouteState,
 };

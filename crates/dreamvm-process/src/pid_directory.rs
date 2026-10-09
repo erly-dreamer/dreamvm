@@ -394,6 +394,45 @@ impl PidDirectory {
         resolved: ResolvedPidRoute,
         destination: usize,
     ) -> Result<PidMigration, PidMigrationError> {
+        self.begin_migration_inner(resolved, destination, None)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Begin an owner handoff using the canonical ingress consumer fence.
+    ///
+    /// The integrator retains the complete withdrawn resident and claim,
+    /// seats it before route activation, and finishes arrival restamping before
+    /// allowing destination execution. Refusal returns the original fence.
+    ///
+    /// # Errors
+    /// Returns exact route refusal together with the unchanged consumer fence.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the source consumer fence"
+    )]
+    pub fn begin_owner_migration(
+        self: &Arc<Self>,
+        resolved: ResolvedPidRoute,
+        destination: usize,
+        fence: crate::inbox::ArrivalOwnerTransferFence,
+    ) -> Result<PidMigration, (PidMigrationError, crate::inbox::ArrivalOwnerTransferFence)> {
+        self.begin_migration_inner(resolved, destination, Some(fence))
+            .map_err(|(error, fence)| (error, fence.expect("an owner handoff retains its fence")))
+    }
+
+    fn begin_migration_inner(
+        self: &Arc<Self>,
+        resolved: ResolvedPidRoute,
+        destination: usize,
+        mut fence: Option<crate::inbox::ArrivalOwnerTransferFence>,
+    ) -> Result<
+        PidMigration,
+        (
+            PidMigrationError,
+            Option<crate::inbox::ArrivalOwnerTransferFence>,
+        ),
+    > {
         #[cfg(feature = "test-observability")]
         self.migration_counters.record_attempt();
 
@@ -404,13 +443,14 @@ impl PidDirectory {
             }
             Ok((pid, resolved)) => self
                 .live_set
-                .begin_route_migration(&pid, &resolved, destination)
+                .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
                 .map_err(Into::into)
                 .map(|migration| PidMigration {
                     owner: Arc::clone(self),
                     pid,
                     migration,
                     active: true,
+                    fence: fence.take(),
                 }),
         };
 
@@ -424,7 +464,7 @@ impl PidDirectory {
                 }
             }
         }
-        result
+        result.map_err(|error| (error, fence))
     }
 
     /// Snapshot VM-shared movement counters after movement workers stop.
@@ -947,41 +987,71 @@ impl std::error::Error for PidMigrationError {}
 /// Process-private precursor for one exact route movement.
 #[doc(hidden)]
 #[must_use = "a begun migration must be activated, restored, or abandoned"]
-pub(crate) struct PidMigration {
+pub struct PidMigration {
     owner: Arc<PidDirectory>,
     pid: Pid,
     migration: StartedRouteMigration,
     active: bool,
+    fence: Option<crate::inbox::ArrivalOwnerTransferFence>,
 }
 
 impl PidMigration {
+    /// Restamp the moved resident claim after exact route publication.
+    ///
+    /// Call only after destination seating or source restoration, before
+    /// admitting its next Action. Refusal retains the original fence and claim.
+    ///
+    /// # Errors
+    /// Returns refusal for unpublished movement, a stale route, or a mismatched claim.
+    #[doc(hidden)]
+    pub fn finish_arrival_transfer(
+        &mut self,
+        owner: Option<&mut crate::inbox::ArrivalOwnerClaim>,
+    ) -> Result<(), PidMigrationError> {
+        if self.active {
+            return Err(PidMigrationError::NotActive);
+        }
+        let route = self.owner.resolve_route(&self.pid)?;
+        if route.key().directory_generation() != self.generation()
+            || route.key().route_epoch() != self.epoch()
+        {
+            return Err(PidMigrationError::StaleGeneration);
+        }
+        if let Some(fence) = &mut self.fence {
+            fence
+                .finish(route, owner)
+                .map_err(|()| PidMigrationError::NotActive)?;
+        }
+        self.fence.take();
+        Ok(())
+    }
     /// Exact PID being moved.
     #[must_use]
-    pub(crate) fn pid(&self) -> &Pid {
+    pub fn pid(&self) -> &Pid {
         &self.pid
     }
 
     /// Exact directory generation retained by this movement.
     #[must_use]
-    pub(crate) fn generation(&self) -> DirectoryGeneration {
+    pub fn generation(&self) -> DirectoryGeneration {
         self.migration.generation
     }
 
     /// Epoch published when this movement entered `Moving`.
     #[must_use]
-    pub(crate) fn epoch(&self) -> RouteEpoch {
+    pub fn epoch(&self) -> RouteEpoch {
         self.migration.epoch
     }
 
     /// Validated source scheduler home.
     #[must_use]
-    pub(crate) fn source(&self) -> usize {
+    pub fn source(&self) -> usize {
         usize::from(self.migration.source)
     }
 
     /// Validated destination scheduler home.
     #[must_use]
-    pub(crate) fn destination(&self) -> usize {
+    pub fn destination(&self) -> usize {
         usize::from(self.migration.destination)
     }
 
@@ -997,7 +1067,7 @@ impl PidMigration {
     ///
     /// Returns [`PidMigrationError`] if another terminal transition already
     /// removed or changed the exact movement.
-    pub(crate) fn prepare_activation(
+    pub fn prepare_activation(
         &mut self,
     ) -> Result<PreparedPidMigrationActivation<'_>, PidMigrationError> {
         let inner = self
@@ -1029,7 +1099,7 @@ impl PidMigration {
     ///
     /// Returns [`PidMigrationError`] if another terminal transition already
     /// removed or changed the exact movement.
-    pub(crate) fn prepare_source_restoration(
+    pub fn prepare_source_restoration(
         &mut self,
     ) -> Result<PreparedPidMigrationRestoration<'_>, PidMigrationError> {
         let inner = self
@@ -1085,7 +1155,7 @@ impl Drop for PidMigration {
 /// Exact activation tail for a begun route movement.
 #[doc(hidden)]
 #[must_use = "a prepared migration remains Moving until published"]
-pub(crate) struct PreparedPidMigrationActivation<'a> {
+pub struct PreparedPidMigrationActivation<'a> {
     inner: PreparedRouteMigrationActivation<'a>,
     active: &'a mut bool,
     #[cfg(feature = "test-observability")]
@@ -1094,7 +1164,10 @@ pub(crate) struct PreparedPidMigrationActivation<'a> {
 
 impl PreparedPidMigrationActivation<'_> {
     /// Publish the exact source phase at the destination route.
-    pub(crate) fn publish(self) {
+    ///
+    /// # Panics
+    /// Panics if the locked, prepared route violates its validated cell contract.
+    pub fn publish(self) {
         self.inner.publish();
         *self.active = false;
         #[cfg(feature = "test-observability")]
@@ -1105,7 +1178,7 @@ impl PreparedPidMigrationActivation<'_> {
 /// Exact source-restoration tail for a begun route movement.
 #[doc(hidden)]
 #[must_use = "a prepared migration remains Moving until restored"]
-pub(crate) struct PreparedPidMigrationRestoration<'a> {
+pub struct PreparedPidMigrationRestoration<'a> {
     inner: PreparedRouteMigrationRestoration<'a>,
     active: &'a mut bool,
     #[cfg(feature = "test-observability")]
@@ -1114,7 +1187,10 @@ pub(crate) struct PreparedPidMigrationRestoration<'a> {
 
 impl PreparedPidMigrationRestoration<'_> {
     /// Publish the exact source phase at the retained source route.
-    pub(crate) fn publish(self) {
+    ///
+    /// # Panics
+    /// Panics if the locked, prepared route violates its validated cell contract.
+    pub fn publish(self) {
         self.inner.publish();
         *self.active = false;
         #[cfg(feature = "test-observability")]

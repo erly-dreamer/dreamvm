@@ -892,6 +892,7 @@ impl ProcessPublication {
         pid: &Pid,
         expected: &ResolvedRoute,
         destination: usize,
+        fence: Option<&crate::inbox::ArrivalOwnerTransferFence>,
     ) -> Result<StartedRouteMigration, RouteMigrationError> {
         let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
         if !self.routes_enabled.load(Ordering::Acquire) {
@@ -925,7 +926,11 @@ impl ProcessPublication {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if cell.ingress().is_some() {
+        if let Some(ingress) = cell.ingress() {
+            if !fence.is_some_and(|fence| fence.matches(ingress)) {
+                return Err(RouteMigrationError::ArrivalIngressInstalled);
+            }
+        } else if fence.is_some() {
             return Err(RouteMigrationError::ArrivalIngressInstalled);
         }
         let decoded = cell
@@ -1989,9 +1994,10 @@ impl LiveSet {
         pid: &Pid,
         expected: &ResolvedRoute,
         destination: usize,
+        fence: Option<&crate::inbox::ArrivalOwnerTransferFence>,
     ) -> Result<StartedRouteMigration, RouteMigrationError> {
         self.publication
-            .begin_route_migration(pid, expected, destination)
+            .begin_route_migration(pid, expected, destination, fence)
     }
 
     pub(crate) fn prepare_route_migration_activation(

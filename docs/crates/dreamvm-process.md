@@ -496,6 +496,19 @@ notice for the accepted wake generation. Receiver schedulers re-resolve before
 installing the process-held claim. Production has no scheduler handoff and does
 not publish `Moving`.
 
+The owner-transfer routing precursor retains the same installed ingress while
+the route is `Moving`. A move-only consumer fence verifies the exact resident
+claim and refuses a borrowed FIFO front. Producer admission remains open on
+the canonical queue and its existing accepted/observed frontiers. Recoverable
+notice admission returns the original posted notice while fenced. Destination
+activation or source restoration precedes exact claim/action restamping and
+fence release. Refused movement returns its original fence; dropping an active
+movement restores the source route before releasing that fence. The scheduler
+must retain and restore the complete resident and its claim, reclassify old
+notices, and finish arrival restamping before execution or Action nomination.
+The unfenced migration entry still refuses an installed ingress. These routing
+primitives do not activate production resident movement by themselves.
+
 Exit enters `Closing` before resident removal, closes ingress admission,
 clears routing and visibility, and grants one exact cleanup owner. The removed
 resident is destroyed while the generation remains `Closing` and `+P` remains
