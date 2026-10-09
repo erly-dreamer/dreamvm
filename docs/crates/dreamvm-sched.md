@@ -3371,9 +3371,12 @@ enters the same exact exit and DOWN terminals as an inbound distribution
 opcode. One scheduler pass settles one relationship or observer destination,
 then advances its cursor, so capacity retry cannot repeat an earlier signal or
 message. Name-monitor backstops compare canonical atom identities rather than
-rebuilding a wire string. A remaining selected distributed-spawn request or
-reply state keeps the original node-down event at the FIFO head for its
-separate canonical cleanup continuation.
+rebuilding a wire string. Captured distributed-spawn requests retain that same
+fanout until their exact cleanup terminals settle. Once the captured cohort is
+complete, the original FIFO head retires. Later requests are not included in a
+terminal node-name rescan, because their replies may be queued behind that head.
+Connection replacement still requires qualifying the initial request cohort to
+the original connection's source era rather than a later node-name snapshot.
 
 An inbound distribution link advances through the same one-front discipline.
 The scheduler reserves its `noproc` response before preparing the target's

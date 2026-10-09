@@ -13103,25 +13103,9 @@ impl Scheduler {
         if pending.monitor_only {
             return Ok(());
         }
-        let mut spawn_cleanup_pending = self
-            .kernel
-            .state()
-            .pending_dist_spawn_requests
-            .iter()
-            .any(|request| request.target_node == pending.node);
-        if !spawn_cleanup_pending {
-            self.kernel.visit_residents(|process| {
-                spawn_cleanup_pending |= process.rare_opt().is_some_and(|rare| {
-                    rare.dist_spawn_reply_state
-                        .iter()
-                        .any(|(_, state)| state.peer_node == pending.node)
-                });
-            });
-        }
-        if spawn_cleanup_pending {
-            self.io.pending_selected_nodedown = Some(pending);
-            return Err(event);
-        }
+        // Every request captured by this fanout has settled.
+        // Later requests can await replies queued behind this original head;
+        // including them here would prevent their replies from ever draining.
         Ok(())
     }
 
@@ -18273,6 +18257,73 @@ mod resident_locality_tests {
     use std::rc::Rc;
 
     use super::*;
+
+    #[test]
+    fn completed_node_down_releases_fifo_before_later_spawn_reply() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("qualified test VM clock");
+        let requester = scheduler.test_admit_resident(SpawnOpts::default());
+        let node = NodeName::parse("reconnected@host").unwrap();
+        let request_ref = scheduler
+            .vm_identity_domain()
+            .mint_ref([713, 0, 0])
+            .unwrap();
+        let cause = dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed;
+        let pending = scheduler
+            .prepare_selected_nodedown_fanout(node.clone(), cause, false, false, true, &[])
+            .unwrap();
+        scheduler.io.pending_selected_nodedown = Some(pending);
+        scheduler
+            .test_with_resident_mut_preserving_membership(&requester, |process| {
+                process.rare_mut().dist_spawn_reply_state.insert(
+                    request_ref.clone(),
+                    dreamvm_process::DistSpawnReplyState {
+                        peer_node: node.clone(),
+                        reply_tag: OwnedTerm::portable_atom(Atom::known("spawn_reply")),
+                        no_smsg: true,
+                        no_emsg: false,
+                        link: false,
+                        monitor: true,
+                        monitor_tag: None,
+                    },
+                );
+            })
+            .unwrap();
+        let inbox = scheduler.dist_inbox_sender();
+        inbox.push(DistEvent::NodeDown {
+            node,
+            cause,
+            is_hidden: false,
+            notify_node_observers: false,
+            link_pairs: Vec::new(),
+            local_monitors: Vec::new(),
+        });
+        inbox.push(DistEvent::SpawnReply {
+            to: requester.clone(),
+            request_id: request_ref.clone(),
+            ok: false,
+            pid: requester.clone(),
+            error_reason: "noconnection".to_owned(),
+            link: false,
+            monitor: false,
+        });
+        scheduler.drain_dist_inbox();
+        assert!(scheduler.io.pending_selected_nodedown.is_none());
+        assert!(
+            matches!(scheduler.io.dist_inbox_rx.take_front(), Some(DistEvent::SpawnReply { request_id, .. }) if request_id == request_ref)
+        );
+        assert_eq!(
+            scheduler.test_with_resident(&requester, |process| process
+                .rare_opt()
+                .unwrap()
+                .dist_spawn_reply_state
+                .contains_key(&request_ref)),
+            Some(true)
+        );
+    }
 
     #[test]
     fn caught_activation_wake_failure_cancels_only_nonreturned_sidecars() {
