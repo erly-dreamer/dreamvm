@@ -122,27 +122,31 @@ impl ModulePublicationOwner {
     }
 
     fn mutate_non_code(&self, mutate: impl FnOnce(&mut ModulePublicationSnapshot)) {
-        let _writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.load();
-        let mut next = (*current).clone();
-        mutate(&mut next);
-        self.current.store(Arc::new(next));
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let _writer = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.load();
+            let mut next = (*current).clone();
+            mutate(&mut next);
+            self.current.store(Arc::new(next));
+        })
     }
 
     fn publish_code(&self, mut next: ModulePublicationSnapshot) {
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .expect("module publication generation exhausted");
-        // Publish the complete generation first. The release epoch bump then
-        // invalidates interpreter and generated-code caches, matching the
-        // established install-before-invalidate contract. No observer can see
-        // the new epoch while the old snapshot remains current.
-        self.current.store(Arc::new(next));
-        self.code_load_epoch.bump();
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            next.generation = next
+                .generation
+                .checked_add(1)
+                .expect("module publication generation exhausted");
+            // Publish the complete generation first. The release epoch bump then
+            // invalidates interpreter and generated-code caches, matching the
+            // established install-before-invalidate contract. No observer can see
+            // the new epoch while the old snapshot remains current.
+            self.current.store(Arc::new(next));
+            self.code_load_epoch.bump();
+        })
     }
 }
 
@@ -166,28 +170,29 @@ impl ExportLookup for ModuleRegistryExportLookup {
     }
 
     fn stage_etf_export_entries(&self, entries: &[ExportEntry]) {
-        let _writer = self
-            .owner
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.owner.load();
-        // Repeated ETF decoding can admit an already active or staged export.
-        // Qualify the no-op under the publication writer before copying the
-        // complete snapshot; a concurrent code-index flip cannot change it.
-        if entries
-            .iter()
-            .all(|entry| current.etf_active.contains(entry) || current.etf_staged.contains(entry))
-        {
-            return;
-        }
-        let mut next = (*current).clone();
-        for entry in entries {
-            if !next.etf_active.contains(entry) {
-                next.etf_staged.insert(entry.clone());
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let _writer = self
+                .owner
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.owner.load();
+            // Repeated ETF decoding can admit an already active or staged export.
+            // Qualify the no-op under the publication writer before copying the
+            // complete snapshot; a concurrent code-index flip cannot change it.
+            if entries.iter().all(|entry| {
+                current.etf_active.contains(entry) || current.etf_staged.contains(entry)
+            }) {
+                return;
             }
-        }
-        self.owner.current.store(Arc::new(next));
+            let mut next = (*current).clone();
+            for entry in entries {
+                if !next.etf_active.contains(entry) {
+                    next.etf_staged.insert(entry.clone());
+                }
+            }
+            self.owner.current.store(Arc::new(next));
+        })
     }
 
     fn commit_etf_export_entries(&self, entries: &[ExportEntry]) {
@@ -429,126 +434,102 @@ impl ModuleRegistry {
         activated: &[Arc<ActivatedExecutionModule>],
         publish_etf_entries: bool,
     ) -> Result<PreparedModuleRegistrationBatch<'_>, ModuleRegistrationBatchPreparationError> {
-        for module in activated {
-            self.validate_vm(module)
-                .map_err(ModuleRegistrationBatchPreparationError::Foreign)?;
-        }
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            for module in activated {
+                self.validate_vm(module)
+                    .map_err(ModuleRegistrationBatchPreparationError::Foreign)?;
+            }
 
-        #[cfg(test)]
-        if REJECT_NEXT_MODULE_REGISTRATION_PREPARATION.with(|reject| reject.take()) {
-            return Err(ModuleRegistrationBatchPreparationError::Storage);
-        }
+            #[cfg(test)]
+            if REJECT_NEXT_MODULE_REGISTRATION_PREPARATION.with(|reject| reject.take()) {
+                return Err(ModuleRegistrationBatchPreparationError::Storage);
+            }
 
-        let writer = self
-            .owner
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.owner.load();
+            let writer = self
+                .owner
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.owner.load();
 
-        let added_exports = activated.iter().try_fold(0usize, |total, activated| {
-            total.checked_add(activated.module().metadata.exports.len())
-        });
-        let added_functions = activated.iter().try_fold(0usize, |total, activated| {
-            total.checked_add(activated.module().functions.len())
-        });
-        let added_imports = activated.iter().try_fold(0usize, |total, activated| {
-            total.checked_add(activated.module().imports.len())
-        });
-        let Some(dispatch_capacity) = current.dispatch.len().checked_add(activated.len()) else {
-            return Err(ModuleRegistrationBatchPreparationError::Storage);
-        };
-        let Some(export_capacity) = current
-            .exports
-            .len()
-            .checked_add(added_exports.ok_or(ModuleRegistrationBatchPreparationError::Storage)?)
-        else {
-            return Err(ModuleRegistrationBatchPreparationError::Storage);
-        };
-        let Some(function_capacity) = current
-            .all_functions
-            .len()
-            .checked_add(added_functions.ok_or(ModuleRegistrationBatchPreparationError::Storage)?)
-        else {
-            return Err(ModuleRegistrationBatchPreparationError::Storage);
-        };
-        let Some(etf_capacity) = current
-            .etf_active
-            .len()
-            .checked_add(current.etf_staged.len())
-            .and_then(|total| total.checked_add(added_exports?))
-            .and_then(|total| total.checked_add(added_imports?))
-        else {
-            return Err(ModuleRegistrationBatchPreparationError::Storage);
-        };
+            let added_exports = activated.iter().try_fold(0usize, |total, activated| {
+                total.checked_add(activated.module().metadata.exports.len())
+            });
+            let added_functions = activated.iter().try_fold(0usize, |total, activated| {
+                total.checked_add(activated.module().functions.len())
+            });
+            let added_imports = activated.iter().try_fold(0usize, |total, activated| {
+                total.checked_add(activated.module().imports.len())
+            });
+            let Some(dispatch_capacity) = current.dispatch.len().checked_add(activated.len())
+            else {
+                return Err(ModuleRegistrationBatchPreparationError::Storage);
+            };
+            let Some(export_capacity) = current.exports.len().checked_add(
+                added_exports.ok_or(ModuleRegistrationBatchPreparationError::Storage)?,
+            ) else {
+                return Err(ModuleRegistrationBatchPreparationError::Storage);
+            };
+            let Some(function_capacity) = current.all_functions.len().checked_add(
+                added_functions.ok_or(ModuleRegistrationBatchPreparationError::Storage)?,
+            ) else {
+                return Err(ModuleRegistrationBatchPreparationError::Storage);
+            };
+            let Some(etf_capacity) = current
+                .etf_active
+                .len()
+                .checked_add(current.etf_staged.len())
+                .and_then(|total| total.checked_add(added_exports?))
+                .and_then(|total| total.checked_add(added_imports?))
+            else {
+                return Err(ModuleRegistrationBatchPreparationError::Storage);
+            };
 
-        let mut dispatch = HashMap::new();
-        dispatch
-            .try_reserve(dispatch_capacity)
-            .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-        dispatch.extend(
-            current
-                .dispatch
-                .iter()
-                .map(|(name, owner)| (name.clone(), Arc::clone(owner))),
-        );
+            let mut dispatch = HashMap::new();
+            dispatch
+                .try_reserve(dispatch_capacity)
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            dispatch.extend(
+                current
+                    .dispatch
+                    .iter()
+                    .map(|(name, owner)| (name.clone(), Arc::clone(owner))),
+            );
 
-        let mut exports = HashSet::new();
-        exports
-            .try_reserve(export_capacity)
-            .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-        exports.extend(current.exports.iter().cloned());
+            let mut exports = HashSet::new();
+            exports
+                .try_reserve(export_capacity)
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            exports.extend(current.exports.iter().cloned());
 
-        let mut all_functions = HashSet::new();
-        all_functions
-            .try_reserve(function_capacity)
-            .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-        all_functions.extend(current.all_functions.iter().cloned());
+            let mut all_functions = HashSet::new();
+            all_functions
+                .try_reserve(function_capacity)
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            all_functions.extend(current.all_functions.iter().cloned());
 
-        let mut etf_active = HashSet::new();
-        etf_active
-            .try_reserve(etf_capacity)
-            .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-        etf_active.extend(current.etf_active.iter().cloned());
-        if publish_etf_entries {
-            etf_active.extend(current.etf_staged.iter().cloned());
-        }
-
-        let mut etf_staged = HashSet::new();
-        etf_staged
-            .try_reserve(current.etf_staged.len())
-            .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-        if !publish_etf_entries {
-            etf_staged.extend(current.etf_staged.iter().cloned());
-        }
-
-        for activated in activated {
-            let module = activated.module();
-            let module_name = module.module_name().clone();
-            exports.retain(|(owner, _, _)| owner != &module_name);
-            exports.extend(module.metadata.exports.iter().map(|(function, arity)| {
-                (
-                    module_name.clone(),
-                    module
-                        .atom(*function)
-                        .expect("an export belongs to its module atom image")
-                        .clone(),
-                    *arity,
-                )
-            }));
-            all_functions.retain(|(owner, _, _)| owner != &module_name);
-            all_functions.extend(module.functions.iter().map(|function| {
-                (
-                    module_name.clone(),
-                    module
-                        .atom(function.name)
-                        .expect("a function belongs to its module atom image")
-                        .clone(),
-                    function.arity,
-                )
-            }));
+            let mut etf_active = HashSet::new();
+            etf_active
+                .try_reserve(etf_capacity)
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            etf_active.extend(current.etf_active.iter().cloned());
             if publish_etf_entries {
-                etf_active.extend(module.metadata.exports.iter().map(|(function, arity)| {
+                etf_active.extend(current.etf_staged.iter().cloned());
+            }
+
+            let mut etf_staged = HashSet::new();
+            etf_staged
+                .try_reserve(current.etf_staged.len())
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            if !publish_etf_entries {
+                etf_staged.extend(current.etf_staged.iter().cloned());
+            }
+
+            for activated in activated {
+                let module = activated.module();
+                let module_name = module.module_name().clone();
+                exports.retain(|(owner, _, _)| owner != &module_name);
+                exports.extend(module.metadata.exports.iter().map(|(function, arity)| {
                     (
                         module_name.clone(),
                         module
@@ -558,11 +539,30 @@ impl ModuleRegistry {
                         *arity,
                     )
                 }));
-                etf_active.extend(
-                    module
-                        .imports
-                        .iter()
-                        .map(|(import_module, function, arity)| {
+                all_functions.retain(|(owner, _, _)| owner != &module_name);
+                all_functions.extend(module.functions.iter().map(|function| {
+                    (
+                        module_name.clone(),
+                        module
+                            .atom(function.name)
+                            .expect("a function belongs to its module atom image")
+                            .clone(),
+                        function.arity,
+                    )
+                }));
+                if publish_etf_entries {
+                    etf_active.extend(module.metadata.exports.iter().map(|(function, arity)| {
+                        (
+                            module_name.clone(),
+                            module
+                                .atom(*function)
+                                .expect("an export belongs to its module atom image")
+                                .clone(),
+                            *arity,
+                        )
+                    }));
+                    etf_active.extend(module.imports.iter().map(
+                        |(import_module, function, arity)| {
                             (
                                 module
                                     .atom(*import_module)
@@ -574,75 +574,76 @@ impl ModuleRegistry {
                                     .clone(),
                                 *arity,
                             )
-                        }),
-                );
+                        },
+                    ));
+                }
+                let dispatch_name = activated
+                    .atom(module.name)
+                    .expect("an activated module retains its destination module name")
+                    .clone();
+                dispatch.insert(dispatch_name, Arc::clone(activated));
             }
-            let dispatch_name = activated
-                .atom(module.name)
-                .expect("an activated module retains its destination module name")
-                .clone();
-            dispatch.insert(dispatch_name, Arc::clone(activated));
-        }
 
-        // Retain exact module metadata before borrowing the trace registry.
-        // Only this successful-current publication cohort receives deferred
-        // patterns; staged or failed on-load owners never reach this seam.
-        let mut trace_modules = Vec::new();
-        trace_modules
-            .try_reserve_exact(activated.len())
+            // Retain exact module metadata before borrowing the trace registry.
+            // Only this successful-current publication cohort receives deferred
+            // patterns; staged or failed on-load owners never reach this seam.
+            let mut trace_modules = Vec::new();
+            trace_modules
+                .try_reserve_exact(activated.len())
+                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+            for activated in activated {
+                let module = activated.module();
+                let mut functions = Vec::new();
+                functions
+                    .try_reserve_exact(module.functions.len())
+                    .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+                for function in &module.functions {
+                    functions.push((
+                        module
+                            .atom(function.name)
+                            .expect("a function belongs to its module atom image")
+                            .clone(),
+                        function.arity,
+                    ));
+                }
+                let mut exported = Vec::new();
+                exported
+                    .try_reserve_exact(module.metadata.exports.len())
+                    .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
+                for (function, arity) in &module.metadata.exports {
+                    exported.push((
+                        module
+                            .atom(*function)
+                            .expect("an export belongs to its module atom image")
+                            .clone(),
+                        *arity,
+                    ));
+                }
+                trace_modules.push((module.module_name().clone(), functions, exported));
+            }
+            let trace = dreamvm_bif_erlang::trace::prepare_selected_module_trace_publication(
+                &self.owner.registries,
+                &trace_modules,
+            )
             .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-        for activated in activated {
-            let module = activated.module();
-            let mut functions = Vec::new();
-            functions
-                .try_reserve_exact(module.functions.len())
-                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-            for function in &module.functions {
-                functions.push((
-                    module
-                        .atom(function.name)
-                        .expect("a function belongs to its module atom image")
-                        .clone(),
-                    function.arity,
-                ));
-            }
-            let mut exported = Vec::new();
-            exported
-                .try_reserve_exact(module.metadata.exports.len())
-                .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
-            for (function, arity) in &module.metadata.exports {
-                exported.push((
-                    module
-                        .atom(*function)
-                        .expect("an export belongs to its module atom image")
-                        .clone(),
-                    *arity,
-                ));
-            }
-            trace_modules.push((module.module_name().clone(), functions, exported));
-        }
-        let trace = dreamvm_bif_erlang::trace::prepare_selected_module_trace_publication(
-            &self.owner.registries,
-            &trace_modules,
-        )
-        .map_err(|_| ModuleRegistrationBatchPreparationError::Storage)?;
 
-        let generation = current
-            .generation
-            .checked_add(1)
-            .expect("module publication generation exhausted");
-        Ok(PreparedModuleRegistrationBatch {
-            owner: &self.owner,
-            _writer: writer,
-            trace,
-            next: Arc::new(ModulePublicationSnapshot {
-                generation,
-                dispatch: Arc::new(dispatch),
-                exports,
-                all_functions,
-                etf_active,
-                etf_staged,
-            }),
+            let generation = current
+                .generation
+                .checked_add(1)
+                .expect("module publication generation exhausted");
+            Ok(PreparedModuleRegistrationBatch {
+                owner: &self.owner,
+                _writer: writer,
+                trace,
+                next: Arc::new(ModulePublicationSnapshot {
+                    generation,
+                    dispatch: Arc::new(dispatch),
+                    exports,
+                    all_functions,
+                    etf_active,
+                    etf_staged,
+                }),
+            })
         })
     }
 
@@ -653,24 +654,26 @@ impl ModuleRegistry {
     /// An absent module returns before either half changes, so a failed delete
     /// does not become an empty code-index flip.
     pub(crate) fn remove(&self, module: &AtomIndex) -> bool {
-        let _writer = self
-            .owner
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.owner.load();
-        if !current.dispatch.contains_key(module) {
-            return false;
-        }
-        let mut next = (*current).clone();
-        next.etf_active.extend(next.etf_staged.drain());
-        let mut dispatch = (*current.dispatch).clone();
-        dispatch.remove(module);
-        next.dispatch = Arc::new(dispatch);
-        next.exports.retain(|(owner, _, _)| owner != module.atom());
-        next.all_functions
-            .retain(|(owner, _, _)| owner != module.atom());
-        self.owner.publish_code(next);
-        true
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let _writer = self
+                .owner
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.owner.load();
+            if !current.dispatch.contains_key(module) {
+                return false;
+            }
+            let mut next = (*current).clone();
+            next.etf_active.extend(next.etf_staged.drain());
+            let mut dispatch = (*current.dispatch).clone();
+            dispatch.remove(module);
+            next.dispatch = Arc::new(dispatch);
+            next.exports.retain(|(owner, _, _)| owner != module.atom());
+            next.all_functions
+                .retain(|(owner, _, _)| owner != module.atom());
+            self.owner.publish_code(next);
+            true
+        })
     }
 }

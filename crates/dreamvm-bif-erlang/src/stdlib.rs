@@ -8723,39 +8723,45 @@ pub fn bif_prepare_loading_selected<'call>(
             );
         }
     };
-    let bytes = match args.with_term_ref(1, |value| value.copy_aligned_bitstring_bytes()) {
-        Ok(Ok(Some(bytes))) => bytes,
-        Ok(Ok(None)) => return selected_prepared_code_exception(call, ExceptionSpec::Badarg),
-        Ok(Err(error)) => {
-            return selected_prepared_code_exception(
-                call,
-                crate::arith::selected_projection_exception(error),
-            );
-        }
-        Err(error) => {
-            return selected_prepared_code_exception(
-                call,
-                crate::arith::selected_access_exception(error),
-            );
-        }
-    };
-    let parsed = match dreamvm_loader::parse_beam(&bytes) {
-        Ok(parsed) if parsed.name == module => parsed,
-        _ => {
-            return match call.return_built(args, &[], |builder| {
-                let error = builder.atom(erly_symbols::Atom::known("error"))?;
-                let badfile = builder.atom(erly_symbols::Atom::known("badfile"))?;
-                let result = builder.tuple(&[error, badfile])?;
-                builder.select(result)
-            }) {
-                Ok(outcome) => outcome,
-                Err(error) => selected_prepared_code_exception(
+    let bytes =
+        match dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            args.with_term_ref(1, |value| value.copy_aligned_bitstring_bytes())
+        }) {
+            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Ok(None)) => return selected_prepared_code_exception(call, ExceptionSpec::Badarg),
+            Ok(Err(error)) => {
+                return selected_prepared_code_exception(
                     call,
-                    crate::arith::selected_install_exception(error),
-                ),
-            };
-        }
-    };
+                    crate::arith::selected_projection_exception(error),
+                );
+            }
+            Err(error) => {
+                return selected_prepared_code_exception(
+                    call,
+                    crate::arith::selected_access_exception(error),
+                );
+            }
+        };
+    let parsed =
+        match dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            dreamvm_loader::parse_beam(&bytes)
+        }) {
+            Ok(parsed) if parsed.name == module => parsed,
+            _ => {
+                return match call.return_built(args, &[], |builder| {
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let badfile = builder.atom(erly_symbols::Atom::known("badfile"))?;
+                    let result = builder.tuple(&[error, badfile])?;
+                    builder.select(result)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_prepared_code_exception(
+                        call,
+                        crate::arith::selected_install_exception(error),
+                    ),
+                };
+            }
+        };
     let on_load = parsed.loaded_info().on_load.is_some();
     drop(parsed);
     let vm = crate::vm_registries::current_or_fallback();

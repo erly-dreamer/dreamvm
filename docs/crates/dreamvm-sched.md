@@ -1,5 +1,18 @@
 # dreamvm-sched
 
+Resident-body boxing and original BEAM Task admission enter the current VM's
+Processes allocation category. These admission scopes do not encompass
+scheduler arena or index growth, and introduce no vacant-slot byte estimate.
+
+Module publication preparation and snapshot replacement allocate new
+code-index metadata in the current VM's Code accounting category. Existing
+activated modules retain their original allocation origin, including modules
+prepared by a host before VM entry. Publication does not recharge imports.
+Code-operation workers capture that original VM's Code context before crossing
+the thread boundary. Parsing, lowering and activation allocate within it;
+scheduler activation scopes only the code producer, leaving caller result
+term publication in its process context.
+
 Construction and scheduler drive enter the original VM allocation accounting
 owner in System context; a resident process slice enters Processes context.
 Nested contexts restore their predecessor on return and unwind. Siblings share

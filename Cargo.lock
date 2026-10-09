@@ -1805,6 +1805,7 @@ name = "dreamvm-ets"
 version = "0.8.0-dev"
 dependencies = [
  "criterion",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -2275,6 +2276,7 @@ version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
  "criterion",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",

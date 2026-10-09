@@ -1139,27 +1139,29 @@ impl ResidentBody {
                 .expect("a pending startup gate retains its exact cleanup ticket")
                 .bind_drive_gate(gate);
         }
-        Box::new(Self {
-            #[cfg(test)]
-            terminal_status_drop_probe: None,
-            #[cfg(test)]
-            drop_probe: None,
-            execution,
-            startup_cleanup,
-            pending_self_gc: false,
-            pending_self_system_task: false,
-            pending_self_signal_drain: false,
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
+            Box::new(Self {
+                #[cfg(test)]
+                terminal_status_drop_probe: None,
+                #[cfg(test)]
+                drop_probe: None,
+                execution,
+                startup_cleanup,
+                pending_self_gc: false,
+                pending_self_system_task: false,
+                pending_self_signal_drain: false,
 
-            pending_owner_exit: None,
+                pending_owner_exit: None,
 
-            pending_service: None,
-            #[cfg(feature = "beam")]
-            pending_relationship_trace: None,
+                pending_service: None,
+                #[cfg(feature = "beam")]
+                pending_relationship_trace: None,
 
-            deferred_owner_exit: None,
-            process,
+                deferred_owner_exit: None,
+                process,
 
-            heap,
+                heap,
+            })
         })
     }
 

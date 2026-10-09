@@ -3314,7 +3314,10 @@ impl Scheduler {
         Ok(ReservedBeamProcess {
             process,
             placement,
-            task: Task::new(pid, interp, module),
+            task: dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Processes,
+                || Task::new(pid, interp, module),
+            ),
         })
     }
 
@@ -3454,7 +3457,10 @@ impl Scheduler {
         debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
         process.prepare_beam_entry_initial_call(initial_module, function, arity);
         interp.ip = entry_ip;
-        let task = Task::new(pid.clone(), interp, module);
+        let task = dreamvm_alloc::with_current_category(
+            dreamvm_alloc::AllocationCategory::Processes,
+            || Task::new(pid.clone(), interp, module),
+        );
         Ok(ReservedBeamProcess {
             process,
             placement,
@@ -3689,7 +3695,10 @@ impl Scheduler {
         let reserved = ReservedBeamProcess {
             process,
             placement,
-            task: Task::new(pid.clone(), interp, activated),
+            task: dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Processes,
+                || Task::new(pid.clone(), interp, activated),
+            ),
         };
         let io = &mut self.io;
         match reserved.publish_after_join(&mut self.kernel, payload, |pid, payload| {
@@ -3868,7 +3877,10 @@ impl Scheduler {
         let reserved = ReservedBeamProcess {
             process,
             placement,
-            task: Task::new(pid.clone(), interp, activated),
+            task: dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Processes,
+                || Task::new(pid.clone(), interp, activated),
+            ),
         };
         match reserved.publish(&mut self.kernel) {
             Ok(runner) => SelectedFiberResolverAdmission::Ready { runner, operation },

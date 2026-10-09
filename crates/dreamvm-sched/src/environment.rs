@@ -1192,7 +1192,10 @@ impl Environment {
             Arc::new(dreamvm_interp::code_service_observation::CodeServiceObservation::default());
 
         let code_load_epoch = modules.code_load_epoch();
-        let resident_ets_registry = Arc::new(ResidentEtsRegistry::new(identity_domain.clone()));
+        let resident_ets_registry = dreamvm_alloc::with_current_category(
+            dreamvm_alloc::AllocationCategory::Ets,
+            || Arc::new(ResidentEtsRegistry::new(identity_domain.clone())),
+        );
         resident_ets_registry.bind_reference_recovery();
         Self {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),

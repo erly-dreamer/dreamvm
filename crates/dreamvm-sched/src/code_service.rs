@@ -1249,19 +1249,21 @@ fn prepare_candidate(
     _atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<PreparedCandidate, &'static str> {
-    let repr = dreamvm_loader::parse_beam(bytes).map_err(|_| "badfile")?;
-    if repr.name != module {
-        return Err("badfile");
-    }
-    let info = repr.loaded_info();
-    let candidate = dreamvm_ir::lower(&repr, bif_table)
-        .map(Arc::new)
-        .map_err(|_| "badfile")?;
-    Ok(PreparedCandidate {
-        module,
-        candidate,
-        info,
-        source,
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+        let repr = dreamvm_loader::parse_beam(bytes).map_err(|_| "badfile")?;
+        if repr.name != module {
+            return Err("badfile");
+        }
+        let info = repr.loaded_info();
+        let candidate = dreamvm_ir::lower(&repr, bif_table)
+            .map(Arc::new)
+            .map_err(|_| "badfile")?;
+        Ok(PreparedCandidate {
+            module,
+            candidate,
+            info,
+            source,
+        })
     })
 }
 
@@ -1271,18 +1273,20 @@ fn resolved_candidate(
     _atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<PreparedCandidate, &'static str> {
-    let resolved = path
-        .resolve_module(&module)
-        .map_err(|_| "nofile")?
-        .ok_or("nofile")?;
-    let source = LoadedFilename::Path(resolved.filename.clone());
-    let prepared = dreamvm_code_server::prepare_resolved_module(&module, &resolved, bif_table)
-        .map_err(|_| "badfile")?;
-    Ok(PreparedCandidate {
-        module,
-        candidate: Arc::new(prepared.module),
-        info: prepared.info,
-        source,
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+        let resolved = path
+            .resolve_module(&module)
+            .map_err(|_| "nofile")?
+            .ok_or("nofile")?;
+        let source = LoadedFilename::Path(resolved.filename.clone());
+        let prepared = dreamvm_code_server::prepare_resolved_module(&module, &resolved, bif_table)
+            .map_err(|_| "badfile")?;
+        Ok(PreparedCandidate {
+            module,
+            candidate: Arc::new(prepared.module),
+            info: prepared.info,
+            source,
+        })
     })
 }
 
@@ -2143,42 +2147,46 @@ impl Scheduler {
         &mut self,
         candidate: &PreparedCandidate,
     ) -> ModuleActivationAttempt<StagedCodeCandidate> {
-        let module = candidate.module.clone();
-        let on_load = Self::prepare_on_load_hook(candidate);
-        let mut server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        let token = match server.stage_module(
-            Arc::clone(&candidate.candidate),
-            candidate.info.clone(),
-            Some(candidate.source.clone()),
-        ) {
-            Ok(token) => token,
-            Err(StageModuleError::ActivationReserved { module }) => {
-                let retry = server.module_activation_retry(&module);
-                drop(server);
-                return retry.map_or_else(
-                    || {
-                        ModuleActivationAttempt::Rejected(vec![
-                            StageModuleError::ActivationReserved { module },
-                        ])
-                    },
-                    |retry| ModuleActivationAttempt::Retry(module_activation_retry_future(retry)),
-                );
-            }
-            Err(error) => return ModuleActivationAttempt::Rejected(vec![error]),
-        };
-        let activated = server
-            .acquire_pending_for_on_load(&token)
-            .expect("the exact default stage token retains its activated pending owner");
-        let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
-        ModuleActivationAttempt::Staged(StagedCodeCandidate {
-            module,
-            token,
-            activated,
-            on_load,
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let module = candidate.module.clone();
+            let on_load = Self::prepare_on_load_hook(candidate);
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            let token = match server.stage_module(
+                Arc::clone(&candidate.candidate),
+                candidate.info.clone(),
+                Some(candidate.source.clone()),
+            ) {
+                Ok(token) => token,
+                Err(StageModuleError::ActivationReserved { module }) => {
+                    let retry = server.module_activation_retry(&module);
+                    drop(server);
+                    return retry.map_or_else(
+                        || {
+                            ModuleActivationAttempt::Rejected(vec![
+                                StageModuleError::ActivationReserved { module },
+                            ])
+                        },
+                        |retry| {
+                            ModuleActivationAttempt::Retry(module_activation_retry_future(retry))
+                        },
+                    );
+                }
+                Err(error) => return ModuleActivationAttempt::Rejected(vec![error]),
+            };
+            let activated = server
+                .acquire_pending_for_on_load(&token)
+                .expect("the exact default stage token retains its activated pending owner");
+            let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+            ModuleActivationAttempt::Staged(StagedCodeCandidate {
+                module,
+                token,
+                activated,
+                on_load,
+            })
         })
     }
 
@@ -2187,85 +2195,90 @@ impl Scheduler {
         &mut self,
         candidate: &PreparedCandidate,
     ) -> ModuleActivationAttempt<StagedCodeCandidate> {
-        let module = candidate.module.clone();
-        let on_load = Self::prepare_on_load_hook(candidate);
-        let mut claim = {
-            let mut server = code_server_lock!(
-                self.env.code_server,
-                self.env.code_service_observation,
-                self.active_code_service_observation_kind()
-            );
-            match server.reserve_module_activation(
-                Arc::clone(&candidate.candidate),
-                candidate.info.clone(),
-                Some(candidate.source.clone()),
-            ) {
-                Ok(claim) => claim,
-                Err(StageModuleError::ActivationReserved { module }) => {
-                    let retry = server
-                        .module_activation_retry(&module)
-                        .expect("an activation reservation rejection retains its retry control");
-                    drop(server);
-                    return ModuleActivationAttempt::Retry(module_activation_retry_future(retry));
-                }
-                Err(error) => {
-                    drop(server);
-                    return ModuleActivationAttempt::Rejected(vec![error]);
-                }
-            }
-        };
-
-        if let Err(error) = claim.prepare_activation(self.kernel.state().term_domain_lease()) {
-            let abort = {
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let module = candidate.module.clone();
+            let on_load = Self::prepare_on_load_hook(candidate);
+            let mut claim = {
                 let mut server = code_server_lock!(
                     self.env.code_server,
                     self.env.code_service_observation,
                     self.active_code_service_observation_kind()
                 );
-                server.abort_module_activation(&mut claim)
-            };
-            drop(claim);
-            if let Err(abort_error) = abort {
-                panic!(
-                    "module activation failed ({error}) and its exact abort was rejected: {abort_error}"
-                );
-            }
-            return ModuleActivationAttempt::Failed(module_activation_failure_result(&error));
-        }
-
-        let prepared = claim
-            .into_prepared()
-            .expect("a successfully activated claim is allocation-complete");
-        let staged = {
-            let mut server = code_server_lock!(
-                self.env.code_server,
-                self.env.code_service_observation,
-                self.active_code_service_observation_kind()
-            );
-            match server.stage_activated(prepared) {
-                Ok(token) => {
-                    let activated = server
-                        .acquire_pending_for_on_load(&token)
-                        .expect("the exact staged token retains its activated pending owner");
-                    let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
-                    Ok(StagedCodeCandidate {
-                        module,
-                        token,
-                        activated,
-                        on_load,
-                    })
+                match server.reserve_module_activation(
+                    Arc::clone(&candidate.candidate),
+                    candidate.info.clone(),
+                    Some(candidate.source.clone()),
+                ) {
+                    Ok(claim) => claim,
+                    Err(StageModuleError::ActivationReserved { module }) => {
+                        let retry = server.module_activation_retry(&module).expect(
+                            "an activation reservation rejection retains its retry control",
+                        );
+                        drop(server);
+                        return ModuleActivationAttempt::Retry(module_activation_retry_future(
+                            retry,
+                        ));
+                    }
+                    Err(error) => {
+                        drop(server);
+                        return ModuleActivationAttempt::Rejected(vec![error]);
+                    }
                 }
-                Err(rejection) => Err(rejection),
+            };
+
+            if let Err(error) = claim.prepare_activation(self.kernel.state().term_domain_lease()) {
+                let abort = {
+                    let mut server = code_server_lock!(
+                        self.env.code_server,
+                        self.env.code_service_observation,
+                        self.active_code_service_observation_kind()
+                    );
+                    server.abort_module_activation(&mut claim)
+                };
+                drop(claim);
+                if let Err(abort_error) = abort {
+                    panic!(
+                        "module activation failed ({error}) and its exact abort was rejected: {abort_error}"
+                    );
+                }
+                return ModuleActivationAttempt::Failed(module_activation_failure_result(&error));
             }
-        };
-        match staged {
-            Ok(staged) => ModuleActivationAttempt::Staged(staged),
-            Err(rejection) => {
-                let error = rejection.error().to_string();
-                drop(rejection);
-                panic!("the exact prepared module activation must stage: {error}");
+
+            let prepared = claim
+                .into_prepared()
+                .expect("a successfully activated claim is allocation-complete");
+            let staged = {
+                let mut server = code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                );
+                match server.stage_activated(prepared) {
+                    Ok(token) => {
+                        let activated = server
+                            .acquire_pending_for_on_load(&token)
+                            .expect("the exact staged token retains its activated pending owner");
+                        let on_load =
+                            on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                        Ok(StagedCodeCandidate {
+                            module,
+                            token,
+                            activated,
+                            on_load,
+                        })
+                    }
+                    Err(rejection) => Err(rejection),
+                }
+            };
+            match staged {
+                Ok(staged) => ModuleActivationAttempt::Staged(staged),
+                Err(rejection) => {
+                    let error = rejection.error().to_string();
+                    drop(rejection);
+                    panic!("the exact prepared module activation must stage: {error}");
+                }
             }
-        }
+        })
     }
 
     pub(super) fn activate_autoload_candidate(
@@ -2317,64 +2330,68 @@ impl Scheduler {
         &mut self,
         candidates: &[PreparedCandidate],
     ) -> ModuleActivationAttempt<Vec<StagedCodeCandidate>> {
-        let metadata = candidates
-            .iter()
-            .map(|candidate| {
-                (
-                    candidate.module.clone(),
-                    Self::prepare_on_load_hook(candidate),
-                )
-            })
-            .collect::<Vec<_>>();
-        let activation_inputs = candidates
-            .iter()
-            .map(|candidate| {
-                (
-                    Arc::clone(&candidate.candidate),
-                    candidate.info.clone(),
-                    Some(candidate.source.clone()),
-                )
-            })
-            .collect();
-        let mut server = code_server_lock!(
-            self.env.code_server,
-            self.env.code_service_observation,
-            self.active_code_service_observation_kind()
-        );
-        let tokens = match server.stage_modules_atomically(activation_inputs) {
-            Ok(tokens) => tokens,
-            Err(StageModuleError::ActivationReserved { module }) => {
-                let retry = server.module_activation_retry(&module);
-                drop(server);
-                return retry.map_or_else(
-                    || {
-                        ModuleActivationAttempt::Rejected(vec![
-                            StageModuleError::ActivationReserved { module },
-                        ])
-                    },
-                    |retry| ModuleActivationAttempt::Retry(module_activation_retry_future(retry)),
-                );
-            }
-            Err(error) => return ModuleActivationAttempt::Rejected(vec![error]),
-        };
-        debug_assert_eq!(tokens.len(), metadata.len());
-        let staged = tokens
-            .into_iter()
-            .zip(metadata)
-            .map(|(token, (module, on_load))| {
-                let activated = server
-                    .acquire_pending_for_on_load(&token)
-                    .expect("each default batch token retains its activated pending owner");
-                let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
-                StagedCodeCandidate {
-                    module,
-                    token,
-                    activated,
-                    on_load,
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let metadata = candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.module.clone(),
+                        Self::prepare_on_load_hook(candidate),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let activation_inputs = candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        Arc::clone(&candidate.candidate),
+                        candidate.info.clone(),
+                        Some(candidate.source.clone()),
+                    )
+                })
+                .collect();
+            let mut server = code_server_lock!(
+                self.env.code_server,
+                self.env.code_service_observation,
+                self.active_code_service_observation_kind()
+            );
+            let tokens = match server.stage_modules_atomically(activation_inputs) {
+                Ok(tokens) => tokens,
+                Err(StageModuleError::ActivationReserved { module }) => {
+                    let retry = server.module_activation_retry(&module);
+                    drop(server);
+                    return retry.map_or_else(
+                        || {
+                            ModuleActivationAttempt::Rejected(vec![
+                                StageModuleError::ActivationReserved { module },
+                            ])
+                        },
+                        |retry| {
+                            ModuleActivationAttempt::Retry(module_activation_retry_future(retry))
+                        },
+                    );
                 }
-            })
-            .collect();
-        ModuleActivationAttempt::Staged(staged)
+                Err(error) => return ModuleActivationAttempt::Rejected(vec![error]),
+            };
+            debug_assert_eq!(tokens.len(), metadata.len());
+            let staged = tokens
+                .into_iter()
+                .zip(metadata)
+                .map(|(token, (module, on_load))| {
+                    let activated = server
+                        .acquire_pending_for_on_load(&token)
+                        .expect("each default batch token retains its activated pending owner");
+                    let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                    StagedCodeCandidate {
+                        module,
+                        token,
+                        activated,
+                        on_load,
+                    }
+                })
+                .collect();
+            ModuleActivationAttempt::Staged(staged)
+        })
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -2382,145 +2399,149 @@ impl Scheduler {
         &mut self,
         candidates: &[PreparedCandidate],
     ) -> ModuleActivationAttempt<Vec<StagedCodeCandidate>> {
-        let metadata = candidates
-            .iter()
-            .map(|candidate| {
-                (
-                    candidate.module.clone(),
-                    Self::prepare_on_load_hook(candidate),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut staged = Vec::with_capacity(candidates.len());
-        let activation_inputs = candidates
-            .iter()
-            .map(|candidate| {
-                (
-                    Arc::clone(&candidate.candidate),
-                    candidate.info.clone(),
-                    Some(candidate.source.clone()),
-                )
-            })
-            .collect();
-        let claim = {
-            let mut server = code_server_lock!(
-                self.env.code_server,
-                self.env.code_service_observation,
-                self.active_code_service_observation_kind()
-            );
-            match server.reserve_module_activation_batch(activation_inputs) {
-                Ok(claim) => claim,
-                Err(rejection) => {
-                    let retry = match rejection.failure() {
-                        ModuleActivationBatchReservationFailure::Rejected(errors) => {
-                            errors.iter().find_map(|error| match error {
-                                StageModuleError::ActivationReserved { module } => {
-                                    server.module_activation_retry(module)
-                                }
-                                _ => None,
-                            })
-                        }
-                        ModuleActivationBatchReservationFailure::CodeServerClosed
-                        | ModuleActivationBatchReservationFailure::ActivationStorage => None,
-                    };
-                    let errors = match rejection.failure() {
-                        ModuleActivationBatchReservationFailure::CodeServerClosed => {
-                            vec![StageModuleError::CodeServerClosed]
-                        }
-                        ModuleActivationBatchReservationFailure::ActivationStorage => {
-                            vec![StageModuleError::ActivationStorage]
-                        }
-                        ModuleActivationBatchReservationFailure::Rejected(errors) => errors.clone(),
-                    };
-                    drop(server);
-                    drop(rejection);
-                    return match retry {
-                        Some(retry) => {
-                            ModuleActivationAttempt::Retry(module_activation_retry_future(retry))
-                        }
-                        None => ModuleActivationAttempt::Rejected(errors),
-                    };
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let metadata = candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.module.clone(),
+                        Self::prepare_on_load_hook(candidate),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut staged = Vec::with_capacity(candidates.len());
+            let activation_inputs = candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        Arc::clone(&candidate.candidate),
+                        candidate.info.clone(),
+                        Some(candidate.source.clone()),
+                    )
+                })
+                .collect();
+            let claim = {
+                let mut server = code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                );
+                match server.reserve_module_activation_batch(activation_inputs) {
+                    Ok(claim) => claim,
+                    Err(rejection) => {
+                        let retry = match rejection.failure() {
+                            ModuleActivationBatchReservationFailure::Rejected(errors) => {
+                                errors.iter().find_map(|error| match error {
+                                    StageModuleError::ActivationReserved { module } => {
+                                        server.module_activation_retry(module)
+                                    }
+                                    _ => None,
+                                })
+                            }
+                            ModuleActivationBatchReservationFailure::CodeServerClosed
+                            | ModuleActivationBatchReservationFailure::ActivationStorage => None,
+                        };
+                        let errors = match rejection.failure() {
+                            ModuleActivationBatchReservationFailure::CodeServerClosed => {
+                                vec![StageModuleError::CodeServerClosed]
+                            }
+                            ModuleActivationBatchReservationFailure::ActivationStorage => {
+                                vec![StageModuleError::ActivationStorage]
+                            }
+                            ModuleActivationBatchReservationFailure::Rejected(errors) => {
+                                errors.clone()
+                            }
+                        };
+                        drop(server);
+                        drop(rejection);
+                        return match retry {
+                            Some(retry) => ModuleActivationAttempt::Retry(
+                                module_activation_retry_future(retry),
+                            ),
+                            None => ModuleActivationAttempt::Rejected(errors),
+                        };
+                    }
                 }
-            }
-        };
+            };
 
-        let activated = match claim.prepare_all(self.kernel.state().term_domain_lease()) {
-            Ok(activated) => activated,
-            Err(rejection) => {
-                let failure = match rejection.failure() {
-                    ModuleActivationBatchPreparationFailure::Activation(error) => match error {
-                        ModuleActivationFailure::Allocation
-                        | ModuleActivationFailure::AtomResolution(_)
-                        | ModuleActivationFailure::Literal(_) => {
-                            Ok(Err(system_limit_code_service_failure()))
+            let activated = match claim.prepare_all(self.kernel.state().term_domain_lease()) {
+                Ok(activated) => activated,
+                Err(rejection) => {
+                    let failure = match rejection.failure() {
+                        ModuleActivationBatchPreparationFailure::Activation(error) => match error {
+                            ModuleActivationFailure::Allocation
+                            | ModuleActivationFailure::AtomResolution(_)
+                            | ModuleActivationFailure::Literal(_) => {
+                                Ok(Err(system_limit_code_service_failure()))
+                            }
+                            ModuleActivationFailure::TerminalReservation { .. }
+                            | ModuleActivationFailure::ForeignVmLease
+                            | ModuleActivationFailure::AtomIdentity => Err(error.to_string()),
+                        },
+                        ModuleActivationBatchPreparationFailure::IncompleteClaim => {
+                            Err(rejection.failure().to_string())
                         }
-                        ModuleActivationFailure::TerminalReservation { .. }
-                        | ModuleActivationFailure::ForeignVmLease
-                        | ModuleActivationFailure::AtomIdentity => Err(error.to_string()),
-                    },
-                    ModuleActivationBatchPreparationFailure::IncompleteClaim => {
-                        Err(rejection.failure().to_string())
+                    };
+                    let mut batch = rejection.into_batch();
+                    let abort = {
+                        let mut server = code_server_lock!(
+                            self.env.code_server,
+                            self.env.code_service_observation,
+                            self.active_code_service_observation_kind()
+                        );
+                        server.abort_module_activation_batch(&mut batch)
+                    };
+                    drop(batch);
+                    if let Err(abort_error) = abort {
+                        panic!(
+                            "module batch activation failure could not abort exactly: {abort_error}"
+                        );
                     }
-                };
-                let mut batch = rejection.into_batch();
-                let abort = {
-                    let mut server = code_server_lock!(
-                        self.env.code_server,
-                        self.env.code_service_observation,
-                        self.active_code_service_observation_kind()
-                    );
-                    server.abort_module_activation_batch(&mut batch)
-                };
-                drop(batch);
-                if let Err(abort_error) = abort {
-                    panic!(
-                        "module batch activation failure could not abort exactly: {abort_error}"
-                    );
-                }
-                match failure {
-                    Ok(outcome) => return ModuleActivationAttempt::Failed(outcome),
-                    Err(error) => panic!(
-                        "reserved module batch activation violated its VM invariant: {error}"
-                    ),
-                }
-            }
-        };
-        let prepared = activated.into_prepared();
-        let stage = {
-            let mut server = code_server_lock!(
-                self.env.code_server,
-                self.env.code_service_observation,
-                self.active_code_service_observation_kind()
-            );
-            match server.stage_activated_batch(prepared) {
-                Ok(tokens) => {
-                    debug_assert_eq!(tokens.len(), metadata.len());
-                    for (token, (module, on_load)) in tokens.into_iter().zip(metadata) {
-                        let activated = server
-                            .acquire_pending_for_on_load(&token)
-                            .expect("each exact batch token retains its activated pending owner");
-                        let on_load =
-                            on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
-                        staged.push(StagedCodeCandidate {
-                            module,
-                            token,
-                            activated,
-                            on_load,
-                        });
+                    match failure {
+                        Ok(outcome) => return ModuleActivationAttempt::Failed(outcome),
+                        Err(error) => panic!(
+                            "reserved module batch activation violated its VM invariant: {error}"
+                        ),
                     }
-                    Ok(())
                 }
-                Err(rejection) => Err(rejection),
+            };
+            let prepared = activated.into_prepared();
+            let stage = {
+                let mut server = code_server_lock!(
+                    self.env.code_server,
+                    self.env.code_service_observation,
+                    self.active_code_service_observation_kind()
+                );
+                match server.stage_activated_batch(prepared) {
+                    Ok(tokens) => {
+                        debug_assert_eq!(tokens.len(), metadata.len());
+                        for (token, (module, on_load)) in tokens.into_iter().zip(metadata) {
+                            let activated = server.acquire_pending_for_on_load(&token).expect(
+                                "each exact batch token retains its activated pending owner",
+                            );
+                            let on_load =
+                                on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                            staged.push(StagedCodeCandidate {
+                                module,
+                                token,
+                                activated,
+                                on_load,
+                            });
+                        }
+                        Ok(())
+                    }
+                    Err(rejection) => Err(rejection),
+                }
+            };
+            match stage {
+                Ok(()) => ModuleActivationAttempt::Staged(staged),
+                Err(rejection) => {
+                    let error = rejection.error().to_string();
+                    drop(rejection);
+                    panic!("the exact prepared module activation batch must stage: {error}");
+                }
             }
-        };
-        match stage {
-            Ok(()) => ModuleActivationAttempt::Staged(staged),
-            Err(rejection) => {
-                let error = rejection.error().to_string();
-                drop(rejection);
-                panic!("the exact prepared module activation batch must stage: {error}");
-            }
-        }
+        })
     }
 
     /// Commit exact staged owners into CodeServer and scheduler dispatch as one
@@ -3140,7 +3161,13 @@ impl Scheduler {
         #[cfg(feature = "test-observability")]
         let (worker_submission, worker_reservation) =
             worker_observation.reserve_worker(observation);
+        let allocation_context = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::Code);
         let work = move || {
+            let _allocation_scope = allocation_context.enter();
             #[cfg(feature = "test-observability")]
             let _worker = worker_reservation.start();
             #[cfg(feature = "test-observability")]

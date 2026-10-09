@@ -1,5 +1,10 @@
 # dreamvm-process
 
+Original resident process construction enters the current VM's Processes
+allocation category for its heap and process-owned backing. It does not
+reclassify imported allocations or subtract vacant heap words from used
+block accounting. This producer scope does not certify complete accounting.
+
 Prepared user-message acceptance can couple an allocation-complete original
 source publication before arrival visibility. Routed admission retains the
 original ingress guard through that callback. Owner-local admission checks the

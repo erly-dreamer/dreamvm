@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::Instant;
 
+use dreamvm_alloc::{AccountingContext, AllocationCategory};
 use dreamvm_term::{
     BinaryRefcInfo, MagicPayload, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
     OwnedTermRolePath, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
@@ -2486,6 +2487,7 @@ impl fmt::Debug for ResidentEtsTableLookup {
 /// Selected ETS table directory for one exact VM identity domain.
 pub struct ResidentEtsRegistry {
     vm: VmIdentityDomain,
+    accounting: Option<AccountingContext>,
     tables: RwLock<HashMap<TableId, Arc<ResidentEtsTable>>>,
     names: RwLock<HashMap<Atom, TableId>>,
     references: RwLock<HashMap<Ref, TableId>>,
@@ -2502,8 +2504,9 @@ impl ResidentEtsRegistry {
     /// Create an empty selected table directory for one VM.
     #[must_use]
     pub fn new(vm: VmIdentityDomain) -> Self {
-        Self {
+        dreamvm_alloc::with_current_category(AllocationCategory::Ets, || Self {
             vm,
+            accounting: dreamvm_alloc::capture_context(),
             tables: RwLock::new(HashMap::new()),
             names: RwLock::new(HashMap::new()),
             references: RwLock::new(HashMap::new()),
@@ -2511,6 +2514,13 @@ impl ResidentEtsRegistry {
             next_id: RwLock::new(1),
             max_tables: RwLock::new(Self::DEFAULT_MAX_TABLES),
             directory_generation: RwLock::new(0),
+        })
+    }
+
+    fn with_ets_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.accounting {
+            Some(context) => context.with_scope(f),
+            None => dreamvm_alloc::with_current_category(AllocationCategory::Ets, f),
         }
     }
 
@@ -2777,6 +2787,17 @@ impl ResidentEtsRegistry {
         &self,
         request: ResidentEtsCreateRequest,
     ) -> Result<ResidentEtsPreparedCreate, ResidentEtsCreatePreparationFailure> {
+        self.with_ets_scope(|| self.prepare_create_in_ets_scope(request))
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "creation refusal returns the original move-only request without another allocation"
+    )]
+    fn prepare_create_in_ets_scope(
+        &self,
+        request: ResidentEtsCreateRequest,
+    ) -> Result<ResidentEtsPreparedCreate, ResidentEtsCreatePreparationFailure> {
         let reject = |request, reason| ResidentEtsCreatePreparationFailure { request, reason };
         if request.options.keypos == 0
             || (request.options.table_type == TableType::OrderedSet
@@ -2901,6 +2922,17 @@ impl ResidentEtsRegistry {
         &self,
         prepared: ResidentEtsPreparedCreate,
     ) -> Result<Arc<ResidentEtsTable>, ResidentEtsCreateCommitFailure> {
+        self.with_ets_scope(|| self.commit_create_in_ets_scope(prepared))
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "publication refusal retains the unpublished table without a failure allocation"
+    )]
+    fn commit_create_in_ets_scope(
+        &self,
+        prepared: ResidentEtsPreparedCreate,
+    ) -> Result<Arc<ResidentEtsTable>, ResidentEtsCreateCommitFailure> {
         let reject = |prepared, reason| ResidentEtsCreateCommitFailure { prepared, reason };
         let mut tables = self.tables_mut();
         let max_tables = *self
@@ -2968,6 +3000,21 @@ impl ResidentEtsRegistry {
     /// before any incomplete table can become visible in the directory.
     #[doc(hidden)]
     pub fn publish_synthetic_ac_tab(
+        &self,
+        owner: Pid,
+        connect_all: (OwnedTerm, OwnedTerm),
+        prevent_overlapping_partitions: (OwnedTerm, OwnedTerm),
+    ) -> Result<bool, ResidentEtsCreateFailure> {
+        self.with_ets_scope(|| {
+            self.publish_synthetic_ac_tab_in_ets_scope(
+                owner,
+                connect_all,
+                prevent_overlapping_partitions,
+            )
+        })
+    }
+
+    fn publish_synthetic_ac_tab_in_ets_scope(
         &self,
         owner: Pid,
         connect_all: (OwnedTerm, OwnedTerm),
@@ -3066,6 +3113,18 @@ impl ResidentEtsRegistry {
     /// A pre-existing OTP logger table always wins.
     #[doc(hidden)]
     pub fn publish_synthetic_logger(
+        &self,
+        owner: Pid,
+        key: OwnedTerm,
+        row: OwnedTerm,
+        key_exact_hash: u64,
+    ) -> Result<bool, ResidentEtsCreateFailure> {
+        self.with_ets_scope(|| {
+            self.publish_synthetic_logger_in_ets_scope(owner, key, row, key_exact_hash)
+        })
+    }
+
+    fn publish_synthetic_logger_in_ets_scope(
         &self,
         owner: Pid,
         key: OwnedTerm,
@@ -3274,6 +3333,14 @@ impl ResidentEtsRegistry {
     /// # Panics
     /// Panics if an admitted preparation disappears within the same call.
     pub fn advance_fixation(
+        &self,
+        receipt: &mut ResidentEtsPreparedFixation,
+        budget: usize,
+    ) -> Result<bool, ResidentEtsFixationRejection> {
+        self.with_ets_scope(|| self.advance_fixation_in_ets_scope(receipt, budget))
+    }
+
+    fn advance_fixation_in_ets_scope(
         &self,
         receipt: &mut ResidentEtsPreparedFixation,
         budget: usize,
@@ -3526,6 +3593,13 @@ impl ResidentEtsRegistry {
     /// generation exhaustion, or an exact-directory invariant rejection before
     /// changing any metadata or index.
     pub fn commit_rename(
+        &self,
+        receipt: &ResidentEtsPreparedRename,
+    ) -> Result<(), ResidentEtsRenameRejection> {
+        self.with_ets_scope(|| self.commit_rename_in_ets_scope(receipt))
+    }
+
+    fn commit_rename_in_ets_scope(
         &self,
         receipt: &ResidentEtsPreparedRename,
     ) -> Result<(), ResidentEtsRenameRejection> {
@@ -4075,6 +4149,13 @@ impl ResidentEtsRegistry {
         &self,
         table: Arc<ResidentEtsTable>,
     ) -> Result<ResidentEtsPreparedClear, (Arc<ResidentEtsTable>, ResidentEtsClearRejection)> {
+        self.with_ets_scope(|| self.prepare_clear_in_ets_scope(table))
+    }
+
+    fn prepare_clear_in_ets_scope(
+        &self,
+        table: Arc<ResidentEtsTable>,
+    ) -> Result<ResidentEtsPreparedClear, (Arc<ResidentEtsTable>, ResidentEtsClearRejection)> {
         {
             let tables = self.tables();
             let Some(current) = tables.get(&table.id()) else {
@@ -4118,6 +4199,14 @@ impl ResidentEtsRegistry {
     /// # Panics
     /// Panics if a completed transform loses its admitted version pair.
     pub fn advance_clear(
+        &self,
+        receipt: &mut ResidentEtsPreparedClear,
+        budget: usize,
+    ) -> Result<bool, dreamvm_term::ResidentEtsSetStoreRejection> {
+        self.with_ets_scope(|| self.advance_clear_in_ets_scope(receipt, budget))
+    }
+
+    fn advance_clear_in_ets_scope(
         &self,
         receipt: &mut ResidentEtsPreparedClear,
         budget: usize,

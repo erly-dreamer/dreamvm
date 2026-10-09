@@ -10,6 +10,7 @@ description = "Erlang Term Storage tables, match specifications, and ownership l
 default = []
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-error = { path = "../dreamvm-error" }

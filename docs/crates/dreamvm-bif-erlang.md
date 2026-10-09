@@ -1,5 +1,11 @@
 # dreamvm-bif-erlang
 
+Selected loader preparation allocates its copied BEAM image, parsed metadata,
+and prepared-code registry metadata in the current VM's Code accounting
+category. Canonical atom interning retains its nested Atom category. Imported
+backing keeps its original origin, and caller result term publication remains
+outside these code preparation scopes.
+
 VM registry construction is fallible and owns one mandatory paired clock.
 The original virtual test clock is bound to that same owner; it does not seed
 from an independent process epoch. No optional active clock or startup

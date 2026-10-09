@@ -2126,7 +2126,9 @@ impl Scheduler {
             .context(dreamvm_alloc::AllocationCategory::System)
             .enter();
         Self::build_with_clock(
-            Arc::new(atom_table),
+            dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Atom, || {
+                Arc::new(atom_table)
+            }),
             bif_table,
             None,
             Some(environment),

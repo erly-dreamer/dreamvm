@@ -200,29 +200,31 @@ impl PreparedCodeRegistry {
         beam: Vec<u8>,
         on_load: bool,
     ) -> Result<dreamvm_term::MagicPayload, std::collections::TryReserveError> {
-        let mut entries = self
-            .entries
-            .lock()
-            .expect("prepared-code registry is not poisoned");
-        let additional = entries.rollback_reserved.saturating_add(1);
-        entries.images.try_reserve(additional)?;
-        let mut handles = self
-            .selected_handles
-            .lock()
-            .expect("prepared-code recovery is not poisoned");
-        handles.try_reserve(1)?;
-        assert!(
-            !entries.images.contains_key(&reference),
-            "a freshly minted prepared-code identity is unique"
-        );
-        let handle = Arc::new(SelectedPreparedCodeHandle {
-            registry: Arc::downgrade(self),
-            reference: reference.clone(),
-            on_load: AtomicBool::new(on_load),
-        });
-        handles.insert(reference.clone(), Arc::downgrade(&handle));
-        entries.images.insert(reference, (module, beam));
-        Ok(dreamvm_term::MagicPayload::new(handle))
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let mut entries = self
+                .entries
+                .lock()
+                .expect("prepared-code registry is not poisoned");
+            let additional = entries.rollback_reserved.saturating_add(1);
+            entries.images.try_reserve(additional)?;
+            let mut handles = self
+                .selected_handles
+                .lock()
+                .expect("prepared-code recovery is not poisoned");
+            handles.try_reserve(1)?;
+            assert!(
+                !entries.images.contains_key(&reference),
+                "a freshly minted prepared-code identity is unique"
+            );
+            let handle = Arc::new(SelectedPreparedCodeHandle {
+                registry: Arc::downgrade(self),
+                reference: reference.clone(),
+                on_load: AtomicBool::new(on_load),
+            });
+            handles.insert(reference.clone(), Arc::downgrade(&handle));
+            entries.images.insert(reference, (module, beam));
+            Ok(dreamvm_term::MagicPayload::new(handle))
+        })
     }
 
     /// Claim exact typed magic handles while retaining their finalizers.
@@ -263,13 +265,15 @@ impl PreparedCodeRegistry {
     /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
     /// lock panicked while holding it.
     pub fn stash(&self, handle: Ref, module: Atom, beam: Vec<u8>) {
-        let mut entries = self
-            .entries
-            .lock()
-            .expect("prepared-code registry is not poisoned");
-        let additional = entries.rollback_reserved.saturating_add(1);
-        entries.images.reserve(additional);
-        entries.images.insert(handle, (module, beam));
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let mut entries = self
+                .entries
+                .lock()
+                .expect("prepared-code registry is not poisoned");
+            let additional = entries.rollback_reserved.saturating_add(1);
+            entries.images.reserve(additional);
+            entries.images.insert(handle, (module, beam));
+        })
     }
 
     /// Read a stashed image without consuming it.

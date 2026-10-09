@@ -6922,118 +6922,121 @@ impl Process {
         defaults: &SpawnDefaults,
         term_domain_lease: Option<&SchedulerTermLease>,
     ) -> Result<ProcessBuild, ProcessHeapBuildRejection> {
-        pid.local_parts(&identity_domain)
-            .expect("a resident process pid belongs to its supplied VM domain");
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
+            pid.local_parts(&identity_domain)
+                .expect("a resident process pid belongs to its supplied VM domain");
 
-        if !term_domain_lease
-            .expect("migration process construction carries its scheduler lease")
-            .belongs_to_vm(&identity_domain)
-        {
-            return Err(RegionSetOwnerBuildRejection::VmDomainMismatch);
-        }
-        let pending_work_limits =
-            (!opts.pending_work_limits.is_empty()).then_some(opts.pending_work_limits);
-        let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
-        // Per-spawn `fullsweep_after` takes precedence over the VM-wide default.
-        //
-        // OTP sets `p->max_gen_gcs = so->max_gen_gcs` at spawn time
-        // (`erl_process.c:12564`); `so->max_gen_gcs` is initialised from
-        // `erts_max_gen_gcs` (the VM-wide default written by
-        // `system_flag(fullsweep_after, N)`) at `erl_process.c:12247`, but
-        // a per-spawn `{fullsweep_after, N}` opt overrides it.
-        // u16::MAX is the "no override" sentinel; when the default is
-        // u16::MAX the GC heap's own default already matches, so skip the
-        // call to avoid a redundant write.
-        let effective_fsa = opts.fullsweep_after.or_else(|| {
-            (defaults.fullsweep_after != u16::MAX as u32).then_some(defaults.fullsweep_after)
-        });
-        // Per-spawn min_bin_vheap_size takes precedence over the VM-wide
-        // default. OTP rounds the selected value before initializing both the
-        // configured floor and the fresh young and old limits.
-        let requested_min_bin_vheap_size = opts
-            .min_bin_vheap_size
-            .unwrap_or(defaults.min_bin_vheap_size);
+            if !term_domain_lease
+                .expect("migration process construction carries its scheduler lease")
+                .belongs_to_vm(&identity_domain)
+            {
+                return Err(RegionSetOwnerBuildRejection::VmDomainMismatch);
+            }
+            let pending_work_limits =
+                (!opts.pending_work_limits.is_empty()).then_some(opts.pending_work_limits);
+            let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
+            // Per-spawn `fullsweep_after` takes precedence over the VM-wide default.
+            //
+            // OTP sets `p->max_gen_gcs = so->max_gen_gcs` at spawn time
+            // (`erl_process.c:12564`); `so->max_gen_gcs` is initialised from
+            // `erts_max_gen_gcs` (the VM-wide default written by
+            // `system_flag(fullsweep_after, N)`) at `erl_process.c:12247`, but
+            // a per-spawn `{fullsweep_after, N}` opt overrides it.
+            // u16::MAX is the "no override" sentinel; when the default is
+            // u16::MAX the GC heap's own default already matches, so skip the
+            // call to avoid a redundant write.
+            let effective_fsa = opts.fullsweep_after.or_else(|| {
+                (defaults.fullsweep_after != u16::MAX as u32).then_some(defaults.fullsweep_after)
+            });
+            // Per-spawn min_bin_vheap_size takes precedence over the VM-wide
+            // default. OTP rounds the selected value before initializing both the
+            // configured floor and the fresh young and old limits.
+            let requested_min_bin_vheap_size = opts
+                .min_bin_vheap_size
+                .unwrap_or(defaults.min_bin_vheap_size);
 
-        let mut heap = ProcessHeap::with_capacity_and_min_bin_vheap_size_in_term_domain(
-            term_domain_lease.expect("migration process construction carries its scheduler lease"),
-            initial_heap,
-            requested_min_bin_vheap_size,
-            defaults.min_bin_vheap_size,
-        )?;
-        if let Some(fsa) = effective_fsa {
-            heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
-        }
+            let mut heap = ProcessHeap::with_capacity_and_min_bin_vheap_size_in_term_domain(
+                term_domain_lease
+                    .expect("migration process construction carries its scheduler lease"),
+                initial_heap,
+                requested_min_bin_vheap_size,
+                defaults.min_bin_vheap_size,
+            )?;
+            if let Some(fsa) = effective_fsa {
+                heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
+            }
 
-        let rare = if let Some(pending_work_limits) = pending_work_limits {
-            let mut rare = ProcessRareStateBox::try_new(identity_domain.clone())
-                .map_err(|_| RegionSetOwnerBuildRejection::AllocationFailure)?;
-            rare.pending_work_limits = Some(pending_work_limits);
-            Some(rare)
-        } else {
-            None
-        };
-        let process = Self {
-            pid,
-            identity_domain: identity_domain.clone(),
-            parent: None,
+            let rare = if let Some(pending_work_limits) = pending_work_limits {
+                let mut rare = ProcessRareStateBox::try_new(identity_domain.clone())
+                    .map_err(|_| RegionSetOwnerBuildRejection::AllocationFailure)?;
+                rare.pending_work_limits = Some(pending_work_limits);
+                Some(rare)
+            } else {
+                None
+            };
+            let process = Self {
+                pid,
+                identity_domain: identity_domain.clone(),
+                parent: None,
 
-            inbox: Inbox::new(),
+                inbox: Inbox::new(),
 
-            arrival_owner: None,
-            unlink_id_counter: AtomicU64::new(1),
-            flags: ProcessFlags {
-                min_heap_size: initial_heap,
-                fullsweep_after: effective_fsa,
-                priority: opts.priority.unwrap_or(ProcessPriority::Normal),
-                // Per-spawn max_heap_size takes precedence; otherwise fall back
-                // to the VM-wide default written by
-                // `erlang:system_flag(max_heap_size, V)`. A `0` VM-wide default
-                // means "no limit" -> `None`, matching OTP's `H_MAX_SIZE`
-                // applied to newly spawned processes (`erl_process.c` spawn init).
-                max_heap_size: opts
-                    .max_heap_size
-                    .or_else(|| (defaults.max_heap_size != 0).then_some(defaults.max_heap_size)),
-                // kill/error_logger flags: per-spawn opt wins, else the VM-wide
-                // default (which itself defaults to true, so behaviour is
-                // unchanged unless system_flag(max_heap_size, #{...}) altered it).
-                max_heap_size_kill: opts
-                    .max_heap_size_kill
-                    .unwrap_or(defaults.max_heap_size_kill),
-                max_heap_size_error_logger: opts
-                    .max_heap_size_error_logger
-                    .unwrap_or(defaults.max_heap_size_error_logger),
-                max_heap_size_include_shared_binaries: opts
-                    .max_heap_size_include_shared_binaries
-                    .unwrap_or(defaults.max_heap_size_include_shared_binaries),
-                // Per-spawn message_queue_data: off_heap if explicitly requested.
-                message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
-                // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
-                // VM-wide default is `false` (`+pad false`), so an absent opt
-                // leaves the child unflagged.
-                async_dist: opts.async_dist.unwrap_or(false),
-                ..Default::default()
-            },
-            status: ProcessStatus::Created,
-            spawn_intent: None,
-            receive_timer: None,
-            receive_timeout_ip: None,
-            receive_timed_out: None,
-            pinned_code_gen: None,
-            group_leader: None,
-            pending_trap: None,
+                arrival_owner: None,
+                unlink_id_counter: AtomicU64::new(1),
+                flags: ProcessFlags {
+                    min_heap_size: initial_heap,
+                    fullsweep_after: effective_fsa,
+                    priority: opts.priority.unwrap_or(ProcessPriority::Normal),
+                    // Per-spawn max_heap_size takes precedence; otherwise fall back
+                    // to the VM-wide default written by
+                    // `erlang:system_flag(max_heap_size, V)`. A `0` VM-wide default
+                    // means "no limit" -> `None`, matching OTP's `H_MAX_SIZE`
+                    // applied to newly spawned processes (`erl_process.c` spawn init).
+                    max_heap_size: opts.max_heap_size.or_else(|| {
+                        (defaults.max_heap_size != 0).then_some(defaults.max_heap_size)
+                    }),
+                    // kill/error_logger flags: per-spawn opt wins, else the VM-wide
+                    // default (which itself defaults to true, so behaviour is
+                    // unchanged unless system_flag(max_heap_size, #{...}) altered it).
+                    max_heap_size_kill: opts
+                        .max_heap_size_kill
+                        .unwrap_or(defaults.max_heap_size_kill),
+                    max_heap_size_error_logger: opts
+                        .max_heap_size_error_logger
+                        .unwrap_or(defaults.max_heap_size_error_logger),
+                    max_heap_size_include_shared_binaries: opts
+                        .max_heap_size_include_shared_binaries
+                        .unwrap_or(defaults.max_heap_size_include_shared_binaries),
+                    // Per-spawn message_queue_data: off_heap if explicitly requested.
+                    message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
+                    // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
+                    // VM-wide default is `false` (`+pad false`), so an absent opt
+                    // leaves the child unflagged.
+                    async_dist: opts.async_dist.unwrap_or(false),
+                    ..Default::default()
+                },
+                status: ProcessStatus::Created,
+                spawn_intent: None,
+                receive_timer: None,
+                receive_timeout_ip: None,
+                receive_timed_out: None,
+                pinned_code_gen: None,
+                group_leader: None,
+                pending_trap: None,
 
-            pending_owner_exit_reason: None,
-            trap_wants_mailbox: false,
+                pending_owner_exit_reason: None,
+                trap_wants_mailbox: false,
 
-            initial_call: None,
-            reductions: 0,
-            // An unconstrained process policy is the common case and keeps the
-            // cold cluster unmaterialised. Only an explicit finite constraint
-            // pays for the box.
-            rare,
-        };
+                initial_call: None,
+                reductions: 0,
+                // An unconstrained process policy is the common case and keeps the
+                // cold cluster unmaterialised. Only an explicit finite constraint
+                // pays for the box.
+                rare,
+            };
 
-        Ok(ProcessAdmission { process, heap })
+            Ok(ProcessAdmission { process, heap })
+        })
     }
 
     /// Materialise the cold-state cluster on first access and return a mutable
