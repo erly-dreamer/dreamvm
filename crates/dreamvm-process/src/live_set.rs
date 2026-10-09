@@ -1476,17 +1476,44 @@ impl ResolvedRoute {
     }
 
     pub(crate) fn open_arrival_ingress(&self) -> Result<Arc<ArrivalIngress>, RouteMigrationError> {
+        // The installed ingress never changes. Returning it still requires a
+        // coherent live-route check, but does not mutate the arrival cell.
+        if let Some(ingress) = self.cell.ingress() {
+            let state = self
+                .cell
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.validate_ingress_route(&state)?;
+            return Ok(Arc::clone(ingress));
+        }
         let state = self
             .cell
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.validate_ingress_route(&state)?;
+        // A concurrent first sender can install while this sender waits for
+        // the write guard. Reuse its sole producer after requalification.
+        if let Some(ingress) = self.cell.ingress() {
+            return Ok(Arc::clone(ingress));
+        }
+        let ingress = ArrivalIngress::new(false);
+        self.cell
+            .ingress
+            .set(Arc::clone(&ingress))
+            .map_err(|_| RouteMigrationError::CorruptState)?;
+        drop(state);
+        Ok(ingress)
+    }
+
+    fn validate_ingress_route(&self, state: &ArrivalState) -> Result<(), RouteMigrationError> {
         if self.cell.generation != self.generation {
             return Err(RouteMigrationError::StaleGeneration);
         }
         let decoded = self
             .cell
-            .decode(&state)
+            .decode(state)
             .map_err(|_| RouteMigrationError::CorruptState)?;
         if decoded.epoch != self.epoch {
             return Err(RouteMigrationError::StaleEpoch);
@@ -1506,16 +1533,7 @@ impl ResolvedRoute {
         if current_phase != self.phase {
             return Err(RouteMigrationError::NotActive);
         }
-        if let Some(ingress) = self.cell.ingress() {
-            return Ok(Arc::clone(ingress));
-        }
-        let ingress = ArrivalIngress::new(false);
-        self.cell
-            .ingress
-            .set(Arc::clone(&ingress))
-            .map_err(|_| RouteMigrationError::CorruptState)?;
-        drop(state);
-        Ok(ingress)
+        Ok(())
     }
 
     pub(crate) fn same_arrival_ingress(&self, ingress: &Arc<ArrivalIngress>) -> bool {
