@@ -1,8 +1,14 @@
 # Allocation-origin installation CPU qualification
 
-The first CLI installation candidate fails ADR 0052's five percent CPU
-overhead gate. Keep ordinary global installation closed. Memory queries remain
-explicitly unsupported until the complete accounting and CPU gates close.
+The complete canonical Fragment custody cut passes ADR 0052's five percent
+CPU overhead gate. The ordinary CLI installs the qualified provider and
+certifies its original VM account. Integrated acceptance remains subject to
+the retained behavioral tests and final preflight.
+
+The sections below retain the rejected intermediate candidates and their
+stop decisions as historical evidence. They do not describe current CLI
+installation or memory-query support. The final section records the selected
+activation boundary; raw measurements and executables remain outside Git.
 
 ## Matched execution
 
