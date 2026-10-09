@@ -21382,9 +21382,9 @@ impl B5BinaryVHeapScan {
 
 #[derive(Clone)]
 struct B5Reachability {
-    young_object_starts: Vec<u8>,
-    old_object_starts: Vec<u8>,
-    descriptors: Vec<u8>,
+    young_object_starts: BuildVec<u8>,
+    old_object_starts: BuildVec<u8>,
+    descriptors: BuildVec<u8>,
     binary_charge_descriptor_start: usize,
     binary_vheap: B5BinaryVHeapScan,
 }
@@ -32380,7 +32380,7 @@ impl RegionSetOwner {
         let hybrid = prepare_detach_hybrid_materializer(&traversal)?;
         // Discovery already owns this exact node cohort. Reserve only its
         // immutable map owners, without revisiting the source graph.
-        let mut cancellation_maps = Vec::new();
+        let mut cancellation_maps = BuildVec::new_in(traversal.nodes.allocator().clone());
         cancellation_maps
             .try_reserve_exact(
                 traversal
@@ -54486,20 +54486,27 @@ impl RegionSetDetachNode {
     }
 }
 
+// Private traversal controls retain the admitting allocation origin through
+// refresh, semantic materialization, seal, and cancellation. Payload owners
+// and supplied root containers keep their existing ownership.
+type DetachMap<K, V> =
+    hashbrown::HashMap<K, V, std::collections::hash_map::RandomState, OriginAllocator>;
+type DetachSet<K> = hashbrown::HashSet<K, std::collections::hash_map::RandomState, OriginAllocator>;
+
 struct RegionSetDetachTraversal {
-    nodes: Vec<RegionSetDetachNode>,
+    nodes: BuildVec<RegionSetDetachNode>,
     /// Exact reachable-object graph in node-ordinal space.
-    edges: Vec<Vec<usize>>,
-    index: HashMap<RegionSetDetachCoordinate, usize>,
-    binary_carriers: HashMap<RegionSetDetachBinaryLeaseKey, usize>,
+    edges: BuildVec<BuildVec<usize>>,
+    index: DetachMap<RegionSetDetachCoordinate, usize>,
+    binary_carriers: DetachMap<RegionSetDetachBinaryLeaseKey, usize>,
     manifest_lease_count: usize,
     work_peak_len: usize,
     work_capacity: usize,
     /// Hybrid descriptor node ordinals in discovery order.
-    hybrid_nodes: Vec<usize>,
+    hybrid_nodes: BuildVec<usize>,
     /// Edges from one Hybrid descriptor to Hybrid descriptors reachable
     /// through its resident overlay key/value roots.
-    hybrid_dependencies: Vec<Vec<usize>>,
+    hybrid_dependencies: BuildVec<BuildVec<usize>>,
 }
 
 /// Exact source-free allocation family requested by a suspended Hybrid detach.
@@ -54550,18 +54557,18 @@ struct RegionSetDetachHybridCurrent {
     store: PersistentMapStore,
     lineage: Weak<ResidentMapOriginLineage>,
     workspace: PreparedMapUpdateCandidateSemanticWorkspace,
-    semantic_roots: Vec<ExecutionWord>,
+    semantic_roots: BuildVec<ExecutionWord>,
     pending_need: Option<(PreparedMapUpdateResidentSemanticRootNeed, Option<usize>)>,
     entry: Option<RegionSetDetachHybridEntry>,
 }
 
 struct RegionSetDetachHybridMaterializer {
-    order: Vec<usize>,
+    order: BuildVec<usize>,
     cursor: usize,
     current: Option<RegionSetDetachHybridCurrent>,
-    replacements: Vec<RegionSetDetachHybridReplacement>,
-    detached_roots: HashMap<usize, PersistentRoot>,
-    active_writable_slots: Vec<usize>,
+    replacements: BuildVec<RegionSetDetachHybridReplacement>,
+    detached_roots: DetachMap<usize, PersistentRoot>,
+    active_writable_slots: BuildVec<usize>,
     replacements_applied: bool,
 }
 
@@ -54577,22 +54584,22 @@ pub struct RegionSetFragmentDetachSession {
     roots: Vec<ExecutionWord>,
     traversal: RegionSetDetachTraversal,
     hybrid: RegionSetDetachHybridMaterializer,
-    cancellation_maps: Vec<Arc<PersistentMapStore>>,
+    cancellation_maps: BuildVec<Arc<PersistentMapStore>>,
 }
 
 /// Immutable sources withdrawn from a cancelled detach transaction.
 /// No execution word, heap coordinate or resumable session is retained.
 #[doc(hidden)]
 pub struct RegionSetFragmentDetachCancellation {
-    maps: Vec<Arc<PersistentMapStore>>,
+    maps: BuildVec<Arc<PersistentMapStore>>,
     current_store: Option<PersistentMapStore>,
     current_key: Option<PersistentRoot>,
     current_value: Option<PersistentRoot>,
     bindings: Option<PersistentSemanticPlanBindingSession>,
     route_plan: Option<Arc<PersistentSemanticPlan>>,
     hybrid_bindings: Vec<PersistentSemanticPlanBindingSession>,
-    replacements: Vec<RegionSetDetachHybridReplacement>,
-    detached_roots: HashMap<usize, PersistentRoot>,
+    replacements: BuildVec<RegionSetDetachHybridReplacement>,
+    detached_roots: DetachMap<usize, PersistentRoot>,
 }
 
 impl RegionSetFragmentDetachCancellation {
@@ -54858,7 +54865,7 @@ fn detach_direct_plan(
 fn encode_detached_execution_word(
     source: &LiveB5Source<'_>,
     nodes: &[RegionSetDetachNode],
-    index: &HashMap<RegionSetDetachCoordinate, usize>,
+    index: &DetachMap<RegionSetDetachCoordinate, usize>,
     segment: SegmentId,
     word: ExecutionWord,
     location: RelocationWordLocation,
@@ -54923,7 +54930,7 @@ fn encode_detached_execution_word(
 }
 
 fn reserve_detach_vec<T>(
-    values: &mut Vec<T>,
+    values: &mut BuildVec<T>,
     additional: usize,
     faults: RegionSetFragmentDetachFaultSelector,
     point: RegionSetFragmentDetachFaultPoint,
@@ -55213,16 +55220,25 @@ fn trace_region_set_detach_cohort(
     roots: &[ExecutionWord],
     faults: RegionSetFragmentDetachFaultSelector,
 ) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
-    trace_region_set_detach_cohort_with_hybrid_replacements(source, roots, faults, None)
+    trace_region_set_detach_cohort_with_hybrid_replacements(
+        capture_allocator(),
+        source,
+        roots,
+        faults,
+        None,
+    )
 }
 
 fn trace_region_set_detach_cohort_with_hybrid_replacements(
+    allocator: OriginAllocator,
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     faults: RegionSetFragmentDetachFaultSelector,
     hybrid_replacements: Option<&[RegionSetDetachHybridReplacement]>,
 ) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
-    let mut work = Vec::<(ExecutionWord, RelocationWordLocation, Option<usize>)>::new();
+    let mut work = BuildVec::<(ExecutionWord, RelocationWordLocation, Option<usize>)>::new_in(
+        allocator.clone(),
+    );
     reserve_detach_vec(
         &mut work,
         roots.len(),
@@ -55233,10 +55249,10 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
         work.push((root, RelocationWordLocation::Root(root_index), None));
     }
     let mut work_peak_len = work.len();
-    let mut nodes = Vec::new();
-    let mut edges = Vec::<Vec<usize>>::new();
-    let mut index = HashMap::new();
-    let mut binary_carriers = HashMap::new();
+    let mut nodes = BuildVec::new_in(allocator.clone());
+    let mut edges = BuildVec::<BuildVec<usize>>::new_in(allocator.clone());
+    let mut index = DetachMap::with_hasher_in(Default::default(), allocator.clone());
+    let mut binary_carriers = DetachMap::with_hasher_in(Default::default(), allocator.clone());
     let mut manifest_lease_count = 0_usize;
     let mut next_word_offset = 0_usize;
 
@@ -55341,7 +55357,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                 edges
                     .try_reserve(1)
                     .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-                edges.push(Vec::new());
+                edges.push(BuildVec::new_in(allocator.clone()));
                 if index.insert(coordinate, ordinal).is_some() {
                     return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
                 }
@@ -55504,7 +55520,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                 edges
                     .try_reserve(1)
                     .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-                edges.push(Vec::new());
+                edges.push(BuildVec::new_in(allocator.clone()));
                 index.insert(coordinate, ordinal);
                 if let Some(parent) = parent {
                     edges[parent]
@@ -55556,7 +55572,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
         }
     }
 
-    let mut hybrid_nodes = Vec::new();
+    let mut hybrid_nodes = BuildVec::new_in(allocator.clone());
     hybrid_nodes
         .try_reserve(nodes.len())
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -55565,18 +55581,22 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
             hybrid_nodes.push(ordinal);
         }
     }
-    let mut hybrid_by_node = vec![None; nodes.len()];
+    let mut hybrid_by_node = BuildVec::new_in(allocator.clone());
+    hybrid_by_node
+        .try_reserve_exact(nodes.len())
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    hybrid_by_node.resize(nodes.len(), None);
     for (hybrid, node) in hybrid_nodes.iter().copied().enumerate() {
         hybrid_by_node[node] = Some(hybrid);
     }
-    let mut hybrid_dependencies = Vec::new();
+    let mut hybrid_dependencies = BuildVec::new_in(allocator.clone());
     hybrid_dependencies
         .try_reserve_exact(hybrid_nodes.len())
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     for node in hybrid_nodes.iter().copied() {
-        let mut dependencies = Vec::new();
-        let mut pending = Vec::new();
-        let mut seen = HashSet::new();
+        let mut dependencies = BuildVec::new_in(allocator.clone());
+        let mut pending = BuildVec::new_in(allocator.clone());
+        let mut seen = DetachSet::with_hasher_in(Default::default(), allocator.clone());
         pending
             .try_reserve(edges[node].len())
             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -55617,18 +55637,18 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
 
 fn detach_hybrid_postorder(
     traversal: &RegionSetDetachTraversal,
-) -> Result<Vec<usize>, RegionSetFragmentDetachRejection> {
+) -> Result<BuildVec<usize>, RegionSetFragmentDetachRejection> {
     let count = traversal.hybrid_nodes.len();
-    let mut colors = Vec::new();
+    let mut colors = BuildVec::new_in(traversal.nodes.allocator().clone());
     colors
         .try_reserve_exact(count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     colors.resize(count, 0_u8);
-    let mut order = Vec::new();
+    let mut order = BuildVec::new_in(traversal.nodes.allocator().clone());
     order
         .try_reserve_exact(count)
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    let mut stack = Vec::new();
+    let mut stack = BuildVec::new_in(traversal.nodes.allocator().clone());
     for root in 0..count {
         if colors[root] != 0 {
             continue;
@@ -55775,9 +55795,9 @@ fn persistent_root_from_detach_word(
     lease: &SchedulerTermLease,
     word: ExecutionWord,
     replacements: &[RegionSetDetachHybridReplacement],
-    traversal_index: &HashMap<RegionSetDetachCoordinate, usize>,
-    detached_roots: &mut HashMap<usize, PersistentRoot>,
-    active_writable_slots: &mut Vec<usize>,
+    traversal_index: &DetachMap<RegionSetDetachCoordinate, usize>,
+    detached_roots: &mut DetachMap<usize, PersistentRoot>,
+    active_writable_slots: &mut BuildVec<usize>,
 ) -> Result<PersistentRoot, RegionSetFragmentDetachRejection> {
     match word
         .decode()
@@ -55860,6 +55880,7 @@ fn persistent_root_from_detach_word(
                 return Ok(root);
             }
             let traversal = trace_region_set_detach_cohort_with_hybrid_replacements(
+                traversal_index.allocator().clone(),
                 &source,
                 &[word],
                 RegionSetFragmentDetachFaultSelector::default(),
@@ -55908,11 +55929,12 @@ fn prepare_detach_hybrid_materializer(
     traversal: &RegionSetDetachTraversal,
 ) -> Result<RegionSetDetachHybridMaterializer, RegionSetFragmentDetachRejection> {
     let order = detach_hybrid_postorder(traversal)?;
-    let mut replacements = Vec::new();
+    let mut replacements = BuildVec::new_in(traversal.nodes.allocator().clone());
     replacements
         .try_reserve_exact(order.len())
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    let mut detached_roots = HashMap::new();
+    let mut detached_roots =
+        DetachMap::with_hasher_in(Default::default(), traversal.nodes.allocator().clone());
     detached_roots
         .try_reserve(traversal.nodes.len())
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
@@ -55922,7 +55944,7 @@ fn prepare_detach_hybrid_materializer(
         current: None,
         replacements,
         detached_roots,
-        active_writable_slots: Vec::new(),
+        active_writable_slots: BuildVec::new_in(traversal.nodes.allocator().clone()),
         replacements_applied: false,
     })
 }
@@ -55981,7 +56003,7 @@ fn detach_hybrid_start_current(
         store: descriptor.store.persistent_term_clone_version(),
         lineage,
         workspace: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-        semantic_roots: Vec::new(),
+        semantic_roots: BuildVec::new_in(traversal.nodes.allocator().clone()),
         pending_need: None,
         entry: None,
     })
@@ -56012,7 +56034,7 @@ fn advance_detach_hybrid_materializer(
     roots: &[ExecutionWord],
     traversal: &mut RegionSetDetachTraversal,
     hybrid: &mut RegionSetDetachHybridMaterializer,
-    cancellation_maps: &mut Vec<Arc<PersistentMapStore>>,
+    cancellation_maps: &mut BuildVec<Arc<PersistentMapStore>>,
 ) -> Result<RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection> {
     if hybrid.replacements_applied {
         return Ok(RegionSetFragmentDetachProgress::Ready { work_charged: 0 });
@@ -56022,6 +56044,7 @@ fn advance_detach_hybrid_materializer(
             let source = LiveB5Source::open_region_set_detach(owner)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             let replaced = trace_region_set_detach_cohort_with_hybrid_replacements(
+                traversal.nodes.allocator().clone(),
                 &source,
                 roots,
                 RegionSetFragmentDetachFaultSelector::default(),
@@ -57456,7 +57479,7 @@ fn detach_region_set_root_batch(
         .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     retained_roots.extend_from_slice(roots);
-    let mut cancellation_maps = Vec::new();
+    let mut cancellation_maps = BuildVec::new_in(traversal.nodes.allocator().clone());
     cancellation_maps
         .try_reserve_exact(
             traversal
@@ -57555,8 +57578,8 @@ fn trace_b5_reachability_charging_descriptor_suffix(
 
 type PreparedB5ReachabilityTrace = (
     B5Reachability,
-    Vec<(ExecutionWord, RelocationWordLocation)>,
-    HashSet<OtpHamtAllocationIdentity>,
+    BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    DetachSet<OtpHamtAllocationIdentity>,
     usize,
 );
 
@@ -57565,21 +57588,22 @@ fn new_b5_reachability_trace(
     root_bound: usize,
 ) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
     let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
-    let mut pending = Vec::new();
+    let allocator = capture_allocator();
+    let mut pending = BuildVec::new_in(allocator.clone());
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     let reachability = B5Reachability {
-        young_object_starts: zeroed_trace_marks(source.descriptor.young_len)?,
-        old_object_starts: zeroed_trace_marks(source.descriptor.old_len)?,
-        descriptors: zeroed_trace_marks(source.descriptor.cold_len)?,
+        young_object_starts: zeroed_trace_marks(source.descriptor.young_len, allocator.clone())?,
+        old_object_starts: zeroed_trace_marks(source.descriptor.old_len, allocator.clone())?,
+        descriptors: zeroed_trace_marks(source.descriptor.cold_len, allocator.clone())?,
         binary_charge_descriptor_start: 0,
         binary_vheap: B5BinaryVHeapScan::default(),
     };
     Ok((
         reachability,
         pending,
-        HashSet::<OtpHamtAllocationIdentity>::new(),
+        DetachSet::<OtpHamtAllocationIdentity>::with_hasher_in(Default::default(), allocator),
         traversal_bound,
     ))
 }
@@ -57587,9 +57611,9 @@ fn new_b5_reachability_trace(
 fn extend_b5_reachability(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
-    pending: &mut Vec<(ExecutionWord, RelocationWordLocation)>,
+    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
     cursor: &mut usize,
-    origin_allocations: &mut HashSet<OtpHamtAllocationIdentity>,
+    origin_allocations: &mut DetachSet<OtpHamtAllocationIdentity>,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = (ExecutionWord, RelocationWordLocation)>,
 ) -> Result<(), B5RelocationRejection> {
@@ -58607,8 +58631,11 @@ fn b5_trace_traversal_bound(
     Ok(bound)
 }
 
-fn zeroed_trace_marks(len: usize) -> Result<Vec<u8>, B5RelocationRejection> {
-    let mut marks = Vec::new();
+fn zeroed_trace_marks(
+    len: usize,
+    allocator: OriginAllocator,
+) -> Result<BuildVec<u8>, B5RelocationRejection> {
+    let mut marks = BuildVec::new_in(allocator);
     marks
         .try_reserve_exact(len)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
@@ -58617,7 +58644,7 @@ fn zeroed_trace_marks(len: usize) -> Result<Vec<u8>, B5RelocationRejection> {
 }
 
 fn push_b5_trace_work(
-    pending: &mut Vec<(ExecutionWord, RelocationWordLocation)>,
+    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
     bound: usize,
     work: (ExecutionWord, RelocationWordLocation),
 ) -> Result<(), B5RelocationRejection> {
