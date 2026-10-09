@@ -99,3 +99,9 @@ test-profile packet or activating the query. Remove its private installation
 feature. The Host resize correction preserves the backend contract, but this
 workload establishes no acceptable whole-provider overhead. Earlier results
 use different executable classes and cannot establish a cross-profile gain.
+
+The focused release profile attributes approximately 11.4% of sampled self time
+to index admission and removal, 5.0% to origin capture and 2.1% to counter
+release. Origin capture and release remain visible as separate leaf symbols
+in this executable. This supports exposing the compact leaf bodies to the
+consumer optimizer, not blanket index inlining or omission of accounting.
