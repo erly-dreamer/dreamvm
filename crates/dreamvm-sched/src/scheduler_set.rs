@@ -931,7 +931,6 @@ mod tests {
                 .dist_inbox_sender()
                 .push(dreamvm_resources::DistEvent::NodeDown {
                     connection_epoch: Some(epoch.clone()),
-                    connection_replaced: false,
                     node: peer.clone(),
                     cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                     is_hidden: false,
@@ -971,7 +970,6 @@ mod tests {
             .dist_inbox_sender()
             .push(dreamvm_resources::DistEvent::NodeDown {
                 connection_epoch: Some(epoch.clone()),
-                connection_replaced: false,
                 node: peer.clone(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 is_hidden: false,
@@ -994,7 +992,6 @@ mod tests {
                 .push(dreamvm_resources::DistEvent::NodeDown {
                     node: peer.clone(),
                     connection_epoch: Some(replacement_epoch.clone()),
-                    connection_replaced: false,
                     cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                     is_hidden: false,
                     notify_node_observers: false,

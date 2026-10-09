@@ -775,16 +775,13 @@ pub enum DistEvent {
     /// The primary scheduler derives this from [`Self::NodeDown`] after routing
     /// the connection's link and monitor snapshot as pid-targeted events. Every
     /// shard uses it to retire unpublished work, resolve distributed-spawn
-    /// requests, clean up process-owned link backstops, and notify its own
-    /// `monitor_nodes` subscribers. The shared link snapshot prevents that
-    /// backstop from duplicating relationships already routed by the primary.
+    /// requests, and notify its own `monitor_nodes` subscribers. The primary
+    /// retains the connection's exact link and monitor snapshot.
     NodeDownShard {
         /// The peer whose scheduler-owned state can no longer complete.
         node: NodeName,
         /// Exact displaced connection incarnation, absent for synthetic events.
         connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
-        /// Whether the producer displaced this physical connection with another.
-        connection_replaced: bool,
         /// The disconnect cause used for process exits and observer messages.
         cause: DistInboxNodeDownCause,
         /// Whether the disconnected peer was hidden.
@@ -792,8 +789,6 @@ pub enum DistEvent {
         /// Whether this was an observable node departure rather than a
         /// physical-connection replacement.
         notify_node_observers: bool,
-        /// Connection-owned links already routed as targeted exit events.
-        connection_links: Arc<[(Pid, Pid)]>,
     },
 
     /// A local process crossed a peer's `+zdbbl` distribution output-queue busy
@@ -887,8 +882,6 @@ pub enum DistEvent {
         node: NodeName,
         /// Exact displaced connection incarnation, absent for synthetic events.
         connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
-        /// Whether the producer displaced this physical connection with another.
-        connection_replaced: bool,
         /// The disconnect cause; maps to the OTP `nodedown_reason` atom.
         cause: DistInboxNodeDownCause,
         /// Whether the peer was a HIDDEN node (did not negotiate
@@ -1272,10 +1265,8 @@ impl DistInboxRouter {
             node,
             cause,
             connection_epoch,
-            connection_replaced,
             is_hidden,
             notify_node_observers,
-            link_pairs,
             ..
         } = &event
         {
@@ -1283,10 +1274,8 @@ impl DistInboxRouter {
                 node: node.clone(),
                 cause: *cause,
                 connection_epoch: connection_epoch.clone(),
-                connection_replaced: *connection_replaced,
                 is_hidden: *is_hidden,
                 notify_node_observers: *notify_node_observers,
-                connection_links: Arc::from(link_pairs.clone()),
             };
             self.shards[0].push(event);
             for shard in self.shards.iter().skip(1) {
@@ -1429,7 +1418,6 @@ mod tests {
         let router = DistInboxRouter::new(vec![tx1, tx2]);
         router.route(DistEvent::NodeDown {
             connection_epoch: None,
-            connection_replaced: false,
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
@@ -1471,7 +1459,6 @@ mod tests {
         let ref_ = Ref::external(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
         router.route(DistEvent::NodeDown {
             connection_epoch: None,
-            connection_replaced: false,
             node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
@@ -1497,15 +1484,16 @@ mod tests {
         };
         assert_eq!(local_monitors.len(), 2);
         let sibling = rx2.drain();
-        let [
-            DistEvent::NodeDownShard {
-                connection_links, ..
-            },
-        ] = sibling.as_slice()
+        let [DistEvent::NodeDownShard {
+            connection_epoch,
+            notify_node_observers,
+            ..
+        }] = sibling.as_slice()
         else {
             panic!("shard 1 must receive one NodeDownShard")
         };
-        assert!(connection_links.is_empty());
+        assert!(connection_epoch.is_none());
+        assert!(*notify_node_observers);
     }
 
     /// Flooding past the soft cap keeps the depth metric honest: the high-water

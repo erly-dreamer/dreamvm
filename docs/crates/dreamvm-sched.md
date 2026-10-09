@@ -3397,9 +3397,10 @@ A retired unpublished head withdraws only its exact requester/reference cleanup
 and retires the original reason off the registry lock. Successful reply link
 and monitor actions preserve the same connection stamp through their original
 pending queues; a late abandoned-link exit cannot target a replacement
-connection. Replacement teardown retains its original source marker even after
-the replacement closes, and excludes node-name backstops. Its original
-connection link, monitor, and named-demonitor sources remain exact.
+connection. Replacement teardown retains its original connection epoch even
+after the replacement closes. Its original connection link, monitor, and
+named-demonitor sources remain exact. The separate observer disposition
+prevents a replacement from publishing a node departure.
 
 An inbound distribution link advances through the same one-front discipline.
 The scheduler reserves its `noproc` response before preparing the target's

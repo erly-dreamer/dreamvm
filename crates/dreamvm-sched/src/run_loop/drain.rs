@@ -12151,7 +12151,6 @@ impl Scheduler {
             notify_node_observers: false,
             primary,
             monitor_only: true,
-            connection_links: Arc::from([]),
             next_connection_link: 0,
             next_connection_monitor: 0,
             pending_spawn_monitors: Vec::new(),
@@ -12172,7 +12171,6 @@ impl Scheduler {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_selected_nodedown_fanout(
         &self,
         node: NodeName,
@@ -12180,15 +12178,8 @@ impl Scheduler {
         is_hidden: bool,
         notify_node_observers: bool,
         primary: bool,
-        connection_links: &[(DreamPid, DreamPid)],
         connection_epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
     ) -> Result<crate::io::PendingSelectedNodeDownFanout, ()> {
-        let mut retained_connection_links = Vec::new();
-        retained_connection_links
-            .try_reserve_exact(connection_links.len())
-            .map_err(|_| ())?;
-        retained_connection_links.extend_from_slice(connection_links);
-        let connection_links = Arc::<[(DreamPid, DreamPid)]>::from(retained_connection_links);
         let mut subscriber_count = Some(0usize);
         let mut node_monitor_count = Some(0usize);
         let mut pending_spawn_reply_count = Some(0usize);
@@ -12351,7 +12342,6 @@ impl Scheduler {
             notify_node_observers,
             primary,
             monitor_only: false,
-            connection_links,
             next_connection_link: 0,
             next_connection_monitor: 0,
             pending_spawn_monitors,
@@ -12538,14 +12528,6 @@ impl Scheduler {
             } => (node.clone(), *cause, *is_hidden, *notify_node_observers),
             _ => unreachable!("selected node-down service requires its retained FIFO head"),
         };
-        let connection_links: &[(DreamPid, DreamPid)] = match &event {
-            DistEvent::MonitorNodeConnectFailed { .. } => &[],
-            DistEvent::NodeDown { link_pairs, .. } => link_pairs,
-            DistEvent::NodeDownShard {
-                connection_links, ..
-            } => connection_links,
-            _ => unreachable!("selected node-down service requires its retained FIFO head"),
-        };
         let connection_epoch = match &event {
             DistEvent::NodeDown {
                 connection_epoch, ..
@@ -12555,18 +12537,6 @@ impl Scheduler {
             } => connection_epoch.as_ref(),
             DistEvent::MonitorNodeConnectFailed { .. } => None,
             _ => unreachable!("node-down retains its exact connection source"),
-        };
-        let connection_replaced = match &event {
-            DistEvent::NodeDown {
-                connection_replaced,
-                ..
-            }
-            | DistEvent::NodeDownShard {
-                connection_replaced,
-                ..
-            } => *connection_replaced,
-            DistEvent::MonitorNodeConnectFailed { .. } => false,
-            _ => unreachable!("node-down retains its original replacement disposition"),
         };
         let monitor_only = matches!(&event, DistEvent::MonitorNodeConnectFailed { .. });
         let mut pending = match self.io.pending_selected_nodedown.take() {
@@ -12606,7 +12576,6 @@ impl Scheduler {
                 is_hidden,
                 notify_node_observers,
                 primary,
-                connection_links,
                 connection_epoch,
             ) {
                 Ok(pending) => pending,
@@ -12787,11 +12756,9 @@ impl Scheduler {
                 destination.push(DistEvent::NodeDownShard {
                     node: pending.node.clone(),
                     connection_epoch: connection_epoch.cloned(),
-                    connection_replaced,
                     cause: pending.cause,
                     is_hidden: pending.is_hidden,
                     notify_node_observers: pending.notify_node_observers,
-                    connection_links: Arc::clone(&pending.connection_links),
                 });
             }
             notify.notify_one();
@@ -18226,7 +18193,6 @@ mod resident_locality_tests {
         inbox.push(DistEvent::NodeDown {
             node,
             connection_epoch: None,
-            connection_replaced: false,
             cause,
             is_hidden: false,
             notify_node_observers: false,

@@ -2819,14 +2819,6 @@ impl DreamNode {
             DistInboxNodeDownCause::ConnectionClosed,
             incarnation_changed,
         )?;
-        let DistEvent::NodeDown {
-            connection_replaced,
-            ..
-        } = &mut events[0]
-        else {
-            unreachable!("prepared replacement cleanup starts with the original node-down");
-        };
-        *connection_replaced = true;
         // Every displaced controller must retire its own pending spawn requests,
         // even when it carried no established link or monitor relationship.
         if incarnation_changed {
@@ -4636,7 +4628,6 @@ impl DreamNode {
             .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
         events.push(DistEvent::NodeDown {
             connection_epoch: peer.map(|peer| peer.node_entry.epoch()),
-            connection_replaced: false,
             node: node.clone(),
             cause,
             is_hidden: peer.is_some_and(|peer| {
@@ -5181,7 +5172,6 @@ mod tests {
                 node: departed,
                 connection_epoch: Some(epoch),
                 notify_node_observers,
-                connection_replaced,
                 link_pairs,
                 local_monitors,
                 ..
@@ -5194,7 +5184,6 @@ mod tests {
         assert_eq!(epoch, &original_epoch);
         assert_ne!(epoch, &replacement_epoch);
         assert!(!notify_node_observers);
-        assert!(*connection_replaced);
         assert!(link_pairs.is_empty());
         assert!(local_monitors.is_empty());
         assert!(node.pending_restart_fanouts.is_empty());
