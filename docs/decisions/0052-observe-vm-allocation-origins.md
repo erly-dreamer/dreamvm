@@ -210,6 +210,24 @@ unchanged five percent limit decides ordinary installation. Stop on a clear
 regression, delete the measurement selector, and retain explicit unsupported
 memory behavior unless the complete activation cut qualifies.
 
+The same qualified safe container seam may carry newly allocated immutable
+canonical Fragment words, packed starts, segment directories, root tables,
+literal-origin sidecars and manifest storage through sealing and final release.
+These buffers escape planning, so their original allocator must remain with
+the existing Fragment backing across sharing, cross-VM imports, cross-thread
+release and VM shutdown. Genuine standard-library input buffers retain their
+original storage without copying or reattribution. Private imported and
+allocator-aware custody forms project the same canonical slices and establish
+no second value owner, runtime selector or accounting authority.
+
+This grants no new unsafe, backend or word-layout exception. Do not convert
+allocator-aware storage into a standard Vec or Box by raw adoption. Preserve
+exact-capacity checks, structural validation, fault order and allocation-free
+publication. Review every constructor and final-release path, replay the
+existing structural and manifest fault laws and affected strict-provenance
+Miri, and prove retained backing and imported-origin conservation. The CPU
+bound and complete runtime-context requirement still gate global installation.
+
 ## Rejected header mechanism
 
 The first qualification kernel prepends an origin header. Strict-provenance
