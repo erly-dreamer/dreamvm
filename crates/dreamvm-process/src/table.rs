@@ -9442,8 +9442,8 @@ impl ProcessState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (requester_key, request_ref_key);
-        if registry.entries.contains_key(&key) {
-            let previous = registry.entries.insert(key, state);
+        if let Some(existing) = registry.entries.get_mut(&key) {
+            let previous = std::mem::replace(existing, state);
             drop(registry);
             drop(previous);
             return true;
