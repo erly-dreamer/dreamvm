@@ -425,6 +425,15 @@ starts describe every cell before the existing writer runs. Ordered exports
 preserve aliases, resident roots and retained binary charges stay unchanged,
 and all fault and final binding checks precede publication. Graphs with other
 objects or capacity misses retain the selected replacement transaction.
+Ordinary same-VM Fragment ingress uses that same checked direct-graph append
+transaction for fitting tuple and cons graphs. Single-source mailbox delivery
+and fused import batches retain their original admitted sources, complete
+existing roots and final binding checks. A shape or capacity miss completes the
+canonical replacement inside the same install call; it does not return a new
+mailbox retry. Activated-literal origins and detached literal sidecars preserve
+their original preparation even when the graph fits, while an origin-free
+Fragment adds no literal-origin rows. The sole tail writer preserves the receiver
+backing, existing root words and binary baseline before ingress publication.
 Literal-source rejection and retirement release the retained HAMT cohort under
 containment while the explicit backing remains live, then contain the backing
 release separately. Installed HAMT semantic forests retain their source roots

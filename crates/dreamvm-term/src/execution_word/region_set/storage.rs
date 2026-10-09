@@ -21388,10 +21388,10 @@ struct PreparedFragmentHeapCopy {
     imported_allocation_words: usize,
 }
 
-enum PreparedMultiFragmentHeapCopy {
+enum PreparedFragmentCopy {
     Replacement(PreparedFragmentHeapCopy),
     EmptyMapAppend(PreparedEmptyMapAppend),
-    DirectGraphAppend(PreparedDirectLiteralAppend),
+    DirectGraphAppend(PreparedDirectFragmentAppend),
 }
 
 struct PreparedEmptyMapAppend {
@@ -21403,7 +21403,7 @@ struct PreparedEmptyMapAppend {
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
 }
 
-struct PreparedDirectLiteralAppend {
+struct PreparedDirectFragmentAppend {
     literal_origins: Option<Vec<ResidentLiteralOrigin>>,
     tail: PreparedTermBuildTail<'static>,
     starts: Box<[DirectStartShape]>,
@@ -30017,7 +30017,7 @@ impl RegionSetOwner {
             }
             copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
             faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (mut tail, starts, exported) = Self::prepare_direct_literal_tail(
+            let (mut tail, starts, exported) = Self::prepare_direct_fragment_tail(
                 &source,
                 &sources,
                 &plans,
@@ -31100,7 +31100,7 @@ impl RegionSetOwner {
             }
             copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
             faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (mut tail, literal_starts, exported) = Self::prepare_direct_literal_tail(
+            let (mut tail, literal_starts, exported) = Self::prepare_direct_fragment_tail(
                 &source,
                 &sources,
                 &plans,
@@ -33327,12 +33327,15 @@ impl RegionSetOwner {
             arm_fragment_heap_copy_retire_panic_for_test();
         }
 
-        let mut candidate = prepared.candidate;
-        let retirement_incident = self.commit_stopped_replacement(
-            &mut candidate,
-            prepared.retirement,
-            "a validated Fragment copy publishes one handle",
-        );
+        let (
+            existing_roots,
+            exported_roots,
+            imported_binary_vheap,
+            imported_allocation_words,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+            retirement_incident,
+        ) = self.commit_prepared_fragment_copy(prepared);
         #[cfg(test)]
         update_test_lifecycle(|snapshot| {
             snapshot.fragment_copy_commits += 1;
@@ -33340,16 +33343,15 @@ impl RegionSetOwner {
         let source_incident = source
             .retire_contained()
             .then_some(B5RetirementIncident::FragmentSource);
-        let retirement_incident = retirement_incident.or(source_incident);
         Ok(FragmentHeapCopySuccess {
-            imported_allocation_words: prepared.imported_allocation_words,
+            imported_allocation_words,
             owner: self,
-            existing_roots: prepared.existing_roots,
-            exported_roots: prepared.exported_roots,
-            imported_binary_vheap: prepared.imported_binary_vheap,
-            replacement_young_binary_words: prepared.replacement_young_binary_words,
-            replacement_old_binary_words: prepared.replacement_old_binary_words,
-            retirement_incident,
+            existing_roots,
+            exported_roots,
+            imported_binary_vheap,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+            retirement_incident: retirement_incident.or(source_incident),
         })
     }
 
@@ -33537,13 +33539,47 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident,
-        ) = match prepared {
-            PreparedMultiFragmentHeapCopy::Replacement(prepared) => {
+        ) = self.commit_prepared_fragment_copy(prepared);
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
+        let source_incident =
+            retire_sources(sources).then_some(B5RetirementIncident::FragmentSource);
+        Ok(MultiFragmentHeapCopySuccess {
+            imported_allocation_words,
+            owner: self,
+            existing_roots,
+            exported_roots,
+            source_root_counts,
+            imported_binary_vheap,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+            retirement_incident: retirement_incident.or(source_incident),
+        })
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "the prepared transaction returns the exact root cohort and accounting without another owner"
+    )]
+    fn commit_prepared_fragment_copy(
+        &mut self,
+        prepared: PreparedFragmentCopy,
+    ) -> (
+        Box<[ExecutionWord]>,
+        Box<[ExecutionWord]>,
+        B5BinaryVHeapScan,
+        usize,
+        usize,
+        usize,
+        Option<B5RetirementIncident>,
+    ) {
+        match prepared {
+            PreparedFragmentCopy::Replacement(prepared) => {
                 let mut candidate = prepared.candidate;
                 let incident = self.commit_stopped_replacement(
                     &mut candidate,
                     prepared.retirement,
-                    "a validated multi-source Fragment copy publishes one handle",
+                    "a validated Fragment copy publishes one handle",
                 );
                 (
                     prepared.existing_roots,
@@ -33555,7 +33591,7 @@ impl RegionSetOwner {
                     incident,
                 )
             }
-            PreparedMultiFragmentHeapCopy::DirectGraphAppend(prepared) => {
+            PreparedFragmentCopy::DirectGraphAppend(prepared) => {
                 let tail = PreparedTermBuildTail {
                     starts: &prepared.starts,
                     ..prepared.tail
@@ -33571,7 +33607,7 @@ impl RegionSetOwner {
                     None,
                 )
             }
-            PreparedMultiFragmentHeapCopy::EmptyMapAppend(mut prepared) => {
+            PreparedFragmentCopy::EmptyMapAppend(mut prepared) => {
                 // All allocation, shape, extent, root, fault and binding
                 // checks are complete. Move only the qualified empty map
                 // into the checked record hole, then use the sole writer.
@@ -33598,22 +33634,7 @@ impl RegionSetOwner {
                     None,
                 )
             }
-        };
-        #[cfg(test)]
-        update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
-        let source_incident =
-            retire_sources(sources).then_some(B5RetirementIncident::FragmentSource);
-        Ok(MultiFragmentHeapCopySuccess {
-            imported_allocation_words,
-            owner: self,
-            existing_roots,
-            exported_roots,
-            source_root_counts,
-            imported_binary_vheap,
-            replacement_young_binary_words,
-            replacement_old_binary_words,
-            retirement_incident: retirement_incident.or(source_incident),
-        })
+        }
     }
 
     pub(super) fn build_empty(
@@ -43226,7 +43247,7 @@ impl RegionSetOwner {
         expected_exported_roots: Option<usize>,
         module_literal_hamt_state: Option<Option<usize>>,
         copy_faults: &FragmentHeapCopyFaultSelector,
-    ) -> Result<PreparedFragmentHeapCopy, FragmentHeapCopyRejection> {
+    ) -> Result<PreparedFragmentCopy, FragmentHeapCopyRejection> {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         for word in existing_roots.iter().copied() {
@@ -43297,6 +43318,44 @@ impl RegionSetOwner {
         if cold_len > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
             return Err(FragmentHeapCopyRejection::Capacity);
         }
+        if young_len <= source.descriptor.young_capacity
+            && cold_len == source.descriptor.cold_len
+            && Self::is_direct_fragment_graph(&plan)
+        {
+            trace_b5_reachability(&source, existing_roots)
+                .map_err(map_fragment_import_scan_rejection)?;
+            let fragments = core::slice::from_ref(fragment);
+            let plans = core::slice::from_ref(&plan);
+            let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                &source,
+                fragments,
+                plans,
+                young_len,
+                plan.exported().len(),
+                copy_faults,
+            )?;
+            let mut retained_roots = Vec::new();
+            retained_roots
+                .try_reserve_exact(existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            retained_roots.extend_from_slice(existing_roots);
+            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            return Ok(PreparedFragmentCopy::DirectGraphAppend(
+                PreparedDirectFragmentAppend {
+                    imported_allocation_words: plan.imported_allocation_words,
+                    literal_origins: source
+                        .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
+                    tail,
+                    starts,
+                    existing_roots: retained_roots,
+                    exported_roots,
+                    binary_vheap_base,
+                },
+            ));
+        }
+        // A shape or capacity miss retains the same admitted source and
+        // completes the canonical replacement within this install call.
         let descriptor = CanonicalDescriptor {
             young_len,
             young_capacity: source.descriptor.young_capacity.max(young_len),
@@ -43443,23 +43502,51 @@ impl RegionSetOwner {
             .ok_or(FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow)?;
         let replacement_old_binary_words = binary_vheap_base.old_binary_words;
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
-        Ok(PreparedFragmentHeapCopy {
-            imported_allocation_words: plan.imported_allocation_words,
-            candidate,
-            existing_roots,
-            exported_roots,
-            imported_binary_vheap: reachability.binary_vheap,
-            replacement_young_binary_words,
-            replacement_old_binary_words,
-            retirement: source.retirement_plan(),
-        })
+        Ok(PreparedFragmentCopy::Replacement(
+            PreparedFragmentHeapCopy {
+                imported_allocation_words: plan.imported_allocation_words,
+                candidate,
+                existing_roots,
+                exported_roots,
+                imported_binary_vheap: reachability.binary_vheap,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement: source.retirement_plan(),
+            },
+        ))
+    }
+
+    fn is_direct_fragment_graph(plan: &FragmentCopyPlan) -> bool {
+        plan.descriptor_inputs.is_empty()
+            && plan.binary_inputs.iter().all(Option::is_none)
+            && plan.direct_starts.len() == plan.direct_words
+            && plan.objects().iter().all(|object| {
+                object.reused.is_some()
+                    || (object.binary_lease_slot.is_none()
+                        && matches!(
+                            (object.root.shape(), object.placement),
+                            (
+                                FragmentObjectShape::Tuple,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
+                                FragmentObjectShape::Cons,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Cons,
+                                    ..
+                                }
+                            )
+                        ))
+            })
     }
 
     #[allow(
         clippy::type_complexity,
         reason = "one checked tail retains packed starts and exported words until the sole writer commits"
     )]
-    fn prepare_direct_literal_tail(
+    fn prepare_direct_fragment_tail(
         source: &LiveB5Source<'_>,
         fragments: &[FragmentHeapCopySource],
         plans: &[FragmentCopyPlan],
@@ -43712,7 +43799,7 @@ impl RegionSetOwner {
         output_plan: &mut MultiFragmentOutputPlan,
         copy_faults: &FragmentHeapCopyFaultSelector,
         import_faults: &OwnedTermImportBatchFaultSelector,
-    ) -> Result<(PreparedMultiFragmentHeapCopy, Box<[usize]>), FragmentHeapCopyRejection> {
+    ) -> Result<(PreparedFragmentCopy, Box<[usize]>), FragmentHeapCopyRejection> {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
         if fragments.is_empty()
             && matches!(
@@ -44116,7 +44203,7 @@ impl RegionSetOwner {
                     unreachable!("the checked empty-map plan retains its typed input")
                 };
                 return Ok((
-                    PreparedMultiFragmentHeapCopy::EmptyMapAppend(PreparedEmptyMapAppend {
+                    PreparedFragmentCopy::EmptyMapAppend(PreparedEmptyMapAppend {
                         literal_origins: source.prepare_nonmoving_literal_origins(
                             lease,
                             fragments,
@@ -44132,46 +44219,18 @@ impl RegionSetOwner {
                 ));
             }
         }
-        // Descriptor-free literal graphs need only their projected direct
-        // cells. Qualified plans retain the complete source graph and resolve
-        // every local child to the original destination coordinates.
+        // The same admitted descriptor-free Fragment graph can use the sole
+        // nonmoving writer for ordinary messages and activated literals alike.
         if matches!(
             output_plan,
             MultiFragmentOutputPlan::ExportSelectedRoots { .. }
-        ) && fragments
-            .iter()
-            .all(|fragment| fragment.module_literal_hamt_states().is_some())
-            && next_direct <= source.descriptor.young_capacity
+        ) && next_direct <= source.descriptor.young_capacity
             && next_descriptor == source.descriptor.cold_len
-            && plans.iter().all(|plan| {
-                plan.descriptor_inputs.is_empty()
-                    && plan.binary_inputs.iter().all(Option::is_none)
-                    && plan.direct_starts.len() == plan.direct_words
-                    && plan.objects().iter().all(|object| {
-                        object.reused.is_some()
-                            || (object.binary_lease_slot.is_none()
-                                && matches!(
-                                    (object.root.shape(), object.placement),
-                                    (
-                                        FragmentObjectShape::Tuple,
-                                        FragmentCopyPlacement::Direct {
-                                            kind: DirectKind::Boxed,
-                                            ..
-                                        }
-                                    ) | (
-                                        FragmentObjectShape::Cons,
-                                        FragmentCopyPlacement::Direct {
-                                            kind: DirectKind::Cons,
-                                            ..
-                                        }
-                                    )
-                                ))
-                    })
-            })
+            && plans.iter().all(Self::is_direct_fragment_graph)
         {
             trace_b5_reachability(&source, existing_roots)
                 .map_err(map_fragment_import_scan_rejection)?;
-            let (tail, starts, exported_roots) = Self::prepare_direct_literal_tail(
+            let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
                 &source,
                 fragments,
                 &plans,
@@ -44189,7 +44248,7 @@ impl RegionSetOwner {
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((
-                PreparedMultiFragmentHeapCopy::DirectGraphAppend(PreparedDirectLiteralAppend {
+                PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
                     imported_allocation_words,
                     literal_origins: source
                         .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
@@ -44766,7 +44825,7 @@ impl RegionSetOwner {
         let replacement_old_binary_words = binary_vheap_base.old_binary_words;
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
         Ok((
-            PreparedMultiFragmentHeapCopy::Replacement(PreparedFragmentHeapCopy {
+            PreparedFragmentCopy::Replacement(PreparedFragmentHeapCopy {
                 imported_allocation_words,
                 candidate,
                 existing_roots: rewritten_existing_roots,

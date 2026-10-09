@@ -1,5 +1,12 @@
 # dreamvm-gc
 
+Ordinary same-VM Fragment mailbox installation keeps the complete stopped-root
+inventory through the existing nonmoving tuple/cons append transaction. Fits
+retain the receiver backing and root coordinates. Ineligible graphs and
+capacity misses consume the same admitted source through canonical replacement
+in that install call. Root rewrite, FIFO admission, binary accounting and source
+retirement retain their existing producer and terminal contracts.
+
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 Flat insertion preparation forwards the current root roles, activated
