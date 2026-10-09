@@ -94404,7 +94404,20 @@ mod tests {
             SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
         };
 
-        let mut kernel = claimed_kernel();
+        let spawn_defaults = Arc::new(SpawnDefaultsStore::new());
+        let atom_table = Arc::new(AtomTable::default());
+        let state = ProcessState::new_with_runtime_limits(
+            Arc::clone(&atom_table),
+            Arc::clone(&spawn_defaults),
+            Arc::new(PendingWorkDefaultsStore::with_limits(
+                PendingWorkLimits::new(),
+            )),
+            ProcessLimit::default(),
+        );
+        let mut kernel = ProcessKernel::from_state(atom_table, state, 0);
+        kernel
+            .claim_resident_home()
+            .expect("the test owns its final Home");
         let taskless = kernel.spawn_resident(SpawnOpts::default());
         let host = kernel.spawn_resident(SpawnOpts::default());
         let tracer = kernel.spawn_resident(SpawnOpts::default());
@@ -94437,8 +94450,14 @@ mod tests {
         lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
         lease.finish_parked();
 
-        let vm =
-            Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"));
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                spawn_defaults,
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                kernel.state.identity_domain().clone(),
+            )
+            .expect("qualified original test VM clock"),
+        );
         {
             let mut sessions = vm.trace.write().expect("test trace registry");
             for target in [&taskless, &host] {
@@ -99074,9 +99093,28 @@ mod tests {
             }
         }
 
-        let mut kernel = claimed_kernel();
-        let vm =
-            Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"));
+        let spawn_defaults = Arc::new(SpawnDefaultsStore::new());
+        let atom_table = Arc::new(AtomTable::default());
+        let state = ProcessState::new_with_runtime_limits(
+            Arc::clone(&atom_table),
+            Arc::clone(&spawn_defaults),
+            Arc::new(PendingWorkDefaultsStore::with_limits(
+                PendingWorkLimits::new(),
+            )),
+            ProcessLimit::default(),
+        );
+        let mut kernel = ProcessKernel::from_state(atom_table, state, 0);
+        kernel
+            .claim_resident_home()
+            .expect("the test owns its final Home");
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                spawn_defaults,
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                kernel.state.identity_domain().clone(),
+            )
+            .expect("qualified original test VM clock"),
+        );
         kernel.set_vm_registries(Arc::clone(&vm));
         let pid = kernel
             .admit_root_rust_host(
