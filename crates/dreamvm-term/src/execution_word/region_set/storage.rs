@@ -9190,6 +9190,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         target: PreparedMapUpdateSemanticTaskTarget,
         source: Option<&LiveB5Source<'_>>,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
+        // Only this immutable invocation shares the wire snapshot. Acquire it
+        // after the first child's original root-role validation, never on a
+        // capacity-only return or across a resumed slice.
+        let mut wire_identity = None;
         loop {
             if let Some(family) = self.preflight_hybrid_base_bindings(owner, roots, target)? {
                 return Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(
@@ -9210,7 +9214,23 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
                 let source = match source {
                     Some(source) => {
-                        LiveRegionSemanticSource::from_open_source(owner, source, parent_word)
+                        if wire_identity.is_none() {
+                            wire_identity = Some(
+                                source
+                                    .marker()
+                                    .current_vm_wire_identity()
+                                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                                    .map_err(map_map_update_plan_rejection)?,
+                            );
+                        }
+                        let identity = wire_identity.as_ref().expect("captured wire identity");
+                        Ok(LiveRegionSemanticSource {
+                            owner,
+                            source: LiveRegionSemanticStorage::Borrowed(source),
+                            root: parent_word,
+                            local_node: identity.0.clone(),
+                            local_creation: identity.1,
+                        })
                     }
                     None => LiveRegionSemanticSource::new(owner, parent_word),
                 }
