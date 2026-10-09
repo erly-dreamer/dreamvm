@@ -104,6 +104,10 @@ unused gift for a dead heir remain in the existing postlease retirement cohort.
 
 `match_spec_compile/1` detaches its qualified source through the complete-root
 ETS transaction and uses the table-dialect compiler without resolving a table.
+The table compiler keeps sparse numeric variable labels in one sorted compact
+slot map shared by head binding, guard and body references, and evaluation.
+Per-clause binding generations prevent a previous clause from satisfying an
+unbound reference in the next one.
 The completed program is retained in the canonical magic-reference payload;
 result import builds the reference before the source holder retires.
 `is_compiled_ms/1` checks the local reference and concrete program payload in
