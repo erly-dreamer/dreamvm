@@ -211,6 +211,17 @@ mod selected_receive_trace_match;
 
 mod selected_call_trace;
 
+mod selected_match_spec_test;
+use selected_match_spec_test::{
+    MatchSpecDiagnosticPhase, MatchSpecDiagnosticRender, SelectedMatchSpecOwner,
+    SelectedMatchSpecStage,
+};
+pub use selected_match_spec_test::{
+    SelectedMatchSpecExpressionBuild, SelectedMatchSpecSourceFailure,
+    SelectedMatchSpecSourceRequest, SelectedMatchSpecTerminalBuild,
+    SelectedMatchSpecTerminalBuildKind,
+};
+
 mod selected_ets_cold_holder;
 mod selected_stateless_cold_holder;
 use selected_ets_cold_holder::ResidentEtsOwner;
@@ -2194,6 +2205,11 @@ pub enum InterpError {
     #[error("selected trace-pattern source failed: {0}")]
     SelectedTracePatternSourceFailed(#[source] SelectedTracePatternSourceFailure),
 
+    /// The source or semantic owner for one match-spec test failed closed.
+    #[doc(hidden)]
+    #[error("selected match-spec test source failed: {0}")]
+    SelectedMatchSpecSourceFailed(#[source] SelectedMatchSpecSourceFailure),
+
     /// The selected call-trace publication contract failed closed.
     #[doc(hidden)]
     #[error("selected call-trace publication failed: {0}")]
@@ -3556,6 +3572,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentTracePatternDetach,
     /// Argument list or detach roots retained by a selected call trace.
     ResidentCallTraceSource,
+    /// Original arguments retained during a selected match-spec test detach.
+    ResidentMatchSpecTestSource,
     /// Load-info source retained until one Rustler init callback owns it.
     ResidentNifInit,
     /// Collision candidate retained by one selected ETS point operation.
@@ -12062,6 +12080,10 @@ enum PreparedYieldingBuildTargetKind {
         generation: core::num::NonZeroU64,
         resume_ip: usize,
     },
+    MatchSpecResult {
+        generation: core::num::NonZeroU64,
+        resume_ip: usize,
+    },
     Retained {
         wrapper_generation: core::num::NonZeroU64,
         slot_index: usize,
@@ -13089,6 +13111,8 @@ mod selected_resident_yielding_root_tests {
                 semantic_root_admission: false,
             },
             trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
             trace_change: None,
             trace_admission: None,
             trace_admission_retry: None,
@@ -13400,6 +13424,8 @@ mod selected_resident_yielding_snapshot_tests {
             .unwrap(),
             origin: None,
             trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
             map_snapshots: ResidentYieldingMapSnapshotSlab {
                 wrapper_generation: NonZeroU64::new(7).unwrap(),
                 slots: vec![ResidentYieldingMapSnapshotSlot {
@@ -14298,6 +14324,8 @@ struct ResidentYieldingBif {
     roots: ResidentYieldingRootSlab,
     origin: Option<ResidentYieldingBifOrigin>,
     trace_origin: Option<(core::num::NonZeroU64, usize)>,
+    match_spec_origin: Option<(core::num::NonZeroU64, usize)>,
+    match_spec_diagnostic_origin: Option<(core::num::NonZeroU64, usize, usize)>,
     map_snapshots: ResidentYieldingMapSnapshotSlab,
     semantic_pair: ResidentYieldingSemanticPair,
     portable_hash: ResidentYieldingPortableHash,
@@ -14366,6 +14394,8 @@ impl ResidentYieldingBif {
             trace_admission: None,
             trace_admission_retry: None,
             trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         })
@@ -15120,6 +15150,12 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     /// Root-free selected call matcher and its destination-build baton.
     selected_call_trace: Option<SelectedCallTraceEvaluationOwner>,
+
+    /// Original-root match-spec test transaction, independent of call tracing
+    /// at the same external-call instruction.
+    selected_match_spec_test: Option<SelectedMatchSpecOwner>,
+
+    next_selected_match_spec_generation: Option<core::num::NonZeroU64>,
 
     selected_completed_call_trace_entry: Option<SelectedCompletedCallTraceEntry>,
 
@@ -19437,6 +19473,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             selected_call_trace: _selected_call_trace,
 
+            selected_match_spec_test: _selected_match_spec_test,
+
+            next_selected_match_spec_generation: _next_selected_match_spec_generation,
+
             selected_completed_call_trace_entry: _selected_completed_call_trace_entry,
 
             selected_send: _selected_send,
@@ -19797,6 +19837,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_ets_clear_retirement: None,
 
             selected_call_trace: None,
+
+            selected_match_spec_test: None,
+
+            next_selected_match_spec_generation: Some(core::num::NonZeroU64::MIN),
 
             selected_completed_call_trace_entry: None,
 
@@ -41715,20 +41759,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
     }
 
-    /// Invoke the existing selected primitive exactly once over inventoried seats.
-    #[doc(hidden)]
-    pub fn invoke_selected_call_trace_primitive(
-        &mut self,
-        request: &SelectedCallTraceSourceRequest,
+    /// Invoke one selected match-spec primitive over its inventoried seats.
+    /// Both call tracing and match_spec_test use this one native backend.
+    fn invoke_selected_semantic_primitive(
+        primitive: &mut SelectedCallTracePrimitive,
+        fcalls: &mut i32,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &dreamvm_bif_erlang::BifTable,
     ) -> Result<Option<ResidentStatelessBifInvocation>, SelectedCallTraceEmissionFailure> {
-        self.validate_selected_call_trace_source(request)?;
-        let primitive = self
-            .selected_call_trace
-            .as_mut()
-            .and_then(|holder| holder.primitive.as_mut())
-            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
         if primitive.invoked {
             return Ok(None);
         }
@@ -41757,7 +41795,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
-        self.fcalls = self.fcalls.saturating_sub(scaled);
+        *fcalls = *fcalls.saturating_sub(scaled);
         primitive.invoked = true;
         let mut call_backend = ResidentStatelessBifCallBackend::new(true);
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
@@ -41768,7 +41806,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
             .min(i32::MAX as u32) as i32;
-        self.fcalls = self.fcalls.saturating_sub(extra);
+        *fcalls = *fcalls.saturating_sub(extra);
         let asynchronous = match dispatch {
             Ok(SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_)) => None,
             Ok(SelectedNativeOutcome::YieldingBifStart(start)) => {
@@ -41792,6 +41830,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 retained_pins: call_backend.retained_pins,
             },
         }))
+    }
+
+    /// Invoke the existing selected primitive exactly once over inventoried seats.
+    #[doc(hidden)]
+    pub fn invoke_selected_call_trace_primitive(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+    ) -> Result<Option<ResidentStatelessBifInvocation>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        Self::invoke_selected_semantic_primitive(primitive, &mut self.fcalls, scope, table)
     }
 
     /// Move primitive operands into the one yielding slab before resuming it.
@@ -52676,6 +52731,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     slot_generation,
                 }
             }
+            dreamvm_error::YieldingBuildTarget::Return if wrapper.match_spec_origin.is_some() => {
+                let (generation, resume_ip) = wrapper
+                    .match_spec_origin
+                    .expect("match-spec return owns its origin");
+                let holder = self
+                    .selected_match_spec_test
+                    .as_ref()
+                    .filter(|holder| {
+                        holder.generation == generation
+                            && holder.resume_ip == resume_ip
+                            && self.ip == resume_ip
+                    })
+                    .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+                if !matches!(
+                    &holder.stage,
+                    SelectedMatchSpecStage::Evaluating {
+                        primitive: Some(SelectedCallTracePrimitive {
+                            result: Some(SelectedCallTraceSource::Building(_)),
+                            ..
+                        }),
+                        ..
+                    }
+                ) {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                PreparedYieldingBuildTargetKind::MatchSpecResult {
+                    generation,
+                    resume_ip,
+                }
+            }
             dreamvm_error::YieldingBuildTarget::Return if wrapper.trace_origin.is_some() => {
                 let (generation, resume_ip) =
                     wrapper.trace_origin.expect("trace return owns its origin");
@@ -52753,6 +52838,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .and_then(|primitive| primitive.result.as_mut())
                 else {
                     panic!("prepared trace result retains its exact seat");
+                };
+                root
+            }
+            PreparedYieldingBuildTargetKind::MatchSpecResult {
+                generation,
+                resume_ip,
+            } => {
+                let holder = self
+                    .selected_match_spec_test
+                    .as_mut()
+                    .filter(|holder| {
+                        holder.generation == generation
+                            && holder.resume_ip == resume_ip
+                            && self.ip == resume_ip
+                    })
+                    .expect("prepared match-spec result retains its exact owner");
+                let SelectedMatchSpecStage::Evaluating {
+                    primitive:
+                        Some(SelectedCallTracePrimitive {
+                            result: Some(SelectedCallTraceSource::Building(root)),
+                            ..
+                        }),
+                    ..
+                } = &mut holder.stage
+                else {
+                    panic!("prepared match-spec result retains its exact seat");
                 };
                 root
             }
@@ -52858,7 +52969,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn publish_resident_yielding_guard_failure(
         &mut self,
     ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
-        if self.publish_selected_call_trace_yielding_exception()? {
+        if self.publish_selected_call_trace_yielding_exception()?
+            || self.publish_selected_match_spec_yielding_exception()?
+        {
             return Ok(true);
         }
         if self.yielding_bif_fail == Label::NO_FAIL {
@@ -53228,6 +53341,61 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 }),
                             Some(SelectedCallTraceSource::Ready(_)) | None => {}
                         }
+                    }
+                }
+
+                if let Some(holder) = self.selected_match_spec_test.as_mut() {
+                    match &mut holder.stage {
+                        SelectedMatchSpecStage::Detaching(detach) => {
+                            detach.visit_roots_mut(|root| {
+                                visit(
+                                    InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
+                                    root,
+                                );
+                            });
+                        }
+                        SelectedMatchSpecStage::Terminal {
+                            render:
+                                MatchSpecDiagnosticRender {
+                                    phase: MatchSpecDiagnosticPhase::SourceWord(root),
+                                    ..
+                                },
+                            ..
+                        } => {
+                            visit(
+                                InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
+                                root,
+                            );
+                        }
+                        SelectedMatchSpecStage::Evaluating {
+                            primitive: Some(primitive),
+                            ..
+                        } => {
+                            for root in &mut primitive.arguments {
+                                visit(
+                                    InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
+                                    root,
+                                );
+                            }
+                            match primitive.result.as_mut() {
+                                Some(
+                                    SelectedCallTraceSource::Building(root)
+                                    | SelectedCallTraceSource::AwaitingDetach(root),
+                                ) => {
+                                    visit(
+                                        InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
+                                        root,
+                                    );
+                                }
+                                Some(SelectedCallTraceSource::Detaching(detach)) => {
+                                    detach.visit_roots_mut(|root| {
+                                        visit(InterpreterExecutionRootRole::ResidentMatchSpecTestSource, root);
+                                    });
+                                }
+                                Some(SelectedCallTraceSource::Ready(_)) | None => {}
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
@@ -53654,6 +53822,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .and_then(|count| count.checked_add(result_roots))
                                 .expect("retained call primitive root geometry fits usize");
                     }
+                    counts[InterpreterExecutionRootRole::ResidentMatchSpecTestSource as usize] =
+                        self.selected_match_spec_test.as_ref().map_or(0, |holder| {
+                            match &holder.stage {
+                                SelectedMatchSpecStage::Detaching(detach) => detach.root_count(),
+                                SelectedMatchSpecStage::Terminal {
+                                    render:
+                                        MatchSpecDiagnosticRender {
+                                            phase: MatchSpecDiagnosticPhase::SourceWord(_),
+                                            ..
+                                        },
+                                    ..
+                                } => 1,
+                                SelectedMatchSpecStage::Evaluating {
+                                    primitive: Some(primitive),
+                                    ..
+                                } => primitive
+                                    .arguments
+                                    .len()
+                                    .checked_add(match &primitive.result {
+                                        Some(
+                                            SelectedCallTraceSource::Building(_)
+                                            | SelectedCallTraceSource::AwaitingDetach(_),
+                                        ) => 1,
+                                        Some(SelectedCallTraceSource::Detaching(detach)) => {
+                                            detach.root_count()
+                                        }
+                                        Some(SelectedCallTraceSource::Ready(_)) | None => 0,
+                                    })
+                                    .expect("match-spec primitive root geometry fits usize"),
+                                _ => 0,
+                            }
+                        });
                     counts[InterpreterExecutionRootRole::ResidentLexicalSemantic as usize] =
                         self.resident_lexical_semantic.root_count();
                     counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = self
@@ -66287,6 +66487,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         if module_name == "erlang" && func_name == "get_module_info" && matches!(arity, 1 | 2) {
             return Some(self.try_intercept_selected_module_info(arity, site, dest_arity));
+        }
+
+        if module_name == "erlang" && func_name == "match_spec_test" && arity == 3 {
+            return Some(self.try_intercept_selected_match_spec_test(site, dest_arity));
         }
 
         if func_name == "trace_pattern"

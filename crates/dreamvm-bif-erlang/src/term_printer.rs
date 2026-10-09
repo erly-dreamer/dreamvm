@@ -16,10 +16,154 @@ use erly_symbols::Atom;
 const WORK_PER_SLICE: usize = 32;
 const RESULT_BYTES_PER_SLICE: usize = 128;
 
+/// OTP's `vadd_dmc_err` formats into `DMC_ERR_STR_LEN` bytes, including the
+/// trailing NUL. Diagnostic strings are BEAM lists of the retained bytes, so
+/// a full buffer may end inside a UTF-8 sequence.
+const MATCH_SPEC_DIAGNOSTIC_BYTES: usize = 99;
+
+/// One exact C-buffer-width diagnostic, ready for a destination-owned byte
+/// charlist build. The payload intentionally has no UTF-8 invariant.
+#[derive(Clone)]
+pub struct MatchSpecDiagnosticBytes {
+    bytes: [u8; MATCH_SPEC_DIAGNOSTIC_BYTES],
+    len: usize,
+}
+
+impl MatchSpecDiagnosticBytes {
+    /// Retain only the exact canonical printer prefix accepted by the C buffer.
+    ///
+    /// # Errors
+    /// Rejects a byte sequence longer than the pinned 99-byte payload.
+    pub fn from_prefix(bytes: &[u8]) -> Result<Self, ()> {
+        if bytes.len() > MATCH_SPEC_DIAGNOSTIC_BYTES {
+            return Err(());
+        }
+        let mut result = Self {
+            bytes: [0; MATCH_SPEC_DIAGNOSTIC_BYTES],
+            len: bytes.len(),
+        };
+        result.bytes[..bytes.len()].copy_from_slice(bytes);
+        Ok(result)
+    }
+
+    /// Borrow the exact printed prefix without a UTF-8 conversion.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.len < self.bytes.len() {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        }
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        for &byte in bytes.iter().take(self.bytes.len().saturating_sub(self.len)) {
+            self.push(byte);
+        }
+    }
+}
+
+/// Substitute OTP's `%T` and `%d` diagnostic arguments after the existing
+/// rooted `%T` printer has produced its byte charlist. This mirrors the
+/// final `erts_vsnprintf` buffer rather than converting it through UTF-8.
+///
+/// # Errors
+/// Rejects a template whose arguments do not match its placeholders.
+pub fn format_match_spec_diagnostic_bytes(
+    template: &str,
+    term: Option<&[u8]>,
+    number: Option<u32>,
+) -> Result<MatchSpecDiagnosticBytes, ()> {
+    let mut out = MatchSpecDiagnosticBytes {
+        bytes: [0; MATCH_SPEC_DIAGNOSTIC_BYTES],
+        len: 0,
+    };
+    let mut used_term = false;
+    let mut used_number = false;
+    let mut source = template.as_bytes().iter().copied();
+    while let Some(byte) = source.next() {
+        if byte != b'%' {
+            out.push(byte);
+            continue;
+        }
+        match source.next() {
+            Some(b'%') => out.push(b'%'),
+            Some(b'T') if !used_term => {
+                out.extend(term.ok_or(())?);
+                used_term = true;
+            }
+            Some(b'd') if !used_number => {
+                let value = number.ok_or(())? as i32;
+                if value < 0 {
+                    out.push(b'-');
+                }
+                let mut digits = [0_u8; 10];
+                let mut len = 0;
+                let mut magnitude = value.unsigned_abs();
+                loop {
+                    digits[len] = b'0' + (magnitude % 10) as u8;
+                    len += 1;
+                    magnitude /= 10;
+                    if magnitude == 0 {
+                        break;
+                    }
+                }
+                while len != 0 {
+                    len -= 1;
+                    out.push(digits[len]);
+                }
+                used_number = true;
+            }
+            _ => return Err(()),
+        }
+    }
+    if used_term != term.is_some() || used_number != number.is_some() {
+        return Err(());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod match_spec_diagnostic_tests {
+    use super::format_match_spec_diagnostic_bytes;
+
+    #[test]
+    fn c_buffer_cap_keeps_split_utf8_as_bytes() {
+        let template = format!("{}%T", "x".repeat(98));
+        let message =
+            format_match_spec_diagnostic_bytes(&template, Some("€".as_bytes()), None).unwrap();
+        assert_eq!(message.as_bytes().len(), 99);
+        assert_eq!(message.as_bytes()[98], 0xe2);
+        assert!(std::str::from_utf8(message.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn mixed_otp_placeholders_keep_original_byte_order() {
+        let message = format_match_spec_diagnostic_bytes(
+            "Function %T/%d does_not_exist.",
+            Some(b"'foo'"),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(message.as_bytes(), b"Function 'foo'/2 does_not_exist.");
+    }
+}
+
 pub(crate) fn start(precision: i64) -> YieldingBifStart {
     YieldingBifStart::new(PrinterSeed {
         precision,
         destination: PrinterDestination::ByteCharlist,
+    })
+}
+
+/// Render only the C diagnostic buffer's first 99 bytes, with the same
+/// rooted term traversal and no second term formatter.
+pub fn selected_match_spec_diagnostic_start() -> YieldingBifStart {
+    YieldingBifStart::new(PrinterSeed {
+        precision: i64::from(i32::MAX),
+        destination: PrinterDestination::MatchSpecDiagnostic,
     })
 }
 
@@ -32,6 +176,7 @@ pub(crate) fn display(runtime: Option<tokio::runtime::Handle>) -> YieldingBifSta
 
 enum PrinterDestination {
     ByteCharlist,
+    MatchSpecDiagnostic,
     Stdout {
         runtime: Option<tokio::runtime::Handle>,
     },
@@ -187,10 +332,22 @@ struct Printer {
 
 impl Printer {
     fn append(&mut self, bytes: &[u8]) -> Result<(), YieldingResumeFailure> {
+        let bytes = if matches!(self.destination, PrinterDestination::MatchSpecDiagnostic) {
+            &bytes[..bytes
+                .len()
+                .min(MATCH_SPEC_DIAGNOSTIC_BYTES.saturating_sub(self.bytes.len()))]
+        } else {
+            bytes
+        };
         self.bytes
             .try_reserve(bytes.len())
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         self.bytes.extend_from_slice(bytes);
+        if matches!(self.destination, PrinterDestination::MatchSpecDiagnostic)
+            && self.bytes.len() == MATCH_SPEC_DIAGNOSTIC_BYTES
+        {
+            self.done = true;
+        }
         Ok(())
     }
 
@@ -913,7 +1070,9 @@ impl Printer {
             return Ok(YieldingBifStep::Complete { reductions });
         }
         if !self.suffix_added {
-            if self.precision <= 0 {
+            if self.precision <= 0
+                && !matches!(self.destination, PrinterDestination::MatchSpecDiagnostic)
+            {
                 self.append(b"... ")?;
             }
             self.suffix_added = true;
@@ -943,6 +1102,10 @@ impl Printer {
                 dreamvm_error::TrapCompletion::Resume(Box::new(DisplayTrueCompletion))
             });
             return Ok(YieldingBifStep::Trap { future, reductions });
+        }
+        if matches!(self.destination, PrinterDestination::MatchSpecDiagnostic) {
+            context.return_match_spec_diagnostic_bytes(&self.bytes)?;
+            return Ok(YieldingBifStep::Complete { reductions });
         }
         let remaining = self
             .remaining

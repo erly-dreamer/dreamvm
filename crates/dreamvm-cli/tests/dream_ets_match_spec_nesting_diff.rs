@@ -164,6 +164,10 @@ main(_) ->
     print("replace_key_before_deep",
           outcome(fun() -> ets:select_replace(Table, KeyChangeThenDeep) end)),
     print("recovery", outcome(fun() -> ets:match_spec_compile(Reasonable) end)),
+    print("match_test_trace", erlang:match_spec_test([a], [{['_'], [], []}], trace)),
+    print("match_test_table", erlang:match_spec_test(a, [{'_', [], [true]}], table)),
+    print("match_test_no_match", erlang:match_spec_test(a, [{b, [], [true]}], table)),
+    print("match_test_bad_type", outcome(fun() -> erlang:match_spec_test(a, [], bogus) end)),
     print("trace_reasonable",
           outcome(fun() -> erlang:trace_pattern(TraceMFA, TraceReasonable, []) end)),
     TraceBefore = erlang:trace_info(TraceMFA, match_spec),
@@ -257,6 +261,10 @@ fn result_lines(output: &str) -> Vec<&str> {
                         | "replace_const_mode_restored"
                         | "replace_key_before_deep"
                         | "recovery"
+                        | "match_test_trace"
+                        | "match_test_table"
+                        | "match_test_no_match"
+                        | "match_test_bad_type"
                         | "trace_reasonable"
                         | "trace_excessive"
                         | "trace_preserved"
@@ -331,6 +339,10 @@ fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
             "replace_const_mode_restored|compiled",
             "replace_key_before_deep|badarg",
             "recovery|compiled",
+            "match_test_trace|{ok,true,[],[]}",
+            "match_test_table|{ok,true,[],[]}",
+            "match_test_no_match|{ok,false,[],[]}",
+            "match_test_bad_type|badarg",
             "trace_reasonable|compiled",
             "trace_excessive|compiled",
             "trace_preserved|false",

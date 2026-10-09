@@ -49,6 +49,14 @@ rather than having DREAM reconfigure it underneath you.
 
 ### Trace match specifications
 
+Call `erlang:match_spec_test(Against, Spec, trace)` to check a call trace
+specification against one argument list. It returns `{ok, Result, Flags,
+Diagnostics}` when compilation succeeds, or `{error, Diagnostics}` when it
+fails. Use `table` for an ETS match specification and one object as `Against`.
+Diagnostics preserve OTP's ordered `{error, Message}` format. The test runs
+special trace actions using the caller's process and the VM's default trace
+session, just as the OTP BIF does.
+
 Call tracing accepts match specifications through `erlang:trace_pattern/3`.
 A clause head describes argument positions with a list or tuple, or uses
 `'_'` or a sole variable such as `'$1'` to match the whole argument set.

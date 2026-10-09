@@ -8,13 +8,14 @@ use super::{
     EventSlot, MAX_SELECTED_TRACE_PATTERN_NODES, MAX_SELECTED_TRACE_VARIABLES,
     SelectedTraceCallOpcode, SelectedTraceExpressionScope, SelectedTraceMatchCompileCapacity,
     SelectedTraceMatchCompileRejection, SourceIndexBuilder, SourceNodeId, SourceNodeKind,
-    parse_dollar_var, parse_ets_dollar_var, selected_table_call_allowed,
+    bounded_event_begins_node, parse_dollar_var, parse_ets_dollar_var, selected_table_call_allowed,
     selected_trace_call_allowed_in_scope, selected_trace_call_opcode,
 };
 use dreamvm_bif_traits::TraceMatchSpecTarget;
 use dreamvm_term::{
-    OwnedTerm, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
-    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
+    OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermNodeSource,
+    OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
+    OwnedTermVisitCursorRejection,
 };
 
 // Pinned OTP 29 erl_map.h MAP_SMALL_MAP_LIMIT. `dmc_map` visits only the
@@ -71,13 +72,236 @@ pub struct SelectedMatchSpecLintReport {
     index: SourceIndexBuilder,
 }
 
+/// Ordered lint metadata after its original source moves to the compiler.
+pub struct SelectedMatchSpecLintIndexedDiagnostics {
+    /// OTP diagnostics in emission order.
+    pub diagnostics: Vec<SelectedMatchSpecLintDiagnostic>,
+    /// Outer syntax failed before the compiler may run.
+    pub precheck_failed: bool,
+    index: SourceIndexBuilder,
+}
+
+impl SelectedMatchSpecLintIndexedDiagnostics {
+    /// Reattach the original source recovered from a rejected compiler.
+    #[must_use]
+    pub fn with_source(self, source: OwnedTerm) -> SelectedMatchSpecLintReport {
+        SelectedMatchSpecLintReport {
+            source,
+            diagnostics: self.diagnostics,
+            precheck_failed: self.precheck_failed,
+            index: self.index,
+        }
+    }
+
+    /// Resolve one syntax parent link without opening the source.
+    #[must_use]
+    pub fn source_parent_child(&self, node: u32) -> Option<(Option<u32>, u32)> {
+        let node = self.index.node(SourceNodeId(node))?;
+        Some((node.parent.map(|parent| parent.0), node.parent_child))
+    }
+}
+
 impl SelectedMatchSpecLintReport {
+    /// Open a bounded projection of the exact source node named by one `%T`
+    /// diagnostic. The cursor retains only canonical node ownership and does
+    /// not build a path or traverse descendants after finding that node.
+    ///
+    /// # Errors
+    /// Rejects an ordinal absent from this report's original syntax index.
+    pub fn diagnostic_node_cursor(
+        &self,
+        ordinal: u32,
+    ) -> Result<SelectedMatchSpecDiagnosticNodeCursor, SelectedMatchSpecDiagnosticNodeRejection>
+    {
+        if self.index.node(SourceNodeId(ordinal)).is_none() {
+            return Err(SelectedMatchSpecDiagnosticNodeRejection::InvalidNode);
+        }
+        Ok(SelectedMatchSpecDiagnosticNodeCursor {
+            cursor: OwnedTermVisitCursor::new(self.source.clone()),
+            capture: DiagnosticNodeCapture {
+                target: ordinal,
+                next: 0,
+                pending: None,
+                found: None,
+            },
+            terminal: false,
+        })
+    }
+
+    /// Move the sole original source to the selected compiler, retaining only
+    /// source-free diagnostic ordinals for later rendering.
+    #[must_use]
+    pub fn into_compiler_source(self) -> (OwnedTerm, SelectedMatchSpecLintIndexedDiagnostics) {
+        (
+            self.source,
+            SelectedMatchSpecLintIndexedDiagnostics {
+                diagnostics: self.diagnostics,
+                precheck_failed: self.precheck_failed,
+                index: self.index,
+            },
+        )
+    }
+
     /// Resolve one source-free parent link without walking a term or path.
     /// `None` means the ordinal is outside this retained syntax index.
     #[must_use]
     pub fn source_parent_child(&self, node: u32) -> Option<(Option<u32>, u32)> {
         let node = self.index.node(SourceNodeId(node))?;
         Some((node.parent.map(|parent| parent.0), node.parent_child))
+    }
+}
+
+/// One bounded observation of a term-bearing match-spec diagnostic source.
+pub struct SelectedMatchSpecDiagnosticNodeCursor {
+    cursor: OwnedTermVisitCursor,
+    capture: DiagnosticNodeCapture,
+    terminal: bool,
+}
+
+struct DiagnosticNodeCapture {
+    target: u32,
+    next: u32,
+    pending: Option<OwnedTermNodeSource>,
+    found: Option<OwnedTermNodeSource>,
+}
+
+impl OwnedTermBoundedVisitor for DiagnosticNodeCapture {
+    type Error = ();
+
+    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+        if bounded_event_begins_node(&event) {
+            let source = self
+                .pending
+                .take()
+                .expect("one emitted node has one source");
+            if self.next == self.target {
+                self.found = Some(source);
+            }
+            self.next = self.next.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn retain_owned_nodes(&self) -> bool {
+        true
+    }
+
+    fn visit_owned_node(&mut self, node: OwnedTermNodeSource) -> Result<(), Self::Error> {
+        // A capacity refusal can replay this un-emitted node. Its ordinal
+        // advances only when the matching semantic event is delivered.
+        self.pending = Some(node);
+        Ok(())
+    }
+}
+
+/// Typed refusal from the bounded source-node cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedMatchSpecDiagnosticNodeRejection {
+    /// The report did not name this source node.
+    InvalidNode,
+    /// Host-only cursor storage could not be admitted.
+    Storage,
+    /// The original graph could not be projected.
+    SourceProjection,
+    /// The cursor was resumed after its result was transferred.
+    Terminal,
+}
+
+/// One charged step or exact node owner from diagnostic projection.
+pub enum SelectedMatchSpecDiagnosticNodeProgress {
+    /// More original-source traversal remains.
+    Pending { work_charged: usize },
+    /// Reserve this host-only cursor capacity before retrying.
+    NeedCapacity {
+        work_charged: usize,
+        required: usize,
+    },
+    /// The canonical source node was found.
+    Ready {
+        work_charged: usize,
+        source: OwnedTermNodeSource,
+    },
+}
+
+impl SelectedMatchSpecDiagnosticNodeCursor {
+    /// Reserve only the cursor's requested host scratch.
+    ///
+    /// # Errors
+    /// Rejects storage refusal or a retired cursor.
+    pub fn reserve_capacity(
+        &mut self,
+        required: usize,
+    ) -> Result<(), SelectedMatchSpecDiagnosticNodeRejection> {
+        if self.terminal {
+            return Err(SelectedMatchSpecDiagnosticNodeRejection::Terminal);
+        }
+        self.cursor
+            .reserve_work_capacity(required)
+            .map_err(|rejection| match rejection {
+                OwnedTermVisitCursorCapacityRejection::Storage => {
+                    SelectedMatchSpecDiagnosticNodeRejection::Storage
+                }
+                OwnedTermVisitCursorCapacityRejection::CapacityShrink
+                | OwnedTermVisitCursorCapacityRejection::Terminal => {
+                    SelectedMatchSpecDiagnosticNodeRejection::Terminal
+                }
+            })
+    }
+
+    /// Visit at most `work_budget` original syntax nodes and edges.
+    ///
+    /// # Errors
+    /// Reports source or storage failure without publishing an approximate
+    /// diagnostic term.
+    pub fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<SelectedMatchSpecDiagnosticNodeProgress, SelectedMatchSpecDiagnosticNodeRejection>
+    {
+        if self.terminal || work_budget == 0 {
+            return Err(SelectedMatchSpecDiagnosticNodeRejection::Terminal);
+        }
+        let progress = self
+            .cursor
+            .resume(&mut self.capture, work_budget)
+            .map_err(|failure| match failure.rejection {
+                OwnedTermVisitCursorRejection::Storage => {
+                    SelectedMatchSpecDiagnosticNodeRejection::Storage
+                }
+                OwnedTermVisitCursorRejection::Terminal => {
+                    SelectedMatchSpecDiagnosticNodeRejection::Terminal
+                }
+                _ => SelectedMatchSpecDiagnosticNodeRejection::SourceProjection,
+            })?;
+        let charged = match progress {
+            OwnedTermVisitCursorProgress::Pending { work_charged }
+            | OwnedTermVisitCursorProgress::NeedCapacity { work_charged, .. }
+            | OwnedTermVisitCursorProgress::Ready { work_charged } => work_charged,
+        };
+        if let Some(source) = self.capture.found.take() {
+            self.terminal = true;
+            return Ok(SelectedMatchSpecDiagnosticNodeProgress::Ready {
+                work_charged: charged,
+                source,
+            });
+        }
+        match progress {
+            OwnedTermVisitCursorProgress::Pending { .. } => {
+                Ok(SelectedMatchSpecDiagnosticNodeProgress::Pending {
+                    work_charged: charged,
+                })
+            }
+            OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                Ok(SelectedMatchSpecDiagnosticNodeProgress::NeedCapacity {
+                    work_charged: charged,
+                    required,
+                })
+            }
+            OwnedTermVisitCursorProgress::Ready { .. } => {
+                self.terminal = true;
+                Err(SelectedMatchSpecDiagnosticNodeRejection::InvalidNode)
+            }
+        }
     }
 }
 
@@ -1276,6 +1500,39 @@ impl SelectedMatchSpecLintWorkspace {
 mod tests {
     use super::*;
     use erly_symbols::Atom;
+
+    #[test]
+    fn diagnostic_node_cursor_retains_exact_source_without_path_walk() {
+        let mut lint = SelectedMatchSpecLintWorkspace::new(
+            OwnedTerm::portable_nil(),
+            SelectedMatchSpecLintDialect::Table,
+        );
+        let report = loop {
+            match lint.resume(1).unwrap() {
+                SelectedMatchSpecLintProgress::Pending { .. } => {}
+                SelectedMatchSpecLintProgress::NeedCapacity { required, .. } => {
+                    lint.reserve_capacity(required).unwrap();
+                }
+                SelectedMatchSpecLintProgress::Ready { report, .. } => break report,
+            }
+        };
+        assert!(matches!(
+            report.diagnostic_node_cursor(1),
+            Err(SelectedMatchSpecDiagnosticNodeRejection::InvalidNode)
+        ));
+        let mut cursor = report.diagnostic_node_cursor(0).unwrap();
+        match cursor.resume(1).unwrap() {
+            SelectedMatchSpecDiagnosticNodeProgress::Ready {
+                work_charged,
+                source: _,
+            } => assert_eq!(work_charged, 1),
+            _ => panic!("the original root node must be retained in one charged step"),
+        }
+        assert!(matches!(
+            cursor.resume(1),
+            Err(SelectedMatchSpecDiagnosticNodeRejection::Terminal)
+        ));
+    }
 
     #[test]
     fn sparse_table_label_and_reverse_call_diagnostics_use_bounded_source() {

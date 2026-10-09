@@ -163,6 +163,10 @@ pub(crate) mod stdlib;
 pub mod system_profile;
 
 mod term_printer;
+pub use term_printer::{
+    MatchSpecDiagnosticBytes, format_match_spec_diagnostic_bytes,
+    selected_match_spec_diagnostic_start,
+};
 mod term_to_binary;
 mod termcap_ffi;
 pub(crate) mod time_calendar;

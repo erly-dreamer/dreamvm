@@ -1384,8 +1384,11 @@ loader.
 
 Runtime-state intercepts follow the implementation they replace, not the
 apparent size of their result. OTP 29's C-backed atom-conversion bodies,
-`system_info/1` direct arms, and `match_spec_test/3` neither bump reductions
-nor yield, so DREAM intentionally leaves them at the ordinary call baseline.
+`system_info/1` direct arms neither bump reductions nor yield, so DREAM
+intentionally leaves them at the ordinary call baseline. The selected
+`match_spec_test/3` provider yields during bounded source detach, lint,
+compilation, evaluation, and diagnostic rendering. Its original arguments
+and result remain in one process-owned root cohort across retries.
 The canonical `binary_to_atom/1` and `binary_to_existing_atom/1` provider
 rows include two fixed reductions for the allocation and nested `/2` call
 performed by OTP's Erlang wrappers. Admission charges that work once,

@@ -171,17 +171,16 @@ backtrace-depth option at compilation and lower current-stacktrace expressions
 into depth-qualified recipes, matching OTP's compile-time clamp. Runtime
 metadata providers and canonical term builders execute these recipes.
 
-The separate `match_spec_test/3` lint prerequisite indexes the same retained
+The `match_spec_test/3` lint stage indexes the same retained
 owned source with the selected compiler's bounded source-index builder. Its
 diagnostic records carry OTP templates, severity, and rootless node ordinals
-for term-bearing messages. The report retains source-free parent links so an
-upper formatter can resolve one link per charged step; no process word or
-second term owner enters ETS. OTP 29
-defines warning severity but has no active warning producer in
-`erl_db_util.c`. This lower traversal is not a `match_spec_test/3` BIF: the
-complete OTP special-form diagnostic mapping, interpreter term rendering,
-one-input evaluation, and destination-owned result terminal must join before
-the BIF is registered.
+for term-bearing messages. The report retains source-free parent links so the
+interpreter resolves one link per charged step; no process word or second term
+owner enters ETS. The same selected compiler and evaluator run the diagnostic
+request as one source-owned transaction. OTP 29 defines warning severity but
+has no active warning producer in `erl_db_util.c`. The interpreter renders
+term-bearing templates through its canonical term printer and installs the
+ordered result through the destination-owned terminal.
 Match-variable labels are held as compact identities. Trace lint uses the
 selected trace-variable bound; table lint follows the compiler's sparse
 numeric-label grammar and source-node bound. Clause changes advance a

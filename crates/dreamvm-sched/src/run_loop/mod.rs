@@ -6609,31 +6609,55 @@ impl Scheduler {
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
-                                let allocation_retry =
-                                    if let Some(request) =
-                                        task.interp.selected_call_trace_source_request()
-                                    {
-                                        match active_kernel
-                                            .settle_running_selected_call_trace_source(
-                                                task,
-                                                &mut heap_scope,
-                                                &request,
-                                            ) {
-                                            Ok(None) => continue,
-                                            Ok(Some(allocation_retry)) => allocation_retry,
-                                            Err(failure) => {
-                                                break (
-                                        Err(InterpError::SelectedCallTraceEmissionFailed(failure)),
-                                        slot.take_default_message_wakes(),
-                                        slot.take_default_signal_wakes(),
-                                        std::mem::take(slot.deleted_modules_scratch),
-                                        iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                    );
-                                            }
+                                let allocation_retry = if let Some(request) =
+                                    task.interp.selected_call_trace_source_request()
+                                {
+                                    match active_kernel.settle_running_selected_call_trace_source(
+                                        task,
+                                        &mut heap_scope,
+                                        &request,
+                                    ) {
+                                        Ok(None) => continue,
+                                        Ok(Some(allocation_retry)) => allocation_retry,
+                                        Err(failure) => {
+                                            break (
+                                                Err(InterpError::SelectedCallTraceEmissionFailed(
+                                                    failure,
+                                                )),
+                                                slot.take_default_message_wakes(),
+                                                slot.take_default_signal_wakes(),
+                                                std::mem::take(slot.deleted_modules_scratch),
+                                                iteration_elapsed
+                                                    .map(|_| operand_materialization_elapsed),
+                                            );
                                         }
-                                    } else {
-                                        allocation_retry
-                                    };
+                                    }
+                                } else if let Some(request) =
+                                    task.interp.selected_match_spec_source_request()
+                                {
+                                    match active_kernel.settle_running_selected_match_spec_source(
+                                        task,
+                                        &mut heap_scope,
+                                        &request,
+                                    ) {
+                                        Ok(None) => continue,
+                                        Ok(Some(allocation_retry)) => allocation_retry,
+                                        Err(failure) => {
+                                            break (
+                                                Err(InterpError::SelectedMatchSpecSourceFailed(
+                                                    failure,
+                                                )),
+                                                slot.take_default_message_wakes(),
+                                                slot.take_default_signal_wakes(),
+                                                std::mem::take(slot.deleted_modules_scratch),
+                                                iteration_elapsed
+                                                    .map(|_| operand_materialization_elapsed),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    allocation_retry
+                                };
                                 let attempt = if allocation_retry {
                                     active_kernel
                                         .lexical_semantic_service_attempt()

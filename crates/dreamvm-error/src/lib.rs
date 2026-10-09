@@ -3524,6 +3524,15 @@ pub trait YieldingResumeDestination {
     /// Atomically publish one retained root as the BIF's return value.
     fn install_return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
 
+    /// Publish a bounded canonical `%T` byte prefix into the exact retained
+    /// match-spec diagnostic owner, without creating another term result.
+    fn install_match_spec_diagnostic_bytes(
+        &mut self,
+        _bytes: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically install the canonical `badarg` resident exception.
     fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure>;
 
@@ -4749,6 +4758,29 @@ impl<'resume> YieldingResumeContext<'resume> {
             .destination
             .install_term_plan(plan, &[], YieldingBuildTarget::Return)
         {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Publish the canonical match-spec diagnostic byte prefix and mark this
+    /// yielding slice terminal only after its exact process owner accepts it.
+    ///
+    /// # Errors
+    /// A refused publication leaves the continuation active for exact retry.
+    pub fn return_match_spec_diagnostic_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_match_spec_diagnostic_bytes(bytes) {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Returned;
                 Ok(())

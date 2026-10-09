@@ -3917,6 +3917,7 @@ pub(crate) enum RunningSelectedProcessBifEffectCommit {
 enum SelectedSeqTraceDestination<'trace> {
     Direct(dreamvm_interp::ResidentProcessBifCall),
     CallTrace(&'trace dreamvm_interp::SelectedCallTraceSourceRequest),
+    MatchSpec(&'trace dreamvm_interp::SelectedMatchSpecSourceRequest),
 }
 
 #[cfg(feature = "beam")]
@@ -15612,6 +15613,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.charge_resident_yielding_reductions(reductions);
                 if matches!(terminal, dreamvm_error::YieldingResumeTerminal::Returned) {
                     task.interp.complete_selected_call_trace_yielding_result()?;
+                    task.interp.complete_selected_match_spec_yielding_result()?;
                     task.interp.complete_direct_yielding_tail_return();
                 }
                 task.interp.retire_resident_yielding_bif();
@@ -21458,6 +21460,574 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         Ok(None)
+    }
+
+    fn settle_running_selected_match_spec_terminal(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
+    ) -> Result<Option<bool>, dreamvm_interp::SelectedMatchSpecSourceFailure> {
+        use dreamvm_interp::{
+            ResidentStatelessBifFailure as BuildFailure, SelectedMatchSpecSourceFailure as Failure,
+            SelectedMatchSpecTerminalBuildKind as Kind,
+        };
+        if let Some(source) = task.interp.selected_match_spec_diagnostic_source(request)? {
+            let source = match source.publish_owned(self.context.state.term_domain_lease()) {
+                Ok(source) => source,
+                Err(dreamvm_term::OwnedTermNodePublicationRejection::Storage) => {
+                    return Ok(Some(true));
+                }
+                Err(_) => return Err(Failure::SourceProjection),
+            };
+            let built = match self.build_running_owned_value(task, heap_scope, source) {
+                Ok(built) => built,
+                Err(BuildFailure::HolderAllocation | BuildFailure::RootInventory) => {
+                    return Ok(Some(true));
+                }
+                Err(_) => return Err(Failure::SourceProjection),
+            };
+            if built.retirement_incident {
+                return Err(Failure::SourceProjection);
+            }
+            task.interp.install_selected_match_spec_diagnostic_source(
+                request,
+                built.built,
+                heap_scope.nil(),
+            )?;
+            task.interp.charge_reductions(1);
+            return Ok(None);
+        }
+        let Some(build) = task
+            .interp
+            .take_selected_match_spec_terminal_build(request)?
+        else {
+            return Err(Failure::StaleRequest);
+        };
+        let kind = build.kind;
+        if kind == Kind::Final {
+            let mut owned = Some(build.owned);
+            let mut plan = Some(build.plan);
+            let result =
+                self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan);
+            let built = match result {
+                Ok(built) => built,
+                Err(failure) => {
+                    let owned = owned.ok_or(Failure::SourceProjection)?;
+                    let plan = plan.ok_or(Failure::SourceProjection)?;
+                    task.interp.restore_selected_match_spec_terminal_build(
+                        request,
+                        dreamvm_interp::SelectedMatchSpecTerminalBuild { kind, owned, plan },
+                    )?;
+                    return if matches!(
+                        failure,
+                        BuildFailure::HolderAllocation | BuildFailure::RootInventory
+                    ) {
+                        Ok(Some(true))
+                    } else {
+                        Err(Failure::SourceProjection)
+                    };
+                }
+            };
+            if built.retirement_incident {
+                return Err(Failure::SourceProjection);
+            }
+            task.interp
+                .install_selected_match_spec_final_result(request, built.built)?;
+            task.interp.charge_reductions(1);
+            return Ok(None);
+        }
+        let atom_table = self.context.state.arc_atom_table();
+        let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.context.state.term_domain_lease(),
+            build.owned,
+            build.plan,
+            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+        );
+        task.interp.charge_reductions(1);
+        match result {
+            Ok((source, false)) => {
+                task.interp
+                    .finish_selected_match_spec_terminal_owned(request, kind, source)?;
+                Ok(None)
+            }
+            Ok((_, true)) => Err(Failure::SourceProjection),
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                task.interp.restore_selected_match_spec_terminal_build(
+                    request,
+                    dreamvm_interp::SelectedMatchSpecTerminalBuild { kind, owned, plan },
+                )?;
+                Ok(Some(true))
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                Err(Failure::SourceProjection)
+            }
+        }
+    }
+
+    fn settle_running_selected_match_spec_primitive(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
+    ) -> Result<Option<bool>, dreamvm_interp::SelectedMatchSpecSourceFailure> {
+        use dreamvm_interp::{
+            ResidentStatelessBifInvocation as Invocation,
+            ResidentStatelessBifStagedTerminal as Terminal,
+            SelectedMatchSpecSourceFailure as Failure,
+        };
+        if let Some(source) = task.interp.selected_match_spec_primitive_operand(request)? {
+            let built = self
+                .build_running_owned_value(task, heap_scope, source)
+                .map_err(|_| Failure::SourceProjection)?;
+            if built.retirement_incident {
+                return Err(Failure::SourceProjection);
+            }
+            task.interp
+                .install_selected_match_spec_primitive_operand(request, built.built)?;
+            task.interp.charge_reductions(1);
+            return Ok(Some(false));
+        }
+        use dreamvm_ets::SelectedTraceCallOpcode as Opcode;
+        let opcode = task.interp.selected_match_spec_primitive_opcode(request)?;
+        if opcode == Opcode::GetTraceControlWord {
+            let vm = self.vm_registries.ok_or(Failure::SourceProjection)?;
+            let word = vm.system_flags.trace_control_word();
+            let value = dreamvm_term::OwnedTerm::portable_small(i64::from(word))
+                .map_err(|_| Failure::SourceProjection)?;
+            task.interp.begin_selected_match_spec_special(request)?;
+            task.interp
+                .finish_selected_match_spec_primitive_owned(request, Ok(value))?;
+            task.interp.charge_reductions(1);
+            return Ok(None);
+        }
+        if opcode == Opcode::SetTraceControlWord {
+            // OTP's DCOMP_FAKE_DESTRUCTIVE maps this opcode to a validator
+            // that returns the current word without writing it.
+            let value = task
+                .interp
+                .selected_match_spec_control_word_value(request, heap_scope)?;
+            let prior = self
+                .vm_registries
+                .ok_or(Failure::SourceProjection)?
+                .system_flags
+                .trace_control_word();
+            task.interp.begin_selected_match_spec_special(request)?;
+            let result =
+                value.and_then(|_| dreamvm_term::OwnedTerm::portable_small(i64::from(prior)).ok());
+            task.interp
+                .finish_selected_match_spec_primitive_owned(request, result.ok_or(()))?;
+            task.interp.charge_reductions(1);
+            return Ok(None);
+        }
+        if opcode == Opcode::IsSequentialTrace {
+            let active = self.process().has_selected_seq_trace_token();
+            task.interp.begin_selected_match_spec_special(request)?;
+            task.interp.finish_selected_match_spec_primitive_owned(
+                request,
+                Ok(dreamvm_term::OwnedTerm::portable_atom(
+                    erly_symbols::Atom::known(if active { "true" } else { "false" }),
+                )),
+            )?;
+            task.interp.charge_reductions(1);
+            return Ok(None);
+        }
+        if matches!(
+            opcode,
+            Opcode::GetSequentialTraceToken | Opcode::SetSequentialTraceToken
+        ) {
+            use dreamvm_process::process_bif::SelectedSeqTraceOperation as Operation;
+            let operation = if opcode == Opcode::GetSequentialTraceToken {
+                Operation::Snapshot
+            } else {
+                match task
+                    .interp
+                    .selected_match_spec_fake_seq_operation(request, heap_scope)?
+                {
+                    Ok(operation) => operation,
+                    Err(
+                        dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                        | dreamvm_bif_traits::ExceptionSpec::RustPanic,
+                    ) => return Err(Failure::SourceProjection),
+                    Err(_) => {
+                        task.interp.begin_selected_match_spec_special(request)?;
+                        task.interp
+                            .finish_selected_match_spec_primitive_owned(request, Err(()))?;
+                        return Ok(None);
+                    }
+                }
+            };
+            let snapshot = self
+                .process()
+                .selected_seq_trace_snapshot(heap_scope)
+                .map_err(|_| Failure::SourceProjection)?
+                .map_err(|_| Failure::SourceProjection)?;
+            task.interp.begin_selected_match_spec_special(request)?;
+            self.settle_running_selected_seq_trace_token(
+                task,
+                heap_scope,
+                SelectedSeqTraceDestination::MatchSpec(request),
+                operation,
+                snapshot,
+                None,
+            )
+            .map_err(|_| Failure::SourceProjection)?;
+            task.interp.charge_reductions(1);
+            return Ok(None);
+        }
+        if opcode == Opcode::Silent {
+            // `match_spec_test` runs with ERTS_PAM_IGNORE_TRACE_SILENT.
+            // The VM opcode leaves its evaluated operand as the expression
+            // result while suppressing the flag mutation.
+            let source = task
+                .interp
+                .selected_match_spec_primitive_argument_source(request, 0)?;
+            task.interp.begin_selected_match_spec_special(request)?;
+            task.interp
+                .finish_selected_match_spec_primitive_owned(request, Ok(source))?;
+            task.interp.charge_reductions(1);
+            return Ok(None);
+        }
+        use dreamvm_bif_erlang::trace::SelectedMatchTraceAction as TraceAction;
+        let action = match opcode {
+            Opcode::EnableTrace => Some(TraceAction::Enable),
+            Opcode::EnableTraceFor => Some(TraceAction::EnableFor),
+            Opcode::DisableTrace => Some(TraceAction::Disable),
+            Opcode::DisableTraceFor => Some(TraceAction::DisableFor),
+            Opcode::Trace => Some(TraceAction::Trace),
+            Opcode::TraceFor => Some(TraceAction::TraceFor),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let vm = self.vm_registries.ok_or(Failure::SourceProjection)?;
+            let generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+            let start = task
+                .interp
+                .selected_match_spec_action_start(request, heap_scope, vm, generation, action)?;
+            match start {
+                Ok(start) => task
+                    .interp
+                    .install_selected_match_spec_primitive_yielding(request, start)?,
+                Err(
+                    dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                    | dreamvm_bif_traits::ExceptionSpec::RustPanic,
+                ) => return Err(Failure::SourceProjection),
+                Err(_) => {
+                    task.interp.begin_selected_match_spec_special(request)?;
+                    task.interp
+                        .finish_selected_match_spec_primitive_owned(request, Err(()))?;
+                }
+            }
+            return Ok(None);
+        }
+        let invocation = match task
+            .interp
+            .take_selected_match_spec_primitive_plan(request)?
+        {
+            Some(plan) => Invocation::Synchronous {
+                terminal: Terminal::ReturnBuild {
+                    arguments: Box::new([]),
+                    pins: Box::new([]),
+                    plan,
+                },
+                retained_pins: Vec::new(),
+            },
+            None => {
+                let table = task
+                    .interp
+                    .bif_table
+                    .clone()
+                    .ok_or(Failure::SourceProjection)?;
+                task.interp
+                    .invoke_selected_match_spec_primitive(request, heap_scope, &table)?
+                    .ok_or(Failure::SourceProjection)?
+            }
+        };
+        let (terminal, mut retained_pins) = match invocation {
+            Invocation::Synchronous {
+                terminal,
+                retained_pins,
+            } => (terminal, retained_pins),
+            Invocation::Yielding(start) => {
+                task.interp
+                    .install_selected_match_spec_primitive_yielding(request, start)?;
+                return Ok(None);
+            }
+            Invocation::Trap(_) => return Err(Failure::SourceProjection),
+        };
+        match terminal {
+            Terminal::Exception {
+                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                ..
+            } => return Err(Failure::SourceProjection),
+            Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {
+                task.interp
+                    .finish_selected_match_spec_primitive_owned(request, Err(()))?;
+            }
+            Terminal::ReturnArgument(index) => {
+                let source = task
+                    .interp
+                    .selected_match_spec_primitive_argument_source(request, index)?;
+                task.interp
+                    .finish_selected_match_spec_primitive_owned(request, Ok(source))?;
+            }
+            Terminal::ReturnAtom(atom) => {
+                task.interp.finish_selected_match_spec_primitive_owned(
+                    request,
+                    Ok(dreamvm_term::OwnedTerm::portable_atom(atom)),
+                )?;
+            }
+            Terminal::ReturnSmall(value) => {
+                let value = dreamvm_term::OwnedTerm::portable_small(value)
+                    .map_err(|_| Failure::SourceProjection)?;
+                task.interp
+                    .finish_selected_match_spec_primitive_owned(request, Ok(value))?;
+            }
+            Terminal::ReturnNil => {
+                task.interp.finish_selected_match_spec_primitive_owned(
+                    request,
+                    Ok(dreamvm_term::OwnedTerm::portable_nil()),
+                )?;
+            }
+            Terminal::ReturnTerm(pin) => {
+                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value = builder.existing(
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| Failure::SourceProjection)?;
+                let mut pins = Vec::new();
+                pins.try_reserve_exact(1).map_err(|_| Failure::Storage)?;
+                pins.push(pin);
+                let built = self
+                    .build_running_resident_stateless_term(task, heap_scope, plan, pins)
+                    .map_err(|_| Failure::SourceProjection)?;
+                if built.retirement_incident {
+                    return Err(Failure::SourceProjection);
+                }
+                task.interp.install_selected_match_spec_primitive_result(
+                    request,
+                    built.built,
+                    heap_scope.nil(),
+                )?;
+            }
+            Terminal::ReturnBuild {
+                arguments,
+                pins,
+                plan,
+            } => {
+                if arguments.is_empty() && pins.is_empty() {
+                    match self.build_running_resident_once_rootless_term(task, heap_scope, plan) {
+                        RunningResidentOnceBuild::Built {
+                            built,
+                            retirement_incident,
+                        } => {
+                            if retirement_incident {
+                                return Err(Failure::SourceProjection);
+                            }
+                            task.interp.install_selected_match_spec_primitive_result(
+                                request,
+                                built,
+                                heap_scope.nil(),
+                            )?;
+                        }
+                        RunningResidentOnceBuild::Retry(plan) => {
+                            task.interp
+                                .restore_selected_match_spec_primitive_plan(request, plan)?;
+                            return Ok(Some(true));
+                        }
+                        RunningResidentOnceBuild::Fatal(_) => {
+                            return Err(Failure::SourceProjection);
+                        }
+                    }
+                } else {
+                    let mut selected = Vec::new();
+                    selected
+                        .try_reserve_exact(
+                            arguments
+                                .len()
+                                .checked_add(pins.len())
+                                .ok_or(Failure::SourceProjection)?,
+                        )
+                        .map_err(|_| Failure::Storage)?;
+                    for index in arguments {
+                        selected.push(task.interp.pin_selected_match_spec_primitive_operand(
+                            request, heap_scope, index,
+                        )?);
+                    }
+                    for index in pins {
+                        selected.push(
+                            retained_pins
+                                .get_mut(index)
+                                .and_then(Option::take)
+                                .ok_or(Failure::SourceProjection)?,
+                        );
+                    }
+                    let built = self
+                        .build_running_resident_stateless_term(task, heap_scope, plan, selected)
+                        .map_err(|_| Failure::SourceProjection)?;
+                    if built.retirement_incident {
+                        return Err(Failure::SourceProjection);
+                    }
+                    task.interp.install_selected_match_spec_primitive_result(
+                        request,
+                        built.built,
+                        heap_scope.nil(),
+                    )?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Detach the original match specification and its input under the same
+    /// complete running root inventory. Neither compiler nor evaluator sees
+    /// a partial cohort when a source or allocation retry occurs.
+    pub(crate) fn settle_running_selected_match_spec_source(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
+    ) -> Result<Option<bool>, dreamvm_interp::SelectedMatchSpecSourceFailure> {
+        use crate::root_inventory::{
+            RunningSelectedMatchSpecDetachFailure as Failure,
+            RunningSelectedTracePatternDetachOutcome as Outcome,
+        };
+        if task.interp.selected_match_spec_terminal_pending(request)? {
+            return self.settle_running_selected_match_spec_terminal(task, heap_scope, request);
+        }
+        if !dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::selected_match_spec_source_is_primitive_result(request)
+            && task.interp.prepare_selected_match_spec_primitive(request, heap_scope.nil())?
+        {
+            return self.settle_running_selected_match_spec_primitive(task, heap_scope, request);
+        }
+        if !dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::selected_match_spec_source_is_primitive_result(request)
+            && task.interp.selected_match_spec_semantic_pending(request)? {
+        if let Some(retry) = task
+            .interp
+            .finish_selected_match_spec_expression_projection(
+                request,
+                self.context.state.term_domain_lease(),
+            )?
+        {
+            task.interp.charge_reductions(1);
+            return Ok(if retry { Some(true) } else { None });
+        }
+        if let Some(build) = task
+            .interp
+            .take_selected_match_spec_expression_build(request)?
+        {
+            let atom_table = self.context.state.arc_atom_table();
+            let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.context.state.term_domain_lease(),
+                build.sources,
+                build.plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            );
+            task.interp.charge_reductions(1);
+            return match result {
+                Ok((source, false)) => {
+                    task.interp
+                        .finish_selected_match_spec_expression_build(request, source)?;
+                    Ok(None)
+                }
+                Ok((_, true)) => {
+                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    task.interp.restore_selected_match_spec_expression_build(
+                        request,
+                        dreamvm_interp::SelectedMatchSpecExpressionBuild {
+                            sources: owned,
+                            plan,
+                        },
+                    )?;
+                    Ok(Some(true))
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                }
+            };
+        }
+        if let Some(retry) = task.interp.finish_selected_match_spec_map_lookup(
+            request,
+            self.context.state.term_domain_lease(),
+        )? {
+            task.interp.charge_reductions(1);
+            return Ok(if retry { Some(true) } else { None });
+        }
+        if let Some(plan) = task.interp.take_selected_match_spec_literal_plan(request)? {
+            let atom_table = self.context.state.arc_atom_table();
+            let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.context.state.term_domain_lease(),
+                Vec::new(),
+                plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            );
+            task.interp.charge_reductions(1);
+            return match result {
+                Ok((source, false)) => {
+                    task.interp
+                        .finish_selected_match_spec_literal_source(request, source)?;
+                    Ok(None)
+                }
+                Ok((_, true)) => {
+                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    if !owned.is_empty() {
+                        return Err(
+                            dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection,
+                        );
+                    }
+                    task.interp
+                        .restore_selected_match_spec_literal_plan(request, plan)?;
+                    Ok(Some(true))
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                }
+            };
+        }
+        return Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection);
+        }
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let result =
+            self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
+                inventory.advance_selected_match_spec_detach(heap_scope, lease, request)
+            });
+        match result {
+            Ok(Ok(Outcome::SourceReady { work_charged })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                Ok(None)
+            }
+            Ok(Ok(Outcome::Retry { work_charged })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                Ok(Some(false))
+            }
+            Ok(Err(Failure::Request(failure))) => Err(failure),
+            Ok(Err(Failure::Source {
+                failure,
+                work_charged,
+                retry_safe,
+            })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                let _ = failure;
+                if retry_safe {
+                    Ok(Some(true))
+                } else {
+                    Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection)
+                }
+            }
+            Err(_) => Err(dreamvm_interp::SelectedMatchSpecSourceFailure::SourceProjection),
+        }
     }
 
     /// Advance argument preparation before matching or publishing any route.
@@ -40858,6 +41428,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .pin_selected_call_trace_primitive_operand(request, heap_scope, value_argument)
                     .map_err(|_| Failure::TerminalInstall)?,
+                SelectedSeqTraceDestination::MatchSpec(request) => task
+                    .interp
+                    .pin_selected_match_spec_primitive_operand(request, heap_scope, value_argument)
+                    .map_err(|_| Failure::TerminalInstall)?,
             };
             let index = pins.len();
             pins.push(pin);
@@ -40867,6 +41441,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let owner = self.process().pid.clone();
         let present = label_index.is_some();
+        let fake_info = matches!(&destination, SelectedSeqTraceDestination::MatchSpec(_));
         let plan = PreparedTermBuildPlan::build(pins.len(), move |builder, roots| {
             let flag_name = |flag| match flag {
                 dreamvm_process::SeqTraceFlag::Send => "send",
@@ -40921,35 +41496,51 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
                 Operation::Info(item) => match item {
                     Item::Flag(flag) => {
-                        let key = builder.atom(erly_symbols::Atom::known(flag_name(flag)))?;
                         let value = bool_value(
                             builder,
                             prior_metadata
                                 .as_ref()
                                 .is_some_and(|metadata| metadata.selected_flag(flag)),
                         )?;
-                        builder.tuple(&[key, value])?
+                        if fake_info {
+                            value
+                        } else {
+                            let key = builder.atom(erly_symbols::Atom::known(flag_name(flag)))?;
+                            builder.tuple(&[key, value])?
+                        }
                     }
                     Item::Spawn => {
-                        let key = builder.atom(erly_symbols::Atom::known("spawn"))?;
                         let value = bool_value(builder, false)?;
-                        builder.tuple(&[key, value])?
+                        if fake_info {
+                            value
+                        } else {
+                            let key = builder.atom(erly_symbols::Atom::known("spawn"))?;
+                            builder.tuple(&[key, value])?
+                        }
                     }
                     Item::Label if present => {
-                        let key = builder.atom(erly_symbols::Atom::known("label"))?;
                         let value = builder.existing(
                             roots
                                 .get(label_index.unwrap())
                                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                         )?;
-                        builder.tuple(&[key, value])?
+                        if fake_info {
+                            value
+                        } else {
+                            let key = builder.atom(erly_symbols::Atom::known("label"))?;
+                            builder.tuple(&[key, value])?
+                        }
                     }
                     Item::Serial if present => {
-                        let key = builder.atom(erly_symbols::Atom::known("serial"))?;
                         let previous = builder.signed_integer(serial_pair.0)?;
                         let current = builder.signed_integer(serial_pair.1)?;
                         let value = builder.tuple(&[previous, current])?;
-                        builder.tuple(&[key, value])?
+                        if fake_info {
+                            value
+                        } else {
+                            let key = builder.atom(erly_symbols::Atom::known("serial"))?;
+                            builder.tuple(&[key, value])?
+                        }
                     }
                     Item::Label | Item::Serial => builder.nil()?,
                 },
@@ -40971,8 +41562,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
         .map_err(|_| Failure::TerminalInstall)?;
         let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
-        if matches!(&destination, SelectedSeqTraceDestination::CallTrace(_))
-            && built.retirement_incident
+        if matches!(
+            &destination,
+            SelectedSeqTraceDestination::CallTrace(_) | SelectedSeqTraceDestination::MatchSpec(_)
+        ) && built.retirement_incident
         {
             return Err(Failure::TerminalInstall);
         }
@@ -40989,6 +41582,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .install_selected_call_trace_primitive_result(request, prior, heap_scope.nil())
                     .map_err(|_| Failure::TerminalInstall)?,
+                SelectedSeqTraceDestination::MatchSpec(_) => return Err(Failure::TerminalInstall),
             }
             self.process_mut().commit_selected_seq_trace_token(
                 label,
@@ -41005,6 +41599,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 SelectedSeqTraceDestination::CallTrace(request) => task
                     .interp
                     .install_selected_call_trace_primitive_result(
+                        request,
+                        built.built,
+                        heap_scope.nil(),
+                    )
+                    .map_err(|_| Failure::TerminalInstall),
+                SelectedSeqTraceDestination::MatchSpec(request) => task
+                    .interp
+                    .install_selected_match_spec_primitive_result(
                         request,
                         built.built,
                         heap_scope.nil(),
@@ -55638,6 +56240,15 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         result
     }
 
+    fn install_match_spec_diagnostic_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .publish_selected_match_spec_diagnostic_bytes(bytes)
+    }
+
     fn install_return_root(
         &mut self,
         root: dreamvm_error::YieldingRootId,
@@ -55704,7 +56315,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     }
 
     fn install_system_limit(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        if self.task.interp.resident_yielding_is_call_trace() {
+        if self.task.interp.resident_yielding_is_call_trace()
+            || self.task.interp.resident_yielding_is_match_spec_test()
+        {
             return Err(dreamvm_error::YieldingResumeFailure::Build);
         }
         if self.task.interp.publish_resident_yielding_guard_failure()? {
@@ -55736,6 +56349,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .task
             .interp
             .publish_selected_call_trace_yielding_exception()?
+            || self
+                .task
+                .interp
+                .publish_selected_match_spec_yielding_exception()?
         {
             return Ok(());
         }

@@ -3177,6 +3177,16 @@ pub(crate) enum RunningSelectedTracePatternDetachFailure {
     },
 }
 
+/// Why the full running inventory could not detach one match-spec test call.
+pub(crate) enum RunningSelectedMatchSpecDetachFailure {
+    Request(dreamvm_interp::SelectedMatchSpecSourceFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
 /// One bounded selected trace-pattern source detach step.
 pub(crate) enum RunningSelectedTracePatternDetachOutcome {
     Retry { work_charged: usize },
@@ -5183,6 +5193,155 @@ impl<'roots> RunningRootInventory<'roots> {
                     ));
                 }
                 RunningResidentInitNotificationDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
+        Ok(outcome)
+    }
+
+    /// Advance one selected match-spec test source without argument replay.
+    pub(crate) fn advance_selected_match_spec_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::SelectedMatchSpecSourceRequest,
+    ) -> Result<RunningSelectedTracePatternDetachOutcome, RunningSelectedMatchSpecDetachFailure>
+    {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a match-spec test detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a match-spec test detach retains its complete running root plan"
+        );
+
+        if !interp
+            .selected_match_spec_detach_installed(request)
+            .map_err(RunningSelectedMatchSpecDetachFailure::Request)?
+        {
+            interp
+                .start_selected_match_spec_detach(request, heap_scope, term_lease)
+                .map_err(RunningSelectedMatchSpecDetachFailure::Request)?
+                .map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                })?;
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
+            return Ok(RunningSelectedTracePatternDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_selected_match_spec_detach_mut(request, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningSelectedMatchSpecDetachFailure::Request)?
+            .map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: 0,
+            })?;
+        let progress = interp
+            .with_selected_match_spec_detach_mut(request, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningSelectedMatchSpecDetachFailure::Request)?
+            .map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: refresh_work,
+            })?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("match-spec test detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningSelectedTracePatternDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_selected_match_spec_detach_mut(request, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningSelectedMatchSpecDetachFailure::Request)?
+                    .map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                RunningSelectedTracePatternDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_selected_match_spec_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningSelectedMatchSpecDetachFailure::Request)?
+                    .map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                RunningSelectedTracePatternDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_selected_match_spec_detach(request)
+                    .map_err(RunningSelectedMatchSpecDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
+                        retry_safe: false,
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                if let Err((failure, cohort)) =
+                    interp.finish_selected_match_spec_detach(request, cohort)
+                {
+                    drop(cohort);
+                    return Err(RunningSelectedMatchSpecDetachFailure::Request(failure));
+                }
+                RunningSelectedTracePatternDetachOutcome::SourceReady {
                     work_charged: charged(work_charged),
                 }
             }

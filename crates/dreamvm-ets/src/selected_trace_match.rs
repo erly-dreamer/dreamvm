@@ -17,11 +17,20 @@ use dreamvm_term::{
 };
 use erly_symbols::Atom;
 
+#[path = "selected_match_spec_test.rs"]
+mod selected_match_spec_test;
+pub use selected_match_spec_test::{
+    SelectedMatchSpecTestFailure, SelectedMatchSpecTestProgress, SelectedMatchSpecTestWorkspace,
+};
+
 #[path = "selected_match_spec_lint.rs"]
 mod selected_match_spec_lint;
 pub use selected_match_spec_lint::{
-    SelectedMatchSpecLintDiagnostic, SelectedMatchSpecLintDialect, SelectedMatchSpecLintProgress,
-    SelectedMatchSpecLintReport, SelectedMatchSpecLintSeverity, SelectedMatchSpecLintWorkspace,
+    SelectedMatchSpecDiagnosticNodeCursor, SelectedMatchSpecDiagnosticNodeProgress,
+    SelectedMatchSpecDiagnosticNodeRejection, SelectedMatchSpecLintDiagnostic,
+    SelectedMatchSpecLintDialect, SelectedMatchSpecLintIndexedDiagnostics,
+    SelectedMatchSpecLintProgress, SelectedMatchSpecLintReport, SelectedMatchSpecLintSeverity,
+    SelectedMatchSpecLintWorkspace,
 };
 
 /// Maximum selected trace-pattern syntax nodes admitted by one program.
@@ -4103,6 +4112,13 @@ impl SelectedTraceMatchEvaluationWorkspace {
             started: false,
             terminal: false,
         }
+    }
+
+    /// Share the original immutable source for a term-bearing diagnostic.
+    /// The evaluator keeps the same program backing until this result leaves.
+    #[must_use]
+    pub fn source_for_diagnostic(&self) -> OwnedTerm {
+        self.program.source_for_trace_info()
     }
 
     /// Whether the retained program uses ordinary table body result semantics.
