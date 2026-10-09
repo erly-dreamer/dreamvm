@@ -164,3 +164,26 @@ Baseline measured CPU spans 2912.93 to 2937.56 ms; observer CPU spans 3269.14 to
 borrowed capture, sealed backend restriction and private installation feature.
 Restore the previously qualified header-free provider. This result does not
 justify retaining more complex metadata or opening ordinary memory queries.
+
+## Dense reusable accounting slots
+
+The matched release candidate replaces the second origin hash map with direct
+per-shard vector indexing through reusable accounting coordinates. Original
+account lifetime prevents reuse while any recorded entry survives. The same
+inputs, backend, CPU affinity and warm-pair protocol apply; results are `1562`.
+Allocation tests, supported-backend Clippy, strict-provenance Miri and the
+independent source review pass, including multi-provider retention and reuse.
+
+| Metric | Baseline | Observer | Increase |
+| --- | ---: | ---: | ---: |
+| User CPU time | 2946.10 ms | 3272.05 ms | 11.06% |
+| User cycles | 14,830,493,953 | 16,473,839,084 | 11.08% |
+| User instructions | 32,114,319,672 | 35,924,772,373 | 11.87% |
+
+Baseline measured CPU spans 2929.75 to 2958.51 ms; observer CPU spans 3262.43 to
+3281.03 ms. Every pair exceeds the unchanged gate. Delete dense groups, reusable
+slot metadata, borrowed capture, backend restriction and the private executable
+feature. Restore the previously qualified header-free provider. This design
+provides no CPU qualification for global installation or query activation.
+Stop metadata variants without a distinct evidenced cause; the safety proof
+cannot substitute for the production execution-time requirement.

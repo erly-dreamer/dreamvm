@@ -10,7 +10,6 @@
 mod accounting;
 mod origin;
 mod origin_index;
-mod origin_slots;
 #[allow(unsafe_code)]
 mod provider;
 
@@ -19,4 +18,4 @@ pub use accounting::{
     VmAccounting, capture_context, with_current_category,
 };
 pub use origin::{AccountingScopeGuard, Origin, OriginAccount, OriginSnapshot};
-pub use provider::{AllocationBackend, Allocator};
+pub use provider::Allocator;

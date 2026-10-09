@@ -98,7 +98,7 @@ back into a pointer. Metadata uses an explicit System allocator and a fixed
 nonallocating hasher. Index reservation and counter admission are fallible and
 complete before publication; refusal frees the unpublished candidate and
 preserves existing allocations. Remove an entry before freeing its object so
-address reuse cannot collide with an old charge. The selected index protocol governs sealed counter withdrawal; final
+address reuse cannot collide with an old charge. Counter retirement, final
 account drops and inner deallocation occur outside index guards.
 
 Tracked resize prepares a separately admitted replacement with the original
@@ -148,51 +148,6 @@ query, failure terminals, and public memory contract together. Do not activate
 an always-running observer whose counters have no complete query consumer.
 Until that cut is ready, keep the current explicit unsupported result and the
 existing selected C1 heap, execution-word, and root authority.
-
-## Bounded dense-slot qualification
-
-The rejected grouping map adds a second hash lookup to every observed block.
-Qualify a single replacement for that metadata path: a reusable opaque slot
-belongs to each accounting Account for its full strong-handle lifetime. Each
-existing shard retains a dense System-allocated vector of optional account
-handles and entry counts. Object records contain the slot and requested extent;
-one address map and direct vector indexing replace the two-map grouping path.
-
-The Account's private slot lease returns its coordinate only at final Account
-retirement. Every live group retains that same Account. No VM shutdown, zero
-counter, import or clone returns a slot early. Thus no surviving object entry
-can name a reused slot. These private metadata coordinates confer neither VM
-identity nor value ownership, and never reconstruct pointers.
-
-The cold global slot pool reserves its free-link storage before account
-publication. Returning a lease allocates nothing and consults no TLS. Pool
-metadata uses System explicitly; it contains no runtime handles. Existing
-infallible account construction uses its ordinary allocation-failure terminal
-if slot metadata cannot be admitted. No arbitrary numerical cap, truncation or
-untracked fallback is introduced. Reuse bounds sequential account churn, but
-per-shard vector capacity retains the high-water coordinate required by
-concurrent accounts. This establishes no density benefit.
-
-Index admission reserves the address entry and checked dense-vector extent,
-initializes empty cells and checks group and byte growth before publication.
-Sealed counter withdrawal and group counting may occur under the shard lock;
-a last Account handle and backend free retire outside it. Slot-pool locking
-never nests under an index guard. Resize retains the original Account before
-preparing a separately admitted replacement.
-
-A current-origin loan spans only the sealed built-in System, jemalloc and
-mimalloc backends, whose methods delegate to system or backend FFI without Rust
-accounting-scope reentry. Arbitrary callback-bearing backends are excluded
-explicitly. Backend features retain the application's existing choice and do
-not select a second provider or activate memory queries.
-
-Commit this source before matched direct CLI CPU qualification. Preserve actual
-refusal, multiple-provider account retention, cross-thread release, TLS teardown
-and strict-provenance proof. The five percent CPU threshold and correctness
-deadlines remain unchanged. Stop at a clear regression; rejected qualification
-deletes dense groups, slot leases, borrowed capture, backend restriction and
-private installation feature. History retains the attempt and concise result;
-no new census, heap policy or unsafe permission is opened.
 
 ## Rejected header mechanism
 

@@ -16,27 +16,12 @@ The library exposes one provider without a qualification selector. Global
 application installation and the complete memory-query cut remain open; no
 partial accounting makes a memory query supported.
 
-The dense-slot qualification returns the exact original allocator pointer and
-layout. One safe address map records requested extents and private accounting
-slot coordinates. Each shard's dense System-allocated vector retains one
-original account per active group. The Account owns its slot lease until the
-last strong handle retires, so surviving entries cannot observe slot reuse.
-Slots identify accounting metadata only; neither they nor object address keys
-reconstruct pointers or confer VM identity or runtime value ownership.
-
-Cold slot registration admits return-link storage before account publication.
-Final lease return allocates nothing and consults no TLS. Existing infallible
-account construction uses the allocation-failure terminal on metadata refusal.
-Sequential account churn reuses slots; concurrent demand leaves high-water
-vector metadata. Dense growth, entry reservation and checked admission precede
-publication. Sealed byte withdrawal and group counting occur under the original
-shard lock; final account drop, slot return and backend free stay outside it.
-
-Borrowed origin capture supports only the sealed System, `backend-jemalloc`
-and `backend-mimalloc` backends, which cannot reenter Rust accounting scopes.
-This qualification excludes arbitrary callback-bearing allocators explicitly.
-It installs no ordinary observer and enables no memory query. Rejection deletes
-the dense metadata, slot leases and restriction under ADR 0052.
+The provider returns the exact original allocator pointer and layout. A safe
+sharded index retains a dynamic atomic account through an `Arc` handle, keyed
+only by allocation address. Neither keys nor metadata reconstruct a pointer.
+Account and index metadata originate in Host scope; index storage uses the
+System allocator explicitly. This is observer metadata, not a new owner of the
+allocated runtime value.
 
 The index uses the same deterministic address-mixing function for shard
 selection and map hashing. Its keys come from the allocator, not user-selected
@@ -86,8 +71,8 @@ requested extents. Accounts and their context metadata are constructed in
 explicit Host scope. Captured contexts retain the same owner and category
 across threads and shutdown. Synchronous entry and original pinned-future
 polling restore the preceding context on return or unwind, without allocation;
-the scope ends before a poll suspends. Provider groups retain the exact
-category account until their final entry releases.
+the scope ends before a poll suspends. Provider index entries retain the exact
+category account until final release.
 
 An explicit global observation probe enters a fresh origin and checks the
 exact requested extent of a black-boxed live allocation and its final release.

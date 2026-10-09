@@ -182,8 +182,6 @@ nix = { version = "0.31", default-features = false, features = [
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [features]
-# Private direct CPU qualification of dense accounting slot admission.
-allocation-origin-candidate = []
 # Ordinary execution uses the selected safe process heap and interpreter.
 # Generated native entry stays closed until its separate authority cutover.
 # The shipped executable embeds OTP, Elixir, and the assembly source bundle,
@@ -254,8 +252,8 @@ oom-hook = []
 #     --features embedded-otp,embedded-elixir,embedded-source,alloc-mimalloc
 # Necessary-FFI adjudication ADR 0021; evidence bar ADR 0009; the experiment
 # history is docs/perf/runs/allocator-experiment-2026-07-10.md.
-alloc-mimalloc = ["dep:mimalloc", "dreamvm-alloc/backend-mimalloc"]
-alloc-jemalloc = ["dep:tikv-jemallocator", "dreamvm-alloc/backend-jemalloc"]
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-jemalloc = ["dep:tikv-jemallocator"]
 # Curated default-off C backends, forwarded to the shipped executable per
 # ADR 0041. `c-backends` turns on both; take them individually when only one
 # tail matters, since OpenSSL 3.x and bundled-PCRE2 have unrelated build
