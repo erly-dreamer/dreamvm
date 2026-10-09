@@ -778,6 +778,18 @@ first, and then rebuild DREAM against the result.
   `{badkey, Line}` / `{unsupported, Line}`, which DREAM already matches).
 ### Acceptance and test infrastructure
 
+- **Large source-escript compiler throughput.** The process-edge behavior
+  differential reaches no authored row before its existing execution cap when
+  DREAM compiles its large `main/1`. Original dispatch attribution reaches
+  `compile:forms/2`, Core folding, and SSA normalization and evaluation.
+  A bounded caller capture qualifies `maps:from_list` / `maps:from_keys`
+  total-order sorting through the retained semantic-pair service. Its binary
+  insertion sort can require quadratic row shifts, but the observed key
+  cardinality and order do not establish that as the dominant cost or a replay
+  defect. Keep the process behavior probe on pinned committed bytecode and
+  retain the separate erlc/escript compiler differentials. Resolve this
+  compiler execution cost without changing their deadlines or oracle.
+
 `just preflight` uses cargo-nextest for workspace tests. The remaining
 developer-velocity problem is the serial `just acceptance` suite. Parallelize
 it by isolating EPMD ports, node names, TCP ports, temporary directories, and

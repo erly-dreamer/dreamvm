@@ -1081,6 +1081,10 @@ static STATEM_STATE_TIMEOUT_POSTPONE_BEAM: &[u8] =
 /// the "closure child actually runs" behaviour from the unlink machinery.
 static CLOSURE_SPAWN_RUNS_BEAM: &[u8] = include_bytes!("../fixtures/closure_spawn_runs.beam");
 
+/// Process-edge behavior differential, invoked as main([]) on both VMs.
+static PROCESS_EDGE_PARITY_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_edge_parity_probe.beam");
+
 /// Pending-spawn suspension differential: a hold taken after `spawn/3`
 /// returns but before the child's first slot survives task activation, keeps
 /// the child off the run queue, and clears only on `resume_process/1`.
@@ -2457,6 +2461,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "waiting_suspend" => WAITING_SUSPEND_BEAM,
         "runtime_authority_routes" => RUNTIME_AUTHORITY_ROUTES_BEAM,
         "process_bifs_selected" => PROCESS_BIFS_SELECTED_BEAM,
+        "process_edge_parity_probe" => PROCESS_EDGE_PARITY_PROBE_BEAM,
         "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
@@ -3182,6 +3187,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "prim_file_list_dir_warning",
         "proc_info_self_my_info",
         "process_bifs_selected",
+        "process_edge_parity_probe",
         "process_flag_heap_policy",
         "process_flag_selected",
         "process_info_cross_list",
