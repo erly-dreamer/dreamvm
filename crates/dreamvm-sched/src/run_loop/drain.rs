@@ -2281,43 +2281,10 @@ impl Scheduler {
     /// The inbox uses a short critical section to swap out the pending batch.
     /// Event handling happens after the lock has been released.
     pub(super) fn drain_dist_inbox(&mut self) {
-        if let Some(event) = self.io.dist_inbox_rx.take_front() {
-            let diagnostic = if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
-                static EVENTS: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                match &event {
-                    DistEvent::SpawnReply { to, request_id, .. }
-                        if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 =>
-                    {
-                        Some(format!("spawn_reply target={to:?} request={request_id:?}"))
-                    }
-                    DistEvent::MonitorPExit {
-                        recipient, ref_, ..
-                    } if EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 => {
-                        Some(format!("down target={recipient:?} request={ref_:?}"))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let outcome = self.apply_selected_dist_event(event);
-            if let Some(diagnostic) = diagnostic {
-                eprintln!("R5_RPC inbox_head {diagnostic} retry={}", outcome.is_err());
-            }
-            if let Err(event) = outcome {
-                if std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() {
-                    static REFUSALS: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(0);
-                    if REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                        eprintln!(
-                            "R5_RPC inbox_refusal kind={:?}",
-                            std::mem::discriminant(&event)
-                        );
-                    }
-                }
-                self.io.dist_inbox_rx.restore_front(event);
-            }
+        if let Some(event) = self.io.dist_inbox_rx.take_front()
+            && let Err(event) = self.apply_selected_dist_event(event)
+        {
+            self.io.dist_inbox_rx.restore_front(event);
         }
     }
 
@@ -12222,6 +12189,7 @@ impl Scheduler {
         notify_node_observers: bool,
         primary: bool,
         connection_links: &[(DreamPid, DreamPid)],
+        connection_epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
     ) -> Result<crate::io::PendingSelectedNodeDownFanout, ()> {
         let mut retained_connection_links = Vec::new();
         retained_connection_links
@@ -12255,11 +12223,11 @@ impl Scheduler {
                             node_monitor_count.and_then(|count| count.checked_add(1));
                     }
                 }
-                for state in rare
-                    .dist_spawn_reply_state
-                    .values()
-                    .filter(|state| state.peer_node == node)
-                {
+                for state in rare.dist_spawn_reply_state.values().filter(|state| {
+                    state.peer_node == node
+                        && connection_epoch.is_some()
+                        && state.connection_epoch.as_ref() == connection_epoch
+                }) {
                     let _ = state;
                     pending_spawn_reply_count =
                         pending_spawn_reply_count.and_then(|count| count.checked_add(1));
@@ -12321,7 +12289,11 @@ impl Scheduler {
                 pending_spawn_replies.extend(
                     rare.dist_spawn_reply_state
                         .iter()
-                        .filter(|(_, state)| state.peer_node == node)
+                        .filter(|(_, state)| {
+                            state.peer_node == node
+                                && connection_epoch.is_some()
+                                && state.connection_epoch.as_ref() == connection_epoch
+                        })
                         .map(|(request_ref, _)| crate::io::SelectedNodeDownSpawnReply {
                             requester: process.pid.clone(),
                             request_ref: request_ref.clone(),
@@ -12352,7 +12324,11 @@ impl Scheduler {
         let pending_spawn_monitor_count = state
             .pending_dist_spawn_monitors
             .iter()
-            .filter(|entry| entry.peer_node == node)
+            .filter(|entry| {
+                entry.peer_node == node
+                    && connection_epoch.is_some()
+                    && entry.connection_epoch.as_ref() == connection_epoch
+            })
             .count();
         let mut pending_spawn_monitors = Vec::new();
         pending_spawn_monitors
@@ -12362,7 +12338,11 @@ impl Scheduler {
             state
                 .pending_dist_spawn_monitors
                 .iter()
-                .filter(|entry| entry.peer_node == node)
+                .filter(|entry| {
+                    entry.peer_node == node
+                        && connection_epoch.is_some()
+                        && entry.connection_epoch.as_ref() == connection_epoch
+                })
                 .cloned(),
         );
         let pending_monitor_count = state
@@ -12430,7 +12410,7 @@ impl Scheduler {
         let spawn_cleanups = self
             .kernel
             .state()
-            .take_selected_dist_spawn_cleanups_for_node(&node)?;
+            .take_selected_dist_spawn_cleanups_for_connection(&node, connection_epoch)?;
         Ok(crate::io::PendingSelectedNodeDownFanout {
             node,
             cause,
@@ -12641,6 +12621,16 @@ impl Scheduler {
             } => connection_links,
             _ => unreachable!("selected node-down service requires its retained FIFO head"),
         };
+        let connection_epoch = match &event {
+            DistEvent::NodeDown {
+                connection_epoch, ..
+            }
+            | DistEvent::NodeDownShard {
+                connection_epoch, ..
+            } => connection_epoch.as_ref(),
+            DistEvent::MonitorNodeConnectFailed { .. } => None,
+            _ => unreachable!("node-down retains its exact connection source"),
+        };
         let monitor_only = matches!(&event, DistEvent::MonitorNodeConnectFailed { .. });
         let mut pending = match self.io.pending_selected_nodedown.take() {
             Some(pending) => {
@@ -12680,6 +12670,7 @@ impl Scheduler {
                 notify_node_observers,
                 primary,
                 connection_links,
+                connection_epoch,
             ) {
                 Ok(pending) => pending,
                 Err(()) => return Err(event),
@@ -12955,6 +12946,7 @@ impl Scheduler {
             } else {
                 destination.push(DistEvent::NodeDownShard {
                     node: pending.node.clone(),
+                    connection_epoch: connection_epoch.cloned(),
                     cause: pending.cause,
                     is_hidden: pending.is_hidden,
                     notify_node_observers: pending.notify_node_observers,
@@ -18259,6 +18251,86 @@ mod resident_locality_tests {
     use super::*;
 
     #[test]
+    fn node_down_captures_only_original_connection_spawn_requests() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("qualified test VM clock");
+        let requester = scheduler.test_admit_resident(SpawnOpts::default());
+        let node = NodeName::parse("replaced@host").unwrap();
+        let connect = || {
+            scheduler
+                .vm_identity_domain()
+                .prepare_node_entry(node.as_atom().clone())
+                .unwrap()
+                .commit_pending()
+                .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
+                .unwrap()
+        };
+        let original = connect();
+        let replacement = connect();
+        let old_ref = scheduler
+            .vm_identity_domain()
+            .mint_ref([714, 0, 0])
+            .unwrap();
+        let new_ref = scheduler
+            .vm_identity_domain()
+            .mint_ref([715, 0, 0])
+            .unwrap();
+        let cold_ref = scheduler
+            .vm_identity_domain()
+            .mint_ref([716, 0, 0])
+            .unwrap();
+        scheduler
+            .test_with_resident_mut_preserving_membership(&requester, |process| {
+                for (request_ref, connection_epoch) in [
+                    (old_ref.clone(), Some(original.epoch())),
+                    (new_ref.clone(), Some(replacement.epoch())),
+                    (cold_ref.clone(), None),
+                ] {
+                    process.rare_mut().dist_spawn_reply_state.insert(
+                        request_ref,
+                        dreamvm_process::DistSpawnReplyState {
+                            peer_node: node.clone(),
+                            connection_epoch,
+                            reply_tag: OwnedTerm::portable_atom(Atom::known("spawn_reply")),
+                            no_smsg: true,
+                            no_emsg: false,
+                            link: false,
+                            monitor: true,
+                            monitor_tag: None,
+                        },
+                    );
+                }
+            })
+            .unwrap();
+        let epoch = original.epoch();
+        let pending = scheduler
+            .prepare_selected_nodedown_fanout(
+                node,
+                dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+                false,
+                false,
+                true,
+                &[],
+                Some(&epoch),
+            )
+            .unwrap();
+        assert_eq!(pending.pending_spawn_replies.len(), 1);
+        assert_eq!(pending.pending_spawn_replies[0].request_ref, old_ref);
+        assert_eq!(
+            scheduler.test_with_resident(&requester, |process| process
+                .rare_opt()
+                .unwrap()
+                .dist_spawn_reply_state
+                .len()),
+            Some(3)
+        );
+        assert_ne!(epoch, replacement.epoch());
+    }
+
+    #[test]
     fn completed_node_down_releases_fifo_before_later_spawn_reply() {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
@@ -18273,7 +18345,7 @@ mod resident_locality_tests {
             .unwrap();
         let cause = dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed;
         let pending = scheduler
-            .prepare_selected_nodedown_fanout(node.clone(), cause, false, false, true, &[])
+            .prepare_selected_nodedown_fanout(node.clone(), cause, false, false, true, &[], None)
             .unwrap();
         scheduler.io.pending_selected_nodedown = Some(pending);
         scheduler
@@ -18282,6 +18354,7 @@ mod resident_locality_tests {
                     request_ref.clone(),
                     dreamvm_process::DistSpawnReplyState {
                         peer_node: node.clone(),
+                        connection_epoch: None,
                         reply_tag: OwnedTerm::portable_atom(Atom::known("spawn_reply")),
                         no_smsg: true,
                         no_emsg: false,
@@ -18295,6 +18368,7 @@ mod resident_locality_tests {
         let inbox = scheduler.dist_inbox_sender();
         inbox.push(DistEvent::NodeDown {
             node,
+            connection_epoch: None,
             cause,
             is_hidden: false,
             notify_node_observers: false,

@@ -375,6 +375,17 @@ impl PartialEq for VmNodeConnectionEpoch {
     }
 }
 impl Eq for VmNodeConnectionEpoch {}
+impl std::hash::Hash for VmNodeConnectionEpoch {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // The retained directory makes this opaque equality identity stable.
+        // The pointer is hashed only, never reconstructed or dereferenced.
+        std::hash::Hash::hash(&Arc::as_ptr(&self.directory), state);
+        std::hash::Hash::hash(&self.slot, state);
+        std::hash::Hash::hash(&self.generation, state);
+        std::hash::Hash::hash(&self.serial, state);
+    }
+}
+
 impl std::fmt::Debug for VmNodeConnectionEpoch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmNodeConnectionEpoch")

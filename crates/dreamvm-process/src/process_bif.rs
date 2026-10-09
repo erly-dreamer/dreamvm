@@ -1435,6 +1435,7 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
                 reference.clone(),
                 crate::DistSpawnCleanupState {
                     peer_node: reply_state.peer_node,
+                    connection_epoch: reply_state.connection_epoch,
                     link: reply_state.link,
                     monitor: reply_state.monitor,
                     abandoned: true,
@@ -2907,6 +2908,7 @@ mod selected_spawn_abandon_tests {
             request_ref.clone(),
             crate::DistSpawnReplyState {
                 peer_node: erly_symbols::NodeName::parse("peer@host").expect("peer name"),
+                connection_epoch: None,
                 reply_tag: dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
                     "spawn_reply",
                 )),

@@ -913,6 +913,7 @@ mod tests {
             scheduler
                 .dist_inbox_sender()
                 .push(dreamvm_resources::DistEvent::NodeDown {
+                    connection_epoch: None,
                     node: peer.clone(),
                     cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                     is_hidden: false,
@@ -929,6 +930,7 @@ mod tests {
         set.schedulers[2]
             .dist_inbox_sender()
             .push(dreamvm_resources::DistEvent::NodeDown {
+                connection_epoch: None,
                 node: peer.clone(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 is_hidden: false,

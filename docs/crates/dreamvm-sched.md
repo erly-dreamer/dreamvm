@@ -3375,8 +3375,12 @@ rebuilding a wire string. Captured distributed-spawn requests retain that same
 fanout until their exact cleanup terminals settle. Once the captured cohort is
 complete, the original FIFO head retires. Later requests are not included in a
 terminal node-name rescan, because their replies may be queued behind that head.
-Connection replacement still requires qualifying the initial request cohort to
-the original connection's source era rather than a later node-name snapshot.
+The initial spawn-request and pending spawn-monitor cohort is qualified by the
+original connection's opaque directory, entry generation, and nonwrapping
+serial. Requester reply and late-cleanup holders preserve that once-bound stamp;
+unbound cold requests and replacement-connection requests are not old-connection
+cleanup. The outbound head checks its original stamp before preparation and
+commit, while the transport's original frame owner still guards publication.
 
 An inbound distribution link advances through the same one-front discipline.
 The scheduler reserves its `noproc` response before preparing the target's

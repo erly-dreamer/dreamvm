@@ -1787,8 +1787,14 @@ and ordinary node-down processing resolves the remote link or monitor. The
 default budget is 4,096 entries and runtime assembly may select a smaller
 checked non-zero value before work begins. In a scheduler set, the reconnect
 fence remains armed until every scheduler home has applied its node-down shard.
-Applying node-down always retires pending reply ownership, even when atom
-admission prevents DREAM from constructing the local `noconnection` message.
+Applying node-down retires the disconnected connection's captured pending reply
+ownership, even when atom admission prevents constructing the local
+`noconnection` message. Pending request, requester reply, confirmed monitor,
+and late-cleanup holders preserve one optional connection epoch. Connected
+admission captures it once; a cold request binds at its first live connection.
+The opaque token retains the original identity directory, entry generation,
+and nonwrapping connection serial, without owning a controller. Replacement
+and still-unbound requests are not claimed by the older connection's cleanup.
 Pending reply ownership stays with its requester on the admission scheduler.
 The reconnect fence remains armed until every scheduler home has observed
 node-down, closing the ordering window between distribution ingress and the

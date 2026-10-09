@@ -5132,6 +5132,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_creation_replacement_retains_old_epoch_cleanup_without_relationships() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let name = "epoch-replacement@localhost";
+        let (peer, original_remote) = attach_test_peer(&mut node, name, 39).await;
+        let original_epoch = node.pool.get(&peer).unwrap().node_entry.epoch();
+        let (_, replacement_remote) = attach_test_peer(&mut node, name, 39).await;
+        let replacement_epoch = node.pool.get(&peer).unwrap().node_entry.epoch();
+        assert_ne!(original_epoch, replacement_epoch);
+        let (sender, receiver) = DistInbox::new_in_domain(node.identity_domain.clone());
+        node.drain_pending_restart_fanouts(&sender).unwrap();
+        let events = receiver.drain();
+        let [
+            DistEvent::NodeDown {
+                node: departed,
+                connection_epoch: Some(epoch),
+                notify_node_observers,
+                link_pairs,
+                local_monitors,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("the displaced controller retains exactly its cleanup: {events:?}");
+        };
+        assert_eq!(departed, &peer);
+        assert_eq!(epoch, &original_epoch);
+        assert_ne!(epoch, &replacement_epoch);
+        assert!(!notify_node_observers);
+        assert!(link_pairs.is_empty());
+        assert!(local_monitors.is_empty());
+        assert!(node.pending_restart_fanouts.is_empty());
+        assert_eq!(
+            node.pool.get(&peer).unwrap().node_entry.epoch(),
+            replacement_epoch
+        );
+        drop((original_remote, replacement_remote));
+    }
+
+    #[tokio::test]
     async fn foreign_distribution_inbox_refuses_before_pending_nodeup() {
         let at = atom_table();
         let mut node = dream_node(&at);

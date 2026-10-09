@@ -1465,8 +1465,12 @@ pub struct Scheduler {
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
-        let _accounting = self.env.vm_registries.memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System).enter();
+        let _accounting = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
         fn retain_first_panic(
             result: std::thread::Result<()>,
             first: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -2241,7 +2245,8 @@ impl Scheduler {
         // (the workspace shipped a broken .beam fixture); fail-fast at
         // construction so the daemon / tests crash loud rather than silently
         // degrading at the first application:start.
-        let support_modules = vm_registries.memory_accounting
+        let support_modules = vm_registries
+            .memory_accounting
             .context(dreamvm_alloc::AllocationCategory::Code)
             .with_scope(|| controllers::fixtures::preload_dream_fixtures(&bif_table));
 
@@ -5631,6 +5636,18 @@ impl Scheduler {
     pub fn register_name(&mut self, name: AtomIndex, pid: DreamPid) -> Result<(), NameRegError> {
         self.kernel
             .with_resident_ops(|residents| residents.register_name(name, pid))
+    }
+
+    /// Bind an original distributed-spawn request to its selected live connection.
+    #[doc(hidden)]
+    pub fn bind_selected_dist_spawn_connection_epoch(
+        &mut self,
+        requester: &DreamPid,
+        request_ref: &DreamRef,
+        epoch: &dreamvm_term::VmNodeConnectionEpoch,
+    ) -> crate::SelectedDistSpawnConnectionBinding {
+        self.kernel
+            .bind_selected_dist_spawn_connection_epoch(requester, request_ref, epoch)
     }
 
     /// Clone the distribution-inbox sender.
@@ -14105,6 +14122,7 @@ mod tests {
         );
         assert!(outcomes.lock().expect("outcome lock").is_empty());
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: None,
             node: erly_symbols::NodeName::parse("remote@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
@@ -15127,6 +15145,7 @@ mod tests {
 
         // Now the hidden peer goes down. Same filtering applies.
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: None,
             is_hidden: true,
             node: erly_symbols::NodeName::parse("hidden@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
@@ -15196,6 +15215,7 @@ mod tests {
         // subscriber sees every nodedown regardless of node, so the one mailbox
         // ends with two messages we can contrast directly.
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: None,
             is_hidden: false,
             node: erly_symbols::NodeName::parse("forced@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
@@ -15204,6 +15224,7 @@ mod tests {
             local_monitors: vec![],
         });
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: None,
             is_hidden: false,
             node: erly_symbols::NodeName::parse("dropped@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
@@ -15347,6 +15368,7 @@ mod tests {
             })
             .unwrap();
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: None,
             is_hidden: false,
             node: erly_symbols::NodeName::parse("gone@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
@@ -15483,6 +15505,7 @@ mod tests {
             .commit_off_vm_channel_call(admission, payload);
 
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            connection_epoch: None,
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,

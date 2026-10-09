@@ -186,6 +186,7 @@ fn inbound_name_monitor_disconnect_before_bind_cancels_worker_target() {
         peer_node: peer.clone(),
     });
     ingress.push(DistEvent::NodeDown {
+        connection_epoch: None,
         node: peer,
         cause: DistInboxNodeDownCause::ConnectionClosed,
         is_hidden: false,

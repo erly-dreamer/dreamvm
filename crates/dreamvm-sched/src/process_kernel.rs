@@ -9072,6 +9072,18 @@ pub(crate) enum SelectedInboundRelationshipPublication {
     Retry,
 }
 
+/// Binding of the original request to one exact live connection.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedDistSpawnConnectionBinding {
+    /// The existing request now retains this connection, or was already bound to it.
+    Bound,
+    /// The original requester or request has already retired.
+    Retired,
+    /// A different original connection was already selected.
+    Changed,
+}
+
 /// Result of one selected initiator-side distributed-spawn reply.
 #[cfg(feature = "beam")]
 pub(crate) enum SelectedDistSpawnReplyPublication {
@@ -15910,8 +15922,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ResidentStatelessBifFailure::TerminalInstall,
             );
         }
+        let connection_epoch = self
+            .context
+            .state
+            .identity_domain()
+            .connected_node_epoch(target_node.as_atom());
         let reply_state = dreamvm_process::DistSpawnReplyState {
             peer_node: target_node.clone(),
+            connection_epoch: connection_epoch.clone(),
             reply_tag,
             no_smsg,
             no_emsg,
@@ -15921,6 +15939,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let request = dreamvm_process::PendingDistSpawnRequest {
             target_node,
+            connection_epoch,
             from,
             group_leader,
             module,
@@ -62417,17 +62436,6 @@ impl ProcessKernel {
                 ))
             })
             .flatten();
-        let diagnose = std::env::var_os("DREAM_R5_RPC_FRONTIER").is_some() && {
-            static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
-        };
-        if diagnose {
-            eprintln!(
-                "R5_RPC down_qualification target={target:?} request={ref_:?} origin={:?} wire={from:?}",
-                origin.as_ref().map(|(origin, _)| origin)
-            );
-        }
-
         let Some((origin, tagged)) = origin else {
             return SelectedInboundMonitorExitPublication::Settled {
                 retirement_incident: false,
@@ -62452,19 +62460,7 @@ impl ProcessKernel {
                 };
             }
         };
-        let outcome =
-            self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged);
-        if diagnose {
-            let disposition = match &outcome {
-                SelectedInboundMonitorExitPublication::Settled { .. } => "settled",
-                SelectedInboundMonitorExitPublication::Retry => "retry",
-                SelectedInboundMonitorExitPublication::Fatal { .. } => "fatal",
-            };
-            eprintln!(
-                "R5_RPC down_publication target={target:?} request={ref_:?} outcome={disposition}"
-            );
-        }
-        outcome
+        self.publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged)
     }
 
     /// Complete one monitor that was still waiting for distribution
@@ -64958,6 +64954,62 @@ impl ProcessKernel {
         }
     }
 
+    /// Bind one admitted request once, before any outbound phase advances.
+    #[cfg(feature = "beam")]
+    #[doc(hidden)]
+    pub fn bind_selected_dist_spawn_connection_epoch(
+        &mut self,
+        requester: &DreamPid,
+        request_ref: &DreamRef,
+        epoch: &dreamvm_term::VmNodeConnectionEpoch,
+    ) -> SelectedDistSpawnConnectionBinding {
+        use SelectedDistSpawnConnectionBinding as Binding;
+        if self
+            .state
+            .pending_dist_spawn_requests
+            .iter()
+            .any(|request| {
+                &request.from == requester
+                    && &request.request_ref == request_ref
+                    && request
+                        .connection_epoch
+                        .as_ref()
+                        .is_some_and(|original| original != epoch)
+            })
+        {
+            return Binding::Changed;
+        }
+        let binding = self
+            .with_resident_mut(requester, |process| {
+                let Some(state) = process
+                    .rare_opt_mut()
+                    .and_then(|rare| rare.dist_spawn_reply_state.get_mut(request_ref))
+                else {
+                    return Binding::Retired;
+                };
+                match state.connection_epoch.as_ref() {
+                    Some(original) if original != epoch => Binding::Changed,
+                    Some(_) => Binding::Bound,
+                    None => {
+                        state.connection_epoch = Some(epoch.clone());
+                        Binding::Bound
+                    }
+                }
+            })
+            .unwrap_or(Binding::Retired);
+        if binding == Binding::Bound {
+            for request in &mut self.state.pending_dist_spawn_requests {
+                if &request.from == requester
+                    && &request.request_ref == request_ref
+                    && request.connection_epoch.is_none()
+                {
+                    request.connection_epoch = Some(epoch.clone());
+                }
+            }
+        }
+        binding
+    }
+
     /// Apply one initiator-side distributed-spawn reply under its requester.
     ///
     /// The exact reply state remains installed while every destination,
@@ -65028,6 +65080,7 @@ impl ProcessKernel {
             }
             let dreamvm_process::DistSpawnCleanupState {
                 peer_node,
+                connection_epoch: _,
                 link,
                 monitor: _,
                 abandoned,
@@ -65174,6 +65227,7 @@ impl ProcessKernel {
             };
             let dreamvm_process::DistSpawnReplyState {
                 peer_node,
+                connection_epoch,
                 reply_tag,
                 no_smsg: _,
                 no_emsg: _,
@@ -65212,6 +65266,7 @@ impl ProcessKernel {
                     self.state.pending_dist_spawn_monitors.push(
                         dreamvm_process::PendingDistSpawnMonitor {
                             peer_node,
+                            connection_epoch,
                             watcher: requester.clone(),
                             child: child.clone(),
                             ref_: request_ref.clone(),
@@ -65310,6 +65365,7 @@ impl ProcessKernel {
                 };
                 let dreamvm_process::DistSpawnReplyState {
                     peer_node,
+                    connection_epoch,
                     reply_tag,
                     no_smsg,
                     no_emsg,
@@ -65368,6 +65424,7 @@ impl ProcessKernel {
                                 request_ref.clone(),
                                 dreamvm_process::DistSpawnReplyState {
                                     peer_node,
+                                    connection_epoch,
                                     reply_tag,
                                     no_smsg,
                                     no_emsg,
@@ -65438,6 +65495,7 @@ impl ProcessKernel {
                                 request_ref.clone(),
                                 dreamvm_process::DistSpawnReplyState {
                                     peer_node,
+                                    connection_epoch,
                                     reply_tag,
                                     no_smsg,
                                     no_emsg,
@@ -65483,6 +65541,7 @@ impl ProcessKernel {
                     }
                     dreamvm_process::PendingDistSpawnMonitor {
                         peer_node,
+                        connection_epoch,
                         watcher: requester.clone(),
                         child: child.clone(),
                         ref_: request_ref.clone(),

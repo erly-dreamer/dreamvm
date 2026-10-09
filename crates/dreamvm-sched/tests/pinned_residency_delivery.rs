@@ -84,6 +84,7 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
+                connection_epoch: None,
                 peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag,
                 no_smsg: false,

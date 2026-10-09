@@ -162,7 +162,8 @@ pub use process_kernel::{
 #[cfg(feature = "beam")]
 #[doc(hidden)]
 pub use process_kernel::{
-    SelectedFileDeviceMailboxTakeFailure, SelectedFileDeviceReceiveSettlement,
+    SelectedDistSpawnConnectionBinding, SelectedFileDeviceMailboxTakeFailure,
+    SelectedFileDeviceReceiveSettlement,
 };
 
 #[doc(hidden)]

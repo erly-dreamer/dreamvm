@@ -1552,6 +1552,8 @@ impl SelectedDistSpawnReplyAdmission {
 pub struct PendingDistSpawnRequest {
     /// The target node name (e.g. `"node@host"`). Resolved at drain time.
     pub target_node: NodeName,
+    /// Exact original connection, bound once when a live peer is selected.
+    pub connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     /// The calling process pid (the spawner). The target node sends the
     /// `DOP_SPAWN_REPLY` back to this pid; it is also set as the `from` field
     /// in the request so the spawned process inherits the correct parent.
@@ -1589,6 +1591,7 @@ impl PendingDistSpawnRequest {
     fn assert_detached_root_contract(&self) {
         let Self {
             target_node,
+            connection_epoch,
             from,
             group_leader,
             module,
@@ -1599,6 +1602,7 @@ impl PendingDistSpawnRequest {
             options,
         } = self;
         let _: &NodeName = target_node;
+        let _: &Option<dreamvm_term::VmNodeConnectionEpoch> = connection_epoch;
         let _: &Pid = from;
         let _: &Pid = group_leader;
         let _: &erly_symbols::Atom = module;
@@ -1648,6 +1652,8 @@ pub struct PendingDistSpawnLink {
 pub struct PendingDistSpawnMonitor {
     /// Remote peer that owns the spawned child.
     pub peer_node: NodeName,
+    /// Original connection whose successful reply installs this monitor.
+    pub connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     /// Local process that issued the spawn request and watches the child.
     pub watcher: Pid,
     /// Remote child returned by the successful spawn reply.
@@ -1668,11 +1674,13 @@ impl PendingDistSpawnMonitor {
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
+            connection_epoch,
             watcher,
             child,
             ref_,
         } = self;
         let _: &NodeName = peer_node;
+        let _: &Option<dreamvm_term::VmNodeConnectionEpoch> = connection_epoch;
         let _: &Pid = watcher;
         let _: &Pid = child;
         let _: &DreamRef = ref_;
@@ -1785,6 +1793,8 @@ impl PendingDistSpawnLink {
 pub struct DistSpawnCleanupState {
     /// Peer that owns the possible child and pending relationship.
     pub peer_node: NodeName,
+    /// Exact original connection, bound once when a live peer is selected.
+    pub connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     /// Whether a successful reply confirms a target-side link.
     pub link: bool,
     /// Whether a successful reply confirms a target-side monitor.
@@ -1804,12 +1814,14 @@ impl DistSpawnCleanupState {
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
+            connection_epoch,
             link,
             monitor,
             abandoned,
             exit_reason,
         } = self;
         let _: &NodeName = peer_node;
+        let _: &Option<dreamvm_term::VmNodeConnectionEpoch> = connection_epoch;
         let _: &bool = link;
         let _: &bool = monitor;
         let _: &bool = abandoned;
@@ -2014,6 +2026,8 @@ impl Default for DistSpawnCleanupRegistry {
 pub struct DistSpawnReplyState {
     /// Peer node the request was sent to; retained for exit/disconnect cleanup.
     pub peer_node: NodeName,
+    /// Exact original connection, bound once when a live peer is selected.
+    pub connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
 
     /// Move-only selected reply tag retained by the exact requester.
     pub reply_tag: dreamvm_term::OwnedTerm,
@@ -2042,6 +2056,7 @@ impl DistSpawnReplyState {
     pub(crate) fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
+            connection_epoch,
             reply_tag,
             no_smsg,
             no_emsg,
@@ -2050,6 +2065,7 @@ impl DistSpawnReplyState {
             monitor_tag,
         } = self;
         let _: &NodeName = peer_node;
+        let _: &Option<dreamvm_term::VmNodeConnectionEpoch> = connection_epoch;
 
         let _: &dreamvm_term::OwnedTerm = reply_tag;
         let _: &bool = no_smsg;
@@ -4504,6 +4520,7 @@ struct SelectedOwnerExitSnapshot {
 struct SelectedOwnerExitDistSpawnReplySnapshot {
     request_ref: DreamRef,
     peer_node: NodeName,
+    connection_epoch: Option<dreamvm_term::VmNodeConnectionEpoch>,
     link: bool,
     monitor: bool,
     unsent: bool,
@@ -5311,6 +5328,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     |(request_ref, state)| SelectedOwnerExitDistSpawnReplySnapshot {
                         request_ref: request_ref.clone(),
                         peer_node: state.peer_node.clone(),
+                        connection_epoch: state.connection_epoch.clone(),
                         link: state.link,
                         monitor: state.monitor,
                         unsent: pending_dist_spawn_request_refs.contains(request_ref),
@@ -5595,6 +5613,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 let cleanup = if needs_cleanup && kind != SelectedOwnerExitReasonKind::Abnormal {
                     Some(DistSpawnCleanupState {
                         peer_node: reply.peer_node.clone(),
+                        connection_epoch: reply.connection_epoch.clone(),
                         link: reply.link,
                         monitor: reply.monitor,
                         abandoned: false,
@@ -6112,6 +6131,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         debug_assert!(reply.cleanup.is_none());
                         reply.cleanup = Some(DistSpawnCleanupState {
                             peer_node: reply.snapshot.peer_node.clone(),
+                            connection_epoch: reply.snapshot.connection_epoch.clone(),
                             link: reply.snapshot.link,
                             monitor: reply.snapshot.monitor,
                             abandoned: false,
@@ -8943,6 +8963,30 @@ impl ProcessState {
         &self,
         node: &NodeName,
     ) -> Result<Vec<Option<DistSpawnCleanupState>>, ()> {
+        self.take_selected_dist_spawn_cleanups_matching(node, |_| true)
+    }
+
+    /// Claim only cleanup attributed to the original disconnected connection.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "source storage refusal retains the original cleanup registry"
+    )]
+    pub fn take_selected_dist_spawn_cleanups_for_connection(
+        &self,
+        node: &NodeName,
+        epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
+    ) -> Result<Vec<Option<DistSpawnCleanupState>>, ()> {
+        self.take_selected_dist_spawn_cleanups_matching(node, |state| {
+            epoch.is_some() && state.connection_epoch.as_ref() == epoch
+        })
+    }
+
+    fn take_selected_dist_spawn_cleanups_matching(
+        &self,
+        node: &NodeName,
+        matches: impl Fn(&DistSpawnCleanupState) -> bool,
+    ) -> Result<Vec<Option<DistSpawnCleanupState>>, ()> {
         let scheduler_home = self.scheduler_home().unwrap_or(0);
         let mut registry = self
             .dist_spawn_cleanup
@@ -8955,7 +8999,7 @@ impl ProcessState {
         let count = registry
             .entries
             .values()
-            .filter(|state| &state.peer_node == node)
+            .filter(|state| &state.peer_node == node && matches(state))
             .count();
         let mut keys = Vec::new();
         keys.try_reserve_exact(count).map_err(|_| ())?;
@@ -8963,7 +9007,7 @@ impl ProcessState {
             registry
                 .entries
                 .iter()
-                .filter(|(_, state)| &state.peer_node == node)
+                .filter(|(_, state)| &state.peer_node == node && matches(state))
                 .map(|(key, _)| key.clone()),
         );
         let mut cleanups = Vec::new();
@@ -17282,6 +17326,7 @@ mod selected_tests {
     ) -> PendingDistSpawnRequest {
         PendingDistSpawnRequest {
             target_node,
+            connection_epoch: None,
             from: from.clone(),
             group_leader: from,
             module: Atom::known("erlang"),
@@ -17397,6 +17442,7 @@ mod selected_tests {
                 cleanup_ref,
                 DistSpawnCleanupState {
                     peer_node: node,
+                    connection_epoch: None,
                     link: true,
                     monitor: true,
                     abandoned: false,
