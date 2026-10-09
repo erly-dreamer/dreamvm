@@ -70,6 +70,10 @@ pub(crate) enum PendingSpawnActivationFailpoint {
     AfterDirectoryActivation,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "node-up preparation transfers its retained plan directly without another allocation"
+)]
 enum SelectedNodeUpPlanPreparation {
     Ready(PreparedTermBuildPlan),
     Retry,

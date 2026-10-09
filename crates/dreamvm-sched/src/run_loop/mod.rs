@@ -939,6 +939,10 @@ impl PendingEmulatorErrorReport {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "post-slot exception transfer retains its original report and result owners without another allocation"
+)]
 pub(crate) enum PostBeamSlotEffect {
     None,
     ApplyResult {

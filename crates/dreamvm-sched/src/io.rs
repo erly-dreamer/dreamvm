@@ -283,6 +283,10 @@ pub(crate) struct PendingSelectedNativeApplyFun {
     pub(crate) route: ApplyResultRoute,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the native apply FIFO head retains its original argument plan and result route across refusal"
+)]
 pub(crate) enum PendingSelectedNativeApplyFunState {
     Source(SelectedNativeApplyFunSource),
     Build {
@@ -311,6 +315,10 @@ pub(crate) struct PendingSelectedApplyMfa {
     pub(crate) route: ApplyResultRoute,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the MFA apply FIFO head retains its original argument plan and result route across refusal"
+)]
 pub(crate) enum PendingSelectedApplyMfaState {
     Source(SelectedApplyMfaSource),
     Build {

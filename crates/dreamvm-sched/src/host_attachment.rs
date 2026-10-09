@@ -104,6 +104,10 @@ pub(crate) struct PendingSelectedRustHostSend {
 }
 
 /// Preparation state for one callback-requested selected hosted exit.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "hosted-exit phases transfer the original source and retained build plan without another allocation"
+)]
 pub(crate) enum PendingSelectedHostedExitState {
     Source(dreamvm_node_substrate::SelectedHostedExitSource),
     Build {

@@ -2331,6 +2331,10 @@ pub(crate) struct RustHostRootInventory<'roots> {
 }
 
 /// Result of one Rust-host-owned destination-plan build.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "precommit refusal returns the original owned sources and plan without another fallible allocation"
+)]
 pub(crate) enum RustHostOwnedBuildOutcome {
     Ready {
         source: dreamvm_term::OwnedTerm,

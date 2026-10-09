@@ -266,6 +266,10 @@ pub(crate) enum SelectedOffVmCallDrive {
     PhaseAdvanced,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "off-VM call refusal retains the exact source and build plan without allocating a new holder"
+)]
 enum PendingSelectedOffVmCallState {
     Semantic(OffVmCallSource),
     Build {
@@ -329,6 +333,10 @@ struct PendingSelectedNativeStartup {
     ticket: Arc<crate::spawn_child::StartupCloseTicket>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the FIFO send head moves its original build state across retry without another allocation"
+)]
 enum PendingSelectedOffVmSendState {
     Semantic(SelectedHostSendSource),
     Build {
@@ -558,6 +566,10 @@ pub(crate) enum RunningResidentMaterialization<Request, Failure> {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a refused resident build returns the original move-only plan without allocating"
+)]
 enum RunningResidentOnceBuild {
     Built {
         built: dreamvm_gc::ProcessBuiltTerm,
@@ -1121,6 +1133,10 @@ pub(crate) enum RustHostSelectedExitDrive {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "host publication transfers the exact source or unfinished plan into its existing preflight holder"
+)]
 enum EitherRustHostSource {
     Build {
         owned: Vec<dreamvm_term::OwnedTerm>,
@@ -1195,6 +1211,10 @@ enum RustHostSourceBuildPass {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "exit-build refusal returns the original source cohort and plan without another allocation"
+)]
 enum RustHostExitSourceBuildPass {
     Ready {
         source: OwnedTerm,
@@ -1219,6 +1239,10 @@ enum RunningNativeEncodeBuild {
 
 /// One bounded selected fiber Eval argument-build pass.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fiber eval refusal returns its complete admitted argument holder without allocating"
+)]
 pub(crate) enum RunningResidentFiberEvalSettlement {
     /// Every argument is a canonical owner and may cross the postlease gate.
     Ready(crate::task::PreparedResidentFiberEval),
@@ -1312,6 +1336,10 @@ enum PreparedSelectedReplyDemonitor {
 
 /// One bounded selected fiber timer-arm pass.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "timer admission refusal retains its original payload and plan without allocating"
+)]
 pub(crate) enum RunningResidentFiberTimerSettlement {
     /// The canonical payload was committed to the wheel.
     Ready(dreamvm_process::FiberDeliver),
@@ -56865,6 +56893,10 @@ struct SelectedPortControlSend {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "port-control message preparation retains the original reply plan across retry without allocating a holder"
+)]
 enum SelectedPortControlSendPhase {
     Reply,
     Building {
