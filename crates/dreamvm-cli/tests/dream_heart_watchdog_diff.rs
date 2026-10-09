@@ -308,14 +308,15 @@ fn heart_command_round_trip_matches_otp() {
         dream, otp,
         "heart's command round trip must reach the running watchdog"
     );
-    // A swallowed reply shows up as a node that answers correctly on the runs
-    // that complete and hangs on one that does not, so bound the wall clock
-    // against the watchdog's default 60-second beat timeout.
+    // This measures the complete child lifetime, including init:stop after
+    // the replies above. Bound that lifetime against the watchdog's default
+    // 60-second beat timeout without attributing a late exit to get_cmd.
     let bound = (otp_elapsed * 4).max(Duration::from_secs(25));
     assert!(
         dream_elapsed < bound,
-        "the command round trip took {dream_elapsed:?} against OTP's {otp_elapsed:?}; \
-         a reply the watchdog never answered leaves the node blocked in get_cmd/0"
+        "the command-and-shutdown probe took {dream_elapsed:?} against OTP's \
+         {otp_elapsed:?}; watchdog replies match, so inspect command timing \
+         and init:stop completion"
     );
 }
 
