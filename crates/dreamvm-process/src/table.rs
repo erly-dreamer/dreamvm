@@ -6957,12 +6957,12 @@ impl ProcessState {
                     ))
                 }))
             }
-            Ok(_) => self
-                .prepare_selected_owner_exit_publication_route(target, false)
+            Ok(route) => self
+                .prepare_selected_resolved_publication_route(route, false)
                 .map(|route| {
-                    route.map(|route| {
-                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
-                    })
+                    Some(PreparedResidentDeliveryRoute(
+                        PreparedResidentDeliveryTarget::Routed(route),
+                    ))
                 })
                 .map_err(|_| ()),
             Err(
@@ -6988,12 +6988,12 @@ impl ProcessState {
                     ))
                 }))
             }
-            Ok(_) => self
-                .prepare_selected_owner_exit_publication_route(target, false)
+            Ok(route) => self
+                .prepare_selected_resolved_publication_route(route, false)
                 .map(|route| {
-                    route.map(|route| {
-                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
-                    })
+                    Some(PreparedResidentDeliveryRoute(
+                        PreparedResidentDeliveryTarget::Routed(route),
+                    ))
                 }),
             Err(
                 crate::PidMigrationError::ForeignPid
@@ -7028,12 +7028,12 @@ impl ProcessState {
                     ))
                 }))
             }
-            Ok(_) => self
-                .prepare_selected_owner_exit_publication_route(target, true)
+            Ok(route) => self
+                .prepare_selected_resolved_publication_route(route, true)
                 .map(|route| {
-                    route.map(|route| {
-                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
-                    })
+                    Some(PreparedResidentDeliveryRoute(
+                        PreparedResidentDeliveryTarget::Routed(route),
+                    ))
                 })
                 .map_err(|_| ()),
             Err(
@@ -7223,6 +7223,17 @@ impl ProcessState {
             }
             Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
         };
+        self.prepare_selected_resolved_publication_route(route, transferable)
+            .map(Some)
+    }
+
+    // Reuse the coherent route observation and its generation pin. Opening
+    // ingress below still revalidates the exact cell and epoch before admission.
+    fn prepare_selected_resolved_publication_route(
+        &self,
+        route: ResolvedPidRoute,
+        transferable: bool,
+    ) -> Result<SelectedOwnerExitPublicationRoute, SelectedOwnerExitRoutePrepareError> {
         let storage = crate::inbox::PreparedArrivalOwnerClaimStorage::try_new()
             .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
         let action = crate::PreparedArrivalOwnerAction::new(route.clone());
@@ -7269,7 +7280,7 @@ impl ProcessState {
         let producer = ingress_route
             .open_arrival_ingress()
             .map_err(|_| SelectedOwnerExitRoutePrepareError::Unavailable)?;
-        Ok(Some(SelectedOwnerExitPublicationRoute { producer, wake }))
+        Ok(SelectedOwnerExitPublicationRoute { producer, wake })
     }
 
     fn prepare_selected_owner_exit_suspend_release(
