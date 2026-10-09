@@ -106,6 +106,8 @@ unused gift for a dead heir remain in the existing postlease retirement cohort.
 ETS transaction and uses the table-dialect compiler without resolving a table.
 The table compiler keeps sparse numeric variable labels in one sorted compact
 slot map shared by head binding, guard and body references, and evaluation.
+The `$$` result enumerates compact slots in that order; numeric-label
+references resolve the original label rather than treating it as a slot.
 Per-clause binding generations prevent a previous clause from satisfying an
 unbound reference in the next one.
 The completed program is retained in the canonical magic-reference payload;

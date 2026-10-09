@@ -4309,6 +4309,14 @@ impl SelectedTraceMatchEvaluationWorkspace {
         self.bindings.len()
     }
 
+    /// Resolve one compact binding ordinal for the ordered `$$` result.
+    /// ETS labels may be sparse; an ordinal is not the original numeric label.
+    /// Trace bindings retain their existing dense numeric ordering.
+    #[must_use]
+    pub fn variable_input_path_at_slot(&self, slot: usize) -> Option<SelectedTraceInputPathId> {
+        self.bindings.get(slot).copied().flatten()
+    }
+
     /// Resolve one variable slot to its exact input path for the current
     /// clause. OTP accepts the canonical `$0` spelling as variable zero.
     #[must_use]
@@ -6587,6 +6595,14 @@ mod tests {
         let mut evaluation = SelectedTraceMatchEvaluationWorkspace::new_ets_select(program);
         let mut work = 0;
         let guard = next_semantic(&mut evaluation, &mut work);
+        assert_eq!(evaluation.variable_slot_count(), 1);
+        assert!(evaluation.variable_input_path(LABEL).is_some());
+        assert!(evaluation.variable_input_path(0).is_none());
+        assert_eq!(
+            evaluation.variable_input_path_at_slot(0),
+            evaluation.variable_input_path(LABEL)
+        );
+        assert!(evaluation.variable_input_path_at_slot(1).is_none());
         let guard_recipe = match guard.operation() {
             SelectedTraceSemanticOperation::EvaluateGuard { recipe } => recipe,
             _ => panic!("expected guard over the sparse variable"),

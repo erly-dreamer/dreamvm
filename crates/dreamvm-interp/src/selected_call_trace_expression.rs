@@ -597,9 +597,7 @@ impl Expression {
                 let index = frame.next;
                 frame.next += 1;
                 frame.selected = index;
-                if let Some(path) = workspace
-                    .variable_input_path(u32::try_from(index).map_err(|_| Failure::Resource)?)
-                {
+                if let Some(path) = workspace.variable_input_path_at_slot(index) {
                     self.leaf = Some(Leaf::Projection(Projection {
                         path: SourcePath::new(path),
                         source: source.clone(),
