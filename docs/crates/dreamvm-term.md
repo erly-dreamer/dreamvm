@@ -55,6 +55,13 @@ coordinate boxes. Its fixed hash semantics, checked semantic budget and
 complete traversal of non-map roots remain the same. Opaque Store payloads,
 imported roots and final Fragment owners retain their original allocation
 routes; the schedule does not certify the memory query.
+Private detach traversal retains its original allocator through graph discovery,
+hybrid preparation, suspended refresh, sealing and cancellation transfer.
+The B5 reachability scanner retains the same custody for mark vectors, pending
+work and allocation-identity deduplication through copy and collection.
+Supplied root vectors, semantic workspace owners and final Fragment payloads
+remain on their original routes. Hash-table capacity remains an opaque
+entry-capacity observation, not an estimated allocator extent.
 Incremental selected binary construction scopes its final byte reservation to
 Binary before retaining that same buffer through bounded copy and publication.
 Canonical atom-registry insertion scopes newly allocated text, entries, lookup

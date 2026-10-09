@@ -21063,7 +21063,7 @@ pub struct RegionSetFragmentDetachReport {
     pub reachable_node_capacity: usize,
     /// Allocated sparse coordinate-index capacity retained during planning.
     ///
-    /// The standard hash-table control layout is intentionally opaque. This
+    /// The hash-table control layout is intentionally opaque. This
     /// exact entry-capacity axis is reported separately from typed Vec payload
     /// bytes rather than fabricating an allocator-byte total.
     pub reachable_index_capacity: usize,
@@ -55602,6 +55602,8 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
         pending.extend(edges[node].iter().copied());
         while let Some(child) = pending.pop() {
+            seen.try_reserve(1)
+                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
             if !seen.insert(child) {
                 continue;
             }
