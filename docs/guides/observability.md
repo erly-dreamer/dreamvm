@@ -53,9 +53,11 @@ Call `erlang:match_spec_test(Against, Spec, trace)` to check a call trace
 specification against one argument list. It returns `{ok, Result, Flags,
 Diagnostics}` when compilation succeeds, or `{error, Diagnostics}` when it
 fails. Use `table` for an ETS match specification and one object as `Against`.
-Diagnostics preserve OTP's ordered `{error, Message}` format. The test runs
-special trace actions using the caller's process and the VM's default trace
-session, just as the OTP BIF does.
+Diagnostics preserve OTP's `{error, Message}` format. Diagnostics from map
+expressions can follow the runtime's map traversal order. The test runs special
+trace actions using the caller's process and the VM's default trace session.
+As in OTP, `set_tcw` and `set_seq_token` read their test results without
+changing the trace control word or sequential trace token.
 
 Call tracing accepts match specifications through `erlang:trace_pattern/3`.
 A clause head describes argument positions with a list or tuple, or uses
