@@ -198,7 +198,7 @@
     "basis": "checked prior retained plus current retained owners and mappings plus the current P1/P2 transient peak; all are conservatively treated as coexisting",
     "phase_ledger": [
       {
-        "artifact": "833f39f5f307d0af3c79b5d27447cf3825c72711b1a17f8eb2f488451d2bc006",
+        "artifact": "becfb63ab5dc8f5bd35f2227119b1ea9e95c32e62d1303256ea5df93f98475c3",
         "before_retained_requested_bytes": 0,
         "current_retained_requested_bytes": 6390,
         "current_transient_peak_bytes": 3728,
@@ -206,7 +206,7 @@
         "after_retained_requested_bytes": 6390
       },
       {
-        "artifact": "70b7cd2bb6a3dcd6c418219130b116f32f0e6093527ecf9dc7a8cff58f4e04f3",
+        "artifact": "2e20248c3036f42d30a013c55fd321f784a5421f6ca01c4d08d27b8739de8634",
         "before_retained_requested_bytes": 6390,
         "current_retained_requested_bytes": 6113,
         "current_transient_peak_bytes": 2844,
@@ -216,7 +216,7 @@
     ],
     "non_artifact_rows": [
       {
-        "artifact": "ffbb69f1fd78480a2d0b08e5615e56d06f67ac9488129de2ac07a7e2b65f1b40",
+        "artifact": "0330e5586f4ddf433a234024649ad5d437f12582535cd5af21540548e82c8c19",
         "terminal": "no_definitions",
         "disposition": "not_applicable",
         "reason": "the module produced no native artifact definition"
