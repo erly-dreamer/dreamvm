@@ -7,6 +7,35 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use allocator_api2::{boxed::Box as AllocBox, vec::Vec as AllocVec};
+use dreamvm_alloc::{OriginAllocator, capture_allocator};
+use std::hash::RandomState;
+
+type PlanVec<T> = AllocVec<T, OriginAllocator>;
+type PlanBox<T> = AllocBox<[T], OriginAllocator>;
+type PlanMap<K, V> = hashbrown::HashMap<K, V, RandomState, OriginAllocator>;
+
+fn plan_map<K, V>(allocator: &OriginAllocator) -> PlanMap<K, V> {
+    hashbrown::HashMap::with_hasher_in(RandomState::new(), allocator.clone())
+}
+
+fn has_exact_plan_capacity<T>(values: &PlanVec<T>, expected: usize) -> bool {
+    #[cfg(test)]
+    if EXACT_BOX_OVERCAPACITY_FAULT.with(|armed| armed.replace(false)) {
+        return false;
+    }
+    size_of::<T>() != 0 && values.len() <= expected && values.capacity() == expected
+}
+
+fn finish_exact_plan_box<T>(values: PlanVec<T>, expected: usize) -> Result<PlanBox<T>, PlanVec<T>> {
+    if size_of::<T>() == 0 || values.len() != expected || values.capacity() != expected {
+        return Err(values);
+    }
+    // Exact capacity makes this conversion allocation-free. The resulting
+    // box retains the original allocator through every transfer and final drop.
+    Ok(values.into_boxed_slice())
+}
+
 use super::*;
 use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection, JoinedFragmentMagicProjection,
@@ -590,14 +619,14 @@ impl PreparedFragmentDescriptor {
 }
 
 pub(super) struct FragmentCopyPlan {
-    objects: Box<[PlannedFragmentObject]>,
-    by_locus: HashMap<FragmentLocus, usize>,
-    exported: Box<[usize]>,
+    objects: PlanBox<PlannedFragmentObject>,
+    by_locus: PlanMap<FragmentLocus, usize>,
+    exported: PlanBox<usize>,
     pub(super) direct_words: usize,
     pub(super) imported_allocation_words: usize,
-    pub(super) direct_starts: Box<[DirectStartShape]>,
-    pub(super) descriptor_inputs: Box<[Option<PreparedFragmentDescriptor>]>,
-    pub(super) binary_inputs: Box<[Option<PreparedFragmentBinary>]>,
+    pub(super) direct_starts: PlanBox<DirectStartShape>,
+    pub(super) descriptor_inputs: PlanBox<Option<PreparedFragmentDescriptor>>,
+    pub(super) binary_inputs: PlanBox<Option<PreparedFragmentBinary>>,
     #[cfg(test)]
     pub(super) planning_report: FragmentCopyPlanningReport,
 }
@@ -766,8 +795,11 @@ impl FragmentCopyPlan {
         mut charge: Option<&mut dyn FnMut(usize)>,
         resident_miss: Option<ResolvedFragmentRoot>,
     ) -> Result<Option<Self>, FragmentHeapCopyRejection> {
+        // Capture once for all private graph-control owners. Nested payloads
+        // and the canonical semantic map schedule keep their existing owners.
+        let allocator = capture_allocator();
         let root_count = source.root_count();
-        let mut roots = Vec::new();
+        let mut roots = PlanVec::new_in(allocator.clone());
         roots
             .try_reserve_exact(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -846,7 +878,7 @@ impl FragmentCopyPlan {
         #[cfg(test)]
         let module_literal_hamt_report = ModuleLiteralHamtPlanningReport::default();
 
-        let mut origin_results = HashMap::new();
+        let mut origin_results = plan_map(&allocator);
         if reuse.is_some()
             && source.module_literal_source_origin().is_some()
             && matches!(
@@ -858,15 +890,15 @@ impl FragmentCopyPlan {
                 .try_reserve(root_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         }
-        let mut states = HashMap::new();
+        let mut states = plan_map(&allocator);
         states
             .try_reserve(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        let mut discovered = Vec::new();
+        let mut discovered = PlanVec::new_in(allocator.clone());
         discovered
             .try_reserve(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        let mut stack = Vec::new();
+        let mut stack = PlanVec::new_in(allocator.clone());
         stack
             .try_reserve(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -875,10 +907,10 @@ impl FragmentCopyPlan {
         }
         // Each family reserves fallibly at its actual insertion. Tuple/cons
         // graphs need none of these descriptor tables.
-        let mut binary_by_locus = HashMap::new();
-        let mut binary_lease_by_carrier = HashMap::new();
-        let mut resource_by_locus = HashMap::new();
-        let mut magic_by_locus = HashMap::new();
+        let mut binary_by_locus = plan_map(&allocator);
+        let mut binary_lease_by_carrier = plan_map(&allocator);
+        let mut resource_by_locus = plan_map(&allocator);
+        let mut magic_by_locus = plan_map(&allocator);
 
         while let Some(frame) = stack.pop() {
             if let Some(charge) = charge.as_mut() {
@@ -1240,7 +1272,7 @@ impl FragmentCopyPlan {
             }
         }
 
-        let mut reused_by_locus = HashMap::new();
+        let mut reused_by_locus = plan_map(&allocator);
         if let Some((resident, vm, previous)) = reuse {
             for root in &discovered {
                 if let Some(coordinate) = origin_results.get(&FragmentLocus::from(*root)) {
@@ -1317,15 +1349,15 @@ impl FragmentCopyPlan {
         let object_count = discovered.len();
         #[cfg(test)]
         let discovered_capacity = discovered.capacity();
-        let mut by_locus = HashMap::new();
+        let mut by_locus = plan_map(&allocator);
         by_locus
             .try_reserve(discovered.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        let mut objects = Vec::new();
+        let mut objects = PlanVec::new_in(allocator.clone());
         objects
             .try_reserve_exact(discovered.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        if !has_exact_capacity(&objects, discovered.len()) {
+        if !has_exact_plan_capacity(&objects, discovered.len()) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
         let descriptor_count = discovered
@@ -1350,23 +1382,23 @@ impl FragmentCopyPlan {
             .count()
             .checked_add(binary_lease_by_carrier.len())
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
-        let mut descriptor_inputs = Vec::new();
+        let mut descriptor_inputs = PlanVec::new_in(allocator.clone());
         descriptor_inputs
             .try_reserve_exact(descriptor_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        if !has_exact_capacity(&descriptor_inputs, descriptor_count) {
+        if !has_exact_plan_capacity(&descriptor_inputs, descriptor_count) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
         let mut direct_words = 0_usize;
         let mut imported_allocation_words = 0_usize;
-        let mut binary_inputs = Vec::new();
+        let mut binary_inputs = PlanVec::new_in(allocator.clone());
         binary_inputs
             .try_reserve_exact(object_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        if !has_exact_capacity(&binary_inputs, object_count) {
+        if !has_exact_plan_capacity(&binary_inputs, object_count) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
-        let mut binary_slot_by_carrier = HashMap::new();
+        let mut binary_slot_by_carrier = plan_map(&allocator);
         binary_slot_by_carrier
             .try_reserve(binary_lease_by_carrier.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -1993,11 +2025,11 @@ impl FragmentCopyPlan {
             return Err(FragmentHeapCopyRejection::InvalidMagicRef);
         }
 
-        let mut direct_starts = Vec::new();
+        let mut direct_starts = PlanVec::new_in(allocator.clone());
         direct_starts
             .try_reserve_exact(direct_words)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        if !has_exact_capacity(&direct_starts, direct_words) {
+        if !has_exact_plan_capacity(&direct_starts, direct_words) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
         direct_starts.resize(direct_words, DirectStartShape::Interior);
@@ -2018,11 +2050,11 @@ impl FragmentCopyPlan {
             }
         }
 
-        let mut exported = Vec::new();
+        let mut exported = PlanVec::new_in(allocator.clone());
         exported
             .try_reserve_exact(roots.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        if !has_exact_capacity(&exported, roots.len()) {
+        if !has_exact_plan_capacity(&exported, roots.len()) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
         #[cfg(test)]
@@ -2335,25 +2367,25 @@ impl FragmentCopyPlan {
                 })
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
 
-            let common_control_inline_bytes = size_of::<Vec<ResolvedFragmentRoot>>()
+            let common_control_inline_bytes = size_of::<PlanVec<ResolvedFragmentRoot>>()
                 + map_schedule_report.schedule_inline_bytes()
-                + size_of::<HashMap<FragmentLocus, VisitState>>()
-                + size_of::<Vec<VisitFrame>>()
-                + size_of::<HashMap<FragmentLocus, UnplacedFragmentBinary>>()
-                + size_of::<HashMap<FragmentLocus, ResidentBinaryLeaseDescriptor>>()
-                + size_of::<HashMap<FragmentLocus, (usize, bool)>>()
-                + size_of::<HashMap<FragmentLocus, ContainedResourceDescriptor>>()
-                + size_of::<HashMap<FragmentLocus, ContainedMagicRefDescriptor>>()
-                + size_of::<HashMap<FragmentLocus, usize>>()
-                + size_of::<Vec<PlannedFragmentObject>>()
-                + size_of::<Vec<Option<PreparedFragmentDescriptor>>>()
-                + size_of::<Vec<Option<PreparedFragmentBinary>>>();
-            let object_control_inline_bytes =
-                common_control_inline_bytes + size_of::<std::vec::IntoIter<ResolvedFragmentRoot>>();
+                + size_of::<PlanMap<FragmentLocus, VisitState>>()
+                + size_of::<PlanVec<VisitFrame>>()
+                + size_of::<PlanMap<FragmentLocus, UnplacedFragmentBinary>>()
+                + size_of::<PlanMap<FragmentLocus, ResidentBinaryLeaseDescriptor>>()
+                + size_of::<PlanMap<FragmentLocus, (usize, bool)>>()
+                + size_of::<PlanMap<FragmentLocus, ContainedResourceDescriptor>>()
+                + size_of::<PlanMap<FragmentLocus, ContainedMagicRefDescriptor>>()
+                + size_of::<PlanMap<FragmentLocus, usize>>()
+                + size_of::<PlanVec<PlannedFragmentObject>>()
+                + size_of::<PlanVec<Option<PreparedFragmentDescriptor>>>()
+                + size_of::<PlanVec<Option<PreparedFragmentBinary>>>();
+            let object_control_inline_bytes = common_control_inline_bytes
+                + size_of::<allocator_api2::vec::IntoIter<ResolvedFragmentRoot, OriginAllocator>>();
             let final_control_inline_bytes = common_control_inline_bytes
-                + size_of::<Vec<DirectStartShape>>()
-                + size_of::<Vec<usize>>();
-            let schedule_build_control_inline_bytes = size_of::<Vec<ResolvedFragmentRoot>>()
+                + size_of::<PlanVec<DirectStartShape>>()
+                + size_of::<PlanVec<usize>>();
+            let schedule_build_control_inline_bytes = size_of::<PlanVec<ResolvedFragmentRoot>>()
                 + map_schedule_report.builder_control_inline_bytes().max(
                     module_literal_hamt_report
                         .scratch_control_inline_bytes
@@ -2407,18 +2439,18 @@ impl FragmentCopyPlan {
             }
         };
         Ok(Some(Self {
-            objects: finish_exact_box(objects, object_count)
+            objects: finish_exact_plan_box(objects, object_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             by_locus,
-            exported: finish_exact_box(exported, root_count)
+            exported: finish_exact_plan_box(exported, root_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             direct_words,
             imported_allocation_words,
-            direct_starts: finish_exact_box(direct_starts, direct_words)
+            direct_starts: finish_exact_plan_box(direct_starts, direct_words)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
-            descriptor_inputs: finish_exact_box(descriptor_inputs, descriptor_count)
+            descriptor_inputs: finish_exact_plan_box(descriptor_inputs, descriptor_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
-            binary_inputs: finish_exact_box(binary_inputs, object_count)
+            binary_inputs: finish_exact_plan_box(binary_inputs, object_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             #[cfg(test)]
             planning_report,
@@ -2453,6 +2485,13 @@ impl FragmentCopyPlan {
             .and_then(|index| self.objects.get(*index))
             .map(|object| object.placement)
             .ok_or(FragmentHeapCopyRejection::InvalidReference)
+    }
+
+    pub(super) fn take_descriptor_inputs(&mut self) -> PlanVec<Option<PreparedFragmentDescriptor>> {
+        let empty = PlanVec::new_in(AllocBox::allocator(&self.descriptor_inputs).clone())
+            .into_boxed_slice();
+        // Reclaim the box as a vector without copying or losing its allocator.
+        core::mem::replace(&mut self.descriptor_inputs, empty).into_vec()
     }
 
     pub(super) fn take_descriptor_input(

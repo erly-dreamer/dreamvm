@@ -35,6 +35,13 @@ or resource and cloning a retained lease preserve the backing's original
 allocation origin. Adoption does not reclassify bytes allocated by another
 producer; those producers must scope their own initial allocation. These
 scopes do not establish complete VM allocation-context coverage.
+Fragment graph-plan control vectors, boxed slices and lookup maps retain one
+original allocator handle through preparation, descriptor-slot transfer and
+final drop. Exact-capacity boxing allocates nothing. The handle uses the sole
+observed provider when installed; otherwise it preserves original attribution
+through Global. Nested descriptor payloads, semantic map schedules and final
+B5/root owners retain their existing allocation routes. This adds no cache,
+value owner, runtime selector or memory-query certification.
 Incremental selected binary construction scopes its final byte reservation to
 Binary before retaining that same buffer through bounded copy and publication.
 Canonical atom-registry insertion scopes newly allocated text, entries, lookup

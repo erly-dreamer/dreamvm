@@ -31389,7 +31389,7 @@ impl RegionSetOwner {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut ordinal = 0usize;
         for (fragment, copy_plan) in fragments.iter().zip(plans) {
-            let inputs = core::mem::take(&mut copy_plan.descriptor_inputs);
+            let inputs = copy_plan.take_descriptor_inputs();
             for input in inputs {
                 let record = match input {
                     Some(PreparedFragmentDescriptor::FlatMap(mut map)) => {

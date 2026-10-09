@@ -12,6 +12,8 @@ test-observability = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
+allocator-api2 = "0.2.21"
+hashbrown = { workspace = true, features = ["allocator-api2"] }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-term-hash = { workspace = true }
