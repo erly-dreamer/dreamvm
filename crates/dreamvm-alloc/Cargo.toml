@@ -14,6 +14,12 @@ missing_docs = "warn"
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 
+[features]
+backend-mimalloc = ["dep:mimalloc"]
+backend-jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["allocator-api2"] }
 allocator-api2 = { version = "0.2.21" }
+mimalloc = { version = "0.1", optional = true }
+tikv-jemallocator = { version = "0.6", optional = true }

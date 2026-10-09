@@ -11,6 +11,7 @@ use std::{
 #[derive(Debug)]
 pub(crate) struct Account {
     live: AtomicUsize,
+    slot: crate::origin_slots::SlotLease,
 }
 
 /// A dynamic allocation account whose own storage has Host origin.
@@ -34,6 +35,7 @@ impl OriginAccount {
         scoped(None, || {
             Self(Arc::new(Account {
                 live: AtomicUsize::new(0),
+                slot: crate::origin_slots::claim(),
             }))
         })
     }
@@ -69,6 +71,10 @@ thread_local! {
 }
 
 impl Origin {
+    pub(crate) fn slot(&self) -> usize {
+        self.0.slot.index()
+    }
+
     /// Runs a synchronous closure in this origin, restoring its predecessor.
     ///
     /// Return and unwind both restore the original scope. End the closure before
@@ -124,20 +130,29 @@ impl Drop for AccountingScopeGuard {
     }
 }
 
-// The allocator is monomorphized in the executable crate. Expose this compact
-// TLS leaf to that optimizer without forcing the larger index operations.
+// Sealed supported backends cannot reenter Rust accounting scopes. The
+// immutable TLS loan retains the original origin until index admission ends.
 #[inline]
-pub(crate) fn current() -> Option<Origin> {
-    CURRENT
-        .try_with(|current| {
-            let Ok(loan) = current.try_borrow() else {
-                std::process::abort();
-            };
-            loan.as_ref().map(|current| current.origin.clone())
-        })
-        .ok()
-        .flatten()
+pub(crate) fn with_current<R>(f: impl FnOnce(Option<&Origin>) -> R) -> R {
+    let mut f = Some(f);
+    match CURRENT.try_with(|current| {
+        let Ok(loan) = current.try_borrow() else {
+            std::process::abort();
+        };
+        f.take().unwrap_or_else(|| std::process::abort())(
+            loan.as_ref().map(|current| &current.origin),
+        )
+    }) {
+        Ok(result) => result,
+        Err(_) => f.take().unwrap_or_else(|| std::process::abort())(None),
+    }
 }
+
+#[cfg(test)]
+pub(crate) fn current() -> Option<Origin> {
+    with_current(|origin| origin.cloned())
+}
+
 // This immutable per-origin sink is sealed: no callback can allocate, unwind,
 // inspect a value, or release a charged runtime owner. No reset is available.
 #[inline]

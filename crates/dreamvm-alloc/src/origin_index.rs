@@ -1,6 +1,7 @@
 use crate::origin::{self, Origin};
 use allocator_api2::alloc::System;
-use hashbrown::HashMap;
+use allocator_api2::vec::Vec as SystemVec;
+use hashbrown::{HashMap, hash_map::Entry as MapEntry};
 use std::{
     hash::{BuildHasherDefault, Hasher},
     sync::{Mutex, MutexGuard},
@@ -42,65 +43,142 @@ impl Hasher for AddressHasher {
 }
 
 type Entries = HashMap<usize, Entry, BuildHasherDefault<AddressHasher>, System>;
-pub(crate) struct Entry {
-    pub(crate) origin: Origin,
-    pub(crate) bytes: usize,
+struct Entry {
+    slot: usize,
+    bytes: usize,
+}
+struct Group {
+    origin: Origin,
+    count: usize,
+}
+struct Shard {
+    entries: Entries,
+    groups: SystemVec<Option<Group>, System>,
+}
+impl Shard {
+    const fn new() -> Self {
+        Self {
+            entries: HashMap::with_hasher_in(BuildHasherDefault::new(), System),
+            groups: SystemVec::new_in(System),
+        }
+    }
 }
 pub(crate) struct Index {
-    shards: [Mutex<Entries>; SHARDS],
+    shards: [Mutex<Shard>; SHARDS],
 }
-
 impl Index {
     pub(crate) const fn new() -> Self {
         Self {
-            shards: [const { Mutex::new(HashMap::with_hasher_in(BuildHasherDefault::new(), System)) };
-                SHARDS],
+            shards: [const { Mutex::new(Shard::new()) }; SHARDS],
         }
     }
-
-    fn shard(&self, address: usize) -> MutexGuard<'_, Entries> {
+    fn shard(&self, address: usize) -> MutexGuard<'_, Shard> {
         let index = (mix_address(address) as usize) % SHARDS;
         match self.shards[index].lock() {
             Ok(guard) => guard,
             Err(_) => std::process::abort(),
         }
     }
-
-    // System is the map's explicit allocator, so reservation cannot recurse
-    // through the global observer. The Origin is returned on every refusal,
-    // then retired by the caller after this original guard has dropped.
-    pub(crate) fn admit(&self, address: usize, origin: Origin, bytes: usize) -> Result<(), Origin> {
-        let mut entries = self.shard(address);
+    // Metadata is System-backed. The borrowed account retains its slot until
+    // this same shard group acquires its own original account handle.
+    pub(crate) fn admit(&self, address: usize, origin: &Origin, bytes: usize) -> Result<(), ()> {
+        let mut shard = self.shard(address);
         #[cfg(test)]
-        if FAIL_RESERVATION.with(|armed| armed.replace(false)) {
-            return Err(origin);
+        if refuse_reservation() {
+            return Err(());
         }
-        if entries.try_reserve(1).is_err() {
-            return Err(origin);
+        shard.entries.try_reserve(1).map_err(|_| ())?;
+        let Shard { entries, groups } = &mut *shard;
+        let entry = match entries.entry(address) {
+            MapEntry::Vacant(entry) => entry,
+            MapEntry::Occupied(_) => std::process::abort(),
+        };
+        let slot = origin.slot();
+        let required = slot.checked_add(1).ok_or(())?;
+        if groups.len() < required {
+            #[cfg(test)]
+            if refuse_reservation() {
+                return Err(());
+            }
+            groups
+                .try_reserve(required - groups.len())
+                .map_err(|_| ())?;
+            groups.resize_with(required, || None);
         }
-        if !origin::allocated(Some(&origin), bytes) {
-            return Err(origin);
+        let count = match &groups[slot] {
+            Some(group) => group.count.checked_add(1).ok_or(())?,
+            None => 1,
+        };
+        if !origin::allocated(Some(origin), bytes) {
+            return Err(());
         }
-        if entries.insert(address, Entry { origin, bytes }).is_some() {
-            std::process::abort();
+        match &mut groups[slot] {
+            Some(group) => group.count = count,
+            group @ None => {
+                *group = Some(Group {
+                    origin: origin.clone(),
+                    count,
+                })
+            }
         }
+        entry.insert(Entry { slot, bytes });
         Ok(())
     }
-
     pub(crate) fn origin(&self, address: usize) -> Option<Origin> {
-        self.shard(address)
-            .get(&address)
-            .map(|entry| entry.origin.clone())
+        let shard = self.shard(address);
+        let entry = shard.entries.get(&address)?;
+        let group = shard
+            .groups
+            .get(entry.slot)
+            .and_then(Option::as_ref)
+            .unwrap_or_else(|| std::process::abort());
+        Some(group.origin.clone())
     }
-
-    pub(crate) fn remove(&self, address: usize) -> Option<Entry> {
-        self.shard(address).remove(&address)
+    // Counter withdrawal is sealed and nonallocating. Last-account destruction
+    // (including cold slot-pool return) happens only after this guard is gone.
+    pub(crate) fn remove(&self, address: usize) -> Option<Origin> {
+        let mut shard = self.shard(address);
+        let entry = shard.entries.remove(&address)?;
+        let seat = shard
+            .groups
+            .get_mut(entry.slot)
+            .unwrap_or_else(|| std::process::abort());
+        let group = seat.as_mut().unwrap_or_else(|| std::process::abort());
+        origin::released(Some(&group.origin), entry.bytes);
+        group.count = group
+            .count
+            .checked_sub(1)
+            .unwrap_or_else(|| std::process::abort());
+        let retired = if group.count == 0 {
+            Some(seat.take().unwrap_or_else(|| std::process::abort()).origin)
+        } else {
+            None
+        };
+        drop(shard);
+        retired
     }
 }
-
 #[cfg(test)]
-thread_local! { static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static FAIL_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+fn refuse_reservation() -> bool {
+    FAIL_RESERVATION.with(|armed| match armed.get() {
+        Some(0) => {
+            armed.set(None);
+            true
+        }
+        Some(left) => {
+            armed.set(Some(left - 1));
+            false
+        }
+        None => false,
+    })
+}
 #[cfg(test)]
 pub(crate) fn refuse_next_reservation() {
-    FAIL_RESERVATION.with(|armed| armed.set(true));
+    FAIL_RESERVATION.with(|armed| armed.set(Some(0)));
+}
+#[cfg(test)]
+pub(crate) fn refuse_next_group_reservation() {
+    FAIL_RESERVATION.with(|armed| armed.set(Some(1)));
 }
