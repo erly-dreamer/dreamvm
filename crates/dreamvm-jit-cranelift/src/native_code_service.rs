@@ -3121,7 +3121,10 @@ mod tests {
                         if unwind {
                             let counts = execution_word_invocation::observation::snapshot();
                             assert!(counts.calls > 0, "actual caller before unwind: {counts:?}");
-                            assert!(counts.exits[3] > 0, "actual external publication: {counts:?}");
+                            assert!(
+                                counts.exits[3] > 0,
+                                "actual external publication: {counts:?}"
+                            );
                             assert_eq!(counts.resumes, 0, "unwind retires caller control");
                             assert_eq!(counts.exits[4], 0, "unwind is not generated refusal");
                         }
