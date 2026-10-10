@@ -194,7 +194,7 @@ fn prove_initialization(
         let before = states[local].expect("only initialized worklist nodes are queued");
         let source = InstructionOffset::new(start + local);
         let opcode = &module.instructions[source.index()];
-        if !matches!(
+        if !(matches!(
             opcode,
             Instruction::Label { .. }
                 | Instruction::Line { .. }
@@ -221,7 +221,7 @@ fn prove_initialization(
                 | Instruction::SelectVal { .. }
                 | Instruction::Jump { .. }
                 | Instruction::TestHeap { .. }
-        ) && !(term_control
+        ) || (term_control
             && matches!(
                 opcode,
                 Instruction::IsMap { .. }
@@ -233,7 +233,7 @@ fn prove_initialization(
                     | Instruction::PutMapAssoc { .. }
                     | Instruction::PutMapExact { .. }
                     | Instruction::PutTuple { .. }
-            ))
+            )))
         {
             return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);
         }

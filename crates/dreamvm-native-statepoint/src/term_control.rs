@@ -245,7 +245,6 @@ pub fn prepare_term_control_plan(
         .position(|site| site.source.offset.index() == entry_ip)
         .and_then(|entry| u32::try_from(entry).ok())
         .ok_or(TermControlRejection::Semantic)?;
-    drop(binding);
     Ok(TermControlPlan {
         execution,
         sites,
