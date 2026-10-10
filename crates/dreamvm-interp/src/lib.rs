@@ -85572,7 +85572,7 @@ mod tests {
                     }
                 }
             },
-            |_generation, _roots, _semantic, pending_point_roots_len, _workspace| {},
+            |_generation, _roots, _semantic, _pending_point_roots_len, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _source, _start, _semantic, _workspace| {},
@@ -86440,7 +86440,7 @@ mod tests {
         process.visit_execution_roots_mut(
             InterpreterExecutionRootLifecycle::Running { x_extent, y_extent },
             |_role, _slot| {},
-            |_generation, _roots, _semantic, pending_point_roots_len, _workspace| {},
+            |_generation, _roots, _semantic, _pending_point_roots_len, _workspace| {},
             |generation, roots, semantic, workspace| {
                 assert!(workspace.is_clear());
                 query_receipt = Some((generation, roots, semantic));
@@ -86614,7 +86614,7 @@ mod tests {
                     visited.push(*slot);
                 }
             },
-            |_generation, _roots, _semantic, pending_point_roots_len, _workspace| {},
+            |_generation, _roots, _semantic, _pending_point_roots_len, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _source, _start, _semantic, _workspace| {},
@@ -89455,6 +89455,327 @@ mod tests {
 
     // This exercises both halves of the startup registration: preloaded_set
     // counts as loaded and register_preloaded installs the sticky flag.
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
+        use crate::resident_owner_transfer::Custody;
+        use core::convert::Infallible;
+
+        fn allocation(point: &mut dreamvm_gc::PreparedProcessRegionMapUpdatePoint) -> usize {
+            let mut address = None;
+            point.visit_roots_mut(|root| {
+                address.get_or_insert(root as *mut ProcessWord as usize);
+            });
+            address.expect("the actual point owns its complete local root cohort")
+        }
+
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let portable =
+            lower_test_module(dreamvm_test_fixtures::fixture_bytes("map_ops_test"), &bifs);
+        let name = portable.module_name().clone();
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name,
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        let lease = &activation.lease;
+        let pid = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .mint_pid(1, 0)
+            .unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(lease, 0).unwrap();
+        let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.fcalls = 10000;
+
+        // A real unreachable descriptor precedes the map, so full collection
+        // must rewrite the map's cold coordinate rather than merely its base.
+        let dead = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.float(0.5)?;
+            builder.select_result(value)
+        })
+        .unwrap();
+        let map = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(1)?;
+            let pairs: Vec<_> = (0..32)
+                .map(|index| {
+                    (
+                        erly_symbols::Atom::from_utf8(format!("point_key_{index:02}").as_bytes())
+                            .unwrap(),
+                        value,
+                    )
+                })
+                .collect();
+            let map = builder.ordered_atom_map(&pairs)?;
+            builder.select_result(map)
+        })
+        .unwrap();
+        for (ordinal, plan) in [dead, map].into_iter().enumerate() {
+            heap.with_term_scope(|mut scope| {
+                let built = scope
+                    .prepare_term_build(
+                        lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            ordinal,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |atom| Ok::<_, Infallible>(atoms.intern(atom.as_str()).unwrap()),
+                        |admission| {
+                            let mut roots = dreamvm_gc::Rootset::with_capacity(ordinal);
+                            if ordinal == 1 {
+                                admission.admit(process.x_regs[3]).unwrap();
+                                roots.push(&mut process.x_regs[3]);
+                            }
+                            Ok::<_, Infallible>(roots)
+                        },
+                    )
+                    .unwrap_or_else(|_| panic!("original map input builds"))
+                    .build()
+                    .unwrap()
+                    .into_parts()
+                    .0;
+                built.publish_into(&mut process.x_regs[if ordinal == 0 { 3 } else { 0 }]);
+            });
+        }
+        heap.with_term_scope(|scope| {
+            process.x_regs[3] = scope.nil();
+            process.x_regs[1] = scope
+                .atom(&atoms.intern("zz_new_point_key").unwrap())
+                .unwrap();
+            process.x_regs[2] = scope.small(2).unwrap();
+        });
+        let start = module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("assoc_key"), 3)
+            .unwrap();
+        process.ip = start
+            + module.module().instructions[start..]
+                .iter()
+                .position(|instruction| matches!(instruction, Instruction::PutMapAssoc { .. }))
+                .unwrap();
+        let request = {
+            let mut dispatcher =
+                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            let image = dispatcher.cur_module.owner().dispatch_borrow();
+            match dispatcher.dispatch_instr(
+                &image.instructions[ip],
+                &image,
+                fcalls,
+                &mut ip,
+                &mut fcalls,
+            ) {
+                Err(DispatchStop::Error(InterpError::MapUpdateSettlementRequested { request })) => {
+                    request
+                }
+                _ => panic!("the committed fixture admits its original associative opcode"),
+            }
+        };
+        let mut ready = None;
+        for _ in 0..2048 {
+            let action = heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                process
+                    .start_or_resume_map_update_settlement(&request, &terms, lease)
+                    .unwrap()
+            });
+            match action {
+                MapUpdateSettlementAction::Service {
+                    allocation_retry: false,
+                } => {}
+                MapUpdateSettlementAction::NeedResidentSemanticRoot { mut admission } => {
+                    heap.with_term_scope(|mut scope| {
+                        process
+                            .with_resident_map_update_semantic_root_slots(
+                                &request,
+                                &mut admission,
+                                |generation, source_role, need, source, target| {
+                                    scope.fulfill_nonmoving_map_update_resident_semantic_root(
+                                        lease,
+                                        source,
+                                        generation,
+                                        source_role,
+                                        need,
+                                        target,
+                                    )
+                                },
+                            )
+                            .unwrap()
+                            .unwrap();
+                    });
+                    process
+                        .finish_map_update_semantic_root_admission(admission)
+                        .unwrap();
+                }
+                action @ MapUpdateSettlementAction::NeedPointInstall { .. } => {
+                    ready = Some(action);
+                    break;
+                }
+                _ => panic!("the actual atom-key point has no literal or exceptional escape"),
+            }
+        }
+        let MapUpdateSettlementAction::NeedPointInstall {
+            selection,
+            current_map_role,
+            key_role,
+            value_role,
+            hash,
+            route,
+            promotion,
+        } = ready.expect("original bounded semantic slices reach a point")
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            route,
+            PreparedMapUpdatePointRoute::FlatPromote { pair_count: 32, .. }
+        ));
+        let pending = heap.with_term_scope(|mut scope| {
+            let attempt = process
+                .with_map_update_point_install_slots(
+                    &request,
+                    selection,
+                    current_map_role,
+                    key_role,
+                    value_role,
+                    hash,
+                    route,
+                    |current, key, value| {
+                        scope.try_install_nonmoving_map_update_point(
+                            lease,
+                            request.update_generation(),
+                            current,
+                            key,
+                            value,
+                            hash,
+                            route,
+                            promotion,
+                        )
+                    },
+                )
+                .unwrap()
+                .unwrap_or_else(|_| panic!("the original point prepares"));
+            match attempt {
+                dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending) => pending,
+                _ => panic!("the actual promotion exceeds the original cold slots"),
+            }
+        });
+        let holder = process.resident_map_update.as_mut().unwrap();
+        holder.pending_point = Some(pending);
+        holder.prepared_action = Some(Ok(MapUpdateSettlementAction::NeedPointInstall {
+            selection,
+            current_map_role,
+            key_role,
+            value_role,
+            hash,
+            route,
+            promotion: None,
+        }));
+        let original_allocation = allocation(holder.pending_point.as_mut().unwrap());
+        let before = (process.ip, process.fcalls);
+        let holder = process.resident_map_update.take().unwrap();
+        process.resident_map_update = Some(heap.with_term_scope(|mut scope| {
+            let (forward, inverse) = holder.prepare(&mut scope, lease).unwrap();
+            let flight = holder.withdraw(forward);
+            ResidentMapUpdateHolder::validate_restore(&flight, &mut scope, lease).unwrap();
+            ResidentMapUpdateHolder::restore(flight, inverse)
+        }));
+        assert_eq!(
+            allocation(
+                process
+                    .resident_map_update
+                    .as_mut()
+                    .unwrap()
+                    .pending_point
+                    .as_mut()
+                    .unwrap()
+            ),
+            original_allocation
+        );
+        let original_map = process.x_regs[0];
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: 3,
+            y_extent: 0,
+        };
+        let counts = process.execution_root_counts(lifecycle, false);
+        let root_count: usize = counts.counts.iter().sum();
+        heap.collect_with_region_root_inventory(lease, dreamvm_term::RegionSetCollectionKind::Full,
+            |admission| {
+                let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                let map_start = core::cell::Cell::new(None);
+                let mut next = 0;
+                let mut post = None;
+                process.visit_execution_roots_mut(lifecycle, |role, root| {
+                    admission.admit(*root).unwrap();
+                    if role == InterpreterExecutionRootRole::ResidentMapUpdate && map_start.get().is_none() {
+                        map_start.set(Some(next));
+                    }
+                    roots.push(root);
+                    next += 1;
+                }, |generation, roots_len, semantic_len, pending_len, workspace| {
+                    assert_eq!(pending_len, 3);
+                    post = Some(dreamvm_gc::ProcessRegionPostCollection::map_update_with_pending_point_roots(
+                        generation, map_start.get().unwrap(), counts.get(InterpreterExecutionRootRole::ResidentMapUpdate),
+                        roots_len, semantic_len, pending_len, workspace,
+                    ));
+                }, |_, _, _, _| {}, |_, _, _, _| {}, |_, _, _, _, _| {}, |_, _, _, _, _, _| {});
+                assert_eq!(next, root_count);
+                Ok::<_, Infallible>((roots, post.unwrap()))
+            }).unwrap_or_else(|_| panic!("the actual complete inventory collects"));
+        assert_ne!(
+            process.x_regs[0], original_map,
+            "collection removes the unreachable leading descriptor"
+        );
+        let point = process
+            .resident_map_update
+            .as_mut()
+            .unwrap()
+            .pending_point
+            .as_mut()
+            .unwrap();
+        assert_eq!(allocation(point), original_allocation);
+        let mut point_map = None;
+        point.visit_roots_mut(|root| {
+            point_map.get_or_insert(*root);
+        });
+        assert_eq!(point_map, Some(process.x_regs[0]));
+        assert_eq!((process.ip, process.fcalls), before);
+        assert!(matches!(
+            process.take_prepared_map_update_action(&request).unwrap(),
+            Some(Ok(MapUpdateSettlementAction::NeedPointInstall { .. }))
+        ));
+        let mut point = process
+            .take_prepared_map_update_point(&request)
+            .unwrap()
+            .unwrap();
+        heap.with_term_scope(|scope| assert!(!point.matches_publication(&scope, lease)));
+        let promotion = point
+            .take_flat_promotion()
+            .expect("the stale receipt retains its original promotion");
+        process
+            .restore_map_update_flat_promotion(&request, selection, promotion)
+            .unwrap();
+        let holder = process.resident_map_update.as_ref().unwrap();
+        assert_eq!(holder.flat_promotion_hashes.len(), 32);
+        assert_eq!(holder.flat_promotion_order.len(), 33);
+        assert!(
+            matches!(holder.stage, ResidentMapUpdateStage::PointReady { selection: actual, route: actual_route } if actual == selection && actual_route == route)
+        );
+        assert_eq!((process.ip, process.fcalls), before);
+    }
 
     #[cfg(target_pointer_width = "64")]
     #[test]
