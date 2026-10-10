@@ -321,9 +321,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
     pub(super) fn retire_uncommitted_native_external_caller(
         &mut self,
-        owner: &ExecutionModuleOwner,
+        owner: Option<&ExecutionModuleOwner>,
         terminal: bool,
     ) {
+        // A terminal handler may already have moved the actual owner into the
+        // original saved dispatch slot. Cleanup must qualify that same owner.
+        let owner = owner.or(self.dispatch_module.as_ref());
         let retain = !terminal
             && self
                 .native_local_call
@@ -331,7 +334,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .as_ref()
                 .and_then(|attachment| attachment.state.as_ref())
                 .is_some_and(|state| {
-                    state.source.offset.index() == self.ip && state.owner.same_owner(owner)
+                    state.source.offset.index() == self.ip
+                        && owner.is_some_and(|owner| state.owner.same_owner(owner))
                 });
         if !retain {
             drop(self.native_local_call.pending_external.take());

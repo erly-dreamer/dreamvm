@@ -58038,7 +58038,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.fcalls = *fcalls;
         let r = f(self);
         self.process.retire_uncommitted_native_external_caller(
-            self.cur_module.owner(),
+            self.cur_module.0.as_ref(),
             matches!(
                 &r,
                 Err(
