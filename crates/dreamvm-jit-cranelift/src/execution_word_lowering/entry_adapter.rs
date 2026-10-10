@@ -60,6 +60,10 @@ pub(crate) enum IntegerEntryAdapterError {
 /// All prefixes are checked before loading their body inputs. The closed local
 /// call retains the private ten-argument signature rather than treating it as
 /// the entry ABI. Bad prefixes refuse without publishing a reconstructed state.
+#[allow(
+    clippy::result_large_err,
+    reason = "retain the original module error inline without allocating a new error owner"
+)]
 pub(crate) fn emit_integer_entry_adapter(
     object: &mut ObjectModule,
     body: FuncId,
@@ -279,6 +283,10 @@ pub(crate) struct IntegerEntryInputs<'borrow> {
 }
 #[cfg(feature = "execution-word-jit")]
 impl<'borrow> IntegerEntryInputs<'borrow> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact entry borrows its independent banks and scalar inputs without another owner"
+    )]
     pub(crate) fn new(
         epoch: &'borrow AtomicU64,
         x: &'borrow mut [u64; 2],
@@ -290,7 +298,7 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         resume: u64,
         parent_count: usize,
     ) -> Option<Self> {
-        if parents.len() % 2 != 0
+        if !parents.len().is_multiple_of(2)
             || parents.len() / 2 > (1 << 20)
             || parent_count > parents.len() / 2
         {

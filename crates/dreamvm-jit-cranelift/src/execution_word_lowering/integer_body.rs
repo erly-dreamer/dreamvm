@@ -444,7 +444,7 @@ impl IntegerBodyDraft {
             let terminal = function
                 .layout
                 .block_insts(exit.block)
-                .last()
+                .next_back()
                 .ok_or(Error::Publication)?;
             let results = function.dfg.inst_args(terminal);
             if function.dfg.insts[terminal].opcode() != Opcode::Return
@@ -1530,6 +1530,10 @@ fn published_values(site: Site) -> Vec<StatepointValueLocation> {
         .collect()
 }
 
+#[allow(
+    clippy::type_complexity,
+    reason = "return the actual term stores and fixed scalar stores used by independent verification"
+)]
 fn publish(
     builder: &mut FunctionBuilder<'_>,
     site: Site,

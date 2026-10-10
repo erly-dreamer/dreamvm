@@ -1703,25 +1703,23 @@ impl NativeCodeService {
             .find_entry(source)
             .map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
         let range = cold_entry_range(&state.cold_entries, source, entry_ip, arity);
-        for slot in &mut state.cold_entries[range] {
-            if let Some(row) = slot {
-                if row.generation.matches(callable) {
-                    match row.policy {
-                        ColdEntryPolicy::InterpreterOnly => return false,
-                        ColdEntryPolicy::Pending => match source_status {
-                            Some(false) => return false,
-                            Some(true) => {
-                                // Positive readiness was checked separately against actual text.
-                                row.policy = ColdEntryPolicy::InterpreterOnly;
-                                return false;
-                            }
-                            None => row.policy = ColdEntryPolicy::Observing,
-                        },
-                        ColdEntryPolicy::Observing => {}
-                    }
-                    row.count = row.count.saturating_add(1).min(INTEGER_COLD_OBSERVATIONS);
-                    return row.count == INTEGER_COLD_OBSERVATIONS;
+        for row in state.cold_entries[range].iter_mut().flatten() {
+            if row.generation.matches(callable) {
+                match row.policy {
+                    ColdEntryPolicy::InterpreterOnly => return false,
+                    ColdEntryPolicy::Pending => match source_status {
+                        Some(false) => return false,
+                        Some(true) => {
+                            // Positive readiness was checked separately against actual text.
+                            row.policy = ColdEntryPolicy::InterpreterOnly;
+                            return false;
+                        }
+                        None => row.policy = ColdEntryPolicy::Observing,
+                    },
+                    ColdEntryPolicy::Observing => {}
                 }
+                row.count = row.count.saturating_add(1).min(INTEGER_COLD_OBSERVATIONS);
+                return row.count == INTEGER_COLD_OBSERVATIONS;
             }
         }
         // Known rows retain their exact weak identity without scanning expiry.
@@ -1779,10 +1777,9 @@ impl NativeCodeService {
             .iter_mut()
             .flatten()
             .find(|row| row.generation.matches(callable))
+            && !matches!(row.policy, ColdEntryPolicy::InterpreterOnly)
         {
-            if !matches!(row.policy, ColdEntryPolicy::InterpreterOnly) {
-                row.policy = policy;
-            }
+            row.policy = policy;
         }
     }
 
@@ -1848,17 +1845,16 @@ impl NativeCodeService {
                 return Err(Error::Closed);
             }
             for slot in &state.bindings {
-                if let BindingSlot::Owned(binding) = slot {
-                    if binding
+                if let BindingSlot::Owned(binding) = slot
+                    && binding
                         .admission
                         .as_ref()
                         .expect("live exact admission")
                         .matches_callable_activation(callable)
-                    {
-                        return Ok(CodeBindingLease {
-                            binding: Arc::clone(binding),
-                        });
-                    }
+                {
+                    return Ok(CodeBindingLease {
+                        binding: Arc::clone(binding),
+                    });
                 }
             }
             let index = state.find_entry(source).ok_or(Error::Unavailable)?;
