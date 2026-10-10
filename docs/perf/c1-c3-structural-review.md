@@ -18,11 +18,13 @@ making an unsupported head cheaper to bypass. More generated coverage can
 increase this cost before any generated instruction executes.
 
 The ordinary runtime has a separate, larger recovery problem. Its compiler and
-message gaps survive many useful corrections. Current source contains work
-proportional to existing heap contents, cold descriptors, vacant capacity or
-general operation state around small successful operations. Some of that work
-is avoidable preparation; some is the selected copying and lifetime model.
-Their current aggregate costs still need separation.
+message gaps survive many useful corrections. Broader measurements now expose
+large losses in map-free ETF, shared counters and even a one-cell identity
+append. Useful current callers identify repeated semantic qualification,
+general call/continuation machinery and service work. Other current paths do
+work proportional to existing heap contents or code-publication collections.
+The strongest next decisions concern these complete ordinary operations;
+the inactive term experiment's directory issue is a separate promotion blocker.
 
 The evidence supports changing these operation interfaces where necessary.
 It does not establish that more opcode coverage, another fitting writer, or
@@ -49,8 +51,10 @@ revisiting [native coverage and execution policy](../plans/runtime-architecture-
 The subsequent [broader runtime measurements](runs/c1-c3-broader-runtime-2026-10-11.md)
 extend this review beyond compiler and message work. The full authored ETF
 roundtrip is about 56.8 times the historical product's raw task time and
-contains no maps. This selects conversion, installation and compound equality
-for current caller attribution; it does not yet isolate their contributions.
+contains no maps. Shared counters regress about 38 times on the same measure;
+the bounded identity-append control about 913 times. Task time is whole-command
+CPU consumption, not wall time. Current frame-pointer callers now separate
+several of these operation boundaries without assigning predicted savings.
 
 "Ordinary default" means the current C1/C3 runtime with its bounded integer
 JIT. "Term experiment" means the same source with only the direct,
@@ -112,6 +116,62 @@ explicitly selects conservative first production implementations and leaves
 reversible policy to continuation. File 02's correctness and deletion
 acceptance therefore supplies a usable ownership base. It supplies no proof
 that these consumers have the required CPU cost.
+
+## Current ordinary callers: complete operations matter
+
+The [broader campaign](runs/c1-c3-broader-runtime-2026-10-11.md) uses a separate
+same-source frame-pointer release to recover useful ordinary Rust callers.
+It changes diagnostic build flags, not runtime source. Frozen normal
+executables supply the performance comparisons. The original DWARF recordings
+remain valid leaf evidence, with their earlier caller limitation intact.
+
+Three observations strengthen the structural diagnosis:
+
+- ETF's decoded-versus-original compound comparison is 28.63 percent inclusive,
+  codec continuation 8.99 percent and running-root GC 2.02 percent, in separate
+  branches. Comparison includes useful graph traversal and repeated lexical
+  source, resident-role, child and root qualification. Trace-retirement polling
+  and clock observation are separately material. There are no maps; reused
+  `MapUpdate` names do not identify a map algorithm.
+- Identity append returns its original root without cons copying. It still
+  installs general yielding state and schedules admission-owner retirement.
+  Retirement restores the loan and re-enters the same slot. Current callers
+  expose carrier copying, route/context work, root admission and allocation
+  tracking. This is not necessarily a queue roundtrip or a new quantum.
+- Shared-counter updates finish under the same withdrawn scope, but still
+  rebuild synchronous invocation/settlement machinery. Retained argument
+  projection is 8.84 percent inside the 11.74-percent counter dispatch. The
+  shim containing the atomic update has only 0.51 percent self samples,
+  including other inline work. Lost historical native loop coverage is
+  independently established by source.
+
+These shares are workload-specific. Inclusive parents contain descendants and
+must not be added. None establishes how much a proposed design would recover.
+Together they reject the idea that required graph copying alone explains the
+ordinary gap, or that tuning collection is the next broad answer.
+
+Current Mix callers make the application distinction concrete. Shared semantic
+pair processing is 13.86 percent inclusive across generic equality, flat-map
+updates/queries, map-element settlement and yielding construction. It is not
+exclusively map-update work. Multi-import installation, relocation and writable
+construction remain material. Actual rewrite callers include writable append
+and completed file-return imports. Collection is about three percent; raw
+module preparation is small in rebuild.
+
+No-op has different callers: autoload/code publication, ETS result settlement
+and materialization. Its principal key-iteration leaf belongs to
+`commit_code_service_candidates` and `prepare_registration_batch`, which copy
+the current dispatch/export/function/ETF collections into a successor
+snapshot. Full boot shows the same mechanism. It is not module-status
+inspection or evidence that raw parsing dominates startup.
+
+A separate fixed-work numeric control finds a real positive result: current
+worker spans improve on the predecessor and scale 2.59 times from one to four
+schedulers, against 1.58 times historically and 3.93 times on OTP. Whole
+commands still regress; startup and other command overhead remain separate.
+This control establishes
+neither message/application scaling nor performance acceptance, but it narrows
+the claim that none of the structural changes has reached useful consumers.
 
 ## New evidence: term admission is expensive before native execution
 
@@ -182,39 +242,126 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Term admission repeatedly maintains bounded directories on the call path | Current sampled CPU, annotation and source | Make nonadmission cheap before investing in broader generated coverage |
+| P0 | Ordinary synchronous BIFs prepare general invocation, roots and retirement around tiny results | Current append/counter callers and source | Define an inexpensive complete synchronous operation, with suspension machinery at actual need |
+| P0 | Compound semantics repeat source/root qualification and bounded service around useful traversal | Current ETF and Mix callers plus source | Separate repeated qualification and service frequency from required comparison work |
+| P1 | Historical generated counter/append loops are outside current admission | Matched product regressions and exact source comparison | Restore useful complete regions with safe handles and effects, after generic operation costs are understood |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
-| P1 | Structural map comparison rebuilds ordering schedules that the predecessor could share | Source-proven algorithm difference; current frequency unknown | Determine whether repeated nonidentical Hybrid-map comparisons are material compiler work |
-| P1 | Canonical compound semantics still use general resumable operation interfaces | Source and earlier caller profiles; current cost split incomplete | Separate useful semantic traversal from qualification, preparation and actual service escapes |
+| P1 | Code publication copies existing collections into each successor snapshot | Current no-op/boot callers and source | Keep atomic publication without preparing the complete existing state for each small addition |
+| P2 | Term admission repeatedly maintains bounded directories on the call path | Current sampled CPU, annotation and source | Make nonadmission cheap before promoting or extending the inactive product |
+| P2 | Structural map comparison rebuilds ordering schedules that the predecessor could share | Source-proven algorithm difference; current ordered-map frequency unknown | Determine whether repeated nonidentical Hybrid-map comparisons are material compiler work |
 | P2 | Generated term regions may remove too little work between expensive boundaries | Source-proven region restrictions; profitability unmeasured | Establish a useful region after admission cost is removed |
 | P2 | Messaging replaces cheap sharing with copying plus staged publication | Source, historical JIT-off controls and current large gap | Separate required copying from generic graph reconstruction and lifecycle preparation |
 | P3 | Allocation observation and dynamic runtime context amplify temporary work | Current allocator samples and bounded provider qualification | Attribute compiler allocations to their producers before tuning bookkeeping |
 | P3 | Fused integer execution still pays entry/publication and command startup | Existing native execution evidence and current command gaps | Separate body, yield/return publication and startup costs |
-| Later | Useful scaling and the wider basket remain unqualified on this product | Current coverage limits | Address after understanding one-scheduler work; retain them as acceptance obligations |
+| Later | Application/message scaling and part of the wider basket remain unqualified | Useful numeric scaling control and current coverage limits | Retain them as acceptance obligations; do not confuse contention with independent work |
 
-### P0: cold admission needs an inexpensive refusal contract
+### P0: an ordinary synchronous operation needs an inexpensive completion
 
-Exact artifact identity, generation checks, bounded resource use and build
-terminal custody are required. Neither a full artifact search nor expiry
-compaction on every untracked call is required by those contracts.
+The append and counter captures isolate small operations whose useful results
+need little construction. Append must validate the proper list and returns an
+existing root. Counters must validate its handle and make one observable atomic
+update. Neither result justifies work proportional to the existing graph.
+Their current losses demonstrate that general call and custody costs can
+overwhelm a compact representation even without that graph work.
 
-**Question:** Why do frequently nominated heads miss their observation row,
-and can refusal become stable and cheap within the existing service? First
-distinguish full-directory refusal, generation mismatch and genuinely new
-heads. Use a bounded observation of these existing branches, not an inventory
-of all modules or another compiler census. The annotation already identifies
-the expensive block; another broad hotspot hunt adds little.
+**Question:** which parts of synchronous admission, argument qualification,
+result preparation and retirement are necessary before an operation knows it
+will suspend, grow or escape? Inspect one complete successful operation under
+the already qualified original lender. Distinguish the append source-retirement
+exit from counter settlement's same-loan completion.
 
-**Likely design consequence:** move directory reclamation away from repeated
-hot refusal, preserve cheap exact negative/ready lookup, and keep the complete
-canonical artifact and activation check at positive admission. A secondary
-lookup aid must remain derived from the existing owner. Increasing the slot
-limit merely delays the same behavior and makes full scans larger.
+**Likely design consequence:** an ordinary success should validate the
+touched arguments, execute once and publish its small/root result through the
+original owner. Broader retained state and retirement should be selected when
+their contract requires them. Preserve exact roots, reductions, exceptions,
+async escape, finalizer timing and fresh lifecycle checks at actual exits.
+Replacing carrier allocations alone leaves the transaction topology intact.
 
-**Stop condition:** after one bounded correction, rerun the affected Mix and
-gen_server comparisons on frozen source. Stop expanding this product if the
-large regression remains unexplained. Do not interpret recovery to the default
-as evidence that its generated regions are profitable.
+**Stop condition:** use the cheap append and counter rows to establish that
+the complete transaction becomes inexpensive, then check a real compiler or
+message consumer. Do not add a bespoke fast result variant that leaves the
+ordinary operation path unchanged or predict the gain from summed samples.
+
+### P0: semantic safety is expressed at too many possible boundaries
+
+The predecessor compares existing borrowed terms directly. Current compound
+comparison establishes an instruction barrier, retained operand roles and
+bounded semantic state. Each traversal projects words into qualified semantic
+scalars/object loci and checks publication/owner identity as required by the
+current reader interface. These are borrowed views; this does not imply rich
+value allocation on every projection. Workspace buffers are reused.
+
+A complete comparison can clear its holder/barrier and continue in the same
+loan. `release_completed_lexical_semantic_read` releases its allowance while
+reductions remain. Unfinished work, capacity service or publication changes
+can instead end the slot, restore the owner, nominate semantic service and
+later claim the resident again. Map lookup/update have separate retained
+drivers; their successful outcomes can also continue in the same loan.
+
+Bounded work, exact reduction accounting, suspension roots and malformed
+payload rejection are required. The unresolved interface choice is preparing
+the general suspension protocol before knowing whether a synchronous compound
+operation needs it, and repeating source qualification within an already
+qualified immutable lender.
+
+Current ETF callers make the compound-equality boundary a material target
+without maps, dominant GC or imported-result replacement. Its BIF continuation
+asks for 64 semantic work units per resume; pending work returns a yielding
+step. Codec continuations have their own chunk limits. Scheduler trace, clock,
+route and service processing surround these bounded resumes. The useful
+traversal and its repeated qualification must remain distinct from the
+frequency of this surrounding work.
+
+**Question:** For the current compiler's comparisons/map operations and ETF's
+equality, how much work is actual traversal, how much is source/root
+preparation, and how often does service really end the execution slot? Current
+callers select this question. Inspect actual paths before assigning a
+workspace's inclusive descendants to workspace overhead. Changing the slice
+budget without understanding its debit, suspension and interrupt contract is
+not the proposed investigation.
+
+**Likely design consequence:** retain one original qualified lender across a
+complete useful operation/span; create resumable state at actual suspension
+where the contract permits. Static source facts may be reused, while owner
+movement, publication changes and required interrupt observations still demand
+fresh checks. The existing grouped tuple/hybrid-child span demonstrates one
+bounded way to share qualification; it establishes no whole-compiler gain.
+
+**Stop condition:** if source preparation and service escapes are minor and
+genuine semantic traversal dominates, investigate the traversal algorithm.
+Do not remove validation because a parent symbol appears large.
+
+Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
+(`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,
+running map consumers), [`storage.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs),
+and [scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs).
+
+### P1: complete generated regions need handles, calls and effects
+
+The historical counter loop keeps its handle in Y slots, performs a checked
+external update and stays in a native tail backedge. Its fallible arithmetic
+guard precedes the observable update, avoiding effect replay on fallback.
+The historical append loop likewise keeps its list-valued accumulator across
+the BIF and tail call. Current integer banks cannot express these handles and
+current term-control restrictions exclude their complete regions.
+
+**Question:** can the selected execution ABI carry rooted term/handle operands
+and synchronous helpers across a useful complete loop, while retaining one
+canonical owner and exact effect/exit semantics? Merely generating a helper
+call for each opcode may leave the current generic transaction costs intact.
+The existing counter and append fixtures supply bounded decisions and exact
+answers; no new coverage census is needed.
+
+**Likely design consequence:** native execution must amortize ordinary call
+and qualification work across a useful region. Positive type/source facts can
+live as derived qualifications of the original owner. Movement, generation
+changes, suspension and observable effects still require their actual guards
+and publication. Do not resurrect the predecessor's heap or reference owner.
+
+**Stop condition:** demonstrate one complete region with a useful end-to-end
+gain and preserved no-replay behavior before expanding native coverage. Lost
+historical coverage identifies a missing capability, not an estimate of how
+much its restoration recovers current costs.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
@@ -245,19 +392,26 @@ trigger repeated work over an increasingly large owner. Compact words reduce
 the bytes of that work; they do not remove its dependence on existing state.
 Actual application admission and GC behavior determine how often it occurs.
 
-The current rebuild profile has 6.84 percent self samples in word rewriting.
+The original current rebuild profile has 6.84 percent self samples in word rewriting.
 An older caller profile had 26.97 percent, before later append/Float cuts.
 That historical percentage must not be used as current dominance. The combined
 Float/send/trace correction reduced rebuild by 30.94 percent against its
 preceding campaign; it did not isolate Float's contribution. The recent
 stable-merge correction established no useful compiler gain.
 
-**Question:** Which current compiler MFAs produce replacement, cold-directory
-reconstruction, spare-capacity scans and imported-result staging? Obtain one
-current caller attribution of the existing workload, with useful unwind
-information. Classify the substantial callers by their actual refusal or
-output boundary. Distinguish real growth from physically fitting unsupported
-shapes, and required graph copying from metadata preparation.
+The frame-pointer capture reproduces material rewriting, at 6.72 percent self,
+and supplies current parents: writable construction, completed file-return
+imports and ETS result materialization. Multi-import installation is 6.75
+percent inclusive and preparation 6.05 percent inside it. These parent/child
+shares overlap. They select complete writable/result-publication operations;
+they do not restore the historical 26.97-percent diagnosis.
+
+**Question:** Which actual refusal or output boundaries make those writable,
+file-return and ETS operations select replacement or broad import preparation?
+Classify the substantial current callers. Distinguish real growth from
+physically fitting unsupported shapes, and required graph copying from
+metadata preparation. Extend attribution only where the current recording
+cannot answer that specific question.
 
 **Likely design consequence:** a qualified nonmoving result should have work
 related primarily to its new/touched objects. Full owner/root reconstruction
@@ -276,52 +430,60 @@ Sources: [`storage.rs`](../../crates/dreamvm-term/src/execution_word/region_set/
 [`ProcessHeap`](../../crates/dreamvm-gc/src/heap.rs)
 (`prepare_fragment_root_install`, `install_prepared_mailbox_cohort`).
 
-### P1: semantic safety is expressed at too many possible boundaries
+### P1: code publication prepares too much existing state
 
-The predecessor compares existing borrowed terms directly. Current compound
-comparison establishes an instruction barrier, retained operand roles and
-bounded semantic state. Each traversal projects words into qualified semantic
-scalars/object loci and checks publication/owner identity as required by the
-current reader interface. These are borrowed views; this does not imply rich
-value allocation on every projection. Workspace buffers are reused.
+The selected code owner publishes a coherent immutable successor snapshot.
+Current preparation copies existing dispatch, export, function and ETF
+collections before adding the incoming modules. Repeated small publications
+therefore perform work proportional to everything already published. In a
+sequence of roughly equal additions this can accumulate quadratic preparation,
+even though each incoming module is small.
 
-A complete comparison can clear its holder/barrier and continue in the same
-loan. `release_completed_lexical_semantic_read` releases its allowance while
-reductions remain. Unfinished work, capacity service or publication changes
-can instead end the slot, restore the owner, nominate semantic service and
-later claim the resident again. Map lookup/update have separate retained
-drivers; their successful outcomes can also continue in the same loan.
+Current no-op and boot callers identify this path. No-op's key iteration has
+autoload and explicit-code parents through `commit_code_service_candidates`.
+Raw module preparation is small in rebuild; code publication must be treated
+as its own operation rather than called compiler startup generically.
 
-Bounded work, exact reduction accounting, suspension roots and malformed
-payload rejection are required. The unresolved interface choice is preparing
-the general suspension protocol before knowing whether a synchronous compound
-operation needs it, and repeating source qualification within an already
-qualified immutable lender.
+**Question:** can an atomic successor publish reuse unchanged collection state
+or combine already available additions, instead of reconstructing the existing
+collections each time? Preserve one publication authority, version/generation
+custody, failure atomicity and current-reader retirement. A derived lookup aid
+must not become another code owner.
 
-**Question:** For the current compiler's comparisons and map operations, how
-much work is actual hashing/equality/order traversal, how much is source/root
-preparation, and how often does service really end the execution slot? Use
-the same caller capture as construction research where it answers both.
-Inspect actual paths before assigning a workspace's inclusive descendants to
-workspace overhead.
+**Stop condition:** measure the complete no-op/full-boot subjects after a
+bounded publication change. Stop optimizing key iteration itself: the caller
+selects existing-state reconstruction, and that is the structural question.
 
-**Likely design consequence:** retain one original qualified lender across a
-complete useful operation/span; create resumable state at actual suspension
-where the contract permits. Static source facts may be reused, while owner
-movement, publication changes and required interrupt observations still demand
-fresh checks. The existing grouped tuple/hybrid-child span demonstrates one
-bounded way to share qualification; it establishes no whole-compiler gain.
+Sources: [`code_service.rs`](../../crates/dreamvm-sched/src/code_service.rs)
+(`commit_code_service_candidates`) and
+[`module_registry.rs`](../../crates/dreamvm-sched/src/module_registry.rs)
+(`prepare_registration_batch`).
 
-**Stop condition:** if source preparation and service escapes are minor and
-genuine semantic traversal dominates, investigate the traversal algorithm.
-Do not remove validation because a parent symbol appears large.
+### P2: cold admission needs an inexpensive refusal contract
 
-Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
-(`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,
-running map consumers), [`storage.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs),
-and [scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs).
+Exact artifact identity, generation checks, bounded resource use and build
+terminal custody are required. Neither a full artifact search nor expiry
+compaction on every untracked call is required by those contracts.
 
-### P1: some semantic algorithms lose amortization as well
+**Question:** Why do frequently nominated heads miss their observation row,
+and can refusal become stable and cheap within the existing service? First
+distinguish full-directory refusal, generation mismatch and genuinely new
+heads. Use a bounded observation of these existing branches, not an inventory
+of all modules or another compiler census. The annotation already identifies
+the expensive block; another broad hotspot hunt adds little.
+
+**Likely design consequence:** move directory reclamation away from repeated
+hot refusal, preserve cheap exact negative/ready lookup, and keep the complete
+canonical artifact and activation check at positive admission. A secondary
+lookup aid must remain derived from the existing owner. Increasing the slot
+limit merely delays the same behavior and makes full scans larger.
+
+**Stop condition:** after one bounded correction, rerun the affected Mix and
+gen_server comparisons on frozen source. Stop expanding this product if the
+large regression remains unexplained. Do not interpret recovery to the default
+as evidence that its generated regions are profitable.
+
+### P2: some semantic algorithms lose amortization as well
 
 There are concrete differences beyond operation handoff:
 
@@ -515,11 +677,13 @@ the same subject. Do not subtract the Mix harness's different-subject boot
 proxy. Fused tail execution's residual is not explained by missing recursive
 coverage. Conversely, integer coverage cannot establish compiler performance.
 
-All recovery rows here use one scheduler. Movement or placement cannot fix
+The primary recovery rows here use one scheduler. Movement or placement cannot fix
 their single-scheduler CPU cost. Birth placement already spreads unbound
 children across online homes; the remembered all-births-on-one-home explanation
-is obsolete. Useful scaling remains a separate measured obligation. The full
-unchanged binary-parser row and wider basket still need current qualification;
+is obsolete. The broader campaign now supplies useful fixed-work numeric
+scaling, separately from its whole-command overhead. Message and
+application scaling remain measured obligations. The full unchanged
+binary-parser row and parts of the wider basket still need current qualification;
 a deadline miss supplies no performance estimate or differing answer proof.
 Online-reduction correctness is a separate acceptance prerequisite: unbound
 residents must evacuate and explicitly bound residents must park correctly.
@@ -527,19 +691,19 @@ Deferring scaling measurements does not defer those ownership obligations.
 
 ## Suggested next sequence
 
-1. Resolve the observed cold-admission miss/compaction mechanism. Keep the
-   experimental product off; do not add coverage while it taxes ordinary calls.
-2. Collect one useful current ordinary compiler caller attribution. Use it for
-   both construction/import and semantic operation decisions. The release
-   DWARF attempt below supplies valid leaves but no useful parents; do not
-   repeat an incapable capture or treat old parents as current attribution.
-3. Select the highest-cost complete operation. Decide whether its cost comes
-   from incidental preparation or a necessary property of the chosen layout,
-   copying or suspension model. Change that boundary rather than its cheapest
-   leaf. Preserve the original selected owner throughout.
-4. Once admission is cheap, require one profitable native compiler region
-   before extending the product. Decide whether helper/call/Pending granularity
-   needs a different design.
+1. Use cheap append, shared counters and map-free ETF to investigate complete
+   synchronous/compound operations. Decide where repeated qualification,
+   suspension preparation and source retirement belong. Preserve the original
+   selected owner and exact semantic/debit/exit contracts.
+2. Apply current Mix callers to the material writable/file-return/import and
+   semantic boundaries. Identify actual replacement/refusal choices before
+   another writer change. Do not use old dominance percentages.
+3. Address code-publication successor preparation for no-op/full boot. Keep
+   it separate from required raw parsing and from numeric worker performance.
+4. Recover one useful complete generated region with handles/effects and safe
+   synchronous helpers. Keep the term experiment off; cheap refusal and
+   admission are prerequisites for its promotion. Helper/call/Pending
+   granularity also needs a profitable-region decision.
 5. Reuse narrow behavioral and pinned-OTP evidence during implementation. Run
    affected frozen workload rows when a meaningful boundary changes. Reserve
    integrated gate/nextest and final preflight for an acceptance candidate.
@@ -555,6 +719,10 @@ constraints; small footprint differences do not determine these priorities.
   Historical message JIT-off controls and the term-feature regression show why.
 - Current completed compound comparisons do not universally force another
   quantum. Map drivers also have same-loan completion paths.
+- Synchronous counter settlement does not restore its RunLease on every call.
+  Identity append's source retirement does restore it, within the same slot.
+- ETF's reused `MapUpdate` workspace names do not imply maps. Its fixture's
+  compound comparison is material; GC/replacement is not its leading cost.
 - Fitting imports do not universally traverse the retained graph. Single and
   eligible multi append differ from replacement and snapshot/output paths.
 - Ordinary fitting term-tail construction does not universally rebuild the
@@ -568,10 +736,18 @@ constraints; small footprint differences do not determine these priorities.
   The latest self profile also cannot identify every caller or predict gains.
 - Startup and scheduler placement cannot explain the large compiler rebuild
   gap. A fresh-VM no-op still executes substantial Elixir/Mix work.
+- The numeric fixed-work control does show improved execution and useful
+  scaling over the predecessor. Whole-command startup and other workload
+  families still miss their references.
 
 ## Evidence and replay
 
-All raw recordings remain outside Git under
+The subsequent frame-pointer caller recordings and broader script measurements
+are documented in the [broader runtime record](runs/c1-c3-broader-runtime-2026-10-11.md).
+They recover useful ordinary Rust parents while remaining diagnostic build
+evidence. The original recordings below retain their original limits.
+
+Original raw recordings remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-post-closeout-perf/`.
 
 - `before-reference-commit.txt` binds the historical DREAM/erly sources.

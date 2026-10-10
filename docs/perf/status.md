@@ -43,18 +43,54 @@ original Task escape still need measured separation. The
 admission evidence, live-source findings and prioritized next decisions.
 Structural source convergence and passing fixtures do not qualify performance
 or production promotion. The unchanged full binary-parser row remains
-unqualified after reaching its correctness deadline; the wider basket below
-also needs current qualification.
+unqualified after reaching its correctness deadline. The broader campaign below
+adds current ETF/counter evidence and bounded BIF/parser/scaling diagnostics;
+the remaining basket still needs current qualification.
 
 ## Structural recovery assessment
 
 The [broader runtime measurements](runs/c1-c3-broader-runtime-2026-10-11.md)
-extend the current investigation to the full authored ETF roundtrip. Current
-ordinary execution uses 46.049 seconds of raw task time against 0.811 seconds
-for a fresh pre-arc rerun, with matching pinned-OTP answers. Net instructions
-and cycles are 172.13 and 487.80 times OTP. This map-free workload selects
-conversion, installation and compound equality for current attribution; it
-does not identify their separate shares.
+extend the current investigation beyond compiler and message work. All plain
+answers match pinned OTP. Raw task time is whole-command CPU consumption,
+including startup; it is not wall time.
+
+| Subject | Current task time s | Pre-arc task time s | Current / pre-arc |
+| --- | ---: | ---: | ---: |
+| ETF, full 500 passes | 46.049 | 0.811 | 56.8 |
+| Shared counters, full S1 row | 27.479 | 0.723 | 38.0 |
+| Identity append, bounded five million iterations | 26.292 | 0.029 | about 913 |
+| Binary parser, bounded twenty passes | 14.570 | 0.329 | 44.3 |
+
+ETF and counters have material useful-work gaps after same-subject boot
+subtraction. Smaller append/parser diagnostics retain boot qualifications;
+they do not qualify their larger authored rows. Full `erl halt` startup uses
+about 6.9 times the historical instructions and is a separate subject from
+direct-MFA admission.
+
+Current same-source frame-pointer callers strengthen the structural diagnosis:
+map-free ETF's compound comparison is 28.63 percent inclusive, codec 8.99
+percent and GC 2.02 percent in distinct branches. Identity append returns its
+original root without copying the list but still installs general yielding
+state and leaves/re-enters its loan for source retirement. Counters finish in
+the same loan, yet argument/handle qualification and generic call settlement
+are material; atomic-update code is not the leading visible cost. Historical
+native counter/append loop coverage is separately source-proven lost.
+
+Current Mix callers identify compound semantics, writable construction and
+file-return/import publication. No-op and full boot expose successor code
+snapshots that copy existing collections before each publication. These are
+workload-specific findings, not additive percentages or predicted savings.
+The structural review now prioritizes complete ordinary-operation contracts,
+then result/code publication and useful generated regions. The inactive term
+experiment's admission cost remains a promotion blocker.
+
+A fixed-work real-BEAM numeric control shows a useful positive result: current
+worker spans improve over the predecessor at both scheduler counts and scale
+2.59 times from S1 to S4, against 1.58 times historically and 3.93 times on OTP.
+Actual generated execution appears on four scheduler threads across four
+physical cores. Whole-command latency still regresses; startup and other
+command overhead remain separate. This control does not establish
+message/application scaling or product acceptance.
 
 The performance objective is not established by the authority cut. The current
 evidence separates necessary ownership costs from implementation choices that

@@ -5,18 +5,19 @@ Documentation effect: maintainer performance evidence and investigation scope.
 
 ## Standing
 
-The authored ETF roundtrip exposes a larger regression than the compiler
-campaign: current ordinary execution uses 46.049 seconds of task time,
-against 0.811 seconds for the reconstructed pre-arc default. Both produce
-the pinned OTP answer. The fresh historical run reproduces its recorded
-instruction and cycle baseline.
+The broader basket exposes large ordinary-operation losses beyond the compiler
+campaign. Full ETF uses about 56.8 times the predecessor's whole-command task
+time, shared counters about 38 times, and bounded identity append about 913
+times. All preserve the pinned OTP answer. The fresh historical ETF row also
+reproduces its recorded instruction and cycle baseline.
 
 This row contains no maps. Its regression cannot be explained by the
-structural map-ordering hypothesis. It selects a complete conversion,
-installation and compound-equality operation for current caller attribution.
-It does not yet distinguish those costs or prove a particular replacement
-design. The [structural review](../c1-c3-structural-review.md) supplies the
-source mechanisms and their existing qualifications.
+structural map-ordering hypothesis. Current caller profiles identify compound
+comparison, generic invocation/continuation costs and repeated service work.
+They do not select a replacement design. Independent numeric work improves
+over the predecessor and scales usefully, while whole-command startup
+regresses. The [structural review](../c1-c3-structural-review.md) prioritizes
+these findings and preserves their qualifications.
 
 ## Products and method
 
@@ -70,10 +71,212 @@ The fresh historical row agrees with the [full v0.8 baseline](v0.8-full-baseline
 This is a stronger comparison boundary than applying old caller percentages
 to current source.
 
-**Next decision:** obtain valid current callers for the complete ETF loop and
-ordinary compiler workload. Separate export/encode, decode/result installation,
-compound equality, GC and scheduler continuation. Prefer that attribution over
-another local writer or map-ordering change inferred from the aggregate.
+### Current ETF callers
+
+The same-source frame-pointer diagnostic below contains 4,573 samples, zero
+lost samples and the exact answer `{85316,2588744882,true}`. It identifies
+these separate branches:
+
+| Sampled branch | Inclusive share |
+| --- | ---: |
+| Compound-comparison continuation | 28.63% |
+| ETF codec continuation | 8.99% |
+| Running-root collection | 2.02% |
+
+The first two share a 37.82-percent yielding-resume parent. That enclosing
+parent must not be added. Codec work includes encoding, decoding and result
+plan construction; this tree does not cleanly divide its complete encode and
+decode shares.
+
+Comparison performs the fixture's `Back =:= Term`: genuine traversal of the
+decoded and original lists/tuples, with repeated lexical-source processing,
+resident-role qualification, rooted-child preflight and root fulfillment.
+Lexical-source processing is 9.65 percent inclusive and child preflight 3.84
+percent, both inside the comparison total. Reused `MapUpdate` workspace names
+do not imply that these are map operations.
+
+Separately, trace-retirement draining has 7.89 percent self samples and clock
+observation 3.67 percent. Slot handling, route/context preparation and service
+drains contribute further work around bounded continuations. These actual
+caller paths matter more than assuming that a compact graph makes its
+execution inexpensive. Fitting tail installation is small in this capture;
+replacement and collection are not its leading diagnosis.
+
+**Next decision:** examine the complete compound-equality operation and the
+frequency of its qualification and scheduler boundaries before tuning ETF's
+wire-codec algorithm or GC. Preserve required graph traversal, reduction
+accounting and suspension roots. Caller shares do not predict a recovery
+percentage or justify changing budgets by themselves.
+
+Sources: [`cmp.rs`](../../../crates/dreamvm-bif-erlang/src/cmp.rs)
+(`ComparisonContinuation`),
+[`term_to_binary.rs`](../../../crates/dreamvm-bif-erlang/src/term_to_binary.rs)
+(`SelectedEtfContinuation`) and
+[`storage.rs`](../../../crates/dreamvm-term/src/execution_word/region_set/storage.rs)
+(lexical sources and shared resident semantic pair).
+
+## Shared counters: full authored row
+
+Four workers each perform three million additions to one shared counter. Both
+scheduler counts produce `{4,3000000,12000000}` on all products. This is shared
+update contention and external-call execution, not independent compute scaling.
+
+| Product | Schedulers | Raw task time s | Net instructions B | Net cycles B | Instructions / OTP | Cycles / OTP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current ordinary default | 1 | 27.479 | 289.632 | 137.132 | 100.42 | 146.85 |
+| Pre-arc default | 1 | 0.723 | 12.403 | 3.219 | 4.30 | 3.42 |
+| Current ordinary default | 4 | 35.433 | 289.920 | 175.660 | 100.48 | 180.60 |
+| Pre-arc default | 4 | 0.877 | 12.390 | 3.813 | 4.29 | 4.74 |
+
+The one-scheduler current command uses about 38 times the predecessor's task
+time and 23.4 times its net instructions. Four-scheduler task time is cumulative
+CPU consumption. Its increase does not establish worse wall-time scaling.
+The adjacent four-scheduler OTP cycle variation is about nine percent; it does
+not affect the conclusion that the current gap is large.
+
+Historical source admits this fixture's complete counter loop into generated
+code, including the saved handle, external update and native tail backedge.
+The current integer bank cannot carry its tuple/magic-reference handle; current
+static projection rejects `counters:add/3`. The term experiment rejects its
+frames and backedge. Lost native coverage is therefore established for this
+specific operation, rather than inferred from the size of the aggregate.
+
+The current BIF still makes one atomic update. Integer projection, handle
+validation, external-call admission and result settlement surround it. The
+measurement does not assign separate shares to lost coverage and those generic
+operation costs. Restoring generated coverage alone has no measured recovery
+prediction.
+
+Sources: [`subsys_counters.erl`](../../../crates/dreamvm-test-fixtures/sources/subsys_counters.erl),
+[`compiler.rs`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
+and [`counters.rs`](../../../crates/dreamvm-bif-erlang/src/counters.rs).
+
+### Current counter callers
+
+The one-scheduler frame-pointer diagnostic contains 2,578 samples and the
+correct aggregate answer. External-call dispatch is 20.93 percent inclusive;
+kernel invocation/installation is a separate 23.98-percent branch. The
+`counters:add` dispatch is 11.74 percent inside installation, with retained
+argument projection at 8.84 percent inside the BIF. These nested shares must
+not be added.
+
+The body freshly projects two integer arguments and qualifies the backend and
+magic-reference handle before one atomic update and an `ok` result. Its shim
+has 0.51 percent self samples, including the inlined atomic update and other
+inline work. This is not an exact atomic-only fraction, but the capture does
+not identify atomic contention as the leading one-scheduler cost.
+
+Separate self samples include the Dispatcher instruction switch at 9.41
+percent, origin admission/removal at 3.95/3.74 percent, BIF-context destruction
+at 2.23 percent and export lookup at 2.27 percent. Allocation callers include
+admission scratch, prepared return atoms and handle downcasting. These identify
+producers for investigation rather than an allocator-only explanation.
+
+Successful counter settlement returns `Installed` and continues under the same
+withdrawn scope. It does not force a RunLease restoration for every update,
+unlike the append admission-owner retirement below. It still re-enters the
+Dispatcher and builds invocation/context machinery around synchronous success.
+
+**Next decision:** treat synchronous external-call admission, handle
+qualification and fixed-result settlement as one complete operation. Native
+loop coverage is a separate missing capability. Place fallible guards before
+observable effects and prevent an atomic update from replaying on fallback.
+
+## Cheap external BIF: no graph copy is required
+
+The existing `callext_bif_loop` fixture runs five million `[0] ++ []`
+operations. This is a bounded diagnostic, smaller than the counter script's
+authored input. All plain-run answers are `[0]`.
+
+| Product | Raw task time s | Net instructions B | Net cycles B |
+| --- | ---: | ---: | ---: |
+| Current ordinary default | 26.292 | 255.881 | 134.171 |
+| Pre-arc default | 0.029 | 0.488 | 0.073 |
+| Adjacent OTP, current campaign | 0.104 | 0.705 | 0.173 |
+
+OTP boot is half its instruction total. The table retains the reported net
+counters without treating their precise ratios as a qualified useful-work
+verdict. Whole-command task time is about 913 times the historical product and
+253 times the adjacent OTP control. The direct-MFA startup control differs
+from full `erl` boot and must not be interchanged with it.
+
+Current append returns the original LHS when the RHS is Nil, after checking
+that the LHS is a proper list. It performs no cons copy, reversal or result
+heap staging in this case. It nevertheless always creates a yielding seed,
+root slab, occupancy state and boxed continuation. The one-cell validation
+completes on its first resume and does not exhaust the continuation slice.
+
+The historical JIT retains this list-valued loop in generated code. Current
+products do not admit that complete region. Both lost coverage and the current
+general continuation protocol are concrete mechanisms. A graph-copy-only
+explanation is insufficient.
+
+### Current append callers
+
+A separate same-source release with `RUSTFLAGS='-C force-frame-pointers=yes'`
+recovers useful ordinary Rust caller chains. It is a diagnostic build, not
+the executable used for the comparison above. A 99 Hz user-cycle recording
+contains 2,542 samples, zero lost samples and the correct `[0]` answer.
+
+| Sampled path | Inclusive share | What it includes |
+| --- | ---: | --- |
+| Dispatcher execution | 37.27% | Ordinary instructions and external-call admission |
+| Stateless replay completion | 11.01% | Yielding installation and admission-owner retirement |
+| Yielding resume | 7.58% | Append validation, root publication and wrapper destruction |
+| Source retirement | 4.07% | Retirement after restoring the original lender |
+
+These inclusive parents overlap with their descendants and are not additive.
+The broad active-owner and scheduler parents contain useful execution too;
+their full inclusive share is not scheduler overhead.
+
+Nonoverlapping self samples include one libc bulk-copy instruction at 9.79
+percent, allocation-origin admission at 5.01 percent, origin removal at 4.58
+percent, `Pid::local_parts` at 3.14 percent and `ProcessBifCtx` destruction at
+2.69 percent. The copy instruction's caller branches include active-scope
+entry, source retirement and stateless replay. Exact copied carrier sizes are
+not established. These are carrier/protocol copies, not evidence of copying
+the one-cell append result.
+
+Source explains a specific re-entry boundary. Yielding readiness and a
+synchronous first-resume completion can continue under the withdrawn loan.
+However, replay completion reuses admission-owner storage inline only for an
+ordinary `Continue`. Yielding installation schedules source retirement. Its
+barrier restores the original RunLease, retires that source outside the
+borrower, and re-enters the same slot with the saved budget. This is a lease
+exit/re-entry; it does not necessarily enqueue the process or start a new
+reduction quantum.
+
+**Next decision:** investigate whether genuinely synchronous completion can
+avoid compulsory suspended-operation setup and source retirement. Preserve
+proper-list validation, exact debit, roots, finalizer timing and fresh lifecycle
+checks at actual exits. Inspect the concrete carrier copies before changing
+representation. Removing individual directory checks would not resolve the
+operation's transaction topology.
+
+Sources: [`stdlib.rs`](../../../crates/dreamvm-bif-erlang/src/stdlib.rs)
+(`bif_append_op_selected`, `AppendSeed`, `AppendContinuation`),
+[`lib.rs`](../../../crates/dreamvm-interp/src/lib.rs)
+(`finish_resident_stateless_bif_replay_with_lender`) and
+[`run_loop/mod.rs`](../../../crates/dreamvm-sched/src/run_loop/mod.rs)
+(`ResidentSourceRetirementRequired`, `drive_same_beam_slot`).
+
+## Binary parser: bounded diagnostic, full row still unqualified
+
+Twenty passes over the authored one-MiB input produce matching answers. This
+includes field walking, binary matches, split and list folding. It is not an
+isolated bit-match instruction.
+
+| Product | Raw task time s | Net instructions B | Net cycles B |
+| --- | ---: | ---: | ---: |
+| Current ordinary default | 14.570 | 171.481 | 71.043 |
+| Pre-arc default | 0.329 | 4.973 | 1.194 |
+| Adjacent OTP | 0.092 | 0.414 | 0.094 |
+
+The current whole-command task counter is about 44.3 times the predecessor.
+OTP's instruction total is 63 percent boot, so precise subtracted OTP ratios
+are not promoted as qualified useful-work evidence. The one-pass pilot is
+even more boot-sensitive. Neither diagnostic qualifies the unchanged
+200-pass row that previously reached its correctness deadline.
 
 ## Full boot is a separate expensive subject
 
@@ -85,8 +288,79 @@ and 0.431 B; OTP uses 0.715 B and 0.293 B. Current instructions are about
 This subject executes default application boot and the expression evaluator
 before halt. Direct `run fib:fib/1` admission follows a different path. The
 earlier direct-MFA startup value must not be subtracted here or described as
-full runtime boot. A caller profile must distinguish module preparation,
-boot-script application work, eval and halt settlement before assigning blame.
+full runtime boot.
+
+A 999 Hz frame-pointer capture contains 811 samples and distinguishes module
+preparation, activation, boot-script execution and code publication. The
+boot-script ancestor includes all these descendants; its 74.84-percent share
+is not pure BEAM execution. Bundle-provenance hashing is separate from module
+compilation. Eval/halt is not a dominant displayed branch.
+
+Autoload and explicit code operations both reach
+`commit_code_service_candidates`, with existing-collection key iteration
+visible in each branch. `prepare_registration_batch` copies the current
+dispatch, exports, function and ETF collections into a successor snapshot.
+Old-snapshot retirement follows publication. This is code-publication
+preparation, not module-status inspection. The small recording establishes
+the mechanism and broad phases, not precise savings or a complete partition.
+
+## Independent numeric work: useful scaling, slower whole commands
+
+The source escript compiles before `main/1` on pinned OTP. Its internal timer
+excludes compilation while whole-command measurements include it
+(`escript.erl`, `initial_state/1`, OTP 29.0.5). The Rust example uses constructed
+IR and explicit home selection. This bounded diagnostic instead uses four
+ordinary spawned BEAM workers, each calling the existing compiled
+`jit_tailchain:run(100000000)`. Total work stays at 400 million iterations
+under one and four schedulers. Every product returns `400000000`.
+
+Three rounds interleave current, historical and OTP products, reversing product
+and scheduler-count order on alternating rounds. Both scheduler counts use the
+same CPU 0-3 affinity, four distinct physical cores. A monotonic timer spans
+spawn through collection inside the VM; it excludes boot but includes worker
+admission, coordination and native preparation. Whole-command wall time is
+recorded separately. These are normal frozen executables, not the diagnostic
+frame-pointer build.
+
+| Product | Worker-span median S1 s | Worker-span median S4 s | S1 / S4 | Whole-command median S1 s | Whole-command median S4 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Current ordinary default | 0.510 | 0.197 | 2.59 | 1.280 | 0.953 |
+| Pre-arc default | 0.582 | 0.367 | 1.58 | 0.817 | 0.605 |
+| OTP | 0.407 | 0.104 | 3.93 | 0.489 | 0.185 |
+
+The current worker span beats the historical product at both scheduler counts,
+while remaining behind OTP. Whole-command latency regresses at both counts.
+The non-worker command time includes boot, coordinator evaluation and shutdown;
+full boot independently shows a large regression. This is a concrete benefit
+for the restored numeric execution and current placement combination, with
+separate command overhead. It does not qualify
+message, shared-counter or application scaling, isolate individual changes,
+or establish the ideal utilization of each scheduler.
+
+A longer four-worker diagnostic with one billion iterations per worker adds
+CPU-tagged user-cycle sampling. The same generated instruction addresses
+execute on four distinct scheduler threads across CPU 0-3. This confirms
+actual multi-thread/core execution rather than merely a configured scheduler
+count. It does not identify exact logical homes or ideal CPU utilization;
+OS migration is visible. Its profiled timing is not part of the table.
+
+Reproduce the fixed worker subject with the same staged `jit_tailchain.beam`
+and this expression on both products:
+
+```erlang
+T0 = erlang:monotonic_time(microsecond),
+P = self(),
+Ps = [spawn(fun() -> P ! {self(), jit_tailchain:run(100000000)} end)
+      || _ <- lists:seq(1, 4)],
+Rs = [receive {Pid, R} -> R end || Pid <- Ps],
+T1 = erlang:monotonic_time(microsecond),
+io:format("~p ~p~n", [lists:sum(Rs), T1 - T0]),
+halt(0).
+```
+
+Invoke `erl +S 1:1` or `erl +S 4:4`, with `-noshell -pz STAGED_EBIN -eval
+EXPRESSION`, pinned to CPU 0-3. OTP additionally uses `+sbwt none`. The broader
+fixture directory must not precede kernel modules on the boot code path.
 
 ## Broader rig boundaries
 
@@ -123,7 +397,32 @@ Raw evidence stays outside Git in
 `/home/devuser/dream-main-disk/tmp/c1-c3-broader-perf-2026-10-11/`.
 `identity.txt` records source and executable identities. The
 `subsystems-default-parser1-etf500.log` and
-`subsystems-before-parser20-etf500.log` retain script reports. Matching
+`subsystems-before-parser20-etf500.log` retain ETF reports. The
+`subsystems-default-parser20-counters-full.log` and
+`subsystems-before-counters-full.log` retain counter reports;
+`callext-bif-{default,before}-5m.log` retains the external-BIF control. Matching
 `perf-*.command`, `perf-*.output` and `perf-*.exit` files preserve exact
 commands, CSV counters, variation and exits through an external forwarding
-wrapper. No runtime or benchmark implementation changes occur.
+wrapper.
+
+The separate diagnostic executable and `frame-pointer-build.log` record a
+default-feature release with only forced frame pointers. Captures use
+`perf record -F 99 -e cycles:u --call-graph fp`, with 999 Hz for short boot.
+`{append,etf,counters,boot}-default-fp.*` retain commands' answers, recordings
+and leaf/caller reports. The unchanged macro harness uses an external
+forwarding wrapper with `ROUNDS=1` and `SCHEDULERS=1`; its rebuilt artifact set
+and subsequent no-op preservation checks pass. `macro-default-fp.log` and
+`macro-fp-*.{command,data}` retain the diagnostic pair. The rebuild recording
+has 4,143 samples and no-op 464, with zero lost samples. These build-flag
+diagnostics are not new performance verdicts.
+
+`numeric-scaling.py` is an external bounded orchestration of the existing BEAM
+fixture, not a new committed rig. `numeric-scaling.log`, per-leg command/log
+files and raw rows preserve the interleaved normal-product timings. The
+CPU-tagged recording uses `perf record --sample-cpu -T -F 999 -e cycles:u`;
+`numeric-default-s4-cpus-*` retains its samples and thread/CPU summary. An
+earlier capture omitted CPU attributes and supports no placement claim.
+
+No runtime, benchmark script, fixture or lock implementation changes occur.
+The normal frozen executable remains the product comparator; the warm target's
+latest release output is the separate frame-pointer diagnostic build.
