@@ -8775,7 +8775,7 @@ fn publish_same_owner_message_front(
     lease: &dreamvm_term::SchedulerTermLease,
     atoms: &dreamvm_atom_table::AtomTable,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
-    locator: &dreamvm_process::SameOwnerInboxArrival,
+    locator: &dreamvm_process::inbox::SameOwnerInboxArrival,
 ) {
     if process.has_selected_receive_trace_holder()
         || process.has_pending_signals()
