@@ -12716,6 +12716,66 @@ mod tests {
         assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1);
     }
 
+    /// A retained registered delivery keeps its first selected recipient even
+    /// when the registered name changes while that owner is withdrawn.
+    #[test]
+    fn apply_reg_send_retry_preserves_selected_pid_after_rename() {
+        let atom_table = AtomTable::default();
+        let name = atom_table.intern("retry_service").unwrap();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let directory = sched.kernel.state().pid_directory_handle();
+        sched
+            .kernel
+            .state_mut()
+            .install_inbox_directory(directory.enable_inbox_routes());
+        let original = spawn_waiting_dist_beam(&mut sched);
+        let replacement = spawn_waiting_dist_beam(&mut sched);
+        sched
+            .test_with_resident_ops(|residents| {
+                residents.register_name(name.clone(), original.clone())
+            })
+            .unwrap();
+        let route = directory.resolve_route(&original).unwrap();
+        let (source, body) = sched.kernel.residents.withdraw_migration(&route).unwrap();
+        sched.dist_inbox_sender().push(DistEvent::RegSend {
+            to_name: "retry_service".to_string(),
+            message: selected_dist_test_message(&sched, 77),
+        });
+        let _ = sched.run_one();
+        let retained = sched
+            .io
+            .dist_inbox_rx
+            .take_front()
+            .expect("withdrawn owner retains delivery");
+        assert!(matches!(&retained, DistEvent::Send { to, .. } if *to == original));
+        assert!(sched.test_with_resident_ops(|residents| residents.unregister_name(&name)));
+        sched
+            .test_with_resident_ops(|residents| residents.register_name(name, replacement.clone()))
+            .unwrap();
+        sched
+            .kernel
+            .residents
+            .abort_prepared_migration(source, body, &route)
+            .unwrap_or_else(|_| panic!("original unchanged seat restores"));
+        sched.io.dist_inbox_rx.restore_front(retained);
+        let _ = sched.run_one();
+        assert_eq!(
+            sched
+                .kernel
+                .test_take_mailbox_message(&original)
+                .unwrap()
+                .unwrap()
+                .as_portable_small(),
+            Some(77)
+        );
+        assert_eq!(
+            sched
+                .test_with_resident(&replacement, |process| process.inbox.message_len())
+                .unwrap(),
+            0
+        );
+    }
+
     /// `apply_dist_events` with `DistEvent::RegSend` to an unregistered name
     /// is silently dropped -- no panic, no wakeup.
     #[test]

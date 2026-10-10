@@ -11203,6 +11203,38 @@ impl Scheduler {
     // Restore the original ingress owner on refusal without allocating.
     #[allow(clippy::result_large_err)]
     fn apply_selected_dist_event(&mut self, event: DistEvent) -> Result<(), DistEvent> {
+        // Registered delivery selects its recipient once. Retrying ownership or
+        // forwarding to a sibling must not look up a subsequently rebound name.
+        let event = match event {
+            DistEvent::RegSend { to_name, message } => {
+                let Some(name) = self.env.atom_table.by_name(&to_name) else {
+                    return Ok(());
+                };
+                let Some(RegName::Pid(to)) = self.kernel.services.whereis_name(&name) else {
+                    return Ok(());
+                };
+                DistEvent::Send { to, message }
+            }
+            DistEvent::RegExit {
+                name,
+                from,
+                envelope,
+            } => {
+                let Some(name) = self.env.atom_table.by_name(&name) else {
+                    return Ok(());
+                };
+                let Some(RegName::Pid(to)) = self.kernel.services.whereis_name(&name) else {
+                    return Ok(());
+                };
+                DistEvent::Exit {
+                    to,
+                    from,
+                    envelope,
+                    link_exit: false,
+                }
+            }
+            event => event,
+        };
         match &event {
             DistEvent::NodeUp {
                 node,
@@ -11238,22 +11270,6 @@ impl Scheduler {
                     return Ok(());
                 }
                 self.publish_selected_dist_message(to, message.clone())
-                    .map_err(|_| event)
-            }
-            DistEvent::RegSend { to_name, message } => {
-                let Some(name) = self.env.atom_table.by_name(to_name) else {
-                    return Ok(());
-                };
-                let Some(RegName::Pid(target)) = self.kernel.services.whereis_name(&name) else {
-                    return Ok(());
-                };
-                if match self.forward_dist_event_to_owner(&event, &target) {
-                    Ok(forwarded) => forwarded,
-                    Err(()) => return Err(event),
-                } {
-                    return Ok(());
-                }
-                self.publish_selected_dist_message(&target, message.clone())
                     .map_err(|_| event)
             }
             DistEvent::AliasSend { alias, message } => {
@@ -11360,61 +11376,8 @@ impl Scheduler {
                     }
                 }
             }
-            DistEvent::RegExit {
-                name,
-                from,
-                envelope,
-            } => {
-                let Some(name) = self.env.atom_table.by_name(name) else {
-                    return Ok(());
-                };
-                let Some(RegName::Pid(target)) = self.kernel.services.whereis_name(&name) else {
-                    return Ok(());
-                };
-                if match self.forward_dist_event_to_owner(&event, &target) {
-                    Ok(forwarded) => forwarded,
-                    Err(()) => return Err(event),
-                } {
-                    return Ok(());
-                }
-                match self.kernel.publish_selected_dist_exit(
-                    &target,
-                    from,
-                    envelope.clone(),
-                    false,
-                    crate::process_kernel::SelectedInboundExitTargetKind::Process,
-                ) {
-                    crate::process_kernel::SelectedInboundExitPublication::Settled {
-                        retirement_incident,
-                        incident,
-                    } => {
-                        if let Some(incident) = incident {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        if retirement_incident {
-                            tracing::error!(
-                                target: "dreamvm_sched::distribution",
-                                "inbound registered-name exit build contained a retirement panic"
-                            );
-                        }
-                        Ok(())
-                    }
-                    crate::process_kernel::SelectedInboundExitPublication::Retry => Err(event),
-                    crate::process_kernel::SelectedInboundExitPublication::Fatal {
-                        retirement_incident,
-                        incident,
-                    } => {
-                        if let Some(incident) = incident {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        tracing::error!(
-                            target: "dreamvm_sched::distribution",
-                            retirement_incident,
-                            "inbound registered-name exit failed after source qualification"
-                        );
-                        Ok(())
-                    }
-                }
+            DistEvent::RegSend { .. } | DistEvent::RegExit { .. } => {
+                unreachable!("registered delivery is qualified before routing")
             }
             DistEvent::AliasExit {
                 alias,
@@ -13151,7 +13114,11 @@ impl Scheduler {
     }
 
     /// Re-resolve one known target after registered-name or alias lookup.
-    fn forward_dist_event_to_owner(&self, event: &DistEvent, target: &DreamPid) -> Result<bool, ()> {
+    fn forward_dist_event_to_owner(
+        &self,
+        event: &DistEvent,
+        target: &DreamPid,
+    ) -> Result<bool, ()> {
         if target
             .local_parts(self.kernel.state().identity_domain())
             .is_none()

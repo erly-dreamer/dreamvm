@@ -5889,7 +5889,11 @@ original terminal disposition rather than addressing a replacement child.
 Original distribution receiver fronts remain retained while the canonical PID
 route is Moving or its local arrival installation is gated. They re-resolve the
 same event after release instead of treating the temporarily absent body as a
-dead recipient. Accepted native timer arm, settlement, commit and access use
+dead recipient. Registered messages and exits select their original PID once
+and retain the existing PID event through forwarding or refusal. A later name
+rebind cannot redirect that accepted event. Alias events retain their original
+alias lifetime and priority qualification. Accepted native timer arm,
+settlement, commit and access use
 the original canonical live generation, which includes Moving and a sibling
 home. Their payload is detached, and their original wheel remains the sole
 arming and cancellation owner; process movement does not transfer that wheel.
