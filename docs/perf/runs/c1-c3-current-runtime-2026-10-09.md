@@ -2406,3 +2406,13 @@ the equivalent style correction. A populated pending-receipt custody law
 and normal release measurement remain pending. Existing movement laws leave
 that new seat empty and do not alone qualify it. External affected logs use
 `lexical-map-update-`.
+
+The completed producer uses the original bounded semantic driver rather than
+returning after an initial setup service. Both consumers retain its original
+step bound and reduction budget. Its populated custody law passes through
+a real promotion miss, unchanged boxed point transfer, complete collection
+with the actual postcollection hook, and stale-publication recovery without
+semantic advancement. The existing overlay-order and flat-promotion/GC
+pinned-OTP laws also pass after this shared-driver change. Strict affected
+all-target clippy and formatting pass. Normal release measurement remains
+pending; these checks establish custody and semantics, not a CPU win.
