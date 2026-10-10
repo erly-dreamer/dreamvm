@@ -1305,3 +1305,12 @@ Native-only dedicated drivers use the same bounded retry wait for original
 HostOp and Rust-host receive custody. A drained compute pass does not make an
 unfinished native mailbox detach idle; the existing holder observation keeps
 its next pass eligible without turning a reservation refusal into busy work.
+
+Sibling scheduler homes drive ordinary residents as soon as their original
+worker readiness is established. Application boot may spawn children onto
+those homes, so physical drive cannot wait for primary boot completion.
+The existing one-shot service channel installs each worker service after
+successful primary boot; until then the sibling drives without a service.
+Startup refusal closes that channel and retains the shared stop, shutdown,
+and thread-join cleanup. The multi-scheduler memsup callback law exercises
+this production startup boundary through genuine OTP application boot.

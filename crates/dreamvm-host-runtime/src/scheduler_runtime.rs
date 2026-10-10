@@ -671,10 +671,22 @@ impl SchedulerRuntime {
                     #[cfg(feature = "beam")]
                     let mut sibling = sibling.drive_context();
                     let _ = sibling_ready_tx.send(());
-                    let Ok(mut service) = sibling_start_rx.recv() else {
-                        return;
-                    };
+                    // Physical homes must serve ordinary boot descendants before
+                    // the primary's application boot can finish. The same channel
+                    // installs its worker service only after successful boot.
+                    let mut service: Option<RuntimeService> = None;
+                    let mut service_pending = true;
                     while !stop_sibling.load(Ordering::Relaxed) {
+                        if service_pending {
+                            match sibling_start_rx.try_recv() {
+                                Ok(worker) => {
+                                    service = worker;
+                                    service_pending = false;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            }
+                        }
                         #[cfg(feature = "beam")]
                         if let Ok(request) = sibling_shutdown_rx.try_recv() {
                             let outcome = drain_sibling_for_shutdown(
@@ -704,6 +716,10 @@ impl SchedulerRuntime {
                             continue;
                         }
                         if sibling_run_is_terminal(&result) {
+                            // A terminal home can already own boot descendants,
+                            // even before its worker service is installed.
+                            #[cfg(feature = "beam")]
+                            sibling.begin_vm_shutdown();
                             if let Some(service) = service.take() {
                                 service.abort(&mut sibling, &sibling_handle);
                             }
