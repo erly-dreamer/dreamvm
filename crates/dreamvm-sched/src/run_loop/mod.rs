@@ -677,9 +677,11 @@ fn clear_consumed_gc_seat(seat: &mut GcRetrySeat) {
 }
 
 // Original post-dispatch outcome custody; the GC phase and snapshot stay intact.
+#[cfg(test)]
 pub(crate) struct GcRetrySeatFlight {
     pending: Option<PendingPostDispatchGcFlight>,
 }
+#[cfg(test)]
 pub(crate) struct PendingPostDispatchGcFlight {
     generation: dreamvm_process::DirectoryGeneration,
     result: Option<Result<(), dreamvm_interp::InterpErrorTransfer>>,
@@ -689,16 +691,19 @@ pub(crate) struct PendingPostDispatchGcFlight {
     selected_native_fiber_wait: bool,
     state: Option<PendingPostDispatchGcState>,
 }
+#[cfg(test)]
 pub(crate) struct GcRetrySeatForward {
     error: Option<(
         dreamvm_interp::InterpErrorForward,
         dreamvm_interp::InterpErrorInverse,
     )>,
 }
+#[cfg(test)]
 pub(crate) struct GcRetrySeatInverse {
     original: GcRetrySeat,
     error: Option<dreamvm_interp::InterpErrorInverse>,
 }
+#[cfg(test)]
 impl GcRetrySeatForward {
     pub(crate) fn prepare(
         original: &GcRetrySeat,
@@ -757,6 +762,7 @@ impl GcRetrySeatForward {
         )
     }
 }
+#[cfg(test)]
 impl GcRetrySeatFlight {
     pub(crate) fn prepare_restore(
         &self,

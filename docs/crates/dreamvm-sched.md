@@ -5829,6 +5829,12 @@ sources; no node-name scan retires replacement monitors.
 
 ### Original resident body allocation during owner transfer
 
+The complete resident migration carrier, source withdrawal and target seating
+join currently have unit-law consumers only and compile under `cfg(test)`.
+Production native entry and suspension use the original active resident and
+RunLease instead. Shared materialization and containment custody remain in the
+ordinary implementation; this qualification grants no new movement authority.
+
 The Store owns one boxed resident body with one optional complete payload.
 Ordinary seating allocates that box once. Whole owner withdrawal takes the
 payload while retaining the original empty allocation locally, without roots

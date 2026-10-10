@@ -476,6 +476,7 @@ impl BeamTaskOwner {
         &mut self.0[0]
     }
 
+    #[cfg(test)]
     fn into_original_storage(
         self,
     ) -> (Task<crate::LatencyPolicy>, Vec<Task<crate::LatencyPolicy>>) {
@@ -488,6 +489,7 @@ impl BeamTaskOwner {
         (task, storage)
     }
 
+    #[cfg(test)]
     fn refill(
         mut storage: Vec<Task<crate::LatencyPolicy>>,
         task: Task<crate::LatencyPolicy>,
@@ -970,6 +972,7 @@ impl ResidentBodyOwner {
     }
 
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     fn try_empty() -> Result<Self, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         let mut storage = Vec::new();
         storage
@@ -1152,6 +1155,7 @@ impl core::ops::DerefMut for ResidentBody {
 impl ResidentBody {
     /// Withdraw every original field while retaining this allocation locally.
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     fn take_transfer_contents(&mut self) -> ResidentBodyContents {
         self.contents
             .take()
@@ -1160,6 +1164,7 @@ impl ResidentBody {
 
     /// Restore the original allocation without allocating or cloning a holder.
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     fn restore_transfer_contents(&mut self, contents: ResidentBodyContents) {
         assert!(
             self.contents.is_none(),
@@ -1439,6 +1444,7 @@ pub(crate) enum PeerDisposition {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyTransferRootParts<'roots> {
     pub(crate) task: &'roots mut Task<crate::LatencyPolicy>,
     pub(crate) process: &'roots mut Process,
@@ -1452,6 +1458,7 @@ pub(crate) struct ResidentBodyTransferRootParts<'roots> {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyOwnerTransferStorage {
     address: ResidentAddress,
     task: crate::task::TaskOwnerTransferStorage<crate::LatencyPolicy>,
@@ -1460,6 +1467,7 @@ pub(crate) struct ResidentBodyOwnerTransferStorage {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyOwnerRollbackStorage {
     body: ResidentBodyOwner,
     outer_task: Vec<Task<crate::LatencyPolicy>>,
@@ -1469,6 +1477,7 @@ pub(crate) struct ResidentBodyOwnerRollbackStorage {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyOwnerOriginalMetadata {
     #[cfg(test)]
     terminal_status_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1486,6 +1495,7 @@ pub(crate) struct ResidentBodyOwnerOriginalMetadata {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyOwnerMetadata {
     #[cfg(test)]
     terminal_status_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1502,6 +1512,7 @@ pub(crate) struct ResidentBodyOwnerMetadata {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyOwnerOriginalMetadata {
     fn into_contents(self, task: BeamTaskOwner, heap: ProcessHeap) -> ResidentBodyContents {
         let Self {
@@ -1540,6 +1551,7 @@ impl ResidentBodyOwnerOriginalMetadata {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyOwnerOriginalMetadata {
     fn into_owner_transfer(
         self,
@@ -1592,6 +1604,7 @@ impl ResidentBodyOwnerOriginalMetadata {
     }
 }
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyOwnerMetadata {
     fn into_original(
         self,
@@ -1634,6 +1647,7 @@ impl ResidentBodyOwnerMetadata {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyOwnerTransfer {
     task: crate::task::TaskOwnerTransfer<crate::LatencyPolicy>,
     metadata: ResidentBodyOwnerMetadata,
@@ -1641,6 +1655,7 @@ pub(crate) struct ResidentBodyOwnerTransfer {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) enum ResidentBodyOwnerPreparationRefusal<InventoryError> {
     Seat(ResidentSeatError),
     Task(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection),
@@ -1648,6 +1663,7 @@ pub(crate) enum ResidentBodyOwnerPreparationRefusal<InventoryError> {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) enum ResidentBodyOwnerRestoreError {
     Allocation,
     Seat(ResidentSeatError),
@@ -1659,6 +1675,7 @@ pub(crate) enum ResidentBodyOwnerRestoreError {
 // Even an unexpected exact-join undo refusal retains the original receipt,
 // heap and all holders. It offers no execution or collection projection.
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyOwnerInstallationRefusal {
     task: crate::task::TaskOwnerTransfer<crate::LatencyPolicy>,
     metadata: ResidentBodyOwnerMetadata,
@@ -1667,6 +1684,7 @@ pub(crate) struct ResidentBodyOwnerInstallationRefusal {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) enum ResidentBodyOwnerRefusedCustody {
     Transfer(ResidentBodyOwnerTransfer),
     Installed {
@@ -1676,6 +1694,7 @@ pub(crate) enum ResidentBodyOwnerRefusedCustody {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyOwnerInstallationRefusal {
     fn undo(
         self,
@@ -1707,6 +1726,7 @@ impl ResidentBodyOwnerInstallationRefusal {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyOwnerRefusedCustody {
     pub(crate) fn into_original_transfer(
         self,
@@ -1732,6 +1752,7 @@ impl ResidentBodyOwnerRefusedCustody {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyOwnerTransfer {
     pub(crate) fn pid(&self) -> &Pid {
         self.metadata.process.pid()
@@ -1962,6 +1983,7 @@ impl ResidentBodyOwnerTransfer {
     }
 }
 
+#[cfg(test)]
 impl ResidentStore {
     /// Exhaustive classification shared by ordinary GC and owner transfer.
     /// This borrows metadata only; it neither visits roots nor scans residents.
@@ -2046,6 +2068,7 @@ impl ResidentStore {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentStore {
     /// Preadmit whole Task conversion while the original body remains seated.
     /// The source producer also preadmits every armed timer cancellation before
@@ -2262,6 +2285,7 @@ pub(crate) struct ResidentAddress {
 /// Original source seat retained while its unique body travels separately.
 /// This token owns no heap, roots, execution state or destination authority.
 #[must_use = "the original migration seat must restore or commit"]
+#[cfg(test)]
 pub(crate) struct ResidentMigrationSource {
     directory: Arc<PidDirectory>,
     pid: Pid,
@@ -2276,6 +2300,7 @@ pub(crate) struct ResidentMigrationSource {
 /// Only the actual source Store can mint this after validating its withdrawn
 /// seat. It grants no route publication, execution or closing permission.
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentMigrationPendingOrigin {
     directory: Arc<PidDirectory>,
     pid: Pid,
@@ -2283,11 +2308,13 @@ pub(crate) struct ResidentMigrationPendingOrigin {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct ResidentMigrationMembership {
     queued: bool,
     pending: [bool; 6],
 }
 
+#[cfg(test)]
 impl ResidentMigrationMembership {
     const KINDS: [PendingResidentKind; 6] = [
         PendingResidentKind::Spawn,
@@ -2299,6 +2326,7 @@ impl ResidentMigrationMembership {
     ];
 }
 
+#[cfg(test)]
 impl ResidentMigrationSource {
     pub(crate) fn membership(&self) -> ResidentMigrationMembership {
         self.membership
@@ -2306,6 +2334,7 @@ impl ResidentMigrationSource {
 }
 
 /// Acknowledgement minted only by installation in the actual destination Store.
+#[cfg(test)]
 pub(crate) struct ResidentMigrationDestinationAck {
     directory: Arc<PidDirectory>,
     pid: Pid,
@@ -2314,6 +2343,7 @@ pub(crate) struct ResidentMigrationDestinationAck {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct PreparedMigrationResidentSeat<'store> {
     seat: PreparedResidentSeat<'store>,
     enqueue: Option<EnqueuePlan>,
@@ -2322,6 +2352,7 @@ pub(crate) struct PreparedMigrationResidentSeat<'store> {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedMigrationResidentSeat<'_> {
     /// Reserve an original pending ticket against this actual target seat.
     /// The caller retains the unchanged source ticket until installation
@@ -2992,6 +3023,7 @@ pub(crate) struct ResidentStore {
 
 impl ResidentStore {
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     pub(crate) fn prepare_migration_seat(
         &mut self,
         activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
@@ -3013,6 +3045,7 @@ impl ResidentStore {
     }
 
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     pub(crate) fn prepare_migration_flight_seat(
         &mut self,
         activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
@@ -3033,6 +3066,7 @@ impl ResidentStore {
     }
 
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     fn prepare_beam_migration_seat(
         &mut self,
         activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
@@ -3130,6 +3164,7 @@ impl ResidentStore {
     /// Withdraw one unbound body while retaining its canonical linked seat.
     /// Arrival fencing and whole-body transfer qualification precede transport.
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     pub(crate) fn withdraw_migration(
         &mut self,
         route: &ResolvedPidRoute,
@@ -3201,6 +3236,7 @@ impl ResidentStore {
         Ok((source, body))
     }
 
+    #[cfg(test)]
     fn migration_origin(
         &self,
         source: &ResidentMigrationSource,
@@ -3236,6 +3272,7 @@ impl ResidentStore {
     }
 
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     pub(crate) fn prepare_migration_pending_origin(
         &self,
         source: &ResidentMigrationSource,
@@ -3254,6 +3291,7 @@ impl ResidentStore {
         clippy::result_large_err,
         reason = "refusal retains original seat and unique body"
     )]
+    #[cfg(test)]
     pub(crate) fn restore_migration(
         &mut self,
         source: ResidentMigrationSource,
@@ -3321,6 +3359,7 @@ impl ResidentStore {
 
     /// Release the source placeholder after the actual destination seats the body.
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     pub(crate) fn commit_migration(
         &mut self,
         source: ResidentMigrationSource,
@@ -13575,6 +13614,7 @@ mod tests {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyOwnerTransfer {
     fn prepare_pending_rebindings(
         &self,

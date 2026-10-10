@@ -12869,6 +12869,7 @@ impl PreparedTerminalOwnerFlight {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) enum PendingTerminalForward {
     Admission,
     Prepare(PreparedTerminalOwnerForward),
@@ -12878,6 +12879,7 @@ pub(crate) enum PendingTerminalForward {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) enum PendingTerminalInverse {
     Admission,
     Prepare(PreparedTerminalOwnerInverse),
@@ -12887,6 +12889,7 @@ pub(crate) enum PendingTerminalInverse {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) enum PendingTerminalFlight {
     Admission(TerminalCleanupAdmission),
     Prepare {
@@ -12916,6 +12919,7 @@ pub(crate) enum PendingTerminalFlight {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PendingSelectedResidentTerminal {
     fn prepare_terminal_owner_transfer(
         &self,
@@ -13068,6 +13072,7 @@ impl PendingSelectedResidentTerminal {
     }
 }
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PendingTerminalFlight {
     fn prepare_terminal_owner_restore(
         &self,
@@ -13233,22 +13238,26 @@ impl PendingTerminalFlight {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyTerminalsForward {
     pending: Option<PendingTerminalForward>,
     deferred: Option<PreparedTerminalOwnerForward>,
 }
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyTerminalsInverse {
     pending: Option<PendingTerminalInverse>,
     deferred: Option<PreparedTerminalOwnerInverse>,
 }
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct ResidentBodyTerminalsFlight {
     pending: Option<PendingTerminalFlight>,
     deferred: Option<PreparedTerminalOwnerFlight>,
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) fn prepare_resident_body_terminal_transfer(
     pending: &Option<PendingSelectedResidentTerminal>,
     deferred: &Option<PreparedSelectedResidentTerminal>,
@@ -13272,6 +13281,7 @@ pub(crate) fn prepare_resident_body_terminal_transfer(
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) fn into_resident_body_terminal_transfer(
     pending: Option<PendingSelectedResidentTerminal>,
     deferred: Option<PreparedSelectedResidentTerminal>,
@@ -13307,6 +13317,7 @@ pub(crate) fn into_resident_body_terminal_transfer(
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyTerminalsFlight {
     pub(crate) fn prepare_owner_restore_storage(
         &self,
@@ -13375,6 +13386,7 @@ impl ResidentBodyTerminalsFlight {
 /// or heap installation permission. In particular, a Closing claim remains a
 /// Closing claim and its source Store address still requires exact rebind.
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) struct BeamResidentTerminalDetachedRootAuthority<'roots> {
     pending: &'roots mut Option<PendingSelectedResidentTerminal>,
     deferred: &'roots mut Option<PreparedSelectedResidentTerminal>,
@@ -13382,6 +13394,7 @@ pub(crate) struct BeamResidentTerminalDetachedRootAuthority<'roots> {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl BeamResidentTerminalDetachedRootAuthority<'_> {
     pub(crate) fn retain(&self) {
         let Self {
@@ -13395,6 +13408,7 @@ impl BeamResidentTerminalDetachedRootAuthority<'_> {
 
 /// Retain the exact original holders without traversing residents or roots.
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) fn retain_beam_terminal_detached_roots<'roots>(
     pending: &'roots mut Option<PendingSelectedResidentTerminal>,
     deferred: &'roots mut Option<PreparedSelectedResidentTerminal>,
@@ -13414,6 +13428,7 @@ pub(crate) fn retain_beam_terminal_detached_roots<'roots>(
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl TerminalCleanupAdmission {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13444,6 +13459,7 @@ impl TerminalCleanupAdmission {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PendingSelectedResidentTerminal {
     fn assert_detached_terminal_field_contract(&self) {
         match self {
@@ -13505,6 +13521,7 @@ impl PendingSelectedResidentTerminal {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedSelectedRelationshipTraceEvent {
     fn assert_detached_terminal_field_contract(&self) {
         match self {
@@ -13529,6 +13546,7 @@ impl PreparedSelectedRelationshipTraceEvent {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedResidentTerminal {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { cleanup } = self;
@@ -13539,6 +13557,7 @@ impl PreparedResidentTerminal {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedResidentTerminalRecord {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13583,6 +13602,7 @@ impl PreparedResidentTerminalRecord {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedResidentTerminalCleanupOwner {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { storage } = self;
@@ -13593,6 +13613,7 @@ impl PreparedResidentTerminalCleanupOwner {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedResidentTerminalCleanup {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13666,6 +13687,7 @@ impl PreparedResidentTerminalCleanup {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedSelectedResidentTerminal {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { prepared } = self;
@@ -13676,6 +13698,7 @@ impl PreparedSelectedResidentTerminal {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedSelectedResidentCloseState {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13720,6 +13743,7 @@ impl PreparedSelectedResidentCloseState {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedSelectedRelationshipTrace {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { storage } = self;
@@ -13730,6 +13754,7 @@ impl PreparedSelectedRelationshipTrace {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl PreparedSelectedRelationshipTraceState {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -16305,6 +16330,7 @@ pub(crate) struct BeamResidentRootAuthorities<'scope> {
 }
 
 #[cfg(feature = "beam")]
+#[cfg(test)]
 pub(crate) enum BeamOwnerTransferInventoryRefusal {
     NativeOwner(TasklessGcBlock),
     Inventory(crate::root_inventory::RootInventoryAdmissionError),
@@ -16314,6 +16340,7 @@ pub(crate) enum BeamOwnerTransferInventoryRefusal {
 /// The Store supplies the exact withdrawn-body proof; this module supplies the
 /// actual State and native-owner absence. No flight exposes a root visitor.
 #[cfg(feature = "beam")]
+#[cfg(test)]
 fn admit_beam_owner_transfer_inventory(
     state: &ProcessState,
     hosts: &HostAttachmentStore,
@@ -104423,6 +104450,7 @@ impl PreparedTerminalOwnerFlight {
     }
 }
 #[cfg(feature = "beam")]
+#[cfg(test)]
 impl ResidentBodyTerminalsFlight {
     pub(crate) fn visit_pending_reservations(
         &self,
