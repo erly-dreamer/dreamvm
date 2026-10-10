@@ -648,6 +648,20 @@ impl NativeSelectedResidentStoreRootAuthority<'_> {
 
 impl ResidentExecution {
     #[cfg(feature = "beam")]
+    fn matches_migration_route(&self, route: &ResolvedPidRoute, home: usize) -> bool {
+        match (self, route.state()) {
+            (
+                Self::Active(ActiveExecution::Beam(_)),
+                ResolvedPidRouteState::Active { home: actual },
+            ) => actual == home,
+            (Self::PendingSpawn(plan), ResolvedPidRouteState::PendingSpawn { home: actual }) => {
+                actual == home && matches!(plan.plan(), PendingPlan::Beam(..))
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "beam")]
     fn is_migratable_beam(&self) -> bool {
         matches!(self, Self::Active(ActiveExecution::Beam(_)))
             || matches!(self, Self::PendingSpawn(plan) if matches!(plan.plan(), PendingPlan::Beam(..)))
@@ -2259,7 +2273,7 @@ impl ResidentStore {
             .ok_or(ResidentBodyOwnerPreparationRefusal::Seat(
                 ResidentSeatError::StaleDirectory,
             ))?;
-        if !matches!(route.state(), ResolvedPidRouteState::Active { home } if home == self.home)
+        if !matches!(route.state(), ResolvedPidRouteState::Active { home } | ResolvedPidRouteState::PendingSpawn { home } if home == self.home)
             || self
                 .validate_route(route.key().pid(), address.directory, Some(route))
                 .map_err(ResidentBodyOwnerPreparationRefusal::Seat)?
@@ -2277,6 +2291,11 @@ impl ResidentStore {
             .contents
             .as_mut()
             .expect("a seated migration candidate owns its complete payload");
+        if !contents.execution.matches_migration_route(route, self.home) {
+            return Err(ResidentBodyOwnerPreparationRefusal::Seat(
+                ResidentSeatError::StaleDirectory,
+            ));
+        }
         if contents.process.scheduler_binding().is_some() {
             return Err(ResidentBodyOwnerPreparationRefusal::Seat(
                 ResidentSeatError::AdmissionMismatch,
@@ -3446,7 +3465,7 @@ impl ResidentStore {
         let address = self
             .observe(pid)?
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        if !matches!(route.state(), ResolvedPidRouteState::Active { home } if home == self.home)
+        if !matches!(route.state(), ResolvedPidRouteState::Active { home } | ResolvedPidRouteState::PendingSpawn { home } if home == self.home)
             || self.validate_route(pid, address.directory, Some(route))? != address.route
         {
             return Err(ResidentSeatError::StaleDirectory);
@@ -3456,6 +3475,9 @@ impl ResidentStore {
             .body
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
+        if !body.execution.matches_migration_route(route, self.home) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
         if body.process.scheduler_binding().is_some() || !body.execution.is_migratable_beam() {
             return Err(ResidentSeatError::AdmissionMismatch);
         }
@@ -3591,6 +3613,65 @@ impl ResidentStore {
             Ok(validated) => validated,
             Err(error) => return Err((error, source, body)),
         };
+        self.reseat_migration_body(source, body, origin, epoch);
+        Ok(())
+    }
+
+    /// Restore source custody when the directory refused before entering Moving.
+    /// This publishes no route and accepts only the unchanged original observation.
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original seat and complete body"
+    )]
+    pub(crate) fn abort_prepared_migration(
+        &mut self,
+        source: ResidentMigrationSource,
+        body: ResidentBodyOwner,
+        route: &ResolvedPidRoute,
+    ) -> Result<
+        (),
+        (
+            ResidentSeatError,
+            ResidentMigrationSource,
+            ResidentBodyOwner,
+        ),
+    > {
+        let validate = || {
+            let origin = self.migration_origin(&source)?;
+            if body.process.pid != source.pid || body.process.scheduler_binding().is_some() {
+                return Err(ResidentSeatError::ProcessIdentity);
+            }
+            if !body.execution.matches_migration_route(route, self.home)
+                || !body.execution.attachments_match(
+                    &self.identity_domain,
+                    &source.pid,
+                    source.address.directory,
+                )
+                || self.validate_route(&source.pid, source.address.directory, Some(route))?
+                    != source.address.route
+            {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            Ok(origin)
+        };
+        let origin = match validate() {
+            Ok(origin) => origin,
+            Err(error) => return Err((error, source, body)),
+        };
+        let epoch = source.address.route;
+        self.reseat_migration_body(source, body, origin, epoch);
+        Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    fn reseat_migration_body(
+        &mut self,
+        source: ResidentMigrationSource,
+        body: ResidentBodyOwner,
+        origin: LeaseOrigin,
+        epoch: Option<RouteEpoch>,
+    ) {
         let slot = &mut self.arena[source.address.slot.index()];
         slot.body = Some(body);
         slot.route_epoch = epoch;
@@ -3615,7 +3696,6 @@ impl ResidentStore {
                 }
             }
         }
-        Ok(())
     }
 
     /// Release the source placeholder after the actual destination seats the body.
