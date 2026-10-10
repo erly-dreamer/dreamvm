@@ -1395,6 +1395,12 @@ impl SchedulerIo {
         }
     }
 
+    pub(crate) fn has_active_trace_delivered_participants(&self) -> bool {
+        self.active_trace_delivered_participants
+            .as_ref()
+            .is_some_and(|participants| !participants.is_empty())
+    }
+
     /// Acknowledge only tokens which observed the complete current ingress
     /// pass. Tokens arriving after the begin hook remain queued for a later
     /// slot and can never acknowledge inline with their origin BIF.

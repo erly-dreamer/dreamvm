@@ -10,6 +10,8 @@ pub struct SelectedPortTraceFrame {
     pub payload: Option<Vec<u8>>,
     pub encoded: [Option<dreamvm_etf::SelectedOwnedEtfTerm>; 2],
     pub parts: Option<ResidentTracePortParts>,
+    /// Original source waits for actual driver disposition, never queue admission.
+    pub completion: Option<std::sync::mpsc::Sender<bool>>,
 }
 
 impl std::fmt::Debug for SelectedPortTraceFrame {
@@ -28,7 +30,11 @@ impl SelectedPortTraceFrame {
     /// # Errors
     /// Returns the first original publication or source retirement incident.
     pub fn retire(mut self, delivered: bool) -> std::thread::Result<()> {
-        self.retire_sources(delivered)
+        let result = self.retire_sources(delivered);
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(delivered);
+        }
+        result
     }
 
     fn retire_sources(&mut self, delivered: bool) -> std::thread::Result<()> {
@@ -95,7 +101,11 @@ impl SelectedPortTraceFrame {
 
 impl Drop for SelectedPortTraceFrame {
     fn drop(&mut self) {
-        if let Err(incident) = self.retire_sources(false) {
+        let result = self.retire_sources(false);
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(false);
+        }
+        if let Err(incident) = result {
             if std::thread::panicking() {
                 if let Err(secondary) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))

@@ -5532,6 +5532,38 @@ impl ResidentStore {
         }
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_pending_process_trace_prefix(&self) -> bool {
+        self.pending_action
+            .order
+            .iter()
+            .chain(&self.pending_owner_exit.order)
+            .any(|address| {
+                if self.is_migration_address(*address) {
+                    return true;
+                }
+                if self.prevalidate_address(*address).is_err()
+                    && self.prevalidate_pending_owner_exit_address(*address).is_err()
+                {
+                    return false;
+                }
+                let body = self.resident_body(*address);
+                let task_pending = match &body.execution {
+                    ResidentExecution::Active(ActiveExecution::Beam(task)) => task
+                        .pending_resident_materialization
+                        .as_ref()
+                        .is_some_and(
+                            crate::task::PendingResidentMaterialization::has_pending_process_trace_prefix,
+                        ),
+                    _ => false,
+                };
+                task_pending
+                    || body.pending_owner_exit.as_ref().is_some_and(
+                        crate::process_kernel::PendingSelectedResidentTerminal::has_pending_trace_prefix,
+                    )
+            })
+    }
+
     /// Whether any resident is indexed under `kind`.
     pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
         self.first_local_pending(self.pending_index(kind)).is_some()
@@ -7862,6 +7894,19 @@ impl<'store> RunLease<'store> {
             _ => false,
         };
         accepted.then(|| task.pending_resident_materialization.withdraw())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn accepted_port_trace_receipts_pending(&mut self) -> bool {
+        match &mut self.body_mut().execution {
+            ResidentExecution::Active(ActiveExecution::Beam(task)) => task
+                .pending_resident_materialization
+                .as_mut()
+                .is_some_and(
+                    crate::task::PendingResidentMaterialization::accepted_port_trace_receipts_pending,
+                ),
+            _ => false,
+        }
     }
 
     /// Prevalidate parking after the directory generation entered `Closing`.

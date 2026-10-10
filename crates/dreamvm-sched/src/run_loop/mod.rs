@@ -5138,7 +5138,11 @@ impl Scheduler {
                         }
                     }
 
-                    self.io.finish_trace_delivered_ingress_pass();
+                    if !self.io.has_active_trace_delivered_participants()
+                        || !self.kernel.trace_delivered_source_prefix_pending()
+                    {
+                        self.io.finish_trace_delivered_ingress_pass();
+                    }
 
                     // Store dequeue validates the lane token, resident generation,
                     // and active BEAM execution together. A stale token is therefore

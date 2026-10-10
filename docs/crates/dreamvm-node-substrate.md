@@ -505,3 +505,10 @@ that sole completion independently of caller cancellation.
 The allocation-area query transports only an exact VM/Home-qualified checked
 process-heap requested-backing subtotal through the original query ingress.
 It exports no term words, allocator text, used-byte estimate or VM total.
+
+The original selected Port trace frame may carry a one-shot driver-disposition
+receipt for its source event holder. Its existing owning Port-home consumer
+resolves that receipt only after actual driver disposition and contained source
+retirement. Recoverable storage refusal retains the same frame and receipt;
+queue acceptance grants no delivery acknowledgement. Frames without a waiting
+source retain the original receipt-free transport.

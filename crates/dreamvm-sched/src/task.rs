@@ -151,6 +151,54 @@ pub(crate) enum PendingResidentMaterialization {
 }
 
 impl PendingResidentMaterialization {
+    pub(crate) fn has_pending_process_trace_prefix(&self) -> bool {
+        match self {
+            Self::CallTrace(_) | Self::ExceptionFrom(_) => true,
+            Self::Send(pending) => match pending {
+                PendingResidentSend::Prepared { ordinary, .. }
+                | PendingResidentSend::RetiringNoProcess { ordinary, .. }
+                | PendingResidentSend::BeamPreparing { ordinary, .. }
+                | PendingResidentSend::RuntimeDebuggerPreparing { ordinary, .. }
+                | PendingResidentSend::NativePreparing { ordinary, .. } => ordinary
+                    .iter()
+                    .any(|event| !matches!(event, PendingResidentOrdinarySendTrace::Dropped)),
+                PendingResidentSend::SourcesPrepared { preflight, .. } => preflight
+                    .ordinary
+                    .iter()
+                    .any(|event| !matches!(event, PendingResidentOrdinarySendTrace::Dropped)),
+                PendingResidentSend::Retired(_)
+                | PendingResidentSend::ClassicDatagram(_)
+                | PendingResidentSend::BeamUnprepared { .. }
+                | PendingResidentSend::RuntimeDebuggerUnprepared { .. }
+                | PendingResidentSend::NativeUnprepared { .. } => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn accepted_port_trace_receipts_pending(&mut self) -> bool {
+        match self {
+            Self::CallTrace(pending) => pending
+                .routed_port
+                .as_mut()
+                .is_some_and(PendingRoutedPortTrace::accepted_pending),
+            Self::ExceptionFrom(pending) => match pending.current.as_mut() {
+                Some(PendingResidentExceptionFromEvent::RoutedPort(routed)) => {
+                    routed.accepted_pending()
+                }
+                _ => false,
+            },
+            Self::Send(
+                PendingResidentSend::Prepared { ordinary, .. }
+                | PendingResidentSend::RetiringNoProcess { ordinary, .. },
+            ) => ordinary.iter_mut().any(|event| match event {
+                PendingResidentOrdinarySendTrace::RoutedPort(routed) => routed.accepted_pending(),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
     /// Original admitted publication only, never a new lifecycle admission.
     pub(crate) fn needs_trace_lifecycle_progress(&self) -> bool {
         match self {
@@ -1475,6 +1523,7 @@ pub(crate) enum PendingResidentExceptionFromEvent {
         recipe: dreamvm_process::ResidentExceptionFromTraceRecipe,
         flags: u32,
     },
+    RoutedPort(PendingRoutedPortTrace),
     PortEncoding {
         expected_generation: Option<u64>,
         event: PendingSelectedPortTrace,
@@ -2574,6 +2623,7 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     CallbackReady(crate::selected_tracer_event::SelectedTracerEvent),
     CallbackInFlight,
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
+    RoutedPort(PendingRoutedPortTrace),
     Port(PendingSelectedPortTrace),
     PortBatch {
         batch: dreamvm_port::PreparedSelectedTracePortBatch,
@@ -2742,6 +2792,7 @@ pub(crate) enum PendingResidentNameRegistryTrace {
 pub(crate) struct PendingResidentCallTrace {
     pub(crate) request: SelectedCallTraceEmissionRequest,
     pub(crate) port: Option<PendingSelectedPortTrace>,
+    pub(crate) routed_port: Option<PendingRoutedPortTrace>,
     pub(crate) provider_generation: Option<u64>,
     pub(crate) custom: Option<PendingResidentCustomCallTrace>,
 }
@@ -2751,6 +2802,7 @@ impl PendingResidentCallTrace {
         Self {
             request,
             port: None,
+            routed_port: None,
             provider_generation: None,
             custom: None,
         }
@@ -2998,6 +3050,68 @@ impl PendingResidentMetaCallEmission {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+}
+
+/// One original remote Port frame and its driver-disposition receipt.
+pub(crate) struct PendingRoutedPortTrace {
+    pub(crate) sender: dreamvm_node_substrate::HostOpSender,
+    pub(crate) frame: Option<dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame>,
+    pub(crate) completion: std::sync::mpsc::Receiver<bool>,
+    pub(crate) disposition: Option<bool>,
+}
+
+impl PendingRoutedPortTrace {
+    fn poll_disposition(&mut self) -> bool {
+        if self.disposition.is_some() {
+            return true;
+        }
+        match self.completion.try_recv() {
+            Ok(delivered) => {
+                self.disposition = Some(delivered);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.disposition = Some(false);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn accepted_pending(&mut self) -> bool {
+        self.frame.is_none() && !self.poll_disposition()
+    }
+
+    pub(crate) fn advance(&mut self, table: &dreamvm_port::PortTable) -> bool {
+        if let Some(frame) = self.frame.take() {
+            let port = frame.port.clone();
+            let queued = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.sender
+                    .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortTraceFrame(
+                        frame,
+                    ))
+            }));
+            match queued {
+                Ok(Ok(())) => {}
+                Ok(Err(rejected)) => {
+                    let dreamvm_node_substrate::HostOp::SelectedPortTraceFrame(frame) =
+                        rejected.into_op()
+                    else {
+                        unreachable!("same original trace frame refused");
+                    };
+                    if table.selected_port_home(&port).ok().flatten().is_some() {
+                        self.frame = Some(frame);
+                        return false;
+                    }
+                    if let Err(incident) = frame.retire(false) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                Err(incident) => crate::host_attachment::retire_panic_contained(incident),
+            }
+        }
+        self.poll_disposition()
     }
 }
 

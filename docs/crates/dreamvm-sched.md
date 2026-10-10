@@ -6079,3 +6079,14 @@ mismatch completes within that slot; capacity misses enter the same canonical
 stateless service before any moving installation. The source-free request
 carries the dispatcher's actual deferred opcode debit through fit or fallback.
 No new queue, root visitor, saved descriptor or execution owner participates.
+
+Ordinary process-event Port traces resolve the canonical original Port home.
+Sibling events move their complete original encoded frame through the existing
+HostOp FIFO and retain a driver-disposition receipt in the original ordered
+event holder. Queue admission does not complete an event. Storage refusal
+retains the owning frame, while actual driver commit or terminal retirement
+resolves the receipt even when source retirement contains an incident. The
+existing trace-delivered participant remains retained while the original
+receive batch or indexed Action/OwnerExit trace prefix remains pending; unrelated
+suspended purposes do not block it. Physical close waits for already accepted
+Port trace receipts, while unpublished events retain ordinary cancellation.

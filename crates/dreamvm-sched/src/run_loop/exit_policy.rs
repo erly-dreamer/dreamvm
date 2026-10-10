@@ -1036,6 +1036,17 @@ impl Scheduler {
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
     ) -> Option<crate::process_kernel::PreparedSelectedResidentTerminal> {
+        if prepared.accepted_port_trace_receipts_pending(&mut self.kernel) {
+            let attempt = prepared.retry_attempt().saturating_add(1);
+            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt);
+            self.kernel.park_prepared_selected_owner_exit_retry(
+                prepared,
+                attempt,
+                dreamvm_timer::now_ms().saturating_add(delay),
+            );
+            self.schedule_timer_wake(delay);
+            return None;
+        }
         if prepared.schedule_close_handed_off() {
             return Some(prepared);
         }
