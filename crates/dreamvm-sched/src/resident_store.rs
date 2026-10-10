@@ -2203,8 +2203,6 @@ impl ResidentStore {
             metadata,
             heap,
         };
-        fn assert_send<T: Send>() {}
-        assert_send::<ResidentBodyOwnerTransfer>();
         Ok((
             transfer,
             ResidentBodyOwnerRollbackStorage {

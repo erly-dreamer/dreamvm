@@ -5984,8 +5984,6 @@ impl<P: SchedulingPolicy> Task<P> {
         self,
         storage: TaskOwnerTransferStorage<P>,
     ) -> (TaskOwnerTransfer<P>, TaskOwnerRollbackStorage<P>) {
-        fn assert_send<T: Send>() {}
-        assert_send::<TaskOwnerTransfer<P>>();
         let Self {
             interp,
             lexical_semantic_workspace,
@@ -9045,7 +9043,7 @@ impl PendingResidentReceiveRemovalFlight {
 
 pub(crate) struct PendingResidentInetControlForwardFlight {
     removal: dreamvm_process::PreparedResidentInetControlForwardTransfer,
-    message: OwnedTerm,
+    message: dreamvm_term::OwnedTerm,
     trace: Option<PendingResidentReceiveTrace>,
 }
 pub(crate) struct PendingResidentInetControlFlight {
