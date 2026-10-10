@@ -79207,6 +79207,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
         use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
 
+        // BIF calls share Opcode completion but can owe a tail return on the
+        // next dispatcher entry. Only the actual update opcodes continue here.
+        if !matches!(
+            request.owner.module().instructions.get(request.resume_ip),
+            Some(Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. })
+        ) {
+            return Err(request);
+        }
         if !self
             .process
             .resident_map_update
