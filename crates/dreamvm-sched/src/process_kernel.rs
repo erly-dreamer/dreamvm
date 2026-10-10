@@ -24462,35 +24462,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-        let Some(pid) = route.same_owner_arrival_pid().cloned() else {
+        if route.same_owner_arrival_pid().is_none() {
             return Ok(route);
-        };
+        }
         let from = dreamvm_resources::SelectedMessageFrom::Process(self.process().pid.clone());
-        let prepared = self
-            .context
-            .residents
-            .with_stopped_peer_terms(&pid, |peer, terms| {
-                peer.inbox
-                    .prepare_same_owner_arrival(terms.nil(), priority, from)
-            });
-        let Ok(Some(Some((locator, batch)))) = prepared else {
-            return Ok(route);
-        };
         let outcome = route.with_same_owner_message_arrival(
             &mut self.context,
-            batch,
             |owner, target_pid, arrival| {
                 let lease = owner.state.term_domain_lease();
                 let mut published = false;
-                let result =
-                    owner
-                        .residents
-                        .with_stopped_peer_terms(target_pid, |peer, mut target| {
-                            let Some(slot) =
-                                peer.inbox.prepare_same_owner_arrival_install(&locator)
-                            else {
-                                return false;
-                            };
+                let result = owner.residents.with_stopped_peer_terms(
+                    target_pid,
+                    |peer, mut target| {
+                        let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
+                            target.nil(),
+                            priority,
+                            from,
+                        ) else {
+                            return false;
+                        };
+                        let accepted = if let Some(slot) =
+                            peer.inbox.prepare_same_owner_arrival_install(&locator)
+                        {
                             target
                                 .with_prepared_resident_graph_copy(
                                     source,
@@ -24500,24 +24493,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         let Some(copy) = copy else {
                                             return false;
                                         };
-                                        let accepted = arrival.commit_with(|| {
-                                    let Ok(built) = copy.commit() else {
-                                        return false;
-                                    };
-                                    // Exactly one source root fills the prequalified row.
-                                    if slot.install(built).is_err() {
-                                        unreachable!(
-                                            "one prequalified copy fills its original receiver row"
-                                        );
-                                    }
-                                    true
-                                });
-                                        published = accepted;
-                                        accepted
+                                        arrival.commit_with(batch, || {
+                                            let Ok(built) = copy.commit() else {
+                                                return false;
+                                            };
+                                            if slot.install(built).is_err() {
+                                                unreachable!(
+                                                    "one prequalified copy fills its original receiver row"
+                                                );
+                                            }
+                                            true
+                                        })
                                     },
                                 )
                                 .unwrap_or(false)
-                        });
+                        } else {
+                            false
+                        };
+                        if !accepted {
+                            peer.inbox.cancel_same_owner_arrival(&locator);
+                        }
+                        published = accepted;
+                        accepted
+                    },
+                );
                 // A post-publication seat refusal cannot turn an accepted
                 // queue entry into a retry of the original sender request.
                 published || result.ok().flatten().unwrap_or(false)
@@ -24529,12 +24528,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 unreachable!("same-owner admission returns accepted or its original batch")
             }
             Ok(Err((route, batch))) => {
-                let _ = self
-                    .context
-                    .residents
-                    .with_stopped_peer_terms(&pid, |peer, _| {
-                        peer.inbox.cancel_same_owner_arrival(&locator)
-                    });
                 drop(batch);
                 Ok(route)
             }

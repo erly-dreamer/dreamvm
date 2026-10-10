@@ -164,6 +164,34 @@ impl RegionSetOwner {
         let mut nodes = BuildVec::new_in(allocator.clone());
         let mut placements = BuildVec::new_in(allocator.clone());
         let mut starts = BuildVec::new_in(allocator.clone());
+        let (value_capacity, start_capacity) = traversal.nodes.iter().try_fold(
+            (roots.len(), 0usize),
+            |(values, starts), node| -> Result<_, RegionSetTermBuildRejection> {
+                if matches!(
+                    node.shape,
+                    FragmentObjectShape::Cons | FragmentObjectShape::Tuple
+                ) {
+                    let fields =
+                        node.source_span - usize::from(node.shape == FragmentObjectShape::Tuple);
+                    Ok((
+                        values
+                            .checked_add(fields)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                        starts
+                            .checked_add(node.source_span)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                    ))
+                } else {
+                    Ok((values, starts))
+                }
+            },
+        )?;
+        values
+            .try_reserve_exact(value_capacity)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        starts
+            .try_reserve_exact(start_capacity)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         nodes
             .try_reserve_exact(traversal.nodes.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;

@@ -3574,10 +3574,11 @@ pub struct SameOwnerMessageArrivalCommitLoan<'a> {
 impl SameOwnerMessageArrivalCommitLoan<'_> {
     /// Admit and publish after graph staging completes. The callback must be
     /// allocation-free and cannot unwind after installing receiver roots.
-    pub fn commit_with(self, publish: impl FnOnce() -> bool) -> bool {
-        let Some(message) = self.message.take() else {
-            return false;
-        };
+    pub fn commit_with(
+        self,
+        message: crate::inbox::PreparedResidentMessageBatch,
+        publish: impl FnOnce() -> bool,
+    ) -> bool {
         let commit = match self
             .producer
             .begin_prepared_resident_message_commit_recover(message)
@@ -3623,9 +3624,9 @@ impl PreparedResidentDeliveryRoute {
     pub fn with_same_owner_message_arrival<O: ResidentOwner>(
         self,
         owner: &mut O,
-        message: crate::inbox::PreparedResidentMessageBatch,
         visit: impl FnOnce(&mut O, &Pid, SameOwnerMessageArrivalCommitLoan<'_>) -> bool,
-    ) -> std::thread::Result<Result<bool, (Self, crate::inbox::PreparedResidentMessageBatch)>> {
+    ) -> std::thread::Result<Result<bool, (Self, Option<crate::inbox::PreparedResidentMessageBatch>)>>
+    {
         let PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
             producer,
             wake:
@@ -3636,7 +3637,7 @@ impl PreparedResidentDeliveryRoute {
                 },
         }) = self.0
         else {
-            return Ok(Err((self, message)));
+            return Ok(Err((self, None)));
         };
         let recover = |route, action, storage, message| {
             (
@@ -3653,7 +3654,7 @@ impl PreparedResidentDeliveryRoute {
                 message,
             )
         };
-        let mut message = Some(message);
+        let mut message = None;
         let mut claim = None;
         let accepted = visit(
             owner,
@@ -3665,14 +3666,7 @@ impl PreparedResidentDeliveryRoute {
             },
         );
         if !accepted {
-            return Ok(Err(recover(
-                route,
-                action,
-                storage,
-                message
-                    .take()
-                    .expect("refusal retains original ingress admission"),
-            )));
+            return Ok(Err(recover(route, action, storage, message.take())));
         }
         assert!(
             message.is_none(),
