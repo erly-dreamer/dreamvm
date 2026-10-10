@@ -2914,3 +2914,11 @@ The original interpreter flag refresh also bumps the same epoch after a
 TRACE_CALLS transition, before the target's next execution slot. Native
 interrupt exits publish their exact unexecuted bytecode state and paid debit;
 they do not refresh the epoch and continue under changed tracing policy.
+
+Fresh scheduled entry into the exact published current module retains the
+original code-server callable admission before process publication. The
+interpreter seeds that move-only lease beside the same activated module owner;
+a mismatched owner returns the original lease. Hidden and unpublished direct
+entry owners retain their explicit activated route. Native nomination therefore
+uses a real callable generation on ordinary published entry, rather than
+requiring a synthetic external-call trampoline.

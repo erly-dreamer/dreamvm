@@ -5986,3 +5986,18 @@ retirement storage, and target preparation qualifies every nested holder before
 Task consumes the heap installation receipt. Source rollback validates and
 refills that original storage without allocation; canonical Closing claims and
 retirement progress remain unchanged.
+
+Prepared receive removal preserves its exact request phase and fresh cold-state
+allocation through Task custody. Direct fiber waits, native send continuation
+waits, receive materialization and inet forwarding share the owning process
+removal transfer. Aligned source inverse storage retains every original fresh
+allocation and inet singleton; target restoration preadmits all matching storage
+before the interpreter consumes the heap receipt. Frozen timers, trace progress,
+message roles and canonical candidate generations remain unchanged.
+
+Direct scheduled entry joins the code server's original current callable
+admission when it retains the exact supplied activated module. The private
+Task receives that lease before publication. A hidden, unpublished or explicitly
+retained different activated owner keeps its direct entry semantics. This
+identity join makes ordinary published local calls eligible for the paired
+native consumer without creating a second generation authority.

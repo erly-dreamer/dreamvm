@@ -1967,7 +1967,7 @@ impl Scheduler {
         atom_table: AtomTable,
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-        native_code_service: dreamvm_native_code::NativeCodeServiceOwner,
+        native_code_service: impl Into<crate::SelectedNativeServiceConstruction>,
     ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
             Arc::new(atom_table),

@@ -187,8 +187,10 @@ mod code_service;
 mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
-pub use selected_native_entry::{NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan};
-
+pub use selected_native_entry::{
+    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryRefusal,
+    NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan,
+};
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;
@@ -19366,6 +19368,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.dispatch_module.is_none() {
             self.dispatch_module = Some(ExecutionModuleOwner::activated(module));
         }
+    }
+
+    /// Seed a fresh process with its original published callable admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original lease if it does not retain the supplied module.
+    ///
+    /// # Panics
+    ///
+    /// Panics if execution has already acquired a dispatch owner.
+    #[doc(hidden)]
+    pub fn seed_callable_dispatch_module(
+        &mut self,
+        module: Arc<ActivatedExecutionModule>,
+        lease: CallableGenerationLease,
+    ) -> Result<(), CallableGenerationLease> {
+        if !std::ptr::eq(module.as_ref(), lease.module()) {
+            return Err(lease);
+        }
+        assert!(
+            self.dispatch_module.is_none(),
+            "callable seeding precedes execution"
+        );
+        assert!(
+            self.module.is_none(),
+            "fresh callable seeding owns its module once"
+        );
+        self.module = Some(module);
+        self.dispatch_module = Some(ExecutionModuleOwner::callable(lease));
+        Ok(())
     }
 
     /// Mark this freshly reserved process as the coordinator for `module`.
@@ -54652,7 +54685,6 @@ impl CodeLoadEpoch {
     pub fn atomic_addr(&self) -> usize {
         &self.0 as *const std::sync::atomic::AtomicU64 as usize
     }
-
 }
 
 fn resolve_export_call_cached(
@@ -55979,7 +56011,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 || self
                     .process
                     .selected_trace_pattern_call_cost_already_paid(ip)
-                || self.process.native_instruction_already_paid(ip, self.cur_module.owner());
+                || self
+                    .process
+                    .native_instruction_already_paid(ip, self.cur_module.owner());
 
             let cost = if semantic_continuation {
                 0
@@ -87818,14 +87852,19 @@ mod tests {
                 } else {
                     let mut sibling =
                         dreamvm_gc::ProcessHeap::new_in_term_domain(&target_lease).unwrap();
-                    let (_, transfer, receipt) = sibling.with_term_scope(|mut scope| {
-                        match transfer.restore_owner_transfer(&mut scope, &target_lease, receipt) {
-                            Err(refusal) => refusal,
-                            Ok(_) => {
-                                panic!("foreign same-VM publication must preserve whole flight")
+                    let (_, transfer, receipt) =
+                        sibling.with_term_scope(|mut scope| {
+                            match transfer.restore_owner_transfer(
+                                &mut scope,
+                                &target_lease,
+                                receipt,
+                            ) {
+                                Err(refusal) => refusal,
+                                Ok(_) => {
+                                    panic!("foreign same-VM publication must preserve whole flight")
+                                }
                             }
-                        }
-                    });
+                        });
                     let heap_transfer = receipt
                         .undo_install(heap, &target_lease)
                         .unwrap_or_else(|_| panic!("refused target restores exact heap flight"));
@@ -87840,7 +87879,12 @@ mod tests {
                     .unwrap_or_else(|_| panic!("original heap reseats on source"));
                 let mut process = heap.with_term_scope(|mut scope| {
                     transfer
-                        .restore_owner_transfer_to_source(&mut scope, source_lease, receipt, rollback)
+                        .restore_owner_transfer_to_source(
+                            &mut scope,
+                            source_lease,
+                            receipt,
+                            rollback,
+                        )
                         .unwrap_or_else(|_| {
                             panic!("original local inverse restores without new allocation")
                         })
@@ -95991,7 +96035,6 @@ impl ResidentCodeMutationRetirementTransfer {
     }
 }
 
-
 /// Inert custody of the original original ETS clear cancellation owners.
 /// This carrier exposes no roots or retirement authority. Whole resident
 /// admission and the original heap install remain required before restoration.
@@ -96079,7 +96122,6 @@ impl ResidentEtsClearRetirementOwnerTransfer {
         )
     }
 }
-
 
 pub(crate) struct MapUpdateSettlementRequestOwnerFlight {
     generation: core::num::NonZeroU64,
@@ -97031,7 +97073,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
         match self {
-            InterpError::NativeLocalCallEntryRequested(_) => Ok((InterpErrorOwnerForwardStorage::NativeLocalCallEntryRequested {}, InterpErrorOwnerInverseStorage::NativeLocalCallEntryRequested {})),
+            InterpError::NativeLocalCallEntryRequested(_) => Ok((
+                InterpErrorOwnerForwardStorage::NativeLocalCallEntryRequested {},
+                InterpErrorOwnerInverseStorage::NativeLocalCallEntryRequested {},
+            )),
             InterpError::InstructionPointerOutOfRange { .. } => Ok((
                 InterpErrorOwnerForwardStorage::InstructionPointerOutOfRange {},
                 InterpErrorOwnerInverseStorage::InstructionPointerOutOfRange {},
@@ -97449,7 +97494,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
-            InterpErrorOwnerFlight::NativeLocalCallEntryRequested(_) => Ok(InterpErrorOwnerInverseStorage::NativeLocalCallEntryRequested {}),
+            InterpErrorOwnerFlight::NativeLocalCallEntryRequested(_) => {
+                Ok(InterpErrorOwnerInverseStorage::NativeLocalCallEntryRequested {})
+            }
             InterpErrorOwnerFlight::InstructionPointerOutOfRange { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::InstructionPointerOutOfRange {})
             }

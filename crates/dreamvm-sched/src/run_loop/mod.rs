@@ -1553,7 +1553,9 @@ fn settle_running_pending_send<'scope>(
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::InetControl(pending),
         ) => PendingResidentMaterializationAttempt::Retry(
-            PendingResidentMaterialization::InetControl(*pending),
+            PendingResidentMaterialization::InetControl(crate::task::consume_inet_control_box(
+                pending,
+            )),
         ),
         crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
@@ -3397,8 +3399,16 @@ impl Scheduler {
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> Result<DreamPid, DirectSpawnError> {
+        let callable = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit_current_module(module.module().module_name())
+            .filter(|lease| std::ptr::eq(lease.module(), module.as_ref()));
+        let entry_owner = callable.as_ref().map(|_| Arc::clone(&module));
         let scheduler_count = self.scheduler_count() as usize;
-        let reserved = Self::reserve_direct_beam_process(
+        let mut reserved = Self::reserve_direct_beam_process(
             &mut self.kernel,
             &self.env.migration_override,
             scheduler_count,
@@ -3406,6 +3416,16 @@ impl Scheduler {
             entry,
             opts,
         )?;
+        if let Some(callable) = callable {
+            reserved
+                .task
+                .interp
+                .seed_callable_dispatch_module(
+                    entry_owner.expect("the admitted callable retains its original module"),
+                    callable,
+                )
+                .expect("fresh entry uses the exact admitted generation");
+        }
         #[cfg(all(test, feature = "fault-inject"))]
         if direct_admission_failpoint(
             DirectAdmissionFailpoint::BeforePublication,
