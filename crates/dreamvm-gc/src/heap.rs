@@ -6695,6 +6695,10 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Source qualification and copy refusals preserve the original batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `owned` lacks its original batch and `output_slots` is empty.
     #[doc(hidden)]
     #[allow(
         clippy::type_complexity,

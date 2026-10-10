@@ -32115,6 +32115,10 @@ impl RegionSetOwner {
     ///
     /// Source preparation and prepublication copy refusals retain the original
     /// batch. Successful publication consumes it and contains backing retirement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `owned` no longer contains the original batch.
     #[doc(hidden)]
     #[allow(
         clippy::type_complexity,

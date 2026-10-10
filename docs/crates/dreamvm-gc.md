@@ -310,8 +310,8 @@ owner-exit transaction and never enter this replacement fanout.
 Ordinary owned inbox imports first attempt exact nonmoving tail installation
 under the original process owner lease. This branch needs no execution-root
 inventory because it preserves every prior coordinate and performs no
-collection. A miss returns the original batch to the existing lazy complete-
-root admission and moving installer. Source and destination qualification
+collection. A miss returns the original batch to the existing lazy root
+admission and moving installer. Source and destination qualification
 remain fresh within the same call; no root proof is retained or cached.
 
 When a private process recipe pairs a replacement reason with a retained trace

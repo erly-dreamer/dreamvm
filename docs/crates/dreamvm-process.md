@@ -2084,8 +2084,8 @@ Ordinary owned inbox publication attempts the canonical nonmoving import
 before invoking its complete-root admission closure. The original batch
 survives every fitting miss or refusal; the existing guarded moving
 installer remains the fallback. The same reserved inbox credit, payload and
-trace-label slots publish only after import commit, with contained backing-
-retirement incidents propagated through the original postcommit holder.
+trace-label slots publish only after import commit. Contained backing retirement
+incidents propagate through the original postcommit holder.
 
 Selected BEAM receive uses a separate purpose terminal. The inbox exposes an
 opaque lane, index, and generation candidate while the matched mailbox entry
