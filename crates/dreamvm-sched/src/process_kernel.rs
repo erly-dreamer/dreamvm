@@ -12579,8 +12579,11 @@ impl PreparedResidentTerminalCleanupOwner {
                 Some((forward, inverse)) => (Some(forward), Some(inverse)),
                 None => (None, None),
             };
-            let ets = value.ets_clear_retirement.as_ref()
-                .map(|owner| owner.prepare_owner_transfer_storage(scope, lease)).transpose()?;
+            let ets = value
+                .ets_clear_retirement
+                .as_ref()
+                .map(|owner| owner.prepare_owner_transfer_storage(scope, lease))
+                .transpose()?;
             let (ets, ets_inverse) = match ets {
                 Some((forward, inverse)) => (Some(forward), Some(inverse)),
                 None => (None, None),
@@ -12722,8 +12725,11 @@ impl PreparedTerminalCleanupFlight {
             .as_ref()
             .map(|owner| owner.prepare_owner_restore_storage(scope, lease))
             .transpose()?;
-        let ets = self.ets_clear_retirement.as_ref()
-            .map(|owner| owner.prepare_owner_restore_storage(scope, lease)).transpose()?;
+        let ets = self
+            .ets_clear_retirement
+            .as_ref()
+            .map(|owner| owner.prepare_owner_restore_storage(scope, lease))
+            .transpose()?;
         let materialization = self
             .trace_callback_retirement
             .as_ref()
@@ -58055,6 +58061,13 @@ pub(crate) struct DrivenBeam<R> {
     pub(crate) owner_exit_retry_delay_ms: Option<u64>,
 }
 
+#[cfg(feature = "beam")]
+pub(crate) enum NativeStepOutcome {
+    ContinueBytecode,
+    Yield,
+    ProtocolFailure,
+}
+
 /// Ownership point for DREAM process identity and lifecycle semantics.
 ///
 /// A native-only build drives it directly and therefore does not link the
@@ -60041,6 +60054,82 @@ impl ProcessKernel {
             run,
             |_, _, _| {},
         )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_native_local_call(
+        &mut self,
+        pid: &DreamPid,
+        address: crate::resident_store::ResidentAddress,
+        environment: Arc<crate::Environment>,
+        request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
+    ) -> Result<(i32, NativeStepOutcome), ResidentSeatError> {
+        let executor = environment
+            .native_executor
+            .as_ref()
+            .cloned()
+            .expect("native nomination requires the paired execution consumer");
+        if self.residents.observe(pid)? != Some(address)
+            || self.residents.resident_has_pending_owner_exit(pid)?
+        {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        let Some(mut lease) = self.residents.lease_pid(pid)? else {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        };
+        if !lease.origin_is_queued()
+            || !matches!(
+                lease.process().status,
+                ProcessStatus::Running | ProcessStatus::Runnable
+            )
+        {
+            lease.restore_origin()?;
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        let continuation = if request.is_none() {
+            Some(
+                lease
+                    .with_active_beam(|scope| {
+                        let (task, _heap, _store, _resident) = scope.into_parts();
+                        task.pending_native_execution
+                            .take()
+                            .expect("native resume consumes its original Task control")
+                    })
+                    .expect("native resume retains its BEAM resident"),
+            )
+        } else {
+            None
+        };
+        let capsule = crate::SelectedNativeRunLease::new(lease, environment);
+        let result = match (request, continuation) {
+            (Some(request), None) => executor.enter(capsule, request),
+            (None, Some(continuation)) => continuation.resume(capsule),
+            _ => unreachable!("one native entry or resume owns this lease"),
+        };
+        let (mut lease, outcome) = result.into_parts();
+        let outcome = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _store, _resident) = scope.into_parts();
+                assert!(task.pending_native_execution.is_none());
+                let outcome = match outcome {
+                    crate::SelectedNativeOutcome::Yield(continuation) => {
+                        task.pending_native_execution = Some(continuation);
+                        // The caller settles this yield through ordinary schedule-out.
+                        // Its control remains in Task until the next real slot.
+                        NativeStepOutcome::Yield
+                    }
+                    crate::SelectedNativeOutcome::ContinueBytecode => {
+                        NativeStepOutcome::ContinueBytecode
+                    }
+                    crate::SelectedNativeOutcome::ProtocolFailure => {
+                        NativeStepOutcome::ProtocolFailure
+                    }
+                };
+                (task.interp.fcalls, outcome)
+            })
+            .expect("native execution returns the original BEAM lease");
+        lease.restore_origin()?;
+        Ok(outcome)
     }
 
     #[cfg(feature = "beam")]

@@ -4773,6 +4773,7 @@ impl Scheduler {
             std::time::Duration,
         )> = None;
         let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
+        let mut same_slot_native_settlement = None;
 
         loop {
             if same_slot.is_none() {
@@ -5179,6 +5180,8 @@ impl Scheduler {
             let selected_gc_start_trace = std::cell::Cell::new(false);
             let query_environment = slot.env;
             let resuming_slot = same_slot.take();
+            let mut native_settlement = same_slot_native_settlement.take();
+            let native_step = std::cell::RefCell::new(None);
             let resuming_incident = same_slot_incident.is_some();
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
@@ -6596,6 +6599,35 @@ impl Scheduler {
                                 }
                             }
                         }
+                        if matches!(
+                            native_settlement,
+                            Some(crate::process_kernel::NativeStepOutcome::ProtocolFailure)
+                        ) {
+                            native_settlement.take();
+                            active_kernel.install_running_resident_transaction_failure(
+                                task,
+                                &mut heap_scope,
+                            );
+                        }
+                        if matches!(
+                            native_settlement,
+                            Some(crate::process_kernel::NativeStepOutcome::Yield)
+                        ) || (native_settlement.is_none()
+                            && task.pending_native_execution.is_some())
+                        {
+                            if native_settlement.is_none() {
+                                native_step.replace(Some(None));
+                            }
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                Some(operand_materialization_elapsed),
+                            );
+                        }
                         let pre_iteration_fcalls = task.interp.fcalls;
                         let (
                             iteration_result,
@@ -6656,7 +6688,10 @@ impl Scheduler {
                                             }),
                                             process_bif_table: &slot.env.bifs.process_bif_table,
                                             native_entry_lookup: Some(slot.env.as_ref()),
-                                            native_local_entry_available: false,
+                                            native_local_entry_available: slot
+                                                .env
+                                                .native_executor
+                                                .is_some(),
                                             atom_table: &slot.env.atom_table,
                                             prepared_code: Arc::clone(
                                                 &slot.env.vm_registries.prepared_code,
@@ -8545,6 +8580,38 @@ impl Scheduler {
                     }
                     result => result,
                 };
+                let result = match result {
+                    Err(InterpError::NativeLocalCallEntryRequested(request)) => {
+                        native_step.replace(Some(Some(request)));
+                        Err(InterpError::Yielded {
+                            resume_ip: task.interp.ip,
+                        })
+                    }
+                    other => other,
+                };
+                if native_step.borrow().is_some() {
+                    assert!(!active_kernel.has_selected_terminal());
+                    assert!(!resuming_gc);
+                    assert!(matches!(&post_effect, PostBeamSlotEffect::None));
+                    slot.restore_default_message_wakes(wakeups);
+                    slot.restore_default_signal_wakes(signal_wakeups);
+                    *slot.deleted_modules_scratch = deleted_modules;
+                    if let Some(seat) = gc_retry_seat.take() {
+                        slot.pending_profile_events.restore_gc_retry_seat(seat);
+                    }
+                    next_same_slot.replace(Some((
+                        erl_pid.clone(),
+                        active_kernel.schedule_resident_address(),
+                        task.interp.fcalls,
+                        schedule_trace_armed,
+                        resuming_slot
+                            .as_ref()
+                            .map_or(std::time::Duration::ZERO, |state| state.4)
+                            + slot_elapsed.unwrap_or_default(),
+                    )));
+                    restore_origin.set(true);
+                    return (RunResult::Yielded(erl_pid), post_effect);
+                }
                 if let Err(InterpError::ResidentSourceRetirementRequired { resume_ip }) = &result {
                     assert!(
                         !active_kernel.has_selected_terminal(),
@@ -10369,7 +10436,29 @@ impl Scheduler {
             // Post-lease scheduler work has the same System attribution on
             // immediate completion and deferred profile-delivery retries.
             drop(process_scope);
-            if let Some(continuation) = next_same_slot.borrow_mut().take() {
+            if let Some(mut continuation) = next_same_slot.borrow_mut().take() {
+                if let Some(request) = native_step.borrow_mut().take() {
+                    assert!(matches!(&driven, Ok(Some(_))));
+                    let scope = process_accounting.enter();
+                    let started = std::time::Instant::now();
+                    let (fcalls, outcome) = kernel
+                        .drive_native_local_call(
+                            &continuation.0,
+                            continuation.1,
+                            Arc::clone(query_environment),
+                            request,
+                        )
+                        .expect("a native boundary retains its exact selected resident");
+                    drop(scope);
+                    continuation.2 = fcalls;
+                    continuation.4 += started.elapsed();
+                    same_slot_native_settlement = match outcome {
+                        crate::process_kernel::NativeStepOutcome::ContinueBytecode => None,
+                        outcome => Some(outcome),
+                    };
+                    same_slot = Some(continuation);
+                    continue;
+                }
                 assert!(
                     matches!(&driven, Ok(Some(_))),
                     "the exact selected lease restores before source retirement"

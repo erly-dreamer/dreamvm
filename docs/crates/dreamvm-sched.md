@@ -1691,8 +1691,15 @@ preparation borrows the original environment code server and BIF table; that
 guard ends before execution state is lent. Each native result returns the same
 lease once. Suspended native control is term-free; published current and parent
 words remain in the original interpreter banks and root inventory. The actual
-run-loop consumer and invocation qualification remain required before entry is
-nominated. This construction boundary alone does not enable native execution.
+run-loop consumer carries a native call stop through the existing exact
+same-slot continuation, restoring the first lease before lending a fresh lease
+of that same resident to the executor. It carries the updated reduction budget
+and elapsed time back into ordinary settlement, without a duplicate schedule
+trace or reduction fold. Native yield control remains in Task until the next
+real slot; published words stay in canonical interpreter roots. Protocol
+failure enters the existing contained transaction failure path. Entry nomination
+requires the paired executor, and the backend invocation feature remains off
+pending integrated execution and safety qualification.
 
 When that owner is present, `Environment` consumes its one-shot construction
 grant before storing the owner and gives the resulting opaque witness to its
