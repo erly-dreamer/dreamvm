@@ -6030,3 +6030,8 @@ Direct selected PID sends consume the process-owned route classification
 without a preceding local-identity observation. Foreign destinations retain
 the original distribution admission, missing local destinations retain dead
 send semantics, and route or storage refusal retains the whole send target.
+
+Store route validation compares its original route with the same fresh
+canonical observation used to classify resolution failure. Exact equality
+checks generation, epoch, phase, home, and arrival-cell identity before the
+existing resident checks; validation does not perform another route lookup.

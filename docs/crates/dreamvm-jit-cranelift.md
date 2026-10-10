@@ -1836,3 +1836,18 @@ The real native recursion and capacity-deoptimization laws exercise that entry
 producer. A committed tail-cycle fixture additionally qualifies overflow
 deoptimization through the original bytecode bignum operation; its host-private
 entry is an internal execution law, not an exported OTP-call differential.
+
+The focused resident reload law drives an original native reduction yield,
+publishes the same BEAM source as a distinct callable generation, and uses
+the committed purge driver through the scheduler's ordinary purge protocol.
+It checks the retained old generation, soft-purge refusal while its invocation
+lives, resumed exact Fibonacci result, and soft-purge success after return.
+Hard-purge interruption of a suspended native control remains separate
+qualification; binding-only purge laws do not establish that runtime path.
+
+Integer artifact preparation first completes canonical lowering and seals its
+statepoints. Only eligible products compute the actual helper and BIF ABI
+fingerprints before artifact dimensions and key construction. Rejected heads
+retain their original lowering or statepoint refusal without hashing the full
+ABI inventories. Supplied runtime fingerprints are still replaced by actual
+producer facts for every eligible product; no negative cache is introduced.

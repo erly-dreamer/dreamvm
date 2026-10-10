@@ -52,14 +52,14 @@ impl PreparedIntegerTextArtifactBuild {
         mut runtime: RuntimeIdentity,
     ) -> Result<Self, IntegerTextProviderError> {
         use IntegerTextProviderError as Error;
-        runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
-        runtime.bif_abi =
-            crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
         let draft = lower_execution_word_integer_body(module, head, bif_table, CallConv::SystemV)
             .map_err(|_| Error::Lowering)?;
         let (body, statepoints) = draft
             .into_context_and_statepoints()
             .map_err(|_| Error::Statepoints)?;
+        runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
+        runtime.bif_abi =
+            crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
         let mut dimensions = current_static_artifact_dimensions(runtime);
         dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
         dimensions.schemas =

@@ -298,3 +298,25 @@ The executable SHA-256 is
 `84af3c5ea47b874a8c148472ff8dbbcadccb95c3977e855b23739816bb481e72`.
 Replay commands, timing logs and the raw profile remain outside Git under the
 external evidence directory's `boot-selected` names.
+
+## Retained native identity cut
+
+Native requests retain their original immutable source namespace for parent
+publication, and existing build rows join before canonical preparation. The
+original owner checks, close mutex, waiter reservations and cold ABI
+qualification remain unchanged. Focused actual execution, overflow, capacity
+fallback, deduplication and reservation laws pass.
+
+The same interleaved fib 35 comparison returns 9227465 for all subjects.
+Selected command times are 1.240, 1.245 and 1.333 seconds; pre-arc median is
+0.099 seconds and OTP median is 0.137 seconds. Compared with the preceding
+1.254-second candidate, this does not establish a speedup. The recovery bar
+remains unmet. A follow-up user-cycle profile still attributes roughly half
+its samples to SHA-256, with substantial BIF lookup and ABI hashing cost.
+Unsupported integer heads hash those inventories before lowering refuses
+them; moving qualification after successful lowering is the next bounded cut.
+
+The executable SHA-256 is
+`c72045bad7dfa36c98b0918f891195ebae6cd0b7aa3904021ab561fe9e3241dc`.
+Raw samples and profiles remain outside Git under `hash-cut` names. No native
+default activation or full preflight acceptance is claimed.

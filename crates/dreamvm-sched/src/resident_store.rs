@@ -4200,11 +4200,16 @@ impl ResidentStore {
             (Err(PidMigrationError::RoutesDisabled), None) => Ok(None),
             (Err(error), _) => Err(ResidentSeatError::Route(error)),
             (Ok(_), None) => Err(ResidentSeatError::Route(PidMigrationError::MissingRoute)),
-            (Ok(_), Some(route)) => {
+            (Ok(current), Some(route)) => {
                 if route.key().pid() != pid || route.key().directory_generation() != directory {
                     return Err(ResidentSeatError::Route(PidMigrationError::StaleGeneration));
                 }
-                if self.directory.re_resolve_route(route) != PidRouteRelation::Current {
+                // Consume this same fresh observation, including its exact
+                // generation, epoch, phase, home, and arrival-cell identity.
+                if &current != route
+                    || matches!(current.state(), ResolvedPidRouteState::Moving { .. })
+                    || matches!(route.state(), ResolvedPidRouteState::Moving { .. })
+                {
                     return Err(ResidentSeatError::Route(PidMigrationError::StaleEpoch));
                 }
                 match route.state() {
