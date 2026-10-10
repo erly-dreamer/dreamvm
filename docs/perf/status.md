@@ -6,6 +6,13 @@ divided by DREAM.
 
 ## Current C1/C3 product
 
+Selected native execution passes narrow real-BEAM laws, but the first directly
+enabled CLI candidate remains at 16.011 seconds on fib 35 versus a 0.138-second
+recovery ceiling. Its boot-driver candidate skips original callable admission;
+this consumer join is the next correction. It establishes no accepted recovery
+or default JIT activation. The [current evidence](runs/c1-c3-current-runtime-2026-10-09.md)
+retains the matched comparison and qualification.
+
 The [current-runtime measurement](runs/c1-c3-current-runtime-2026-10-09.md)
 uses the ordinary interpreter-only release defaults and pinned OTP 29.0.5 on
 a quiet host. It is a focused baseline, not a refresh of every historical row.

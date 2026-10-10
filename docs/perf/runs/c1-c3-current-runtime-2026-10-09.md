@@ -241,3 +241,28 @@ new executable's SHA-256 is
 `52568e5f14605eb431457f94cd104a53ecd4476194f6820e70d24740a8311c17`.
 Exact labelled commands, build/test logs and all timing samples remain in the
 same external evidence directory under the `hot-path` names.
+
+## Selected native CLI admission diagnostic
+
+The direct default-off `dreamvm-jit-cranelift/execution-word-jit` release
+composition passes real generated execution, yield/resume, parent-capacity
+deoptimization and completed-return sealing laws. These laws initially use
+ordinary direct spawn. A quiet-host CLI comparison uses the unchanged fib 35
+fixture, CPU 2 and the existing interleaved runner with frozen executables.
+
+| Command time | Selected feature median | Pre-arc median | OTP median | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 16.011 s | 0.098 s | 0.138 s | 0.138 s |
+
+All subjects return 9227465. Selected samples range from 15.999 to 16.067
+seconds. This candidate establishes no performance recovery. The callable
+batch publication already joins the original code server and dispatch owners;
+the CLI's separate boot-driver admission fails to seed that callable lease
+into its private candidate. Native nomination therefore declines this actual
+entry path. Join the original current callable admission at that producer and
+qualify boot-driver execution before remeasuring. Default execution stays off.
+
+The measured executable SHA-256 is
+`928a87b90171ba2ad2384652c730feb05e05d8fe72a4553660198d216d26969f`.
+Build output, exact replay commands and raw samples remain outside Git under
+the external evidence directory's `selected-jit` names.
