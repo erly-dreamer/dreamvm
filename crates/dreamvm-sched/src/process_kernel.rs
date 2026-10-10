@@ -13007,7 +13007,6 @@ impl PreparedTerminalOwnerFlight {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) enum PendingTerminalForward {
     Admission,
     Prepare(PreparedTerminalOwnerForward),
@@ -13017,7 +13016,6 @@ pub(crate) enum PendingTerminalForward {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) enum PendingTerminalInverse {
     Admission,
     Prepare(PreparedTerminalOwnerInverse),
@@ -13027,7 +13025,6 @@ pub(crate) enum PendingTerminalInverse {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) enum PendingTerminalFlight {
     Admission(TerminalCleanupAdmission),
     Prepare {
@@ -13057,7 +13054,6 @@ pub(crate) enum PendingTerminalFlight {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PendingSelectedResidentTerminal {
     fn prepare_terminal_owner_transfer(
         &self,
@@ -13210,7 +13206,6 @@ impl PendingSelectedResidentTerminal {
     }
 }
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PendingTerminalFlight {
     fn prepare_terminal_owner_restore(
         &self,
@@ -62116,6 +62111,10 @@ impl ProcessKernel {
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
             online_transitions: _,
+            #[cfg(feature = "beam")]
+            migration_home: _,
+            #[cfg(feature = "beam")]
+            retained_spawn_child_request: _,
         } = self;
         #[cfg(test)]
         {
@@ -62226,6 +62225,10 @@ impl ProcessKernel {
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
             online_transitions: _,
+            #[cfg(feature = "beam")]
+            migration_home: _,
+            #[cfg(feature = "beam")]
+            retained_spawn_child_request: _,
         } = self;
         #[cfg(test)]
         {
@@ -71764,7 +71767,7 @@ impl ProcessKernel {
         let route = directory.resolve_route(&pid).map_err(|_| ())?;
         let sender = home.routes.get(destination).ok_or(())?.sender.clone();
         let wake = Arc::clone(&home.routes.get(destination).ok_or(())?.wake);
-        let mut batch = dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1)
+        let batch = dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1)
             .map_err(|_| ())?;
         let reply = home.prepare_reply()?;
         let ingress = route.open_arrival_ingress().map_err(|_| ())?;
@@ -85440,7 +85443,6 @@ impl ProcessKernel {
                         self.retained_spawn_child_request = Some(request);
                         return None;
                     }
-                    _ => return Some(request),
                 };
                 if home == self.residents.home() {
                     if self.contains_resident(pid) {
@@ -106495,10 +106497,9 @@ impl PendingSelectedRevokedSpawnFlight {
     }
 }
 
-// Draft only. Original cleanup and Closing authority remain unchanged.
+// Transfer traversal preserves original cleanup and Closing authority.
 #[cfg(feature = "beam")]
 impl PreparedRunningProcessBifContainment {
-    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -106509,7 +106510,6 @@ impl PreparedRunningProcessBifContainment {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedSendAdmission {
-    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -106522,7 +106522,6 @@ impl PreparedSelectedSendAdmission {
 
 #[cfg(feature = "beam")]
 impl PendingSelectedRevokedSpawnFlight {
-    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
@@ -106535,7 +106534,6 @@ impl PendingSelectedRevokedSpawnFlight {
 }
 #[cfg(feature = "beam")]
 impl PendingSelectedRevokedSpawn {
-    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -106720,7 +106718,6 @@ impl PreparedRunningProcessBifContainmentFlight {
             },
         }
     }
-    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
@@ -106932,7 +106929,6 @@ impl PreparedSelectedSendAdmissionFlight {
             native_prepublication_complete: self.native_prepublication_complete,
         }
     }
-    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
@@ -106980,7 +106976,6 @@ impl PendingSelectedRevokedSpawnFlight {
 
 #[cfg(feature = "beam")]
 impl PreparedRunningProcessBifContainmentFlight {
-    #[cfg(test)]
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -106993,7 +106988,6 @@ impl PreparedRunningProcessBifContainmentFlight {
 }
 #[cfg(feature = "beam")]
 impl PreparedRunningProcessBifContainment {
-    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -107003,7 +106997,6 @@ impl PreparedRunningProcessBifContainment {
 }
 #[cfg(feature = "beam")]
 impl PreparedSelectedSendAdmissionFlight {
-    #[cfg(test)]
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -107019,7 +107012,6 @@ impl PreparedSelectedSendAdmissionFlight {
 }
 #[cfg(feature = "beam")]
 impl PreparedSelectedSendAdmission {
-    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -107031,7 +107023,6 @@ impl PreparedSelectedSendAdmission {
 }
 #[cfg(feature = "beam")]
 impl PendingSelectedRevokedSpawnFlight {
-    #[cfg(test)]
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -107047,7 +107038,6 @@ impl PendingSelectedRevokedSpawnFlight {
 }
 #[cfg(feature = "beam")]
 impl PendingSelectedRevokedSpawn {
-    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
