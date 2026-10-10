@@ -26,7 +26,7 @@ pub(crate) struct TermControlCall {
     pub(crate) call: Inst,
     pub(crate) debit: u32,
     pub(crate) poll: u32,
-    branches: [Inst; 7],
+    branches: [Inst; 8],
 }
 
 /// The original source plan and generated control remain owned together.
@@ -231,6 +231,7 @@ impl TermControlDraft {
                 targets[4],
                 self.exits[5],
                 self.exits[6],
+                self.exits[4],
             ];
             let outcome = function.dfg.inst_results(receipt.call)[0];
             for (index, branch) in receipt.branches.iter().enumerate() {
@@ -247,7 +248,7 @@ impl TermControlDraft {
                     return Err(TermControlRejection::Semantic);
                 };
                 let operands = function.dfg.inst_args(compare);
-                let next = if index == 6 {
+                let next = if index == 7 {
                     self.exits[3]
                 } else {
                     function
@@ -555,10 +556,11 @@ pub(crate) fn lower_term_control(
                 ];
                 let targets = [
                     targets[0], targets[1], targets[2], targets[3], targets[4], budget, epoch,
+                    deopt,
                 ];
-                let mut branches = [call; 7];
+                let mut branches = [call; 8];
                 for (index, target) in targets.into_iter().enumerate() {
-                    let next = if index == 6 {
+                    let next = if index == 7 {
                         invalid
                     } else {
                         builder.create_block()

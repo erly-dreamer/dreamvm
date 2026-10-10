@@ -12,21 +12,21 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
-use dreamvm_interp::{LatencyPolicy, NativeTermControlLoan};
+use dreamvm_interp::{LatencyPolicy, NativeTermControlInvocationScope};
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::TermControlPlan;
 
 /// The helper borrows exactly the contexts supplied to this entry.
 /// Its source, debit and poll inputs are independently joined before codegen.
-pub(crate) type TermOperationHelper = for<'outer, 'scope, 'loan, 'heap, 'plan> extern "C" fn(
-    *mut TermRuntimePrefix<'outer>,
-    *const TermCodePrefix<'plan>,
-    *mut TermFramePrefix<'outer, 'scope, 'loan, 'heap, 'plan>,
-    u32,
-    u32,
-    u32,
-)
-    -> u32;
+pub(crate) type TermOperationHelper =
+    for<'outer, 'services, 'scope, 'loan, 'heap, 'plan> extern "C" fn(
+        *mut TermRuntimePrefix<'outer>,
+        *const TermCodePrefix<'plan>,
+        *mut TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan>,
+        u32,
+        u32,
+        u32,
+    ) -> u32;
 
 #[repr(C)]
 pub(crate) struct TermRuntimePrefix<'epoch> {
@@ -43,15 +43,21 @@ pub(crate) struct TermCodePrefix<'plan> {
 }
 
 #[repr(C)]
-pub(crate) struct TermFramePrefix<'outer, 'scope, 'loan, 'heap, 'plan> {
+pub(crate) struct TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan> {
     pub(crate) header: AbiHeader,
-    pub(crate) lender:
-        &'outer mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, LatencyPolicy>,
+    pub(crate) lender: &'outer mut NativeTermControlInvocationScope<
+        'services,
+        'scope,
+        'loan,
+        'heap,
+        'plan,
+        LatencyPolicy,
+    >,
     // Entry nomination is checked against the original process IP by the lender.
     pub(crate) source_ordinal: u32,
 }
 
-type ConcreteFrame = TermFramePrefix<'static, 'static, 'static, 'static, 'static>;
+type ConcreteFrame = TermFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
 
 pub(crate) struct TermPrefixGeometry {
     pub(crate) runtime: AbiLayout,
@@ -108,8 +114,7 @@ pub(crate) fn emit_term_entry_adapter(
 ) -> Result<TermEntryAdapterDraft, TermEntryAdapterError> {
     let declaration = object.declarations().get_function_decl(body);
     let signature = &declaration.signature;
-    if version.major() == 2
-        || version.major() == 0
+    if version != AbiVersion::new(3, 0)
         || object.target_config().pointer_type() != I64
         || signature.call_conv != CallConv::SystemV
         || signature.params
