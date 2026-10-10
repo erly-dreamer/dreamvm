@@ -12,7 +12,7 @@ use cranelift_codegen::{
     },
     isa::CallConv,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use dreamvm_interp::{CostModel, StandardCost};
 use dreamvm_ir::{DreamModule, FunctionIr};
 use dreamvm_native_statepoint::{
@@ -37,6 +37,7 @@ pub(crate) struct TermControlDraft {
     source_blocks: Vec<Block>,
     exits: [Block; 7],
     direct_thunk: Option<FuncRef>,
+    entry_branches: Vec<Inst>,
 }
 
 impl TermControlDraft {
@@ -71,6 +72,47 @@ impl TermControlDraft {
         let parameters = function.dfg.block_params(entry);
         if parameters.len() != 5 || function.signature.call_conv != CallConv::SystemV {
             return Err(TermControlRejection::Semantic);
+        }
+        if self.entry_branches.len() != self.source_blocks.len() {
+            return Err(TermControlRejection::Semantic);
+        }
+        for (ordinal, branch) in self.entry_branches.iter().enumerate() {
+            let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[*branch] else {
+                return Err(TermControlRejection::Semantic);
+            };
+            let ValueDef::Result(compare, _) = function.dfg.value_def(*arg) else {
+                return Err(TermControlRejection::Semantic);
+            };
+            let InstructionData::IntCompare {
+                cond: IntCC::Equal, ..
+            } = function.dfg.insts[compare]
+            else {
+                return Err(TermControlRejection::Semantic);
+            };
+            let operands = function.dfg.inst_args(compare);
+            let next = if ordinal + 1 == self.entry_branches.len() {
+                self.exits[3]
+            } else {
+                function
+                    .layout
+                    .inst_block(self.entry_branches[ordinal + 1])
+                    .ok_or(TermControlRejection::Semantic)?
+            };
+            if operands.len() != 2
+                || operands[0] != parameters[4]
+                || blocks[0].block(&function.dfg.value_lists) != self.source_blocks[ordinal]
+                || blocks[1].block(&function.dfg.value_lists) != next
+            {
+                return Err(TermControlRejection::Semantic);
+            }
+            let ValueDef::Result(constant, _) = function.dfg.value_def(operands[1]) else {
+                return Err(TermControlRejection::Semantic);
+            };
+            if !matches!(function.dfg.insts[constant], InstructionData::UnaryImm {
+                opcode: Opcode::Iconst, imm } if imm.bits() == ordinal as i64)
+            {
+                return Err(TermControlRejection::Semantic);
+            }
         }
         let actual_calls = function
             .layout
@@ -228,7 +270,7 @@ impl TermControlDraft {
                 let last = function
                     .layout
                     .block_insts(*block)
-                    .last()
+                    .next_back()
                     .ok_or(TermControlRejection::Semantic)?;
                 let InstructionData::Jump { destination, .. } = &function.dfg.insts[last] else {
                     return Err(TermControlRejection::Semantic);
@@ -252,7 +294,7 @@ impl TermControlDraft {
             let last = function
                 .layout
                 .block_insts(*block)
-                .last()
+                .next_back()
                 .ok_or(TermControlRejection::Semantic)?;
             if function.dfg.insts[last].opcode() != Opcode::Return {
                 return Err(TermControlRejection::Semantic);
@@ -444,11 +486,24 @@ pub(crate) fn lower_term_control(
     let frame = builder.block_params(entry)[2];
     let helper_address = builder.block_params(entry)[3];
     let selector = builder.block_params(entry)[4];
-    let mut dispatch = Switch::new();
+    let mut entry_branches = Vec::new();
+    entry_branches
+        .try_reserve_exact(blocks.len())
+        .map_err(|_| TermControlRejection::Storage)?;
     for (ordinal, block) in blocks.iter().enumerate() {
-        dispatch.set_entry(ordinal as u128, *block);
+        let next = if ordinal + 1 == blocks.len() {
+            invalid
+        } else {
+            builder.create_block()
+        };
+        let equal = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, selector, ordinal as i64);
+        entry_branches.push(builder.ins().brif(equal, *block, &[], next, &[]));
+        if ordinal + 1 != blocks.len() {
+            builder.switch_to_block(next);
+        }
     }
-    dispatch.emit(&mut builder, selector, invalid);
     for (ordinal, site) in plan.sites().iter().enumerate() {
         builder.switch_to_block(blocks[ordinal]);
         match site.flow {
@@ -546,6 +601,7 @@ pub(crate) fn lower_term_control(
         source_blocks: blocks,
         exits: [returned, pending, terminal, invalid, deopt, budget, epoch],
         direct_thunk: None,
+        entry_branches,
     };
     draft.verify_operation_receipts(module)?;
     Ok(draft)
