@@ -56361,6 +56361,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let step = match self.tail_return_step() {
                 Ok(step) => step,
                 Err(error) => {
+                    if matches!(
+                        &error,
+                        InterpError::NativeLocalCallEntryRequested(request)
+                            if request.is_return_resume()
+                    ) {
+                        // The actual Return has already popped its frame and
+                        // restored the caller. Native reentry parks after that
+                        // effect; the next slot must not Return a second time.
+                        self.process.direct_tail_return_pending = false;
+                    }
                     self.save_dispatch_module();
                     return Err(error);
                 }
