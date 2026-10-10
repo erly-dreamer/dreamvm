@@ -432,7 +432,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(terms) = ctx.term_context else {
             return Ok(DispatchStep::Continue);
         };
-        for index in 0..arity {
+        for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
             let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
                 return Ok(DispatchStep::Continue);
             };

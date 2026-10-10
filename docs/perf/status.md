@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.241 s | 0.138 s | 1.75 |
+| Fib 35 | 0.282 s | 0.138 s | 2.04 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 2.041 s | 0.158 s | 12.92 |
-| Gen_server | 1.416 s | 0.205 s | 6.91 |
+| Ring | 2.074 s | 0.158 s | 13.13 |
+| Gen_server | 2.245 s | 0.205 s | 10.95 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -30,6 +30,14 @@ source identities, matched inputs, references, variation and attribution limits.
 No measured recovery row meets its ceiling. The last maintained full binary-parser run reaches its unchanged 120-second
 correctness limit without an answer. That row remains unqualified after the
 latest arithmetic cut; its completed one-pass diagnostic does not accept it.
+
+The combined external-caller, inline-build, checked-small and direct-copy
+candidate establishes no messaging win against its adjacent frozen control.
+Gen_server becomes 59.33 percent slower, and the completed one-pass parser
+diagnostic becomes 19.50 times slower. All compared answers match. Early actual
+native input admission is now corrected, but its CPU effect remains unmeasured.
+The combined candidate is unaccepted; the new source does not yet qualify a
+recovery row.
 
 Same-source selected native execution reduces fib command time by 98.37 percent
 against the interpreter. Ring and gen_server show no meaningful native gain.

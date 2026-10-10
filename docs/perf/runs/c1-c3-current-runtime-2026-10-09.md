@@ -1324,3 +1324,55 @@ External records are `tuple-fitting-source-identity.txt`,
 `tuple-fitting-focused.log`, `tuple-fitting-clippy.log`,
 `{ring,gen_server,fib}-tuple-fitting.log`, `parser-one-pass-tuple-fitting.log`,
 `cons-literal-identity-focused-corrected.log` and their replay files.
+
+
+## Combined structural recovery candidate
+
+The normal default release combines generated acyclic external callers,
+inline stateless result construction, checked-small arithmetic and same-owner
+receiver-tail copying. Its executable SHA-256 is
+`cc40a4fba4822312856e41d71b0ae1a14315a196c8b4702598f58df6e9e31af1`.
+It uses the ordinary release profile, no PGO or RUSTFLAGS, pinned OTP 29.0.5,
+and the existing interleaved sampler on CPU 2. The preceding control is the
+frozen lexical tuple executable. Raw artifacts remain outside Git.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 2,074 | 2,052 | 163 | 111 |
+| Gen_server | 2,245 | 1,409 | 206 | 98 |
+| Fib 35 | 282 | 242 | 98 | 139 |
+| Parser, one pass | 31,432 | 1,612 | 217 | 89 |
+
+Current/preceding samples are ring 2,060/2,074/2,268 versus
+2,022/2,052/2,109 ms, gen_server 2,237/2,245/2,260 versus
+1,396/1,409/1,426 ms, fib 267/282/283 versus 241/242/245 ms, and parser
+31,408/31,432/31,579 versus 1,609/1,612/1,620 ms. All compared outputs match.
+Ring establishes no improvement. Gen_server regresses by 59.33 percent;
+the one-pass parser diagnostic regresses by a factor of 19.50. Fib samples
+are also slower. This combined candidate is unaccepted. The one-pass
+diagnostic does not qualify the maintained full parser workload.
+
+Fresh flat sampling of this normal executable identifies allocator and origin
+index functions as 83.59 percent of parser self samples. Semantic function
+analysis and instruction analysis also appear. DWARF unwinding yields little
+caller attribution, so these samples do not assign allocation costs to a
+specific admission path or establish that the heap representation requires
+them. Gen_server likewise retains substantial allocation and origin-index
+work. These profiles are diagnostic, separate from normal command timings.
+
+Source review identifies a concrete late-admission cost: acyclic forwarding
+calls can perform service preparation, binding, continuation and scratch
+allocation before actual binary or compound arguments fail the Small-only
+native frame requirement. The correction checks actual argument classes under
+the original lexical lender before service work, preserving supported native
+coverage. Sealed external-call presence is also derived once rather than
+rescanned on each native run. Their effects still require measurement.
+
+External records are `structural-recovery-source-identity.txt`,
+`structural-recovery-default-release-build.log`,
+`{ring,gen_server,fib}-structural-recovery.log`,
+`parser-one-pass-structural-recovery.log`, their replay files,
+`structural-recovery-{parser,gen-server}-profile-callers.txt`,
+`same-owner-direct-copy-root-laws-exact.log`,
+`same-owner-direct-copy-real-beam.log`, and
+`checked-small-arithmetic-focused.log`.
