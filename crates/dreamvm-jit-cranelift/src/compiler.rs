@@ -1185,7 +1185,9 @@ impl ArtifactEmissionRecipe {
             Self::RecursionBody {
                 calling_convention, ..
             } => *calling_convention,
-            Self::Ordinary { .. }
+            Self::IntegerBody { .. }
+            | Self::IntegerEntryWrapper { .. }
+            | Self::Ordinary { .. }
             | Self::ListFilterRemNeZero { .. }
             | Self::TailEntryWrapper { .. }
             | Self::FusedCall { .. }
@@ -19984,6 +19986,3 @@ mod tests {
 
 #[path = "integer_text_provider.rs"]
 mod integer_text_provider;
-pub(crate) use integer_text_provider::{
-    EmittedIntegerTextArtifact, PreparedIntegerTextArtifactBuild,
-};
