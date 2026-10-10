@@ -5913,3 +5913,11 @@ holders before Task consumes the unique original heap receipt; source
 restoration uses original inverse storage without allocation. Canonical
 Closing claims and source Store reservation provenance remain unchanged
 through this custody conversion and require the owning consumer protocol.
+
+A retained post-dispatch GC purpose transports its exact outcome through
+opaque interpreter error custody. Its generation, snapshot, trace phase,
+return owner and post-slot effect remain intact. The original empty singleton
+seat and all error inverse buffers stay on the source worker until ACK; target
+preflight admits every corresponding holder before consuming the heap
+receipt. Source restoration allocates nothing and resumes the original GC
+phase without replaying dispatch.

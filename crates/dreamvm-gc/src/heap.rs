@@ -11644,3 +11644,57 @@ impl ProcessOwnedTermCohortDetachSessionTransfer {
         Ok(())
     }
 }
+
+impl ProcessTermScope<'_> {
+    /// Qualify exact original pin custody for complete resident-owner transfer.
+    ///
+    /// # Errors
+    /// Returns canonical owner, publication or lease refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_pinned_term_owner_transfer_storage(
+        &mut self,
+        lease: &SchedulerTermLease,
+        pin: &RegionSetPinnedTerm,
+    ) -> Result<
+        (
+            dreamvm_term::RegionSetPinnedTermOwnerTransferStorage,
+            dreamvm_term::RegionSetPinnedTermOwnerRestoreStorage,
+        ),
+        dreamvm_term::RegionSetPinnedTermTransferRejection,
+    > {
+        self.heap
+            .region_set
+            .prepare_pinned_term_owner_transfer_storage(lease, pin)
+    }
+    /// Qualify exact original pin custody for complete resident-owner transfer.
+    ///
+    /// # Errors
+    /// Returns canonical owner, publication or lease refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_pinned_term_owner_restore_storage(
+        &mut self,
+        lease: &SchedulerTermLease,
+        flight: &dreamvm_term::RegionSetPinnedTermTransfer,
+    ) -> Result<
+        dreamvm_term::RegionSetPinnedTermOwnerRestoreStorage,
+        dreamvm_term::RegionSetPinnedTermTransferRejection,
+    > {
+        self.heap
+            .region_set
+            .prepare_pinned_term_owner_restore_storage(lease, flight)
+    }
+    /// Qualify exact original pin custody for complete resident-owner transfer.
+    ///
+    /// # Errors
+    /// Returns canonical owner, publication or lease refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_pinned_term_owner_restore(
+        &mut self,
+        lease: &SchedulerTermLease,
+        flight: &dreamvm_term::RegionSetPinnedTermTransfer,
+    ) -> Result<(), dreamvm_term::RegionSetPinnedTermTransferRejection> {
+        self.heap
+            .region_set
+            .validate_pinned_term_owner_restore(lease, flight)
+    }
+}

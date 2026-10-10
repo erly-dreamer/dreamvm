@@ -78,6 +78,7 @@ pub use storage::{
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
     RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
     RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
+    RegionSetPinnedTermOwnerRestoreStorage, RegionSetPinnedTermOwnerTransferStorage,
     RegionSetPinnedTermRejection, RegionSetPinnedTermTransfer,
     RegionSetPinnedTermTransferRejection, RegionSetPortableHashAlgorithm,
     RegionSetPortableHashCapacityNeed, RegionSetPortableHashProgress,

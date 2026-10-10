@@ -686,24 +686,45 @@ pub(crate) struct PendingPostDispatchGcFlight {
     state: Option<PendingPostDispatchGcState>,
 }
 pub(crate) struct GcRetrySeatForward {
-    error: Option<(dreamvm_interp::InterpErrorForward, dreamvm_interp::InterpErrorInverse)>,
+    error: Option<(
+        dreamvm_interp::InterpErrorForward,
+        dreamvm_interp::InterpErrorInverse,
+    )>,
 }
 pub(crate) struct GcRetrySeatInverse {
     original: GcRetrySeat,
     error: Option<dreamvm_interp::InterpErrorInverse>,
 }
 impl GcRetrySeatForward {
-    pub(crate) fn prepare(original: &GcRetrySeat, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<Self, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let error = match original[0].as_ref().and_then(|pending| pending.result.as_ref()) {
+    pub(crate) fn prepare(
+        original: &GcRetrySeat,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let error = match original[0]
+            .as_ref()
+            .and_then(|pending| pending.result.as_ref())
+        {
             Some(Err(error)) => Some(error.prepare_owner_transfer_storage(scope, lease)?),
             _ => None,
         };
         Ok(Self { error })
     }
-    pub(crate) fn withdraw(self, mut original: GcRetrySeat) -> (GcRetrySeatFlight, GcRetrySeatInverse) {
+    pub(crate) fn withdraw(
+        self,
+        mut original: GcRetrySeat,
+    ) -> (GcRetrySeatFlight, GcRetrySeatInverse) {
         let mut inverse = None;
         let pending = original[0].take().map(|pending| {
-            let PendingPostDispatchGc { generation, result, owned_return_value, post_effect, on_load_returned, selected_native_fiber_wait, state } = pending;
+            let PendingPostDispatchGc {
+                generation,
+                result,
+                owned_return_value,
+                post_effect,
+                on_load_returned,
+                selected_native_fiber_wait,
+                state,
+            } = pending;
             let result = match (result, self.error) {
                 (Some(Err(error)), Some((forward, original_inverse))) => {
                     inverse = Some(original_inverse);
@@ -713,45 +734,104 @@ impl GcRetrySeatForward {
                 (Some(Ok(())), None) => Some(Ok(())),
                 _ => panic!("original GC outcome and admitted error custody must match"),
             };
-            PendingPostDispatchGcFlight { generation, result, owned_return_value, post_effect, on_load_returned, selected_native_fiber_wait, state }
+            PendingPostDispatchGcFlight {
+                generation,
+                result,
+                owned_return_value,
+                post_effect,
+                on_load_returned,
+                selected_native_fiber_wait,
+                state,
+            }
         });
-        (GcRetrySeatFlight { pending }, GcRetrySeatInverse { original, error: inverse })
+        (
+            GcRetrySeatFlight { pending },
+            GcRetrySeatInverse {
+                original,
+                error: inverse,
+            },
+        )
     }
 }
 impl GcRetrySeatFlight {
-    pub(crate) fn prepare_restore(&self, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<GcRetrySeatInverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+    pub(crate) fn prepare_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<GcRetrySeatInverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         let mut values = Vec::new();
-        values.try_reserve_exact(1).map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        if values.capacity() != 1 { return Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation); }
+        values
+            .try_reserve_exact(1)
+            .map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        if values.capacity() != 1 {
+            return Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation);
+        }
         values.push(None);
-        let original = match values.into_boxed_slice().try_into() { Ok(original) => original, Err(_) => panic!("one preadmitted GC outcome seat") };
-        let error = match self.pending.as_ref().and_then(|pending| pending.result.as_ref()) {
+        let original = match values.into_boxed_slice().try_into() {
+            Ok(original) => original,
+            Err(_) => panic!("one preadmitted GC outcome seat"),
+        };
+        let error = match self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.result.as_ref())
+        {
             Some(Err(error)) => Some(error.prepare_owner_restore_storage(scope, lease)?),
             _ => None,
         };
         Ok(GcRetrySeatInverse { original, error })
     }
-    pub(crate) fn validate_restore(&self, scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        if let Some(Err(error)) = self.pending.as_ref().and_then(|pending| pending.result.as_ref()) { error.validate_owner_restore(scope, lease)?; }
+    pub(crate) fn validate_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        if let Some(Err(error)) = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.result.as_ref())
+        {
+            error.validate_owner_restore(scope, lease)?;
+        }
         Ok(())
     }
     pub(crate) fn restore(self, storage: GcRetrySeatInverse) -> GcRetrySeat {
-        let GcRetrySeatInverse { mut original, error } = storage;
+        let GcRetrySeatInverse {
+            mut original,
+            error,
+        } = storage;
         assert!(original[0].is_none());
         original[0] = self.pending.map(|pending| {
-            let PendingPostDispatchGcFlight { generation, result, owned_return_value, post_effect, on_load_returned, selected_native_fiber_wait, state } = pending;
+            let PendingPostDispatchGcFlight {
+                generation,
+                result,
+                owned_return_value,
+                post_effect,
+                on_load_returned,
+                selected_native_fiber_wait,
+                state,
+            } = pending;
             let result = match (result, error) {
-                (Some(Err(error)), Some(inverse)) => Some(Err(error.into_prepared_owner_restore(inverse))),
+                (Some(Err(error)), Some(inverse)) => {
+                    Some(Err(error.into_prepared_owner_restore(inverse)))
+                }
                 (None, None) => None,
                 (Some(Ok(())), None) => Some(Ok(())),
                 _ => panic!("original GC outcome and restore custody must match"),
             };
-            PendingPostDispatchGc { generation, result, owned_return_value, post_effect, on_load_returned, selected_native_fiber_wait, state }
+            PendingPostDispatchGc {
+                generation,
+                result,
+                owned_return_value,
+                post_effect,
+                on_load_returned,
+                selected_native_fiber_wait,
+                state,
+            }
         });
         original
     }
 }
-
 pub(crate) enum PendingPostDispatchGcState {
     BeforeCollection {
         snapshot: RunningGcSnapshot,

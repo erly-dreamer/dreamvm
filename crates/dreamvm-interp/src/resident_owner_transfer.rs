@@ -636,3 +636,43 @@ impl Custody for dreamvm_error::YieldingBifStart {
         source.restore()
     }
 }
+
+// Pin qualification uses the original weak receipt and complete holder preflight.
+impl Custody for dreamvm_term::RegionSetPinnedTerm {
+    type Flight = dreamvm_term::RegionSetPinnedTermTransfer;
+    type Forward = dreamvm_term::RegionSetPinnedTermOwnerTransferStorage;
+    type Inverse = dreamvm_term::RegionSetPinnedTermOwnerRestoreStorage;
+    fn prepare(
+        &self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(Self::Forward, Self::Inverse), Refusal> {
+        scope
+            .prepare_pinned_term_owner_transfer_storage(lease, self)
+            .map_err(Refusal::Pin)
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<Self::Inverse, Refusal> {
+        scope
+            .prepare_pinned_term_owner_restore_storage(lease, source)
+            .map_err(Refusal::Pin)
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        scope
+            .validate_pinned_term_owner_restore(lease, source)
+            .map_err(Refusal::Pin)
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        self.into_prepared_owner_transfer(storage)
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        source.into_prepared_owner_restore(storage)
+    }
+}

@@ -800,3 +800,7 @@ carrier exposes no root visitor or publication operation. Preparation and
 restoration join the exact seated heap through ProcessTermScope; refusal
 retains the complete source transaction. Whole resident transfer and complete
 inventory provenance remain scheduler responsibilities.
+
+ProcessTermScope forwards borrowed original-pin transfer and restore
+qualification to its canonical RegionSet owner. These empty local custody
+receipts retain no heap and authorize no collection or execution.

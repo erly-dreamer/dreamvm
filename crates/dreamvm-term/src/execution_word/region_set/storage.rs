@@ -13221,6 +13221,127 @@ pub struct RegionSetPinnedTermTransfer {
     word: ExecutionWord,
 }
 
+/// Empty custody storage qualified for one exact original pin.
+/// It owns no heap or root and exposes no word or projection authority.
+#[doc(hidden)]
+pub struct RegionSetPinnedTermOwnerTransferStorage {
+    stamp: PublicationTargetReceipt,
+    word: ExecutionWord,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+/// Original local inverse qualification for one exact transferred pin.
+#[doc(hidden)]
+pub struct RegionSetPinnedTermOwnerRestoreStorage {
+    stamp: PublicationTargetReceipt,
+    word: ExecutionWord,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+impl RegionSetPinnedTerm {
+    /// Consume the exact pin after complete-holder borrowed preflight.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: RegionSetPinnedTermOwnerTransferStorage,
+    ) -> RegionSetPinnedTermTransfer {
+        assert!(
+            self.stamp.same_publication(&storage.stamp) && self.word == storage.word,
+            "pin custody storage belongs to its exact original pin"
+        );
+        let Self {
+            stamp,
+            word,
+            _thread_bound: _,
+        } = self;
+        RegionSetPinnedTermTransfer { stamp, word }
+    }
+}
+impl RegionSetPinnedTermTransfer {
+    /// Restore after all holders qualify in the same uncollected owner install.
+    /// Storage admission or validation and this consumption must occur before
+    /// collection or execution changes the original publication.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: RegionSetPinnedTermOwnerRestoreStorage,
+    ) -> RegionSetPinnedTerm {
+        assert!(
+            self.stamp.same_publication(&storage.stamp) && self.word == storage.word,
+            "pin inverse belongs to its exact original pin"
+        );
+        let Self { stamp, word } = self;
+        RegionSetPinnedTerm {
+            stamp,
+            word,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+impl RegionSetOwner {
+    /// Qualify the original pin and retain both local empty custody directions.
+    ///
+    /// # Errors
+    /// Returns canonical lease, publication or root refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_pinned_term_owner_transfer_storage(
+        &self,
+        lease: &SchedulerTermLease,
+        pin: &RegionSetPinnedTerm,
+    ) -> Result<
+        (
+            RegionSetPinnedTermOwnerTransferStorage,
+            RegionSetPinnedTermOwnerRestoreStorage,
+        ),
+        RegionSetPinnedTermTransferRejection,
+    > {
+        self.validate_pin_transfer(lease, pin)?;
+        Ok((
+            RegionSetPinnedTermOwnerTransferStorage {
+                stamp: pin.stamp.clone(),
+                word: pin.word,
+                _thread_bound: PhantomData,
+            },
+            RegionSetPinnedTermOwnerRestoreStorage {
+                stamp: pin.stamp.clone(),
+                word: pin.word,
+                _thread_bound: PhantomData,
+            },
+        ))
+    }
+    /// Qualify original flight custody before destination holder restoration.
+    ///
+    /// # Errors
+    /// Returns canonical lease, publication or root refusal with flight unchanged.
+    #[doc(hidden)]
+    pub fn prepare_pinned_term_owner_restore_storage(
+        &self,
+        lease: &SchedulerTermLease,
+        flight: &RegionSetPinnedTermTransfer,
+    ) -> Result<RegionSetPinnedTermOwnerRestoreStorage, RegionSetPinnedTermTransferRejection> {
+        self.validate_pinned_term_owner_restore(lease, flight)?;
+        Ok(RegionSetPinnedTermOwnerRestoreStorage {
+            stamp: flight.stamp.clone(),
+            word: flight.word,
+            _thread_bound: PhantomData,
+        })
+    }
+    /// Revalidate the exact flight for allocation-free source inverse restoration.
+    ///
+    /// # Errors
+    /// Returns canonical lease, publication or root refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_pinned_term_owner_restore(
+        &self,
+        lease: &SchedulerTermLease,
+        flight: &RegionSetPinnedTermTransfer,
+    ) -> Result<(), RegionSetPinnedTermTransferRejection> {
+        let pin = RegionSetPinnedTerm {
+            stamp: flight.stamp.clone(),
+            word: flight.word,
+            _thread_bound: PhantomData,
+        };
+        self.validate_pin_transfer(lease, &pin)
+    }
+}
 /// Why a pin cannot enter or leave inert transfer custody.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -87569,6 +87690,43 @@ mod tests {
         })
         .join()
         .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn pinned_term_borrowed_custody_refuses_foreign_owner_and_preserves_source_inverse() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let sibling = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let word = external_word(1);
+        let pin = owner
+            .with_owner_term_ref(word, |value| value.pin().unwrap())
+            .unwrap();
+        assert!(
+            sibling
+                .prepare_pinned_term_owner_transfer_storage(&domain.lease, &pin)
+                .is_err()
+        );
+        let (forward, inverse) = owner
+            .prepare_pinned_term_owner_transfer_storage(&domain.lease, &pin)
+            .unwrap();
+        let flight = pin.into_prepared_owner_transfer(forward);
+        assert!(
+            sibling
+                .prepare_pinned_term_owner_restore_storage(&domain.lease, &flight)
+                .is_err()
+        );
+        owner
+            .validate_pinned_term_owner_restore(&domain.lease, &flight)
+            .unwrap();
+        let pin = flight.into_prepared_owner_restore(inverse);
+        owner
+            .with_owner_pinned_term_ref_pair(&pin, word, |left, right| {
+                assert!(left.exact_equal(&right).unwrap())
+            })
+            .unwrap();
+        drop(pin);
+        sibling.close();
         owner.close();
     }
 

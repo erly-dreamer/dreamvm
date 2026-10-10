@@ -1110,3 +1110,9 @@ whole stopped interpreter and complete inventory to its destination owner.
 Pin-bearing selection and nested candidate carriers reserve fallible control
 storage before consumption. Retained payload origins move intact; this new
 control storage is allocation overhead, unlike the allocation-free recipe DTOs.
+
+Original pin custody admits both empty conversion directions by borrowing and
+validating the exact weak publication receipt and canonical word. These opaque
+local storage owners expose no root or projection authority. Whole holder
+preflight precedes infallible conversion; source inverse restoration validates
+the same original publication and uses its original preadmitted storage.

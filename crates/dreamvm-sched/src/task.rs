@@ -5595,7 +5595,7 @@ pub(crate) struct TaskOwnerMetadata {
     profile_runnable: bool,
     pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
     terminal_cleanup: bool,
-    pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
+    pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeatFlight>,
     pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
     on_load_destination: Option<OnLoadCoordinatorDestination>,
     pending_resident_materialization: ResidentMaterializationSeatFlight,
@@ -5612,12 +5612,14 @@ pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
 }
 
 pub(crate) struct TaskOwnerTransferStorage<P: SchedulingPolicy> {
+    gc: Option<crate::run_loop::GcRetrySeatForward>,
     materialization: ResidentMaterializationSeatForward,
     interp: dreamvm_interp::ProcessImplOwnerTransferStorage<P>,
     workspace: Option<(TaskWorkspaceForward, TaskWorkspaceInverse)>,
 }
 
 pub(crate) struct TaskOwnerRollbackStorage<P: SchedulingPolicy> {
+    gc: Option<crate::run_loop::GcRetrySeatInverse>,
     terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
     materialization: ResidentMaterializationSeatInverse,
     interp: dreamvm_interp::ProcessImplOwnerRollbackStorage<P>,
@@ -5686,7 +5688,13 @@ impl<P: SchedulingPolicy> Task<P> {
         let materialization = self
             .pending_resident_materialization
             .prepare_owner_transfer_storage()?;
+        let gc = self
+            .pending_post_dispatch_gc
+            .as_ref()
+            .map(|original| crate::run_loop::GcRetrySeatForward::prepare(original, scope, lease))
+            .transpose()?;
         Ok(TaskOwnerTransferStorage {
+            gc,
             interp,
             workspace,
             materialization,
@@ -5733,6 +5741,14 @@ impl<P: SchedulingPolicy> Task<P> {
         };
         let (pending_resident_materialization, materialization) =
             pending_resident_materialization.into_prepared_owner_transfer(storage.materialization);
+        let (pending_post_dispatch_gc, gc) = match (pending_post_dispatch_gc, storage.gc) {
+            (Some(original), Some(forward)) => {
+                let (flight, inverse) = forward.withdraw(original);
+                (Some(flight), Some(inverse))
+            }
+            (None, None) => (None, None),
+            _ => panic!("task GC purpose and preadmission must match"),
+        };
         let metadata = TaskOwnerMetadata {
             pid,
             module,
@@ -5755,6 +5771,7 @@ impl<P: SchedulingPolicy> Task<P> {
                 workspace,
             },
             TaskOwnerRollbackStorage {
+                gc,
                 terminal_cleanup,
                 materialization,
                 interp: inverse_interp,
@@ -5771,6 +5788,7 @@ impl TaskOwnerMetadata {
         lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
         materialization: ResidentMaterializationSeatInverse,
         terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
+        gc: Option<crate::run_loop::GcRetrySeatInverse>,
     ) -> Task<P> {
         let Self {
             pid,
@@ -5790,6 +5808,11 @@ impl TaskOwnerMetadata {
         let pending_resident_materialization =
             pending_resident_materialization.into_prepared_owner_restore(materialization);
         assert_eq!(cleanup_present, terminal_cleanup.is_some());
+        let pending_post_dispatch_gc = match (pending_post_dispatch_gc, gc) {
+            (Some(flight), Some(inverse)) => Some(flight.restore(inverse)),
+            (None, None) => None,
+            _ => panic!("task GC purpose and restore storage must match"),
+        };
         Task {
             interp,
             lexical_semantic_workspace,
@@ -5849,6 +5872,16 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
             Ok(storage) => storage,
             Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
         };
+        let gc = match self
+            .metadata
+            .pending_post_dispatch_gc
+            .as_ref()
+            .map(|flight| flight.prepare_restore(scope, lease))
+            .transpose()
+        {
+            Ok(storage) => storage,
+            Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
+        };
         let terminal_cleanup = if self.metadata.terminal_cleanup {
             match crate::process_kernel::TaskTerminalCleanupSpare::try_new() {
                 Ok(spare) => Some(spare),
@@ -5874,6 +5907,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
                 restore_task_workspace(workspace, workspace_storage),
                 materialization,
                 terminal_cleanup,
+                gc,
             )),
             Err((refusal, interp, receipt)) => Err((
                 refusal,
@@ -5912,12 +5946,18 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
                 return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
             }
         }
+        if let Some(flight) = self.metadata.pending_post_dispatch_gc.as_ref() {
+            if let Err(refusal) = flight.validate_restore(scope, lease) {
+                return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
+            }
+        }
         let Self {
             interp,
             metadata,
             workspace,
         } = self;
         let TaskOwnerRollbackStorage {
+            gc,
             interp: inverse_interp,
             workspace: inverse_workspace,
             materialization,
@@ -5929,6 +5969,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
                 restore_task_workspace(workspace, inverse_workspace),
                 materialization,
                 terminal_cleanup,
+                gc,
             )),
             Err((refusal, interp, receipt, inverse_interp)) => Err((
                 refusal,
@@ -5939,6 +5980,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
                 },
                 receipt,
                 TaskOwnerRollbackStorage {
+                    gc,
                     terminal_cleanup,
                     materialization,
                     interp: inverse_interp,
@@ -7223,10 +7265,7 @@ impl PendingNativeBuildPurpose {
 }
 #[cfg(feature = "beam")]
 impl PendingNativeBuildPurposeFlight {
-    fn restore(
-        self,
-        inverse: Option<MailboxAwaitBoxInverse>,
-    ) -> PendingNativeBuildPurpose {
+    fn restore(self, inverse: Option<MailboxAwaitBoxInverse>) -> PendingNativeBuildPurpose {
         match self {
             Self::Eval {
                 module,
@@ -7596,10 +7635,7 @@ impl PendingNativeBuildRetirement {
 }
 #[cfg(feature = "beam")]
 impl PendingNativeBuildRetirementFlight {
-    fn restore(
-        self,
-        inverse: Option<MailboxAwaitBoxInverse>,
-    ) -> PendingNativeBuildRetirement {
+    fn restore(self, inverse: Option<MailboxAwaitBoxInverse>) -> PendingNativeBuildRetirement {
         let Self { source, purpose } = self;
         let source = source.map(PendingNativeResidentSendSourceFlight::restore);
         let purpose = purpose.restore(inverse);

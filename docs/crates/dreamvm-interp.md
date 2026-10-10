@@ -2869,3 +2869,10 @@ qualify the original publication and lease; these wrappers create no root
 inventory or retirement permission. Source inverse storage remains local,
 and all resident holders must qualify before the original heap install
 receipt is consumed.
+
+Retained interpreter errors use complete opaque custody because scheduler
+post-dispatch outcomes can retain any original error variant. Rootless request
+coordinates keep their original generation and code owner; nested build plans,
+pins and owned continuation holders reuse their canonical transfer seams.
+Qualification joins the original publication and lease and grants no execution
+permission or alternate root inventory.
