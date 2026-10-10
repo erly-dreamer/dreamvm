@@ -87960,6 +87960,8 @@ mod tests {
             .unwrap()
             .vm_identity_domain()
             .clone();
+        let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+        let providers = ProcessBifTable::new();
         for (left, right, immediate) in [
             (7, 5, true),
             (
@@ -88005,8 +88007,6 @@ mod tests {
             });
             let request = heap.with_term_scope(|mut scope| {
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-                let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
-                let providers = ProcessBifTable::new();
                 let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
                 ctx.term_context = Some(&terms);
                 let mut dispatcher =
@@ -88100,8 +88100,6 @@ mod tests {
                     replay.x_regs[0] = scope.small(left).unwrap();
                     replay.x_regs[1] = scope.small(right).unwrap();
                     let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-                    let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
-                    let providers = ProcessBifTable::new();
                     let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
                     ctx.term_context = Some(&terms);
                     let result = run(&mut replay, &module, &bifs, Some(&mut ctx));

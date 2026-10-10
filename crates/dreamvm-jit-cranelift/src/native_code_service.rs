@@ -2904,7 +2904,22 @@ mod tests {
                         break;
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
-                        panic!("external leaf raised {error:?}")
+                        assert!(expected.is_none(), "external leaf raised {error:?}");
+                        let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                        else {
+                            panic!("noninteger guard has an owned exception terminal: {error:?}");
+                        };
+                        let (_, _, reason, stacktrace) = exception.into_parts();
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(reason).expect("original exception reason"),
+                            erly_etf::Term::Atom(erly_symbols::Atom::known("function_clause"))
+                        );
+                        assert!(matches!(
+                            dreamvm_etf::owned_to_etf(stacktrace).expect("original stacktrace"),
+                            erly_etf::Term::List(_)
+                        ));
+                        finished = true;
+                        break;
                     }
                     _ => {}
                 }
