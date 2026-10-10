@@ -1762,3 +1762,56 @@ Elixir protocol, flatbody memory, ETS advanced, IEx completion, Mnesia, xmerl
 and TLS receive failures; passing this batch does not accept those behaviors
 or replace final integrated checks. The external record is
 `native-refusal-compiler-failure-batch.log`.
+
+## Runtime-owner borrow release comparison
+
+The normal ordinary-default release SHA-256 is
+`a89b9c56ff0224b721b9e4f42529883f0c3ed381c5d13619b10291fea799ecd5`.
+The existing CPU-2 interleaved commands compare it with the frozen fitting
+dispatcher control, qualified pre-arc release and pinned OTP. No builds or
+profiles run during timing, and the host monitor reports 96 to 97 percent
+idle in the final samples. All answers match.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 1,568 | 1,591 | 159 | 111 |
+| Gen_server | 1,274 | 1,308 | 204 | 98 |
+| Fib 35 | 239 | 239 | 97 | 138 |
+| Parser, one pass | 1,435 | 1,427 | 215 | 89 |
+
+Current/preceding samples are ring 1,566/1,568/1,779 versus
+1,571/1,591/1,629 ms; gen_server 1,263/1,274/1,292 versus
+1,308/1,308/1,312 ms; fib 237/239/249 versus 229/239/246 ms; and parser
+1,430/1,435/1,438 versus 1,414/1,427/1,430 ms. Gen_server improves by
+2.60 percent. Ring and fib overlap, and parser establishes no improvement.
+No maintained recovery row reaches its ceiling; the one-pass diagnostic
+does not qualify the full parser. The external records use `runtime-owner-`
+and command suffix `-runtime-owner.log`.
+
+A longer diagnostic runs the same committed ring fixture with 1,000 processes
+and 1,000,000 hops. The ordinary executable supplies valid flat samples, but
+its native Rust frames do not unwind sufficiently for caller attribution.
+A separate same-source release with `force-frame-pointers=yes` returns 1,000
+and records 13,722 samples with none lost. Its SHA-256 is
+`ed798a01dc4dafa2fe454cf375a45d369531f08ed889b0a2cadbd859e4418cce`.
+Profiling uses `cycles:u`, 999 Hz, CPU 2 and frame-pointer caller chains.
+This executable supplies diagnosis only, not the command-time comparison.
+
+Dispatcher execution has 17.30 percent inclusive samples, send settlement
+17.78 percent, system completion 18.34 percent, staged resident drain 13.65
+percent and direct graph preparation 8.14 percent. These parent and child
+shares overlap. PID projection retains 12.93 percent inclusive samples;
+ordinary system and generic lease adapters still perform observer checks.
+The new scoped owner borrow does not qualify every system operation.
+
+Three distinct libc copy leaves account for 11.94 percent of self samples.
+Disassembly identifies a 6,784-byte packet move before the canonical send
+consumer and repeated 2,272-byte driver-result moves. These are runtime
+operation carriers, not the token tuple's graph copy. The profile does not
+assign all libc copy work to those particular sites, and does not select
+blanket boxing or weaker ownership checks. The original RunLease already
+survives same-slot internal settlement; dispatcher contexts and packets,
+rather than a fresh lease per internal request, cross those boundaries.
+
+The external records use `runtime-owner-ring-frame-pointer-`, with separate
+flat, inclusive and caller reports, and `runtime-owner-*-packet-assembly.txt`.

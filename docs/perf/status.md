@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.243 s | 0.138 s | 1.76 |
+| Fib 35 | 0.239 s | 0.138 s | 1.73 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 1.584 s | 0.158 s | 10.03 |
-| Gen_server | 1.296 s | 0.205 s | 6.32 |
+| Ring | 1.568 s | 0.159 s | 9.86 |
+| Gen_server | 1.274 s | 0.204 s | 6.25 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -323,6 +323,34 @@ runtime owner can qualify same-VM identity without those reads. A generic
 RunLease or heap scope is not sufficient proof, and directory movement, death
 and term-admission checks remain independent. This is a candidate API
 boundary correction, not evidence that all hot checks can disappear.
+
+The complete runtime-owner borrow passes affected identity, BEAM delivery,
+collection, root and Action retry checks. Matched normal-release gen_server
+medians improve from 1.308 to 1.274 seconds, or 2.60 percent. Ring and fib
+samples overlap their preceding controls; the one-pass parser establishes
+no improvement. No recovery row reaches its ceiling. The small outcome means
+the preserved lifetime premise is useful but insufficient; subsequent work
+must attribute the remaining complete-operation costs rather than infer a
+large gain from the removed checks.
+
+The current longer ring diagnostic confirms that most work remains outside
+bytecode dispatch. Dispatcher execution has 17.30 percent inclusive samples;
+send settlement has 17.78 percent, and system completion has 18.34 percent,
+including staged wakeup drain. These are nested scopes, not additive costs.
+Canonical direct graph preparation has 8.14 percent. The emitted diagnostic
+also moves large send and driver-result packets, distinct from the message
+graph. This supports revisiting complete producer-consumer boundaries rather
+than attributing the whole gap to compact storage or graph copying.
+
+The selected next candidate consumes a fitting same-owner arrival through
+the existing canonical mailbox-front transaction while the original receiver
+remains borrowed. The producer already installs the rooted row; the later
+drain rediscovers that same receiver and opens another execution context.
+Fusion must release arrival admission before consuming the exact new FIFO
+front, retain credit, receiver trace, scan and signal rules, and settle the
+original Action and wake disposition after restoration. An accepted arrival
+that cannot complete remains in its original row for the ordinary consumer;
+it never becomes another sender attempt. This candidate has no measured win.
 
 Binary matching still reconstructs destination lists, old register arguments
 and an output cohort through owning settlement. Its immutable cursor and alias
