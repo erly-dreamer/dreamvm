@@ -2890,7 +2890,7 @@ mod tests {
                             };
                             let reason =
                                 dreamvm_etf::owned_to_etf(reason).expect("original exception");
-                            let erly_etf::Term::Tuple(fields) = reason else {
+                            let erly_etf::Term::Tuple(ref fields) = reason else {
                                 panic!("function_clause reason shape");
                             };
                             assert_eq!(

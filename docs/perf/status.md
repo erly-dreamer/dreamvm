@@ -83,7 +83,13 @@ inventory first, but its public detachment constructors have no current runtime
 callers. Optimizing that lane cannot establish ordinary messaging recovery.
 
 The old refcounted term representation and current detached graph publication
-have different lifetime and copying costs. Eliminating intermediate plans and
+have different lifetime and copying costs. ADR 0049 explicitly selects copying
+detached compounds into the receiver heap for Slice 5b. Its separate Slice 5c
+requires attachment-aware tracing, quiescence, exit cleanup, retirement, reuse
+and density proof before opening general zero-copy attachment. Existing shared
+binary or native backing does not establish that boundary for tuple and cons
+graphs. This is a selected design cost, not merely unfinished scaffolding.
+Eliminating intermediate plans and
 unnecessary receiver scans is implementation work. Eliminating the graph copy
 itself needs a qualified ownership and lifetime boundary; it cannot be claimed
 as a consequence of using one heap authority. Current evidence does not yet
