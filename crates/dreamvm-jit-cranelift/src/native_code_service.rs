@@ -434,8 +434,28 @@ impl OutcomeReceipt {
     }
 }
 
-struct Entry {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AdmissionIdentity {
     source: RawBeamSha256,
+    #[cfg(feature = "scoped-term-control-jit")]
+    canonical: Option<ArtifactKeyDigest>,
+    #[cfg(feature = "scoped-term-control-jit")]
+    term_head: Option<(usize, u32)>,
+}
+impl AdmissionIdentity {
+    fn integer(source: RawBeamSha256) -> Self {
+        Self {
+            source,
+            #[cfg(feature = "scoped-term-control-jit")]
+            canonical: None,
+            #[cfg(feature = "scoped-term-control-jit")]
+            term_head: None,
+        }
+    }
+}
+
+struct Entry {
+    identity: AdmissionIdentity,
     attempt: BuildAttempt,
     state: EntryState,
 }
@@ -597,6 +617,7 @@ impl CodeBindingLease {
     }
 }
 struct BindingOpen {
+    identity: AdmissionIdentity,
     inner: Arc<ServiceInner>,
     artifact: Arc<SelectedArtifactOwner>,
     slot: usize,
@@ -720,7 +741,7 @@ struct StoreState {
     free_entry_slots: Vec<usize>,
     outcomes: Vec<Option<BuildOutcome>>,
     free_outcome_slots: Vec<usize>,
-    source_index: HashMap<RawBeamSha256, usize>,
+    source_index: HashMap<AdmissionIdentity, usize>,
     artifact_index: HashMap<ArtifactKeyDigest, usize>,
     initial_source_index_capacity: usize,
     initial_artifact_index_capacity: usize,
@@ -802,7 +823,29 @@ impl StoreState {
     }
 
     fn find_entry(&self, source: RawBeamSha256) -> Option<usize> {
-        self.source_index.get(&source).copied()
+        self.find_identity(AdmissionIdentity::integer(source))
+    }
+
+    fn find_identity(&self, identity: AdmissionIdentity) -> Option<usize> {
+        self.source_index.get(&identity).copied()
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn find_term_head(&self, source: RawBeamSha256, entry_ip: usize, arity: u32) -> Option<usize> {
+        self.entries.iter().position(|slot| {
+            slot.as_ref().is_some_and(|entry| {
+                entry.identity.source == source
+                    && entry.identity.canonical.is_some()
+                    && entry.identity.term_head == Some((entry_ip, arity))
+            })
+        })
+    }
+
+    fn find_attempt(&self, source: RawBeamSha256, attempt: BuildAttempt) -> Option<usize> {
+        self.entries.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|entry| entry.identity.source == source && entry.attempt == attempt)
+        })
     }
 
     fn entry(&self, slot: usize) -> &Entry {
@@ -822,7 +865,7 @@ impl StoreState {
             .take()
             .expect("indexed entry slot remains populated");
         assert_eq!(
-            self.source_index.remove(&entry.source),
+            self.source_index.remove(&entry.identity),
             Some(slot),
             "source index points to the exact occupied slot"
         );
@@ -883,7 +926,7 @@ impl StoreState {
 
     fn reserve_new_build(
         &mut self,
-        source: RawBeamSha256,
+        identity: AdmissionIdentity,
         declaration: VmNativeTextPrebuildDeclaration,
     ) -> Result<(BuildAttempt, usize), NativeTextTerminal> {
         let Some(&outcome_slot) = self.free_outcome_slots.last() else {
@@ -915,7 +958,7 @@ impl StoreState {
             receipt: Arc::new(OutcomeReceipt::pending()),
         });
         self.entries[entry_slot] = Some(Entry {
-            source,
+            identity,
             attempt,
             state: EntryState::Building {
                 declaration,
@@ -923,7 +966,7 @@ impl StoreState {
             },
         });
         assert_eq!(
-            self.source_index.insert(source, entry_slot),
+            self.source_index.insert(identity, entry_slot),
             None,
             "one provisional source owns one store entry"
         );
@@ -999,7 +1042,7 @@ impl StoreState {
         attempt: BuildAttempt,
         product: BuildProduct,
     ) -> Result<(), NativeTextTerminal> {
-        let Some(index) = self.find_entry(source) else {
+        let Some(index) = self.find_attempt(source, attempt) else {
             return Err(NativeTextTerminal::StoreClosed);
         };
         if self.entry(index).attempt != attempt {
@@ -1007,6 +1050,15 @@ impl StoreState {
         }
         if product.source != source {
             return Err(NativeTextTerminal::InvalidSourceIdentity);
+        }
+        #[cfg(feature = "scoped-term-control-jit")]
+        if self
+            .entry(index)
+            .identity
+            .canonical
+            .is_some_and(|key| key != product.artifact_key)
+        {
+            return Err(NativeTextTerminal::BackendRejected);
         }
         let (declaration, outcome_slot) = match &self.entry(index).state {
             EntryState::Building {
@@ -1051,7 +1103,7 @@ impl StoreState {
         attempt: BuildAttempt,
         terminal: NativeTextTerminal,
     ) -> bool {
-        let Some(index) = self.find_entry(source) else {
+        let Some(index) = self.find_attempt(source, attempt) else {
             return false;
         };
         if self.entry(index).attempt != attempt {
@@ -1236,7 +1288,15 @@ impl ServiceInner {
         state: &mut StoreState,
         source: RawBeamSha256,
     ) -> Option<NativeTextRequest> {
-        if let Some(index) = state.find_entry(source) {
+        self.join_identity_locked(state, AdmissionIdentity::integer(source))
+    }
+
+    fn join_identity_locked(
+        self: &Arc<Self>,
+        state: &mut StoreState,
+        identity: AdmissionIdentity,
+    ) -> Option<NativeTextRequest> {
+        if let Some(index) = state.find_identity(identity) {
             let attempt = state.entry(index).attempt;
             match &state.entry(index).state {
                 EntryState::Owned { .. } => {
@@ -1274,16 +1334,24 @@ impl ServiceInner {
         source: RawBeamSha256,
         declaration: VmNativeTextPrebuildDeclaration,
     ) -> NativeTextRequest {
+        self.admit_identity(AdmissionIdentity::integer(source), declaration)
+    }
+
+    fn admit_identity(
+        self: &Arc<Self>,
+        identity: AdmissionIdentity,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
         let mut state = lock(&self.state);
         increment_counter!(state.counters, requests);
-        if let Some(request) = self.join_existing_locked(&mut state, source) {
+        if let Some(request) = self.join_identity_locked(&mut state, identity) {
             return request;
         }
         if state.lifecycle != ServiceLifecycle::Open {
             increment_counter!(state.counters, closed_refusals);
             return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
         }
-        let (attempt, outcome_slot) = match state.reserve_new_build(source, declaration) {
+        let (attempt, outcome_slot) = match state.reserve_new_build(identity, declaration) {
             Ok(admitted) => admitted,
             Err(terminal) => {
                 increment_counter!(state.counters, capacity_refusals);
@@ -1307,8 +1375,13 @@ impl ServiceInner {
     }
 
     fn permit(self: &Arc<Self>, source: RawBeamSha256) -> Option<BuildPermit> {
+        self.permit_identity(AdmissionIdentity::integer(source))
+    }
+
+    fn permit_identity(self: &Arc<Self>, identity: AdmissionIdentity) -> Option<BuildPermit> {
+        let source = identity.source;
         let mut state = lock(&self.state);
-        let entry = state.entry(state.find_entry(source)?);
+        let entry = state.entry(state.find_identity(identity)?);
         if !matches!(&entry.state, EntryState::Building { .. }) {
             return None;
         }
@@ -1409,7 +1482,7 @@ impl BuildPermit {
             return false;
         };
         let state = lock(&inner.state);
-        let Some(slot) = state.find_entry(self.source) else {
+        let Some(slot) = state.find_attempt(self.source, self.attempt) else {
             return false;
         };
         let entry = state.entry(slot);
@@ -1749,7 +1822,12 @@ impl NativeCodeService {
         };
         {
             let mut state = lock(&self.inner.state);
-            if let Some(request) = self.inner.join_existing_locked(&mut state, source) {
+            let existing = state
+                .find_term_head(source, entry_ip, arity)
+                .map(|index| state.entry(index).identity);
+            if let Some(identity) = existing
+                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
+            {
                 increment_counter!(state.counters, requests);
                 return request;
             }
@@ -1771,6 +1849,10 @@ impl NativeCodeService {
                 self.inner.plan.runtime().clone(),
             ) {
                 Ok(prepared) => prepared,
+                Err(crate::compiler::term_text_provider::TermTextProviderError::Source(
+                    dreamvm_native_statepoint::TermControlRejection::Unsupported
+                    | dreamvm_native_statepoint::TermControlRejection::Initialization,
+                )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
                 Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
             };
         self.submit(
@@ -1795,7 +1877,7 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
-        let Some(index) = state.find_entry(source) else {
+        let Some(index) = state.find_term_head(source, entry_ip, arity) else {
             return false;
         };
         let EntryState::Owned { product, .. } = &state.entry(index).state else {
@@ -1829,7 +1911,20 @@ impl NativeCodeService {
         declaration: VmNativeTextPrebuildDeclaration,
         build: WorkerBuild,
     ) -> NativeTextRequest {
-        let request = self.inner.admit(source, declaration);
+        let identity = match &build {
+            #[cfg(feature = "scoped-term-control-jit")]
+            WorkerBuild::TermProduction { prepared, .. } => AdmissionIdentity {
+                source,
+                canonical: Some(prepared.key().digest()),
+                term_head: Some(prepared.entry_shape()),
+            },
+            _ => AdmissionIdentity::integer(source),
+        };
+        let request = if identity == AdmissionIdentity::integer(source) {
+            self.inner.admit(source, declaration)
+        } else {
+            self.inner.admit_identity(identity, declaration)
+        };
         let NativeTextRequest::Pending(waiter) = request else {
             return request;
         };
@@ -1838,7 +1933,12 @@ impl NativeCodeService {
         if !waiter.builder {
             return NativeTextRequest::Pending(waiter);
         }
-        let Some(permit) = self.inner.permit(source) else {
+        let permit = if identity == AdmissionIdentity::integer(source) {
+            self.inner.permit(source)
+        } else {
+            self.inner.permit_identity(identity)
+        };
+        let Some(permit) = permit else {
             return NativeTextRequest::Pending(waiter);
         };
         let mut command = BuildCommand {
@@ -1906,9 +2006,17 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
-        let source_status = state
-            .find_entry(source)
-            .map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
+        #[cfg(feature = "scoped-term-control-jit")]
+        let source_slot =
+            if product == dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 {
+                state.find_term_head(source, entry_ip, arity)
+            } else {
+                state.find_entry(source)
+            };
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        let source_slot = state.find_entry(source);
+        let source_status =
+            source_slot.map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
         // A complete canonical preparation found no definition in this exact
         // generation. Other heads cannot make that immutable source eligible.
         let start = state
@@ -2076,10 +2184,20 @@ impl NativeCodeService {
 
     /// Bind the retained original packet to this exact callable generation.
     /// This does not admit a native invocation or retain an idle callable owner.
+    #[cfg(test)]
     pub(crate) fn bind_callable(
         &self,
         code_server: &mut dreamvm_code_server::CodeServer,
         callable: &dreamvm_code_server::CallableGenerationLease,
+    ) -> Result<CodeBindingLease, SelectedBindingError> {
+        self.bind_callable_head(code_server, callable, None)
+    }
+
+    fn bind_callable_head(
+        &self,
+        code_server: &mut dreamvm_code_server::CodeServer,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        head: Option<(usize, u32)>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
         use SelectedBindingError as Error;
         let source = match callable.module().module().metadata.source_identity {
@@ -2092,7 +2210,17 @@ impl NativeCodeService {
             if state.lifecycle != ServiceLifecycle::Open {
                 return Err(Error::Closed);
             }
-            let index = state.find_entry(source).ok_or(Error::Unavailable)?;
+            #[cfg(feature = "scoped-term-control-jit")]
+            let index = head
+                .and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
+                .or_else(|| state.find_entry(source))
+                .ok_or(Error::Unavailable)?;
+            #[cfg(not(feature = "scoped-term-control-jit"))]
+            let index = {
+                let _ = head;
+                state.find_entry(source).ok_or(Error::Unavailable)?
+            };
+            let identity = state.entry(index).identity;
             let artifact = match &state.entry(index).state {
                 EntryState::Owned { product, .. } => match &product.artifact {
                     Some(StoredArtifact::Production(artifact)) => Arc::clone(artifact),
@@ -2130,6 +2258,7 @@ impl NativeCodeService {
             state.reservation = reservation;
             state.bindings[slot] = BindingSlot::Opening;
             BindingOpen {
+                identity,
                 inner: Arc::clone(&self.inner),
                 artifact,
                 slot,
@@ -2163,7 +2292,9 @@ impl NativeCodeService {
         if !matches!(state.bindings[open.slot], BindingSlot::Opening) {
             return Err(Error::Closed);
         }
-        let index = state.find_entry(source).ok_or(Error::Unavailable)?;
+        let index = state
+            .find_identity(open.identity)
+            .ok_or(Error::Unavailable)?;
         let belongs = matches!(&state.entry(index).state,
             EntryState::Owned { product, .. } if matches!(&product.artifact,
                 Some(StoredArtifact::Production(artifact)) if Arc::ptr_eq(artifact, &open.artifact)));
@@ -3210,6 +3341,76 @@ mod tests {
                 "external leaf exceeded original scheduler step bound"
             );
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn term_heads_share_source_without_sharing_artifact_identity() {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("map_ops_test", &bifs);
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original service owner");
+        for name in ["term_control", "assoc_guarded"] {
+            let head = module
+                .functions
+                .iter()
+                .find(|head| {
+                    module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|atom| atom.as_str() == name)
+                })
+                .expect("existing real term head");
+            let ip = *module
+                .label_offsets
+                .get(&head.entry)
+                .expect("original head source");
+            let waiter = pending(service.request_term_head(
+                &module,
+                ip,
+                head.arity,
+                &bifs,
+                declaration(plan.limits()),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned, "{name}");
+            drop(waiter);
+            assert!(matches!(
+                service.request_term_head(
+                    &module,
+                    ip,
+                    head.arity,
+                    &bifs,
+                    declaration(plan.limits())
+                ),
+                NativeTextRequest::Owned
+            ));
+        }
+        {
+            let state = lock(&service.inner.state);
+            assert_eq!(state.entries.iter().flatten().count(), 2);
+            assert_eq!(state.source_index.len(), 2);
+            assert_eq!(state.artifact_index.len(), 2);
+            let identities: Vec<_> = state
+                .entries
+                .iter()
+                .flatten()
+                .map(|entry| entry.identity)
+                .collect();
+            assert_eq!(identities[0].source, identities[1].source);
+            assert_ne!(identities[0].canonical, identities[1].canonical);
+        }
+        service.close();
+        await_closed(&service);
+        assert!(
+            lock(&service.inner.state)
+                .entries
+                .iter()
+                .all(Option::is_none)
+        );
+        drop(construction);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

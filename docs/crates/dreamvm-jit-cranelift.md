@@ -2055,3 +2055,19 @@ native outcome until owner restoration. Scoped continuation retirement and
 displaced-output retirement then use the original incident consumer. The
 direct owning-crate feature remains default off. Scheduled generated execution
 and measured performance require qualification before product activation.
+
+### Scoped product admission identity
+
+The original bounded native directory admits each prepared scoped term product
+under its complete canonical artifact digest. Source and head coordinates only
+locate an existing admitted attempt; the sealed key and definition closure remain
+artifact authority. Different term heads share the source without sharing an
+artifact or generation binding. Integer preparation retains its existing
+canonical source identity. Every binding join rechecks the exact selected
+artifact as well as the original callable generation.
+
+Pending observations poll the existing source, product and head attempt without
+repeating preparation. Definitively unsupported term heads retain only their
+exact weak generation observation; they do not reject other heads or the integer
+product. Allocation, worker and storage refusals remain retryable. The feature-off
+directory retains the original integer geometry and nomination behavior.

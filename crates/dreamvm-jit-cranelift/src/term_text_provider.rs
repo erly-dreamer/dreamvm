@@ -38,6 +38,13 @@ pub(crate) struct EmittedTermTextArtifact {
     pub(crate) packet: TermControlPlan,
 }
 impl PreparedTermTextArtifactBuild {
+    pub(crate) fn entry_shape(&self) -> (usize, u32) {
+        let plan = self.draft.plan();
+        (
+            plan.sites()[plan.entry() as usize].source.offset.index(),
+            plan.execution().function.arity,
+        )
+    }
     pub(crate) fn key(&self) -> &PersistentArtifactKey {
         &self.key
     }

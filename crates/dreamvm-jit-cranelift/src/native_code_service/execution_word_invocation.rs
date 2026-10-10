@@ -179,7 +179,11 @@ impl SelectedNativeExecutor for Executor {
         let binding = lease.with_native_binding(|server, bifs| {
             // An owned artifact has already completed preparation. Do not
             // rebuild its compiler Context on an ordinary native entry hit.
-            if let Ok(binding) = service.bind_callable(server, request.callable()) {
+            if let Ok(binding) = service.bind_callable_head(
+                server,
+                request.callable(),
+                Some((request.entry_ip(), request.arity())),
+            ) {
                 return Some(binding);
             }
             let declaration = service
@@ -193,7 +197,13 @@ impl SelectedNativeExecutor for Executor {
                 bifs.as_ref(),
                 declaration,
             ) {
-                NativeTextRequest::Owned => service.bind_callable(server, request.callable()).ok(),
+                NativeTextRequest::Owned => service
+                    .bind_callable_head(
+                        server,
+                        request.callable(),
+                        Some((request.entry_ip(), request.arity())),
+                    )
+                    .ok(),
                 NativeTextRequest::Pending(waiter) => {
                     drop(waiter);
                     None
