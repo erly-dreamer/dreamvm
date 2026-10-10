@@ -36,12 +36,15 @@ It shares the original heap, roots, generation binding and scheduler owners.
 Its same-source release counterfactual regresses gen_server by 27.62 percent,
 Mix rebuild from 43.246 to 120.848 seconds, and no-op from 4.807 to 7.609.
 Other command differences establish no useful gain. It remains default off.
-The next investigation attributes this exact regression before expanding
-coverage: actual generated execution, admission, helper work and original
-Task escape need measured separation. Structural source convergence and
-passing fixtures do not qualify performance or production promotion. The unchanged full binary-parser row
-remains unqualified after reaching its correctness deadline; the wider basket
-below also needs current qualification.
+Current admission attribution identifies costly cold-directory maintenance
+before generated execution. Native-region profitability, helper work and
+original Task escape still need measured separation. The
+[structural performance review](c1-c3-structural-review.md) supplies that
+admission evidence, live-source findings and prioritized next decisions.
+Structural source convergence and passing fixtures do not qualify performance
+or production promotion. The unchanged full binary-parser row remains
+unqualified after reaching its correctness deadline; the wider basket below
+also needs current qualification.
 
 ## Structural recovery assessment
 
@@ -82,21 +85,22 @@ alone does not establish removal of a heap lease boundary. Similarly, ordinary
 Small, Nil and class readers already avoid full cold-directory construction;
 that remembered cost is not a current explanation for the application gap.
 
-Current caller attribution selects fused imported-term results from ETS,
+Earlier caller attribution identifies fused imported-term results from ETS,
 persistent-term lookup and file returns. The integrated fitting tuple/cons
 result cut avoids whole-owner replacement for supported imported graphs.
-Snapshot assembly and unsupported generated families retain replacement;
-the profile does not select snapshot assembly as the current dominant caller.
+Snapshot assembly and unsupported generated families retain replacement.
+That earlier profile does not establish current caller shares.
 Complete relocation requires whole roots once selected, but the result
 lifetime alone does not require selecting relocation. Fitting term builds,
-including Float, stage new nodes without traversing
-the retained graph. Fitting Fragment imports differ: they initialize
-heap-sized visited marks and traverse all reachable retained objects before
-appending the imported graph. Merely adding generated-output append would
-therefore leave repeated work proportional to retained heap and graph size.
-That traversal currently validates supplied descendants, payloads and
-attachments; eliminating it requires a complete original-owner admission
-contract, rather than deleting a safety check. Similarly, messaging needs
+including Float, and eligible Fragment imports append without tracing the
+entire retained graph. Import preparation still validates source graphs and
+retained root coordinates, scans vacant destination capacity, and stages
+publication metadata. Unsupported output shapes and capacity misses select
+replacement, whose candidate validation initializes heap-sized marks and
+traces combined retained and exported graphs. Some replacement imports also
+scan selected source roots for binary accounting. Compiler attribution must
+distinguish these paths before assigning retained-graph work to fitting
+imports generally. Similarly, messaging needs
 attribution through the complete successful hop, and native execution needs
 its remaining slot/control costs separated
 from frame publication. If the required copying and lifetime costs dominate
@@ -279,7 +283,7 @@ must therefore address complete execution regions and their original root,
 debit, exception and return boundaries, rather than assume leaf nomination
 restores a workload.
 
-The native service also builds only the first admissible head of a source;
+The integer product also builds only the first admissible head of a source;
 other entries are usable only when present in that artifact's definition
 group. This is a product-selection restriction, not a canonical-root
 requirement. Recovery needs complete useful generated regions and multiple

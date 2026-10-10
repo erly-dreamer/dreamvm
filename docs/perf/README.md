@@ -9,6 +9,10 @@ pinned OTP release. The performance target and unsafe-code rules live in the
 [performance stewardship guide](../stewardship/performance-bar.md), ADR 0023,
 ADR 0009, and ADR 0021.
 
+The [C1/C3 structural review](c1-c3-structural-review.md) explains why the
+authority changes have not recovered the preceding product's performance and
+prioritizes the next investigations against live source and frozen evidence.
+
 ## Run the main measurements
 
 Build a release executable before running performance scripts:
