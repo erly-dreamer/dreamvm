@@ -1990,6 +1990,7 @@ fn settle_running_non_send_materialization<'scope>(
                 task,
                 heap_scope,
                 &mut slot.io.port_table,
+                &slot.env.bifs.process_bif_table,
                 pending,
             ) {
                 Ok(Settlement::Continue) => PendingResidentMaterializationAttempt::Installed,

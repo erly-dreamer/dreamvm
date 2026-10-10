@@ -6090,3 +6090,10 @@ existing trace-delivered participant remains retained while the original
 receive batch or indexed Action/OwnerExit trace prefix remains pending; unrelated
 suspended purposes do not block it. Physical close waits for already accepted
 Port trace receipts, while unpublished events retain ordinary cancellation.
+
+Synchronous local and alternate-home BEAM spawn quota refusal builds the
+ordinary selected `system_limit` exception from the retained process-BIF call
+and original argument pins. Alternate-home refusal keeps its original birth
+source until exception installation succeeds and post-lease retirement runs.
+Asynchronous spawn requests retain their existing error reply settlement.
+The VM-wide process quota and original retry admission remain unchanged.

@@ -39264,6 +39264,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok((result, message, label, retirement_incident))
     }
 
+    fn settle_running_selected_spawn_limit(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        call_owner: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let call = call_owner.as_ref().expect("original refused spawn call");
+        let entry = process_table
+            .entry_view(call.bif().slot())
+            .ok_or(Failure::Dispatch)?;
+        let mut selected = Vec::new();
+        selected
+            .try_reserve_exact(entry.arity as usize)
+            .map_err(|_| Failure::HolderAllocation)?;
+        for index in 0..entry.arity as usize {
+            selected.push(
+                task.interp
+                    .pin_direct_process_bif_argument(call, heap_scope, index)?,
+            );
+        }
+        let module = erly_symbols::Atom::from_utf8(entry.module.as_bytes())
+            .map_err(|_| Failure::TerminalInstall)?;
+        let function = erly_symbols::Atom::from_utf8(entry.function.as_bytes())
+            .map_err(|_| Failure::TerminalInstall)?;
+        let (exception, incident) = self.build_running_selected_exception(
+            task,
+            heap_scope,
+            dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+            None,
+            selected,
+            module,
+            function,
+            entry.arity as usize,
+            false,
+            false,
+        )?;
+        task.interp.finish_direct_process_bif_exception(
+            call_owner.take().expect("same original refused spawn call"),
+            exception,
+        )?;
+        report_running_resident_stateless_build_retirement(incident, "spawn-limit");
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     fn settle_running_selected_spawn_request_error(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39367,6 +39414,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         mut request: dreamvm_process::SelectedLocalSpawnRequest,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
@@ -39409,6 +39457,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task,
                 heap_scope,
                 port_table,
+                process_table,
                 &mut Some(call),
                 request,
                 None,
@@ -39449,7 +39498,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             request,
             phase: crate::task::PendingResidentLocalSpawnPhase::LifecycleAdmission { home: target },
         };
-        self.settle_running_selected_remote_spawn(task, heap_scope, port_table, pending)
+        self.settle_running_selected_remote_spawn(
+            task,
+            heap_scope,
+            port_table,
+            process_table,
+            pending,
+        )
     }
 
     fn start_running_selected_native_spawn(
@@ -39769,6 +39824,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
         mut pending: crate::task::PendingResidentLocalSpawn,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
@@ -39799,6 +39855,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         task,
                         heap_scope,
                         port_table,
+                        process_table,
                         &mut pending.call,
                         request,
                         None,
@@ -39872,6 +39929,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task,
                     heap_scope,
                     port_table,
+                    process_table,
                     &mut pending.call,
                     selected_local_spawn_request_view(&pending.request),
                     Some(&mut receipt),
@@ -39921,10 +39979,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Phase::Refused(source) => {
                 let Some(reply) = pending.request.asynchronous else {
-                    pending.phase = Phase::Refused(source);
-                    task.pending_resident_materialization
-                        .set(Some(Materialization::LocalSpawn(pending)));
-                    return Err(Failure::TerminalInstall);
+                    let result = self.settle_running_selected_spawn_limit(
+                        task,
+                        heap_scope,
+                        process_table,
+                        &mut pending.call,
+                    );
+                    pending.phase = if result.is_ok() {
+                        Phase::CompletedRefusal(source)
+                    } else {
+                        Phase::Refused(source)
+                    };
+                    return match result {
+                        Ok(_) | Err(Failure::HolderAllocation | Failure::RootInventory) => {
+                            Ok(RunningSelectedProcessBifSettlement::LocalSpawn(pending))
+                        }
+                        Err(failure) => {
+                            task.pending_resident_materialization
+                                .set(Some(Materialization::LocalSpawn(pending)));
+                            Err(failure)
+                        }
+                    };
                 };
                 let result = self.settle_running_selected_spawn_request_error_with_reference(
                     task,
@@ -39975,6 +40050,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
         call_owner: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         request: dreamvm_process::SelectedLocalSpawnRequest,
         mut remote: Option<&mut crate::spawn_child::SelectedBeamBirthReceipt>,
@@ -40061,7 +40137,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             "system_limit",
                         );
                     }
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    return self.settle_running_selected_spawn_limit(
+                        task,
+                        heap_scope,
+                        process_table,
+                        call_owner,
+                    );
                 }
             };
             let child = reserved.pid().clone();
@@ -46179,7 +46260,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Some(dreamvm_process::SelectedProcessBifEffect::LocalSpawn(request)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_local_spawn(
-                    task, heap_scope, port_table, call, request,
+                    task,
+                    heap_scope,
+                    port_table,
+                    process_table,
+                    call,
+                    request,
                 );
             }
             (
