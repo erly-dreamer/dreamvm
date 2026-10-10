@@ -322,6 +322,33 @@ exactly `Heap(ExecutionWord)`. It has no dormant `AttachedFragment` enum arm,
 tag, constructor, or size cost. Slice 5b also completes descriptor tracing,
 retirement, and reuse under the neutral three-clock law.
 
+#### Same-owner direct-copy boundary
+
+Select a bounded direct-copy implementation for ordinary same-owner local
+delivery. It may copy from the original sender's lexical graph loan directly
+into the receiver's nonmoving heap tail, removing intermediate Fragment
+sealing and one graph copy. This does not attach source storage or share the
+sender's mutable graph. The result remains `Heap(ExecutionWord)` under the
+original receiver authority. This scoped exception to detached ingress opens
+no cross-owner word carrier and no attachment schema.
+
+The complete producer and consumer must reserve the original arrival credit,
+ordering, priority and sequential-trace metadata before copying. A target-local
+placeholder owns the copied word and enters the receiver's canonical root
+inventory before either body loan ends. Earlier arrivals retain their order.
+Target close, alias semantics, tracing, source or destination refusal and
+publication failure retain their original retirement and rollback laws. A
+capacity or moving miss publishes no target word and uses the unchanged
+detached fallback. The source remains visitable and unchanged through refusal.
+
+This selects an implementation boundary, not a qualified production switch.
+It requires actual distinct-body borrowing under the original C3 owner,
+complete arrival and root custody, collection and close proofs, real BEAM
+delivery and trace compatibility, and measured same-owner message recovery.
+The direct path must not create another resident execution token, root bag or
+heap owner. Nonlocal delivery retains detached ingress. Placement selects no
+copy-versus-attachment policy because both paths install a receiver heap copy.
+
 Slice 5c is a separate later decision and possible authority opening. Only
 after attachment-aware major or explicit full tracing, typed quiescence,
 receiver-exit cleanup, attached retirement and slot reuse, stale-generation
