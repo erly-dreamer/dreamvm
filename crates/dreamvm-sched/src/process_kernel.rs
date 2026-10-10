@@ -22984,6 +22984,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
                 ..
             } => return Err(Failure::Publication),
+            // This primitive invokes a fresh callback, never the dispatcher
+            // lender that prepares an inline arithmetic tail miss.
+            Terminal::ReturnPreparedBuild(_) => return Err(Failure::Publication),
             Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {
                 task.interp
                     .finish_selected_call_trace_primitive_owned(request, Err(()))?;
@@ -23416,6 +23419,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
                 ..
             } => return Err(Failure::SourceProjection),
+            // Prepared inline misses belong to the original dispatcher holder.
+            Terminal::ReturnPreparedBuild(_) => return Err(Failure::SourceProjection),
             Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {
                 task.interp
                     .finish_selected_match_spec_primitive_owned(request, Err(()))?;
@@ -35701,6 +35706,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         if pins.is_empty() && plan.is_rootless_pid_build() {
@@ -96677,6 +96683,10 @@ pub(crate) fn prepare_selected_port_link_cohort(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::items_after_test_module,
+    reason = "exhaustive owner custody adapters follow the owning behavioral tests"
+)]
 mod tests {
 
     #[cfg(not(feature = "beam"))]

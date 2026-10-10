@@ -6255,6 +6255,10 @@ impl TaskOwnerMetadata {
 
 #[cfg(test)]
 impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     pub(crate) fn restore_owner_transfer(
         self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -6353,6 +6357,10 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     pub(crate) fn restore_owner_transfer_to_source(
         self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -6371,17 +6379,16 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
         if let Err(refusal) = receipt.validate(scope, lease) {
             return Err((TaskTransferRefusal::Heap(refusal), self, receipt, storage));
         }
-        if let Some(workspace) = self.workspace.as_ref() {
-            if let Err(refusal) =
+        if let Some(workspace) = self.workspace.as_ref()
+            && let Err(refusal) =
                 scope.validate_lexical_semantic_workspace_owner_restore(lease, workspace)
-            {
-                return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
-            }
+        {
+            return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
         }
-        if let Some(flight) = self.metadata.pending_post_dispatch_gc.as_ref() {
-            if let Err(refusal) = flight.validate_restore(scope, lease) {
-                return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
-            }
+        if let Some(flight) = self.metadata.pending_post_dispatch_gc.as_ref()
+            && let Err(refusal) = flight.validate_restore(scope, lease)
+        {
+            return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
         }
         if let Err(refusal) = self
             .metadata
@@ -8401,15 +8408,18 @@ impl ResidentMaterializationSeatFlight {
                         sources.visit_pending_reservations(visitor)?;
                     }
                 }
-                PendingResidentMaterializationFlight::Send(value) => match value {
-                    PendingResidentSendFlight::Prepared { admission, .. }
-                    | PendingResidentSendFlight::RetiringNoProcess { admission, .. } => {
-                        if let Some(admission) = admission {
-                            admission.visit_pending_reservations(visitor)?;
-                        }
+                PendingResidentMaterializationFlight::Send(
+                    PendingResidentSendFlight::Prepared {
+                        admission: Some(admission),
+                        ..
                     }
-                    _ => {}
-                },
+                    | PendingResidentSendFlight::RetiringNoProcess {
+                        admission: Some(admission),
+                        ..
+                    },
+                ) => {
+                    admission.visit_pending_reservations(visitor)?;
+                }
                 _ => {}
             }
         }
@@ -8437,15 +8447,18 @@ impl ResidentMaterializationSeat {
                         sources.apply_pending_reservations(visitor);
                     }
                 }
-                PendingResidentMaterialization::Send(value) => match value {
-                    PendingResidentSend::Prepared { admission, .. }
-                    | PendingResidentSend::RetiringNoProcess { admission, .. } => {
-                        if let Some(admission) = admission {
-                            admission.apply_pending_reservations(visitor);
-                        }
+                PendingResidentMaterialization::Send(
+                    PendingResidentSend::Prepared {
+                        admission: Some(admission),
+                        ..
                     }
-                    _ => {}
-                },
+                    | PendingResidentSend::RetiringNoProcess {
+                        admission: Some(admission),
+                        ..
+                    },
+                ) => {
+                    admission.apply_pending_reservations(visitor);
+                }
                 _ => {}
             }
         }
@@ -8687,15 +8700,18 @@ impl ResidentMaterializationSeatFlight {
                         sources.visit_nested_terminal_reservations(visitor)?;
                     }
                 }
-                PendingResidentMaterializationFlight::Send(value) => match value {
-                    PendingResidentSendFlight::Prepared { admission, .. }
-                    | PendingResidentSendFlight::RetiringNoProcess { admission, .. } => {
-                        if let Some(admission) = admission {
-                            admission.visit_nested_terminal_reservations(visitor)?;
-                        }
+                PendingResidentMaterializationFlight::Send(
+                    PendingResidentSendFlight::Prepared {
+                        admission: Some(admission),
+                        ..
                     }
-                    _ => {}
-                },
+                    | PendingResidentSendFlight::RetiringNoProcess {
+                        admission: Some(admission),
+                        ..
+                    },
+                ) => {
+                    admission.visit_nested_terminal_reservations(visitor)?;
+                }
                 _ => {}
             }
         }
@@ -8723,15 +8739,18 @@ impl ResidentMaterializationSeat {
                         sources.apply_nested_terminal_reservations(visitor);
                     }
                 }
-                PendingResidentMaterialization::Send(value) => match value {
-                    PendingResidentSend::Prepared { admission, .. }
-                    | PendingResidentSend::RetiringNoProcess { admission, .. } => {
-                        if let Some(admission) = admission {
-                            admission.apply_nested_terminal_reservations(visitor);
-                        }
+                PendingResidentMaterialization::Send(
+                    PendingResidentSend::Prepared {
+                        admission: Some(admission),
+                        ..
                     }
-                    _ => {}
-                },
+                    | PendingResidentSend::RetiringNoProcess {
+                        admission: Some(admission),
+                        ..
+                    },
+                ) => {
+                    admission.apply_nested_terminal_reservations(visitor);
+                }
                 _ => {}
             }
         }

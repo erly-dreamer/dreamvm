@@ -1730,6 +1730,10 @@ pub(crate) enum ResidentBodyOwnerRefusedCustody {
 #[cfg(feature = "beam")]
 #[cfg(test)]
 impl ResidentBodyOwnerInstallationRefusal {
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     fn undo(
         self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -1762,6 +1766,10 @@ impl ResidentBodyOwnerInstallationRefusal {
 #[cfg(feature = "beam")]
 #[cfg(test)]
 impl ResidentBodyOwnerRefusedCustody {
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     pub(crate) fn into_original_transfer(
         self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -1814,6 +1822,10 @@ impl ResidentBodyOwnerTransfer {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     pub(crate) fn restore_owner_transfer(
         self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -1936,6 +1948,10 @@ impl ResidentBodyOwnerTransfer {
         Ok(body)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     pub(crate) fn restore_owner_transfer_to_source(
         self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -2179,6 +2195,10 @@ impl ResidentStore {
     /// existing inventory admission. It may not publish, execute or collect.
     /// Inventory refusal returns the intact original payload and forward storage.
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     pub(crate) fn prepare_migration_body_owner_transfer<InventoryError>(
         &self,
         source: &ResidentMigrationSource,
@@ -3099,6 +3119,10 @@ impl ResidentStore {
 
     #[cfg(feature = "beam")]
     #[cfg(test)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the canonical seat decision validates each original membership and binding fact"
+    )]
     fn prepare_beam_migration_seat(
         &mut self,
         activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
@@ -3400,6 +3424,10 @@ impl ResidentStore {
     /// Release the source placeholder after the actual destination seats the body.
     #[cfg(feature = "beam")]
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete move-only owner and original allocation-free inverse"
+    )]
     pub(crate) fn commit_migration(
         &mut self,
         source: ResidentMigrationSource,
@@ -11462,6 +11490,64 @@ const _: fn() = || {
     let _ = <CloseTransaction<'static> as AmbiguousIfSend<_>>::probe;
 };
 
+#[cfg(feature = "beam")]
+#[cfg(test)]
+impl ResidentBodyOwnerTransfer {
+    fn prepare_pending_rebindings(
+        &self,
+        target: &mut PreparedMigrationResidentSeat<'_>,
+        origin: &ResidentMigrationPendingOrigin,
+    ) -> Result<Vec<(PreparedPendingResident, Option<PreparedPendingResident>)>, ResidentSeatError>
+    {
+        let mut replacements = Vec::new();
+        let mut visit =
+            |original: PreparedPendingResident,
+             provenance: crate::process_kernel::PendingReservationProvenance<'_>| {
+                replacements
+                    .try_reserve(1)
+                    .map_err(|_| ResidentSeatError::Allocation)?;
+                let replacement = match provenance {
+                    crate::process_kernel::PendingReservationProvenance::Active => {
+                        Some(target.prepare_pending_rebind(origin, original)?)
+                    }
+                    crate::process_kernel::PendingReservationProvenance::Closing(
+                        closing,
+                        owner_exit,
+                    ) => {
+                        if original.address != origin.address
+                            || closing.address != origin.address
+                            || !owner_exit.matches_resident_close(
+                                &origin.directory,
+                                &origin.pid,
+                                origin.address.directory,
+                            )
+                            || !Arc::ptr_eq(&origin.directory, &target.seat.store.directory)
+                            || origin.pid != target.pid
+                        {
+                            return Err(ResidentSeatError::AdmissionMismatch);
+                        }
+                        // This cancellation-only cohort retains its original close
+                        // reservation and cannot nominate an Active target seat.
+                        None
+                    }
+                };
+                replacements.push((original, replacement));
+                Ok(())
+            };
+        self.task.visit_pending_reservations(&mut |ticket| {
+            visit(
+                ticket,
+                crate::process_kernel::PendingReservationProvenance::Active,
+            )
+        })?;
+        self.task.visit_nested_terminal_reservations(&mut visit)?;
+        self.metadata
+            .terminals
+            .visit_pending_reservations(&mut visit)?;
+        Ok(replacements)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "beam")]
@@ -13714,63 +13800,5 @@ mod tests {
         ] {
             assert!(fixture.store.take_pending(kind).is_empty());
         }
-    }
-}
-
-#[cfg(feature = "beam")]
-#[cfg(test)]
-impl ResidentBodyOwnerTransfer {
-    fn prepare_pending_rebindings(
-        &self,
-        target: &mut PreparedMigrationResidentSeat<'_>,
-        origin: &ResidentMigrationPendingOrigin,
-    ) -> Result<Vec<(PreparedPendingResident, Option<PreparedPendingResident>)>, ResidentSeatError>
-    {
-        let mut replacements = Vec::new();
-        let mut visit =
-            |original: PreparedPendingResident,
-             provenance: crate::process_kernel::PendingReservationProvenance<'_>| {
-                replacements
-                    .try_reserve(1)
-                    .map_err(|_| ResidentSeatError::Allocation)?;
-                let replacement = match provenance {
-                    crate::process_kernel::PendingReservationProvenance::Active => {
-                        Some(target.prepare_pending_rebind(origin, original)?)
-                    }
-                    crate::process_kernel::PendingReservationProvenance::Closing(
-                        closing,
-                        owner_exit,
-                    ) => {
-                        if original.address != origin.address
-                            || closing.address != origin.address
-                            || !owner_exit.matches_resident_close(
-                                &origin.directory,
-                                &origin.pid,
-                                origin.address.directory,
-                            )
-                            || !Arc::ptr_eq(&origin.directory, &target.seat.store.directory)
-                            || origin.pid != target.pid
-                        {
-                            return Err(ResidentSeatError::AdmissionMismatch);
-                        }
-                        // This cancellation-only cohort retains its original close
-                        // reservation and cannot nominate an Active target seat.
-                        None
-                    }
-                };
-                replacements.push((original, replacement));
-                Ok(())
-            };
-        self.task.visit_pending_reservations(&mut |ticket| {
-            visit(
-                ticket,
-                crate::process_kernel::PendingReservationProvenance::Active,
-            )
-        })?;
-        self.task.visit_nested_terminal_reservations(&mut visit)?;
-        self.metadata
-            .terminals
-            .visit_pending_reservations(&mut visit)?;
-        Ok(replacements)
     }
 }
