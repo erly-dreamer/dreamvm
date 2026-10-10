@@ -125,6 +125,16 @@ gain from changing it. The next source review must establish those exact
 admission and refusal boundaries. These are diagnostic samples of the corrected
 preceding product, not current-tip timing acceptance.
 
+One concrete admission gap is `TupleUpdate`, the sealed result recipe produced
+by `erlang:setelement/3`. The fitting single-tuple writer accepts only fresh
+`Tuple`, and the generic term-tail writer excludes tuple updates. This forces
+replacement even when the new tuple's words fit. A complete fitting update
+would resolve original and changed fields under one source loan and append a
+fresh tuple through the existing canonical commit, preserving aliases and the
+unchanged moving fallback. The current profile does not identify how much of
+its replacement cost comes from this recipe; that observation precedes
+implementation selection.
+
 The current ring evidence challenges the uniform request/result protocol on
 ordinary operations. Disassembly proves kilobyte-sized control-carrier moves
 around a message containing only three heap words. Keeping the RunLease alive
