@@ -6867,10 +6867,8 @@ fn cleanup_prepared_selected_owner_exit_metadata(
 
     let mut cancelled_mailbox_monitor = None;
     if let Some(cleanup) = mailbox_await_cleanup {
-        if !moved_await_cancellation {
-            if let Some(timer) = cleanup.timeout_ref.as_ref() {
-                owner.state_mut().cancel_receive_timer_ref(timer);
-            }
+        if !moved_await_cancellation && let Some(timer) = cleanup.timeout_ref.as_ref() {
+            owner.state_mut().cancel_receive_timer_ref(timer);
         }
         if cleanup
             .target
@@ -7031,6 +7029,10 @@ pub fn contain_prepared_selected_owner_exit(
 /// require distribution admission. A live local route retains its original
 /// generation pin and exact ingress preparation.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the short-lived local route retains its original ingress preparation without allocating on every send"
+)]
 pub enum PreparedDirectPidDeliveryRoute {
     /// This PID is not classified as local by the canonical directory.
     Foreign,
