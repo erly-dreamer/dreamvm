@@ -61236,7 +61236,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         address: crate::resident_store::ResidentAddress,
         environment: Arc<crate::Environment>,
-        request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
+        request: dreamvm_interp::NativeLocalCallEntryRequest,
     ) -> Result<(i32, NativeStepOutcome), ResidentSeatError> {
         let executor = environment
             .native_executor
@@ -61260,50 +61260,35 @@ impl ProcessKernel {
             lease.restore_origin()?;
             return Err(ResidentSeatError::AdmissionMismatch);
         }
-        let returned = request
-            .as_ref()
-            .is_some_and(dreamvm_interp::NativeLocalCallEntryRequest::is_return_resume);
+        let returned = request.is_return_resume();
         let continuation = if returned {
             lease
                 .with_active_beam(|scope| {
                     let (task, _heap, _store, _resident) = scope.into_parts();
-                    let request = request.as_ref().expect("actual returned request");
                     task.parked_native_callers
                         .iter()
-                        .position(|control| control.matches(request))
+                        .position(|control| control.matches(&request))
                         .and_then(|index| task.parked_native_callers.remove(index).take())
                 })
                 .expect("native return retains its BEAM resident")
-        } else if request.is_none() {
-            Some(
-                lease
-                    .with_active_beam(|scope| {
-                        let (task, _heap, _store, _resident) = scope.into_parts();
-                        task.pending_native_execution
-                            .take()
-                            .expect("native resume consumes its original Task control")
-                    })
-                    .expect("native resume retains its BEAM resident"),
-            )
         } else {
             None
         };
         let capsule = crate::SelectedNativeRunLease::new(lease, environment);
-        let result = match (request, continuation) {
-            (Some(request), Some(continuation)) if returned => {
+        let result = match continuation {
+            Some(continuation) if returned => {
                 drop(request);
                 continuation.resume(capsule)
             }
-            (Some(request), None) if returned => {
+            None if returned => {
                 drop(request);
                 crate::SelectedNativeRunResult::new(
                     capsule,
                     crate::SelectedNativeOutcome::ContinueBytecode,
                 )
             }
-            (Some(request), None) => executor.enter(capsule, request),
-            (None, Some(continuation)) => continuation.resume(capsule),
-            _ => unreachable!("one native entry or resume owns this lease"),
+            None => executor.enter(capsule, request),
+            _ => unreachable!("one cold native entry or returned caller owns this lease"),
         };
         let (mut lease, outcome) = result.into_parts();
         let outcome = lease

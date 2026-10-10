@@ -1995,3 +1995,12 @@ allocation error, while inconsistent semantic facts remain a lowering error;
 neither supplies a terminal negative observation. The existing weak-generation
 source-wide no-definitions result is valid only after every head declines
 with a definite unsupported result.
+
+The selected continuation borrows the scheduler's original active quantum for
+retained Yield resumes. It reuses its preadmitted scratch and exact binding,
+performs the same typed interpreter loan and packet-verified publication, and
+returns its control outcome before the original schedule-out. Cold entry and
+external-caller return preparation keep the owned lease path. Both paths share
+one invocation outcome consumer; neither retains a heap loan across a yield.
+This removes duplicate same-quantum owner restoration, not required debit,
+epoch polling, canonical root publication, or next-quantum admission.

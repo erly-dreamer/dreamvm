@@ -6338,3 +6338,15 @@ root inventory or an owning materialization packet because it detaches no graph
 and moves no heap coordinates. The existing run-loop settlement continues to own
 traced receives, armed timer cancellation and source-preserving refusal. The
 original candidate and service disposition remain canonical.
+
+## Retained native quantum
+
+Retained native continuations resume under the original active BEAM quantum.
+The purpose-bound native scope lends only the existing typed interpreter entry
+loan and borrows the current heap scope; it grants no independent resident,
+Task, or term authority. Yield publication and control reseating finish before
+the single original schedule-out, whose accounting, notification, retirement,
+and next-quantum qualification remain unchanged. Cold artifact binding and
+restored external-caller preparation retain their post-lease consumer. A retained
+native resume no longer restores and reacquires the same resident around its
+synchronous body or reopens that quantum solely to settle its outcome.

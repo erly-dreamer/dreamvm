@@ -192,6 +192,37 @@ impl<'store> SelectedNativeRunLease<'store> {
     }
 }
 
+/// Borrow the original active quantum without restoring and reopening its lease.
+/// Providers can borrow only the existing typed interpreter entry loan.
+#[doc(hidden)]
+pub struct SelectedNativeRunScope<'scope, 'heap> {
+    process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+    heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
+}
+impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
+    pub(crate) fn new(
+        process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
+    ) -> Self {
+        Self { process, heap }
+    }
+    /// Lend the original accepted invocation in this already active quantum.
+    ///
+    /// # Errors
+    /// Returns the original interpreter's exact entry refusal.
+    pub fn with_native_local_call_entry<R>(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+        callback: impl for<'loan, 'term> FnOnce(
+            dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
+        ) -> R,
+    ) -> Result<R, SelectedNativeLoanRefusal> {
+        self.process
+            .with_native_local_call_entry(request, self.heap, callback)
+            .map_err(SelectedNativeLoanRefusal::Entry)
+    }
+}
+
 /// A refusal preserves the original execution owner and bytecode state.
 #[doc(hidden)]
 pub enum SelectedNativeLoanRefusal {
@@ -282,6 +313,12 @@ impl Drop for ExternalCallerRetirement {
 pub trait SelectedNativeContinuation: Send + Sync {
     /// Borrow its original invocation solely for an exact restored-frame join.
     fn invocation(&self) -> &dreamvm_interp::NativeLocalCallEntryRequest;
+    /// Resume retained control within the scheduler's original active quantum.
+    /// All original interpreter publication completes before the outcome returns.
+    fn resume_in_scope(
+        self: Box<Self>,
+        scope: SelectedNativeRunScope<'_, '_>,
+    ) -> SelectedNativeOutcome;
     /// Resume using a fresh lease of the same resident.
     fn resume<'store>(
         self: Box<Self>,

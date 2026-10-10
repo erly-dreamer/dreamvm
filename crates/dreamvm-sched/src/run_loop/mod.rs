@@ -6723,6 +6723,36 @@ impl Scheduler {
                                 }
                             }
                         }
+                        if native_settlement.is_none()
+                            && let Some(continuation) = task.pending_native_execution.take()
+                        {
+                            let outcome =
+                                continuation.resume_in_scope(crate::SelectedNativeRunScope::new(
+                                    &mut task.interp,
+                                    &mut heap_scope,
+                                ));
+                            operand_materialization_elapsed += native_started.elapsed();
+                            native_settlement = Some(match outcome {
+                                crate::SelectedNativeOutcome::Yield(continuation) => {
+                                    task.pending_native_execution = Some(continuation);
+                                    crate::process_kernel::NativeStepOutcome::Yield
+                                }
+                                crate::SelectedNativeOutcome::ParkExternal(control) => {
+                                    assert!(
+                                        task.parked_native_callers.len()
+                                            < task.parked_native_callers.capacity()
+                                    );
+                                    task.parked_native_callers.push(control);
+                                    crate::process_kernel::NativeStepOutcome::ContinueBytecode
+                                }
+                                crate::SelectedNativeOutcome::ContinueBytecode => {
+                                    crate::process_kernel::NativeStepOutcome::ContinueBytecode
+                                }
+                                crate::SelectedNativeOutcome::ProtocolFailure => {
+                                    crate::process_kernel::NativeStepOutcome::ProtocolFailure
+                                }
+                            });
+                        }
                         if matches!(
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::ProtocolFailure)
@@ -6736,12 +6766,7 @@ impl Scheduler {
                         if matches!(
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::Yield)
-                        ) || (native_settlement.is_none()
-                            && task.pending_native_execution.is_some())
-                        {
-                            if native_settlement.is_none() {
-                                native_step.replace(Some(None));
-                            }
+                        ) {
                             break (
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
@@ -8771,7 +8796,7 @@ impl Scheduler {
                 };
                 let result = match result {
                     Err(InterpError::NativeLocalCallEntryRequested(request)) => {
-                        native_step.replace(Some(Some(request)));
+                        native_step.replace(Some(request));
                         Err(InterpError::Yielded {
                             resume_ip: task.interp.ip,
                         })

@@ -7,7 +7,7 @@ use dreamvm_interp::{
 };
 use dreamvm_sched::{
     PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
-    SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult,
+    SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeRunScope,
     SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction,
     SelectedNativeServiceFactory,
 };
@@ -182,6 +182,39 @@ impl SelectedNativeContinuation for Continuation {
     fn invocation(&self) -> &NativeLocalCallEntryRequest {
         &self.request
     }
+    fn resume_in_scope(
+        mut self: Box<Self>,
+        mut scope: SelectedNativeRunScope<'_, '_>,
+    ) -> SelectedNativeOutcome {
+        // A retained Yield already owns preadmitted scratch and any external
+        // attachment. Cold preparation remains outside this lexical borrower.
+        let result = {
+            let Continuation {
+                request,
+                binding,
+                scratch,
+                ..
+            } = self.as_mut();
+            let Some(scratch) = scratch.as_mut() else {
+                return SelectedNativeOutcome::ContinueBytecode;
+            };
+            scope.with_native_local_call_entry(request, |mut loan| {
+                execute(binding, request, scratch, &mut loan)
+            })
+        };
+        #[cfg(test)]
+        if matches!(result, Ok(Ok(_))) {
+            observation::record_scoped_resume(
+                self.request
+                    .callable()
+                    .module()
+                    .module()
+                    .metadata
+                    .source_identity,
+            );
+        }
+        finish_invocation(self, result)
+    }
     fn resume<'store>(
         self: Box<Self>,
         lease: SelectedNativeRunLease<'store>,
@@ -228,7 +261,13 @@ fn run<'store>(
             )
         })
     };
-    let outcome = match result {
+    SelectedNativeRunResult::new(lease, finish_invocation(continuation, result))
+}
+fn finish_invocation(
+    mut continuation: Box<Continuation>,
+    result: Result<Result<NativeExit, ()>, dreamvm_sched::SelectedNativeLoanRefusal>,
+) -> SelectedNativeOutcome {
+    match result {
         Ok(Ok(NativeExit::Yield)) => SelectedNativeOutcome::Yield(continuation),
         Ok(Ok(NativeExit::External)) => {
             // Canonical stacks now own every value. Park only inert control.
@@ -241,9 +280,9 @@ fn run<'store>(
         }
         Ok(Ok(NativeExit::Bytecode)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure,
-    };
-    SelectedNativeRunResult::new(lease, outcome)
+    }
 }
+
 struct Scratch {
     x: [u64; 2],
     y: [u64; 1],
@@ -526,6 +565,7 @@ pub(super) mod observation {
     pub(in crate::native_code_service) struct Counts {
         pub calls: u64,
         pub resumes: u64,
+        pub scoped_resumes: u64,
         pub exits: [u64; 5],
     }
     #[derive(Clone, Copy)]
@@ -536,7 +576,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,counts:Counts{calls:0,resumes:0,exits:[0;5]}
+            source:None,capacity:256,counts:Counts{calls:0,resumes:0,scoped_resumes:0,exits:[0;5]}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -546,6 +586,7 @@ pub(super) mod observation {
             counts: Counts {
                 calls: 0,
                 resumes: 0,
+                scoped_resumes: 0,
                 exits: [0; 5],
             },
         });
@@ -559,6 +600,13 @@ pub(super) mod observation {
             watch.capacity
         } else {
             256
+        }
+    }
+    pub(super) fn record_scoped_resume(source: BeamSourceIdentity) {
+        let mut watch = WATCH.get();
+        if matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {
+            watch.counts.scoped_resumes += 1;
+            WATCH.set(watch);
         }
     }
     pub(super) fn record(source: BeamSourceIdentity, resumed: bool, status: u32) {

@@ -143,8 +143,9 @@ mod selected_native_spawn;
 pub use selected_native_execution::{
     NativeExternalCallerControl, PreparedNativeExternalCaller, SelectedNativeContinuation,
     SelectedNativeExecutor, SelectedNativeLoanRefusal, SelectedNativeOutcome,
-    SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeServiceBackendFactory,
-    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
+    SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeRunScope,
+    SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction,
+    SelectedNativeServiceFactory,
 };
 mod selected_timer_arm;
 #[cfg(feature = "beam")]

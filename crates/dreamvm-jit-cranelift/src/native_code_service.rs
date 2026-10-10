@@ -2784,6 +2784,10 @@ mod tests {
             counts.resumes > 0,
             "original continuation resumed: {counts:?}"
         );
+        assert_eq!(
+            counts.scoped_resumes, counts.resumes,
+            "retained fib resumes use the original active quantum: {counts:?}"
+        );
         assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
     }
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
