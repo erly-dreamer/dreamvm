@@ -12471,8 +12471,60 @@ pub(crate) fn lower_execution_word_integer_body(
     if !(1..=2).contains(&head.arity) {
         return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
     }
-    let members = recursion_scc(module, head, bif_table)
-        .ok_or(RecursiveCallPublicationError::NotRecursion)?;
+    let Some(members) = recursion_scc(module, head, bif_table) else {
+        // A call-free leaf uses the same qualified scalar body, complete
+        // publication packet and original Return poll as recursive members.
+        let facts = module
+            .analyze_function(head)
+            .map_err(|_| RecursiveCallPublicationError::Semantic)?;
+        let execution = facts.compiler_execution_ir();
+        let mut returns = false;
+        for node in execution.instructions() {
+            if !matches!(
+                &node.reachability,
+                dreamvm_ir::InstructionReachability::Reachable(_)
+            ) {
+                continue;
+            }
+            let instruction = module
+                .instructions
+                .get(node.source.offset.index())
+                .ok_or(RecursiveCallPublicationError::Semantic)?;
+            match instruction {
+                Instruction::Call { .. }
+                | Instruction::CallOnly { .. }
+                | Instruction::CallExt { .. }
+                | Instruction::CallExtOnly { .. } => {
+                    return Err(RecursiveCallPublicationError::NotRecursion);
+                }
+                Instruction::Return => returns = true,
+                _ => {}
+            }
+        }
+        if !returns {
+            return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+        }
+        let (start, end) = function_instruction_range(module, head);
+        let mut instructions = Vec::new();
+        instructions
+            .try_reserve_exact(end - start)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
+        instructions.extend(module.instructions[start..end].iter().cloned());
+        let mut sources = Vec::new();
+        sources
+            .try_reserve_exact(end - start)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
+        sources.extend(start..end);
+        return lower_integer_body(
+            module,
+            head,
+            &[head.entry],
+            &instructions,
+            &sources,
+            bif_table,
+            call_conv,
+        );
+    };
     let selected = members
         .iter()
         .position(|member| member.func_ir.entry == head.entry)

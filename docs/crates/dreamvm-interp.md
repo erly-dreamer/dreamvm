@@ -2990,3 +2990,11 @@ Every other callback outcome moves intact into original scheduler settlement,
 including pins and asynchronous admission. The scheduler does not invoke that
 fresh completion again; a subsequent canonical build refusal preserves the
 existing stateless request retry policy.
+
+Successful ordinary user-module external calls can nominate their committed
+callee for the selected scalar consumer. The original callable owner and IP,
+normal cross-module ReturnFrame or tail return repair precede nomination.
+CallExtLast retains its existing Deallocate and CallExtOnly lowering. Original
+interpreter ancestor roots and return effects remain canonical; only the
+callee's internal selected frames enter its native parent bank. BIF, autoload,
+undef and registry-free resolution preserve their existing paths.

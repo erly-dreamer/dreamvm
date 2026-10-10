@@ -8,7 +8,7 @@ use dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum IntegerTextProviderError {
-    #[error("integer body has no supported recursion shape")]
+    #[error("integer body has no supported scalar shape")]
     Unsupported,
     #[error("integer body admission refused the source region")]
     Lowering,
@@ -248,6 +248,82 @@ mod tests {
             bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
                 .expect("actual dense BIF catalog"),
         };
+        let prepared =
+            PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
+                .expect("actual integer provider prepares");
+        let key = prepared.key().clone();
+        let fingerprint = *prepared.statepoints().fingerprint();
+        let emitted = prepared
+            .emit(1024 * 1024)
+            .expect("actual closed object emits");
+        assert_eq!(*emitted.statepoints.fingerprint(), fingerprint);
+        assert_eq!(
+            key.execution_word_integer_fingerprints()
+                .expect("selected commitments")
+                .0,
+            Fingerprint::new(fingerprint)
+        );
+        assert_eq!(emitted.artifact.manifest.definitions().len(), 2);
+        assert!(!emitted.artifact.object.is_empty());
+        emitted
+            .artifact
+            .manifest
+            .validate_object(&emitted.artifact.object)
+            .expect("selected manifest independently validates");
+        drop(module);
+        assert!(!emitted.statepoints.execution().is_empty());
+    }
+    #[test]
+    fn real_scalar_leaf_emits_exact_owned_packet_and_closed_object() {
+        let bif_table = BifTable::new();
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
+                .expect("committed BEAM fixture parses");
+        let module = dreamvm_ir::lower(&repr, &bif_table).expect("real fixture lowers");
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "add")
+            })
+            .expect("real scalar leaf entry");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+                .expect("actual dense BIF catalog"),
+        };
+        let caller_repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_callext_a"))
+                .expect("committed external caller parses");
+        let caller = dreamvm_ir::lower(&caller_repr, &bif_table).expect("external caller lowers");
+        let caller_head = caller
+            .functions
+            .iter()
+            .find(|function| {
+                caller
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "run")
+            })
+            .expect("actual external-call recurrence");
+        assert!(
+            matches!(
+                PreparedIntegerTextArtifactBuild::prepare(
+                    &caller,
+                    caller_head,
+                    &bif_table,
+                    runtime.clone()
+                ),
+                Err(IntegerTextProviderError::Unsupported)
+            ),
+            "reachable external calls remain outside leaf admission"
+        );
         let prepared =
             PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
                 .expect("actual integer provider prepares");

@@ -75621,7 +75621,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     debugger_saved_x: None,
                 });
                 self.process.ip = entry_ip;
-                true
+                // The original caller boundary and exact callee owner are
+                // committed before the selected consumer borrows this entry.
+                return self.selected_native_local_call_entry(
+                    dest_arity,
+                    entry_ip,
+                    NativeLocalCallKind::Call,
+                );
             } else {
                 false
             };
@@ -75958,7 +75964,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.enter_tail_module(target_owner);
                 self.push_tail_trace_return_frame(return_trace_mark);
                 self.process.ip = entry_ip;
-                true
+                // The original caller boundary and exact callee owner are
+                // committed before the selected consumer borrows this entry.
+                return self.selected_native_local_call_entry(
+                    dest_arity,
+                    entry_ip,
+                    NativeLocalCallKind::Only,
+                );
             } else {
                 false
             };

@@ -101,9 +101,25 @@ callable-generation lease and exact service binding lease. Purge closes entry
 before binding retirement. The service retains no replacement generation
 lifecycle or module/literal authority.
 
-Initial routes are committed scheduled local Call, CallOnly, collapsed
-CallLast and same-binding fused recursion. Admission consumes the actual
-production RunLease. Return, yield, interrupt and deopt return that lease once
+Selected routes include committed scheduled local Call, CallOnly, collapsed
+CallLast and same-binding fused recursion. A call-free scalar leaf with one or
+two arguments may use the same closed body and packet when its qualified
+reachable instructions satisfy the existing initialization, frame, handler,
+arithmetic and bounded-control restrictions. A reachable local or external
+call excludes this leaf admission; no imported helper or cross-module fusion
+is introduced.
+
+Successful ordinary user-module CallExt and CallExtOnly transitions may
+nominate the committed callee entry after the original callable owner, IP and
+normal caller frame or tail repair are installed. CallExtLast uses its existing
+deallocation followed by CallExtOnly. Interpreter ancestors and their roots
+remain on the canonical interpreter stack; the native parent bank describes
+only the callee's admitted body. Return, overflow and noninteger fallback keep
+the original debit, poll, exception and return boundary. This coverage
+extension requires real scheduled fixture qualification and has no accepted
+performance gain.
+
+Admission consumes the actual production RunLease. Return, yield, interrupt and deopt return that lease once
 before queue or park publication. Resume consumes a fresh lease. Misses and
 refusals preserve the interpreter's lease without entering generated code.
 

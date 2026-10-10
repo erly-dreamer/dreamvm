@@ -1947,3 +1947,11 @@ selected semantic facts do not carry merged scalar range proofs.
 Generated interrupt, yield and deopt publication blocks carry Cranelift cold
 layout metadata. The hot arithmetic and poll paths retain their original
 guards, debit and epoch observation; only block placement changes.
+
+The selected scalar body also admits one call-free leaf with arity one or two.
+Actual qualified reachability excludes all local and external calls before the
+same emitter and packet verifier run. Existing scalar initialization, frame,
+handler, arithmetic, uncharged-cycle, Return debit and interrupt restrictions
+remain. The original source-only service selects its canonical eligible head;
+this adds neither an alternate selector nor an imported native call edge.
+Performance of per-call leaf handoff remains unqualified.
