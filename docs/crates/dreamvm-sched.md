@@ -5821,3 +5821,12 @@ allocation. An empty body cannot be projected or seated as a live resident;
 existing exact source placeholders and target installation acknowledgements
 continue to govern membership. The complete production handoff additionally
 requires the existing root inventory admission and whole Task restore join.
+
+The complete Task carrier moves every original scheduling and parked-operation
+field with the interpreter carrier. Its optional lexical workspace enters the
+same exact heap-qualified inert custody. Target restoration preadmits and
+qualifies this workspace before the interpreter consumes the unique heap
+installation receipt. Source rollback reuses the original empty workspace box
+and preadmitted inverse storage without allocation. These carriers do not seal
+a second root inventory or authorize seating; the original ResidentBody
+inventory and Store source and destination custody remain authoritative.

@@ -5017,3 +5017,319 @@ mod tests {
         assert_eq!(retained.action(), action);
     }
 }
+
+// Complete task custody. Original ResidentBody inventory remains Store-owned.
+type TaskWorkspaceTransfer = dreamvm_term::PreparedLexicalSemanticWorkspaceTransfer;
+type TaskWorkspaceForward = dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerTransferStorage;
+type TaskWorkspaceInverse = dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerRestoreStorage;
+type TaskTransferRefusal = dreamvm_interp::ProcessImplOwnerRestoreRejection;
+type TaskHolderRefusal = dreamvm_term::RegionSetSemanticWorkspaceTransferRejection;
+
+pub(crate) struct TaskOwnerMetadata {
+    pid: Pid,
+    module: Arc<ActivatedExecutionModule>,
+    profile_runnable: bool,
+    pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
+    terminal_cleanup: Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner>,
+    pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
+    pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
+    on_load_destination: Option<OnLoadCoordinatorDestination>,
+    pending_resident_materialization: ResidentMaterializationSeat,
+    pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
+    pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
+    pending_fiber_receive: Option<PendingResidentFiberReceive>,
+    pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
+}
+
+pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
+    interp: dreamvm_interp::ProcessImplOwnerTransfer<P>,
+    metadata: TaskOwnerMetadata,
+    workspace: Option<TaskWorkspaceTransfer>,
+}
+
+pub(crate) struct TaskOwnerTransferStorage<P: SchedulingPolicy> {
+    interp: dreamvm_interp::ProcessImplOwnerTransferStorage<P>,
+    workspace: Option<(TaskWorkspaceForward, TaskWorkspaceInverse)>,
+}
+
+pub(crate) struct TaskOwnerRollbackStorage<P: SchedulingPolicy> {
+    interp: dreamvm_interp::ProcessImplOwnerRollbackStorage<P>,
+    workspace: Option<(
+        Box<[PreparedLexicalSemanticWorkspace; 1]>,
+        TaskWorkspaceInverse,
+    )>,
+}
+
+fn prepare_task_workspace_box()
+-> Result<Box<[PreparedLexicalSemanticWorkspace; 1]>, TaskHolderRefusal> {
+    let mut storage = Vec::new();
+    storage
+        .try_reserve_exact(1)
+        .map_err(|_| TaskHolderRefusal::Allocation)?;
+    if storage.capacity() != 1 {
+        return Err(TaskHolderRefusal::Allocation);
+    }
+    storage.push(PreparedLexicalSemanticWorkspace::new());
+    storage
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| TaskHolderRefusal::Allocation)
+}
+
+fn restore_task_workspace(
+    workspace: Option<TaskWorkspaceTransfer>,
+    storage: Option<(
+        Box<[PreparedLexicalSemanticWorkspace; 1]>,
+        TaskWorkspaceInverse,
+    )>,
+) -> Option<Box<[PreparedLexicalSemanticWorkspace; 1]>> {
+    match (workspace, storage) {
+        (None, None) => None,
+        (Some(workspace), Some((mut boxed, inverse))) => {
+            assert!(boxed[0].is_clear());
+            boxed[0] = workspace.into_prepared_owner_restore(inverse);
+            Some(boxed)
+        }
+        _ => panic!("task workspace custody and original inverse shape must match"),
+    }
+}
+
+impl<P: SchedulingPolicy> Task<P> {
+    pub(crate) fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<TaskOwnerTransferStorage<P>, TaskHolderRefusal> {
+        let interp = self.interp.prepare_owner_transfer_storage(scope, lease)?;
+        let workspace = self
+            .lexical_semantic_workspace
+            .as_ref()
+            .map(|workspace| {
+                let forward = scope.prepare_lexical_semantic_workspace_owner_transfer_storage(
+                    lease,
+                    &workspace[0],
+                )?;
+                let inverse = scope.prepare_lexical_semantic_workspace_owner_rollback_storage(
+                    lease,
+                    &workspace[0],
+                )?;
+                Ok::<_, TaskHolderRefusal>((forward, inverse))
+            })
+            .transpose()?;
+        Ok(TaskOwnerTransferStorage { interp, workspace })
+    }
+
+    pub(crate) fn into_prepared_owner_transfer(
+        self,
+        storage: TaskOwnerTransferStorage<P>,
+    ) -> (TaskOwnerTransfer<P>, TaskOwnerRollbackStorage<P>) {
+        fn assert_send<T: Send>() {}
+        assert_send::<TaskOwnerTransfer<P>>();
+        let Self {
+            interp,
+            lexical_semantic_workspace,
+            pid,
+            module,
+            profile_runnable,
+            pending_schedule_in,
+            terminal_cleanup,
+            pending_post_dispatch_gc,
+            pending_hibernate_collection,
+            on_load_destination,
+            pending_resident_materialization,
+            pending_selected_dist_spawn,
+            pending_fiber_relationship,
+            pending_fiber_receive,
+            pending_mailbox_await_trace,
+        } = self;
+        let (interp, inverse_interp) = interp.into_prepared_owner_transfer(storage.interp);
+        let (workspace, inverse_workspace) = match (lexical_semantic_workspace, storage.workspace) {
+            (None, None) => (None, None),
+            (Some(mut original_box), Some((forward, inverse))) => {
+                let original = std::mem::replace(
+                    &mut original_box[0],
+                    PreparedLexicalSemanticWorkspace::new(),
+                );
+                (
+                    Some(original.into_prepared_owner_transfer(forward)),
+                    Some((original_box, inverse)),
+                )
+            }
+            _ => panic!("task workspace and source preadmission shape must match"),
+        };
+        let metadata = TaskOwnerMetadata {
+            pid,
+            module,
+            profile_runnable,
+            pending_schedule_in,
+            terminal_cleanup,
+            pending_post_dispatch_gc,
+            pending_hibernate_collection,
+            on_load_destination,
+            pending_resident_materialization,
+            pending_selected_dist_spawn,
+            pending_fiber_relationship,
+            pending_fiber_receive,
+            pending_mailbox_await_trace,
+        };
+        (
+            TaskOwnerTransfer {
+                interp,
+                metadata,
+                workspace,
+            },
+            TaskOwnerRollbackStorage {
+                interp: inverse_interp,
+                workspace: inverse_workspace,
+            },
+        )
+    }
+}
+
+impl TaskOwnerMetadata {
+    fn restore<P: SchedulingPolicy>(
+        self,
+        interp: ProcessImpl<P>,
+        lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
+    ) -> Task<P> {
+        let Self {
+            pid,
+            module,
+            profile_runnable,
+            pending_schedule_in,
+            terminal_cleanup,
+            pending_post_dispatch_gc,
+            pending_hibernate_collection,
+            on_load_destination,
+            pending_resident_materialization,
+            pending_selected_dist_spawn,
+            pending_fiber_relationship,
+            pending_fiber_receive,
+            pending_mailbox_await_trace,
+        } = self;
+        Task {
+            interp,
+            lexical_semantic_workspace,
+            pid,
+            module,
+            profile_runnable,
+            pending_schedule_in,
+            terminal_cleanup,
+            pending_post_dispatch_gc,
+            pending_hibernate_collection,
+            on_load_destination,
+            pending_resident_materialization,
+            pending_selected_dist_spawn,
+            pending_fiber_relationship,
+            pending_fiber_receive,
+            pending_mailbox_await_trace,
+        }
+    }
+}
+
+impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
+    pub(crate) fn restore_owner_transfer(
+        self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
+    ) -> Result<
+        Task<P>,
+        (
+            TaskTransferRefusal,
+            Self,
+            dreamvm_gc::ProcessHeapOwnerInstallReceipt,
+        ),
+    > {
+        if let Err(refusal) = receipt.validate(scope, lease) {
+            return Err((TaskTransferRefusal::Heap(refusal), self, receipt));
+        }
+        let workspace_storage = match self
+            .workspace
+            .as_ref()
+            .map(|workspace| {
+                let inverse = scope
+                    .prepare_lexical_semantic_workspace_owner_restore_storage(lease, workspace)?;
+                let boxed = prepare_task_workspace_box()?;
+                Ok::<_, TaskHolderRefusal>((boxed, inverse))
+            })
+            .transpose()
+        {
+            Ok(storage) => storage,
+            Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
+        };
+        let Self {
+            interp,
+            metadata,
+            workspace,
+        } = self;
+        match interp.restore_owner_transfer(scope, lease, receipt) {
+            Ok(interp) => {
+                Ok(metadata.restore(interp, restore_task_workspace(workspace, workspace_storage)))
+            }
+            Err((refusal, interp, receipt)) => Err((
+                refusal,
+                Self {
+                    interp,
+                    metadata,
+                    workspace,
+                },
+                receipt,
+            )),
+        }
+    }
+
+    pub(crate) fn restore_owner_transfer_to_source(
+        self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
+        storage: TaskOwnerRollbackStorage<P>,
+    ) -> Result<
+        Task<P>,
+        (
+            TaskTransferRefusal,
+            Self,
+            dreamvm_gc::ProcessHeapOwnerInstallReceipt,
+            TaskOwnerRollbackStorage<P>,
+        ),
+    > {
+        if let Err(refusal) = receipt.validate(scope, lease) {
+            return Err((TaskTransferRefusal::Heap(refusal), self, receipt, storage));
+        }
+        if let Some(workspace) = self.workspace.as_ref() {
+            if let Err(refusal) =
+                scope.validate_lexical_semantic_workspace_owner_restore(lease, workspace)
+            {
+                return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
+            }
+        }
+        let Self {
+            interp,
+            metadata,
+            workspace,
+        } = self;
+        let TaskOwnerRollbackStorage {
+            interp: inverse_interp,
+            workspace: inverse_workspace,
+        } = storage;
+        match interp.restore_owner_transfer_to_source(scope, lease, receipt, inverse_interp) {
+            Ok(interp) => {
+                Ok(metadata.restore(interp, restore_task_workspace(workspace, inverse_workspace)))
+            }
+            Err((refusal, interp, receipt, inverse_interp)) => Err((
+                refusal,
+                Self {
+                    interp,
+                    metadata,
+                    workspace,
+                },
+                receipt,
+                TaskOwnerRollbackStorage {
+                    interp: inverse_interp,
+                    workspace: inverse_workspace,
+                },
+            )),
+        }
+    }
+}
