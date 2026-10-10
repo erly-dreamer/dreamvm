@@ -6161,7 +6161,9 @@ contracts.
 
 An ordinary untraced local PID send can borrow the original distinct stopped
 receiver through the active C3 seat before Fragment detachment. Only an empty
-ordinary trace prefix and suppressed sequential-trace delivery use this route;
+ordinary trace prefix and no current sequential-trace token use this route;
+the authored trace destination alone does not imply an active token. A current
+token retains canonical propagation even when its SEND event flag is disabled;
 traced sources, live labels, unsupported source graphs, nonlocal routes and
 capacity misses retain detached delivery. The receiver preadmits its canonical
 Inbox root row and original arrival batch, then the lexical graph transaction

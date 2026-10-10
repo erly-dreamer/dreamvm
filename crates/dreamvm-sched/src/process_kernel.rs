@@ -24570,7 +24570,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("the selected send dispatcher preserves its exact phase");
         };
         let destination = if routes.is_empty()
-            && seq_trace_receiver.is_none()
+            // A trace destination exists even for an ordinary tokenless send.
+            // Current tokens still require canonical propagation and events.
+            && !(seq_trace_receiver.is_some() && self.process().has_selected_seq_trace_token())
             && ordinary.is_empty()
             && matches!(
                 task.interp.selected_send_detach_installed(&request),
