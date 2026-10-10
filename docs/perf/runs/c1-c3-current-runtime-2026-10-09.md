@@ -719,10 +719,19 @@ the affected real-BEAM matching and wide-bitfield oracle tests pass.
 
 The unchanged maintained binary-parse row still exits without an answer
 at its 120-second correctness limit. This establishes no measured speedup
-and no differing computed result. The next diagnosis samples the actual
-parser, including its field walk and binary matches and splits, rather
-than assuming that cursor construction accounts for the whole workload.
+and no differing computed result.
 
 The executable SHA-256 is
 `a81b0f6e90aeacd4ff2da49f1f932fe374748dfbb824a3ab30e000da6e913524`.
 Raw output remains outside Git as `context-source-reuse-binary-parse.log`.
+
+A bounded 35-second user-cycle profile of that same original input on CPU 2
+records 6,973 samples with no loss. Allocation has 8.18 percent self share,
+origin admission 8.44 percent, origin removal 7.44 percent and allocator
+deallocation 5.04 percent. These coarse symbol shares support removing
+per-match temporary allocations; they neither isolate their callers nor
+predict a speedup. The actual opcode clones its command vector and prepares
+multiple temporary result and operand buffers for every field match.
+The next cut borrows command metadata from the original retained instruction
+owner. Raw profile data remains outside Git as
+`context-source-reuse-binparse-profile.data`.
