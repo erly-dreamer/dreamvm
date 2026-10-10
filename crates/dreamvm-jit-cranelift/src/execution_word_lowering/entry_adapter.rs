@@ -187,12 +187,18 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
         size,
         size_of::<T>() as i64,
     );
-    let align = builder.ins().load(I32, MemFlagsData::new(), address, 20);
+    let provided_align = builder.ins().load(I32, MemFlagsData::new(), address, 20);
     let align = builder.ins().icmp_imm(
         IntCC::UnsignedGreaterThanOrEqual,
-        align,
+        provided_align,
         core::mem::align_of::<T>() as i64,
     );
+    // Match AbiHeader's prefix rule: a larger declared alignment must still
+    // be a power of two. The minimum-alignment check already excludes zero.
+    let previous = builder.ins().iadd_imm(provided_align, -1);
+    let excess_bits = builder.ins().band(provided_align, previous);
+    let power_of_two = builder.ins().icmp_imm(IntCC::Equal, excess_bits, 0);
+    let align = builder.ins().band(align, power_of_two);
     let valid = builder.ins().band(magic, kind);
     let valid = builder.ins().band(valid, version);
     let valid = builder.ins().band(valid, size);
