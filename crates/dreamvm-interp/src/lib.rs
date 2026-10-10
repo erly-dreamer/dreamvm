@@ -87960,7 +87960,14 @@ mod tests {
             .unwrap()
             .vm_identity_domain()
             .clone();
-        let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+        let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+            Arc::clone(&atoms),
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+            dreamvm_process::ProcessLimit::DEFAULT,
+            domain.clone(),
+            activation.lease.clone(),
+        );
         let providers = ProcessBifTable::new();
         for (left, right, immediate) in [
             (7, 5, true),
