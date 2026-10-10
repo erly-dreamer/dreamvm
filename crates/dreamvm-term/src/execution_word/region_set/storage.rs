@@ -45387,8 +45387,11 @@ impl RegionSetOwner {
             let family_counts = FAMILIES
                 .each_ref()
                 .map(|counter| counter.load(Ordering::Relaxed));
+            let prefix_words = PREFIX_WORDS
+                .each_ref()
+                .map(|counter| counter.load(Ordering::Relaxed));
             eprintln!(
-                "term-build-replacement-summary n={n} reasons={reasons:?} families={family_counts:?}"
+                "term-build-replacement-summary n={n} reasons={reasons:?} families={family_counts:?} prefix_words={prefix_words:?}"
             );
         }
     }
