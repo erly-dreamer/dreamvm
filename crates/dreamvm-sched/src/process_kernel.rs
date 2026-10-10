@@ -98059,7 +98059,13 @@ mod tests {
                                     process.inbox.message_len(),
                                     usize::from(!older_arrival)
                                 );
-                                assert_eq!(process.inbox.resident_root_counts(), (1, 0));
+                                let mut roots = 0;
+                                process.inbox.visit_roots_mut(|kind, word| {
+                                    assert_eq!(kind, dreamvm_process::InboxRootKind::Message);
+                                    assert_eq!(*word, message);
+                                    roots += 1;
+                                }).retain();
+                                assert_eq!(roots, 1, "the original Inbox retains the accepted root");
                                 assert_eq!(process.has_staged_arrival(), older_arrival);
                             })
                             .unwrap()
