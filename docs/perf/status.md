@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.239 s | 0.138 s | 1.73 |
+| Fib 35 | 0.241 s | 0.138 s | 1.75 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
 | Ring | 1.637 s | 0.158 s | 10.36 |
-| Gen_server | 1.326 s | 0.205 s | 6.47 |
+| Gen_server | 1.338 s | 0.205 s | 6.53 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -245,6 +245,18 @@ qualified timing result. The unchanged binary differential now passes in
 26.433 seconds under its original 60-second limit; the integrated send reset
 differential and affected source-generation refusal laws also pass. Other
 broad-sweep failures still need their own affected observations.
+
+The exercised ordinary send profile observes direct graph-copy preparation
+at 8.34 percent of sampled cycles. PID projection and its terminal-liveness
+reads instead account for 16.58 percent of distinct self samples across seat
+validation, Action admission, peer withdrawal and system-drain adapters. A
+complete Store discovery and claim boundary is a stronger next candidate than
+another copy-plan adapter edit. It must preserve fresh qualification at actual
+claims and publication; global check deletion or a second identity authority
+would be unsound. The later native-refusal repair establishes no further gain
+in the matched messaging, fib or one-pass parser commands. Its normal-release
+exact binary battery completes with OTP-equivalent probes under the unchanged
+limit.
 
 Construction has a related operation-boundary mismatch. Ordinary cons, tuple
 and binary-match dispatch returns typed requests to owning settlement even

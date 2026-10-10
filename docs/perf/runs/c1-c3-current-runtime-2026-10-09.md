@@ -1638,3 +1638,59 @@ normal-release speedup campaign. The remaining broad-sweep failures are not
 assumed fixed by this result. Raw affected logs are
 `native-refusal-affected-laws.log` and
 `native-refusal-binary-and-ownerlocal-trace.log`, outside Git.
+
+The unmodified normal release SHA-256 is
+`88751001a38f0bb6694e06cd3aac52347826d4d602a94f7fb890d84830b8b24c`.
+Matched CPU-2 commands interleave this native-refusal repair with the frozen
+OwnerLocal release, pre-arc release and OTP. No Cargo or profiling runs during
+measurement. All answers match; the host observation is predominantly idle.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 1,637 | 1,616 | 159 | 112 |
+| Gen_server | 1,338 | 1,324 | 204 | 97 |
+| Fib 35 | 241 | 243 | 98 | 139 |
+| Parser, one pass | 1,439 | 1,438 | 220 | 90 |
+
+Current/preceding samples are ring 1,628/1,637/1,763 versus
+1,614/1,616/1,641 ms; gen_server 1,310/1,338/1,347 versus
+1,319/1,324/1,354 ms; fib 230/241/241 versus 241/243/246 ms; and parser
+1,430/1,439/1,441 versus 1,435/1,438/1,441 ms. The samples establish no
+meaningful additional command gain. The unchanged exact binary battery
+completes in 19.423 seconds on the normal release under its original
+60-second limit. Its nonempty probe output matches pinned OTP. This completion
+observation is distinct from the matched command campaign and the earlier
+60-second timeout supplies no precise speedup ratio.
+
+Raw records use the `native-refusal-` prefix and command suffix
+`-native-refusal.log`. The exact battery records use the prefix
+`binary-module-native-refusal-`; all remain outside Git.
+
+## Exercised ordinary send attribution
+
+The existing frame-pointer diagnostic executable now observes the OwnerLocal
+consumer. It returns the expected ring answer with no lost samples. This
+executable includes private native refusal instrumentation and predates the
+provider taxonomy repair and inline construction candidate. It qualifies
+caller attribution for the exercised send boundary, not normal-release timing.
+
+Direct send consumes 12.11 percent of sampled cycles inclusively, with
+8.34 percent under graph-copy preparation. Flat samples attribute 11.55 percent
+to ArcSwap terminal-liveness reads reached through PID projection, and another
+5.03 percent to PID projection itself. These are distinct self samples.
+The liveness read rejects a terminal VM; it does not resolve a changing node
+name. Caller chains span original seat validation, Action preadmission, peer
+withdrawal and system-drain predicates. Copy-recipe reconstruction remains
+incidental to the writer interface, but this profile does not select it as
+the next dominant design cut.
+
+The structural candidate is a complete Store discovery and claim operation:
+negative classification inside an existing qualified seat borrow need not
+re-enter every external PID adapter. Actual claims, restoration and publication
+still need their original directory and lifecycle qualification. Consolidation
+requires proving where each borrow ends and where concurrent change is
+possible. Removing PID checks globally or keeping a second identity authority
+would not preserve the current contract. Neither sampled share alone explains
+the remaining command-time gap.
+
+Raw profiles and reports use `ownerlocal-active-ring-`, outside Git.
