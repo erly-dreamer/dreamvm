@@ -137,14 +137,55 @@ impl NativeLocalCallEntryRequest {
 pub(super) struct NativeLocalCallControl {
     next: Option<core::num::NonZeroU64>,
     active: Option<NativeLocalCallState>,
-    pending_external: Option<Box<NativeExternalCallerAttachment>>,
-    external_spare: Option<Box<NativeExternalCallerAttachment>>,
+    pending_external: Option<NativeExternalCallerAttachmentBox>,
+    external_spare: Option<NativeExternalCallerAttachmentBox>,
 }
 /// Inert control retirement owned by one actual ordinary return frame.
 #[doc(hidden)]
 pub trait NativeExternalCallerRetirement: Send + Sync {
-    /// Consume retirement after that frame completes its normal Return.
-    fn returned(self: Box<Self>);
+    /// Mark normal Return before the original frame consumes this hook.
+    fn returned(&mut self);
+}
+impl<T: NativeExternalCallerRetirement> NativeExternalCallerRetirement for [T; 1] {
+    fn returned(&mut self) {
+        self[0].returned();
+    }
+}
+#[derive(Debug)]
+pub(super) struct NativeExternalCallerAttachmentBox(Box<[NativeExternalCallerAttachment; 1]>);
+impl std::ops::Deref for NativeExternalCallerAttachmentBox {
+    type Target = NativeExternalCallerAttachment;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+impl std::ops::DerefMut for NativeExternalCallerAttachmentBox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+impl NativeExternalCallerAttachmentBox {
+    fn try_new(
+        retirement: Box<dyn NativeExternalCallerRetirement>,
+    ) -> Result<Self, NativeLocalCallEntryRefusal> {
+        let mut exact = Vec::new();
+        exact
+            .try_reserve_exact(1)
+            .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+        if exact.capacity() != 1 {
+            return Err(NativeLocalCallEntryRefusal::Allocation);
+        }
+        exact.push(NativeExternalCallerAttachment {
+            state: None,
+            successor: None,
+            retirement: Some(retirement),
+        });
+        let singleton = exact
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+        Ok(Self(singleton))
+    }
 }
 pub(super) struct NativeExternalCallerAttachment {
     pub(super) state: Option<NativeLocalCallState>,
@@ -218,7 +259,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
     pub(super) fn restore_native_external_caller(
         &mut self,
-        mut attachment: Box<NativeExternalCallerAttachment>,
+        mut attachment: NativeExternalCallerAttachmentBox,
         owner: &ExecutionModuleOwner,
     ) -> Option<NativeLocalCallEntryRequest> {
         let mut state = attachment.state.take()?;
@@ -242,7 +283,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_resume: true,
         };
         self.native_local_call.active = Some(state);
-        if let Some(retirement) = attachment.retirement.take() {
+        if let Some(mut retirement) = attachment.retirement.take() {
             retirement.returned();
         }
         Some(request)
@@ -270,7 +311,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: &ExecutionModuleOwner,
         ip: usize,
         tail: bool,
-    ) -> Option<Box<NativeExternalCallerAttachment>> {
+    ) -> Option<NativeExternalCallerAttachmentBox> {
         let matches = self
             .native_local_call
             .pending_external
@@ -448,17 +489,16 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
 }
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     /// Preadmit inert attachment storage before any generated publication.
+    ///
+    /// # Errors
+    /// Refuses unavailable exact singleton storage before changing the attachment.
     pub fn prepare_external_caller_storage(
         &mut self,
         retirement: Box<dyn NativeExternalCallerRetirement>,
-    ) {
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
         if self.process.native_local_call.external_spare.is_none() {
             self.process.native_local_call.external_spare =
-                Some(Box::new(NativeExternalCallerAttachment {
-                    state: None,
-                    successor: None,
-                    retirement: Some(retirement),
-                }));
+                Some(NativeExternalCallerAttachmentBox::try_new(retirement)?);
         } else {
             self.process
                 .native_local_call
@@ -467,6 +507,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 .expect("present spare")
                 .retirement = Some(retirement);
         }
+        Ok(())
     }
     /// Park control after exact ordinary before-instruction publication.
     ///

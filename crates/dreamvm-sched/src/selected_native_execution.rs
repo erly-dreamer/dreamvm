@@ -119,15 +119,34 @@ impl<'store> SelectedNativeRunLease<'store> {
                         dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
                     )
                 })?;
-                let control = NativeExternalCallerControl(Arc::new(Mutex::new(None)));
-                let retirement = Box::new(ExternalCallerRetirement {
+                let allocation_refusal = || {
+                    SelectedNativeLoanRefusal::Entry(
+                        dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
+                    )
+                };
+                let control = NativeExternalCallerControl(
+                    triomphe::Arc::try_new(Mutex::new(None)).map_err(|_| allocation_refusal())?,
+                );
+                let mut exact = Vec::new();
+                exact
+                    .try_reserve_exact(1)
+                    .map_err(|_| allocation_refusal())?;
+                if exact.capacity() != 1 {
+                    return Err(allocation_refusal());
+                }
+                exact.push(ExternalCallerRetirement {
                     control: control.clone(),
                     returned: false,
                 });
+                let retirement: Box<[ExternalCallerRetirement; 1]> = exact
+                    .into_boxed_slice()
+                    .try_into()
+                    .map_err(|_| allocation_refusal())?;
                 task.interp
                     .with_native_local_call_entry(request, &mut heap, |mut loan| {
-                        loan.prepare_external_caller_storage(retirement);
+                        loan.prepare_external_caller_storage(retirement)
                     })
+                    .map_err(SelectedNativeLoanRefusal::Entry)?
                     .map_err(SelectedNativeLoanRefusal::Entry)?;
                 Ok(PreparedNativeExternalCaller(control))
             })
@@ -220,7 +239,9 @@ impl PreparedNativeExternalCaller {
 /// Shared retirement of one original control, never an execution capability.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct NativeExternalCallerControl(Arc<Mutex<Option<Box<dyn SelectedNativeContinuation>>>>);
+pub struct NativeExternalCallerControl(
+    triomphe::Arc<Mutex<Option<Box<dyn SelectedNativeContinuation>>>>,
+);
 impl NativeExternalCallerControl {
     pub(crate) fn is_live(&self) -> bool {
         self.0
@@ -247,7 +268,7 @@ struct ExternalCallerRetirement {
     returned: bool,
 }
 impl dreamvm_interp::NativeExternalCallerRetirement for ExternalCallerRetirement {
-    fn returned(mut self: Box<Self>) {
+    fn returned(&mut self) {
         self.returned = true;
     }
 }

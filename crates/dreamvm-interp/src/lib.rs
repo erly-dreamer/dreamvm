@@ -3440,7 +3440,7 @@ pub struct ReturnFrame {
     /// Original live X words remain in the canonical Y inventory until resume.
     debugger_saved_x: Option<DebuggerSavedX>,
     /// Inert selected caller control; all values remain in the ordinary stacks.
-    native_caller: Option<Box<selected_native_entry::NativeExternalCallerAttachment>>,
+    native_caller: Option<selected_native_entry::NativeExternalCallerAttachmentBox>,
 }
 
 #[derive(Clone, Copy, Debug)]

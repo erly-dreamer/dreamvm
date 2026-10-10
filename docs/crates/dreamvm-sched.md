@@ -6139,6 +6139,14 @@ caller custody. Both move with the complete stopped Task owner. Directory
 growth is fallible and proportional to admitted nested frames; no readiness,
 callee-generation or root authority is cached there.
 
+The generated external-caller retirement cell uses the existing locked
+`triomphe` implementation's safe fallible shared allocation. Ordinary
+Environment ownership continues to use the original standard Arc. Caller
+attachment and retirement adapters use exact singleton Vec reservation and
+conversion, following the existing Task holder pattern. Every allocation
+refusal precedes generated stores and leaves ordinary bytecode in charge;
+there is no framework-abort exemption for this storage admission.
+
 Inline stateless ReturnBuild settlement consumes the canonical nonmoving tail
 attempt under the original dispatcher lender. A prepared miss enters the same
 complete-root kernel fallback after tail preparation, without another callback
