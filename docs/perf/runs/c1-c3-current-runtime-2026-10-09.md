@@ -1694,3 +1694,21 @@ would not preserve the current contract. Neither sampled share alone explains
 the remaining command-time gap.
 
 Raw profiles and reports use `ownerlocal-active-ring-`, outside Git.
+
+## Inline fitting construction candidate
+
+Ordinary cons and tuple dispatch now forwards its original current heap
+lender to the existing canonical nonmoving writer. It shares preparation with
+stopped fallback, publishes destination and nonce once, and preserves the
+original paid debit on success and exact unpaid budget on preparation refusal.
+Capacity and image misses retain the original owning request and promotion.
+No second heap, writer or root authority is introduced.
+
+The affected process and interpreter library check passes. Existing real-BEAM
+self-GC, root observation, list/tuple and destination differential checks pass,
+as does strict affected library clippy. The normal-release performance effect
+remains unmeasured. Capacity misses still attempt fitting preparation again
+at stopped settlement, a safe efficiency limitation. Raw logs are
+`dispatcher-fitting-construction-check.log`,
+`dispatcher-fitting-construction-real-beam.log`, and
+`structural-boundaries-affected-clippy.log`, outside Git.

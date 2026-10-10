@@ -258,18 +258,23 @@ in the matched messaging, fib or one-pass parser commands. Its normal-release
 exact binary battery completes with OTP-equivalent probes under the unchanged
 limit.
 
-Construction has a related operation-boundary mismatch. Ordinary cons, tuple
-and binary-match dispatch returns typed requests to owning settlement even
-when the original nonmoving heap operation fits. Fitting settlement continues
-inside the same active kernel and heap scope, so this is dispatch exit and
-re-entry, not a runqueue round trip. It nevertheless reconstructs and
-requalifies an operation whose original exclusive scope remains available.
-A scoped nonmoving construction capability is a structural candidate; moving
-misses, suspension and effects still need the canonical owning boundary.
-Binary matching additionally reconstructs destination lists, old register
-arguments and an output cohort. Its immutable cursor and alias semantics need
-explicit consideration before replacing that transaction. Native coverage
-and these interpreter boundaries are separate recovery questions.
+Construction has a related operation-boundary mismatch. Fitting cons and
+tuple dispatch formerly returned typed requests to owning settlement inside
+the same active kernel and heap scope. This was dispatch exit and re-entry,
+not a runqueue round trip. The current candidate forwards the original
+current heap lender into the canonical nonmoving writers, sharing the
+original preparation and publication rules with stopped fallback. Success
+retains its already paid opcode debit; preparation refusal restores the exact
+original unpaid budget. Moving misses, suspension and effects retain the
+canonical owning boundary. Affected compilation, strict library clippy and
+real-BEAM construction, collection and delivery checks pass. Performance is
+not yet measured, so this cut earns no recovery claim.
+
+Binary matching still reconstructs destination lists, old register arguments
+and an output cohort through owning settlement. Its immutable cursor and alias
+semantics need explicit consideration before replacing that transaction.
+Native coverage and these interpreter boundaries are separate recovery
+questions.
 
 A further concrete projection mismatch is the identity adapter's source
 reconstruction. The original owner lender already supplies a qualified,
