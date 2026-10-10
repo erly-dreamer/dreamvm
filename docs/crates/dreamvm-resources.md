@@ -93,7 +93,9 @@ Normal-scheduler online completion may carry an opaque observation of its
 original operation identity. Equality uses the original std or loom Arc
 allocation. The observation owns no count, result, requester, or execution
 capability; the scheduler transition and stopped call retain those authorities.
-No Tokio channel enters this transport layer.
+No Tokio channel enters this transport layer. The existing PID control FIFO
+carries a completion observation to the current owner; the result is published
+in the original scheduler-local channel before that control becomes visible.
 
 The VM Environment owns one `trace_lifecycle` coordination handle for exact
 bulk trace exclusion. Its typed lexical permits carry no process or port

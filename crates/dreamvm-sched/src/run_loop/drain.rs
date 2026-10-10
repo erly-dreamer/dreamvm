@@ -3126,6 +3126,19 @@ impl Scheduler {
     /// on a genuinely dead pid.
     fn apply_local_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         match signal {
+            CrossSchedSignal::SelectedSchedulerOnlineComplete { target, operation } => {
+                #[cfg(feature = "beam")]
+                if !self
+                    .kernel
+                    .settle_selected_scheduler_online_completion(&target, &operation)
+                {
+                    self.io.sched_inbox_rx.restore_front(
+                        CrossSchedSignal::SelectedSchedulerOnlineComplete { target, operation },
+                    );
+                }
+                #[cfg(not(feature = "beam"))]
+                let _ = (target, operation);
+            }
             CrossSchedSignal::SelectedReceiveTimeout { target, timer_ref } => {
                 if !self
                     .kernel

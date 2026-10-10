@@ -4,7 +4,9 @@
 //! only queued requests and their physical-home acknowledgements. Requesters
 //! must install their original call completion before publishing a request.
 
-use dreamvm_resources::cross_sched::SchedulerOnlineOperationIdentity;
+use dreamvm_resources::cross_sched::{
+    CrossSchedSignal, PreparedOwnedBatch, SchedulerOnlineOperationIdentity, Sender,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -28,7 +30,10 @@ impl SchedulerOnlineCompletion {
 
 struct Request {
     target: usize,
-    reply: mpsc::OwnedPermit<usize>,
+    reply: Option<mpsc::OwnedPermit<usize>>,
+    wake_home: usize,
+    wake_sender: Sender<CrossSchedSignal>,
+    wake_batch: Option<PreparedOwnedBatch<CrossSchedSignal>>,
     identity: SchedulerOnlineOperationIdentity,
     acknowledged: Box<[bool]>,
 }
@@ -121,6 +126,8 @@ impl SchedulerOnlineTransitions {
     pub(crate) fn prepare(
         self: &Arc<Self>,
         target: usize,
+        state: &dreamvm_process::ProcessState,
+        requester: &dreamvm_term::Pid,
     ) -> Result<(PreparedSchedulerOnlineRequest, SchedulerOnlineCompletion), ()> {
         if target == 0 || target > self.wakes.len() {
             return Err(());
@@ -133,9 +140,14 @@ impl SchedulerOnlineTransitions {
         let (sender, receiver) = mpsc::channel(1);
         let reply = sender.try_reserve_owned().map_err(|_| ())?;
         let identity = SchedulerOnlineOperationIdentity::new();
+        let (wake_home, wake_sender, wake_batch) =
+            state.prepare_scheduler_online_completion(requester, identity.clone())?;
         let request = Request {
             target,
-            reply,
+            reply: Some(reply),
+            wake_home,
+            wake_sender,
+            wake_batch: Some(wake_batch),
             identity: identity.clone(),
             acknowledged: acknowledged.into_boxed_slice(),
         };
@@ -157,7 +169,10 @@ impl SchedulerOnlineTransitions {
     pub(crate) fn home_request(&self, home: usize) -> Option<SchedulerOnlineHomeRequest> {
         let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         let active = requests.active.as_ref()?;
-        if *active.request.acknowledged.get(home)? {
+        if *active.request.acknowledged.get(home)?
+            && !(active.request.acknowledged.iter().all(|ack| *ack)
+                && home == active.request.wake_home)
+        {
             return None;
         }
         Some(SchedulerOnlineHomeRequest {
@@ -196,6 +211,19 @@ impl SchedulerOnlineTransitions {
         if !active.request.acknowledged.iter().all(|ack| *ack) {
             return Ok(());
         }
+        // Publish the original result before its exact control becomes visible.
+        // A refused control remains in this original request; a later original
+        // home drain retries admission without sending the result twice.
+        if let Some(reply) = active.request.reply.take() {
+            drop(reply.send(active.previous));
+        }
+        if let Some(batch) = active.request.wake_batch.take()
+            && let Err(batch) = active.request.wake_sender.commit_prepared(batch)
+        {
+            active.request.wake_batch = Some(batch);
+            return Err(observation);
+        }
+        self.wakes[active.request.wake_home].notify_one();
         let completed = requests
             .active
             .take()
@@ -209,7 +237,7 @@ impl SchedulerOnlineTransitions {
         }
         drop(requests);
         // A dead requester does not roll back an already completed VM change.
-        drop(completed.request.reply.send(completed.previous));
+        drop(completed);
         for wake in &self.wakes {
             wake.notify_one();
         }

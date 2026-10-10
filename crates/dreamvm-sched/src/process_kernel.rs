@@ -92613,6 +92613,38 @@ impl ProcessKernel {
         None
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn settle_selected_scheduler_online_completion(
+        &mut self,
+        target: &DreamPid,
+        operation: &dreamvm_resources::cross_sched::SchedulerOnlineOperationIdentity,
+    ) -> bool {
+        let present = self.contains_resident(target);
+        let ready = self.with_beam_task_mut(target, |task| {
+            let Some(crate::task::PendingResidentMaterialization::SchedulerOnline(pending)) =
+                task.pending_resident_materialization.as_mut()
+            else {
+                return None;
+            };
+            if !pending.matches_completion(operation) {
+                return None;
+            }
+            Some(!matches!(pending.previous(), Ok(None)))
+        });
+        match ready {
+            Some(None) => true,
+            Some(Some(false)) => false,
+            Some(Some(true)) => self
+                .with_rescheduled_resident_mut(target, |process| {
+                    if process.wake_eligible() {
+                        process.status = ProcessStatus::Runnable;
+                    }
+                })
+                .is_some(),
+            None => !present,
+        }
+    }
+
     pub(crate) fn settle_selected_receive_timeout(
         &mut self,
         target: &DreamPid,

@@ -2610,3 +2610,9 @@ callbacks borrow canonical writer loans only for their invocation, with
 stack-local error adaptation and no independently retained construction
 capability. Misses preserve original inputs; this lender performs no collection
 or yield. Interpreter publication and debit remain the caller's responsibility.
+
+The normal-scheduler online caller may preadmit one rootless completion control
+on its original home queue before stopping the original call. It retains the
+original PID and opaque operation observation. Normal PID control forwarding
+requalifies the current owner after movement; queue admission grants no Task or
+heap authority. Refusal returns the original prepared control unchanged.

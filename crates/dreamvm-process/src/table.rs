@@ -12291,6 +12291,41 @@ impl ProcessState {
         self.timers.next_deadline()
     }
 
+    /// Preadmit the issuing online call's original rootless completion control.
+    ///
+    /// The original home remains an ingress receiver while its residents move.
+    /// Its normal PID router forwards this control to the current owner.
+    ///
+    /// # Errors
+    /// Returns refusal before the issuing call is parked or published.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err, clippy::type_complexity)]
+    pub fn prepare_scheduler_online_completion(
+        &self,
+        target: &Pid,
+        operation: dreamvm_resources::cross_sched::SchedulerOnlineOperationIdentity,
+    ) -> Result<
+        (
+            usize,
+            dreamvm_resources::cross_sched::Sender<CrossSchedSignal>,
+            PreparedOwnedBatch<CrossSchedSignal>,
+        ),
+        (),
+    > {
+        let outbox = self.cross_sched.as_ref().ok_or(())?;
+        let route = self.pid_directory.resolve_route(target).map_err(|_| ())?;
+        if !matches!(route.state(), crate::ResolvedPidRouteState::Active { home } if home == outbox.home) {
+            return Err(());
+        }
+        let sender = outbox.senders.get(outbox.home).ok_or(())?.clone();
+        let mut batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+        batch.push_prepared(CrossSchedSignal::SelectedSchedulerOnlineComplete {
+            target: target.clone(),
+            operation,
+        });
+        Ok((outbox.home, sender, batch))
+    }
+
     /// Reserve original-wheel cancellation storage before resident movement.
     ///
     /// # Errors

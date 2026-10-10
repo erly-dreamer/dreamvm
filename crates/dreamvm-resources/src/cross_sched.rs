@@ -1043,6 +1043,13 @@ impl Drop for SelectedPortDemonitorAck {
 /// its destination owner before publication.
 #[derive(Debug)]
 pub enum CrossSchedSignal {
+    /// Resume only the original stopped normal-scheduler online operation.
+    SelectedSchedulerOnlineComplete {
+        /// Issuing process, routed to its current physical owner.
+        target: Pid,
+        /// Observation of the original operation, with no result authority.
+        operation: SchedulerOnlineOperationIdentity,
+    },
     /// Settle one fired receive timer on the process's current physical owner.
     /// The original arming wheel remains the cancellation authority.
     SelectedReceiveTimeout {
@@ -1315,6 +1322,10 @@ impl CrossSchedSignal {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
+            Self::SelectedSchedulerOnlineComplete { target, operation } => {
+                let _: &Pid = target;
+                let _: &SchedulerOnlineOperationIdentity = operation;
+            }
             Self::SelectedReceiveTimeout { target, timer_ref }
             | Self::SelectedFiberWake { target, timer_ref }
             | Self::SelectedMailboxAwaitTimeout { target, timer_ref } => {
@@ -2042,7 +2053,8 @@ impl CrossSchedSignal {
     pub fn target(&self) -> &Pid {
         match self {
             CrossSchedSignal::SelectedTimerAccess { requester, .. } => requester,
-            CrossSchedSignal::SelectedTimerInfo { target, .. }
+            CrossSchedSignal::SelectedSchedulerOnlineComplete { target, .. }
+            | CrossSchedSignal::SelectedTimerInfo { target, .. }
             | CrossSchedSignal::SelectedReceiveTimeout { target, .. }
             | CrossSchedSignal::SelectedFiberWake { target, .. }
             | CrossSchedSignal::SelectedMailboxAwaitTimeout { target, .. } => target,
