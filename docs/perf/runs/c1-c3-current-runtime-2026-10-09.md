@@ -2187,3 +2187,31 @@ is no longer its dominant named leaf. Origin-index admission and removal,
 dispatch and graph work remain distributed costs. Inclusive attribution or
 removing one more small leaf cannot establish recovery of the remaining gap.
 Raw captures and reports use `receive-native-import-profile-` outside Git.
+
+### Integrated correctness diagnosis
+
+The receive, retained native quantum and imported-result composition runs
+the existing integrated gate and workspace nextest before further performance
+cuts. Nextest collects every result: 8,894 pass, six fail and one times out
+among 8,901 executed tests, with 107 skipped by the existing configuration.
+Its execution takes 1,282 seconds. This is the ordinary optimized test profile,
+not a release performance measurement or final preflight acceptance.
+
+The gate fails formatting, Float refusal-law lints and the native-only SDK
+composition. The repairs align the existing peer helpers with their actual
+feature consumers and retain the same law assertions. The routing failures
+share an absent optional dist-event transport: direct link, monitor and
+demonitor events never reach their existing directory-qualified ingress
+producer. The correction preserves recipient-home folding. The fused literal
+GC law incorrectly assumes its small input must replace the owner after
+fitting import activation; its corrected input forces actual growth while
+retaining the hard root-rewrite and once-only publication assertions.
+
+The long-sort interleaving test times out, the time/calendar escript reaches
+its unchanged deadline, and the socket-support escript fails before emitting
+its contract result. The latter stack identifies `epp:epp_request/1` at its
+`erlang:monitor(process, Epp)` call, but does not establish the underlying
+allocation or admission refusal. These probes require isolated reproduction;
+neither their oracles nor their deadlines change. Further checks run the
+failed stages and affected laws directly. Raw logs use
+`receive-native-import-` and `integrated-red-` outside Git.
