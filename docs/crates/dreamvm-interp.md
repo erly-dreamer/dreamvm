@@ -3034,3 +3034,21 @@ Dispatcher loan. The original candidate generation and successor instruction are
 checked before publication; canonical removal then clears the candidate and
 advances IP without another opcode debit. Traced, timed and refused operations
 retain their original request and owning settlement.
+
+## Vacant stateless operation storage
+
+Qualified plain lexical retirement retains the original empty live, cleanup and
+argument buffers in ProcessImpl. The exhaustive source classification and exact
+module lender remain required; exception, asynchronous, callback-bearing and
+resource-bearing owners retain original postlease retirement. Reused arguments
+have zero initialized length until canonical preparation snapshots the next
+operation. No source word, code owner or root is retained by vacant capacity.
+
+Whole-owner transfer carries only the empty buffers' capacities. Original empty
+allocations stay in source-local rollback storage; destination preparation admits
+empty equivalents before consuming the heap install receipt. Source rollback
+restores the original allocations without allocation. Generic custody rollback
+may retain zero capacity; canonical admission replenishes live and cleanup storage
+before effects. Source preparation allocates no replacement vacant buffers.
+Generic invocation still
+uses its original admitted cohort while the lexical-first escape join is pending.

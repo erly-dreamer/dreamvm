@@ -1,6 +1,34 @@
 //! Operation-admitted live storage and immutable postlease stateless sources.
 use super::*;
 
+/// Original allocation-only storage returned by qualified plain retirement.
+/// Every collection is empty; no word, source or code owner survives here.
+pub(super) struct StatelessVacantStorage {
+    live: Vec<ResidentStatelessBifCohort>,
+    cleanup: StatelessRetirement,
+    arguments: Vec<ProcessWord>,
+}
+impl StatelessVacantStorage {
+    pub(super) fn take_arguments(&mut self, arity: usize) -> Option<Vec<ProcessWord>> {
+        (self.arguments.capacity() == arity).then(|| core::mem::take(&mut self.arguments))
+    }
+    pub(super) fn into_admission(
+        mut self,
+    ) -> Result<(ResidentStatelessBifOwner, StatelessRetirement), ResidentStatelessBifFailure> {
+        debug_assert!(
+            self.live.is_empty() && self.cleanup.0.is_empty() && self.arguments.is_empty()
+        );
+        self.live
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        self.cleanup
+            .0
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        Ok((ResidentStatelessBifOwner(self.live), self.cleanup))
+    }
+}
+
 pub(super) struct ResidentStatelessBifOwner(Vec<ResidentStatelessBifCohort>);
 impl ResidentStatelessBifOwner {
     pub(super) fn try_admit() -> Result<(Self, StatelessRetirement), ResidentStatelessBifFailure> {
@@ -19,7 +47,10 @@ impl ResidentStatelessBifOwner {
     }
     /// Consume only a plain lexical cohort while its exact module lender lives.
     /// A declined attempt returns the sole original owner unchanged.
-    pub(super) fn try_retire_nonfinal(self, lender: &ExecutionModuleOwner) -> Result<(), Self> {
+    pub(super) fn try_retire_nonfinal(
+        self,
+        lender: &ExecutionModuleOwner,
+    ) -> Result<StatelessVacantStorage, Self> {
         self.try_retire_nonfinal_qualified(|owner| owner.same_owner(lender))
     }
     /// Use the independent original opcode loan after a tail return changes
@@ -27,13 +58,13 @@ impl ResidentStatelessBifOwner {
     pub(super) fn try_retire_nonfinal_dispatch(
         self,
         lender: &ExecutionModuleDispatchBorrow,
-    ) -> Result<(), Self> {
+    ) -> Result<StatelessVacantStorage, Self> {
         self.try_retire_nonfinal_qualified(|owner| owner.same_dispatch_owner(lender))
     }
     fn try_retire_nonfinal_qualified(
         self,
         same_lender: impl FnOnce(&ExecutionModuleDispatchBorrow) -> bool,
-    ) -> Result<(), Self> {
+    ) -> Result<StatelessVacantStorage, Self> {
         let holder = self.0.first().expect("occupied stateless owner");
         // Exhaustive field classification makes a new owning field require an
         // explicit decision here. Words remain the original lexical seats.
@@ -97,8 +128,17 @@ impl ResidentStatelessBifOwner {
         // Arc record remains strong, so no module/code finalizer can run here.
         // Empty cleanup backing, scalar construction metadata (Cons, Tuple
         // arity or Float value), and word arrays have no owned sources.
-        drop(self);
-        Ok(())
+        let mut live = self.0;
+        let mut holder = live.pop().expect("one qualified plain cohort");
+        let cleanup = holder.retirement.take().expect("qualified empty cleanup");
+        let mut arguments = core::mem::replace(&mut holder.arguments, Box::new([])).into_vec();
+        arguments.clear();
+        drop(holder);
+        Ok(StatelessVacantStorage {
+            live,
+            cleanup,
+            arguments,
+        })
     }
     fn into_retirement(mut self) -> StatelessRetirement {
         let mut holder = self.0.pop().expect("occupied stateless owner");
@@ -572,5 +612,80 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             yielding,
         } = source;
         StatelessSources { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::restore(yielding, yielding_storage) }
+    }
+}
+
+impl crate::resident_owner_transfer::Custody for StatelessVacantStorage {
+    type Flight = [usize; 3];
+    type Forward = ();
+    type Inverse = Self;
+    fn prepare(
+        &self,
+        _: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<((), Self), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        // Generic rollback needs only inert capacity. The public source rollback
+        // retains the original empty allocations separately. Admission replenishes
+        // missing live and cleanup capacity before any operation effects.
+        Ok((
+            (),
+            Self {
+                live: Vec::new(),
+                cleanup: StatelessRetirement(Vec::new()),
+                arguments: Vec::new(),
+            },
+        ))
+    }
+    fn prepare_restore(
+        capacities: &[usize; 3],
+        _: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let mut live = Vec::new();
+        let mut cleanup = Vec::new();
+        let mut arguments = Vec::new();
+        live.try_reserve_exact(capacities[0])
+            .map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        cleanup
+            .try_reserve_exact(capacities[1])
+            .map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        arguments
+            .try_reserve_exact(capacities[2])
+            .map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        Ok(Self {
+            live,
+            cleanup: StatelessRetirement(cleanup),
+            arguments,
+        })
+    }
+    fn validate_restore(
+        _: &[usize; 3],
+        _: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        Ok(())
+    }
+    fn withdraw(self, _: ()) -> [usize; 3] {
+        self.capacities()
+    }
+    fn restore(_: [usize; 3], storage: Self) -> Self {
+        storage
+    }
+}
+impl StatelessVacantStorage {
+    #[cfg(test)]
+    pub(super) fn allocation_identity(&self) -> [usize; 3] {
+        [
+            self.live.as_ptr() as usize,
+            self.cleanup.0.as_ptr() as usize,
+            self.arguments.as_ptr() as usize,
+        ]
+    }
+    pub(super) fn capacities(&self) -> [usize; 3] {
+        [
+            self.live.capacity(),
+            self.cleanup.0.capacity(),
+            self.arguments.capacity(),
+        ]
     }
 }
