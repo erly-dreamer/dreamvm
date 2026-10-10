@@ -1571,3 +1571,59 @@ The raw `{ring,gen-server}` profiles and caller reports use the prefix
 `direct-send-token-gate-` and suffix `-frame-pointer`; the diagnostic build
 record is `direct-send-token-gate-frame-pointer-build.log`. All remain outside
 Git.
+
+## Ordinary OwnerLocal delivery
+
+The consumer now joins the original OwnerLocal arrival and Inbox authority.
+It qualifies and copies the receiver graph in one stopped-peer loan, retaining
+the original arrival checks, root publication, cancellation and wake ordering.
+The existing real-BEAM delivery, receive, mailbox-cap and collection checks
+pass. Trace differentials still need the integrated consumer replay.
+
+The normal release SHA-256 is
+`16ea200c13ce5cba5785609f50493c8e64e0b5fc43a38d08e98480ebf4a9ad9a`.
+The existing CPU-2 commands interleave it with the frozen corrected-gate
+release, pre-arc release and pinned OTP, without compilation or profiling.
+All answers match.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 1,637 | 2,071 | 157 | 111 |
+| Gen_server | 1,326 | 1,388 | 203 | 98 |
+| Fib 35 | 239 | 243 | 98 | 139 |
+| Parser, one pass | 1,437 | 1,446 | 217 | 89 |
+
+Ring samples are 1,612/1,637/1,903 versus 2,066/2,071/2,075 ms;
+gen_server samples are 1,292/1,326/1,342 versus 1,379/1,388/1,393 ms.
+Their medians improve by 20.96 and 4.47 percent. Fib samples are
+238/239/239 versus 242/243/246 ms; its small difference does not establish
+a graph-copy benefit. Parser samples overlap at 1,426/1,437/1,445 versus
+1,439/1,446/1,451 ms. No recovery row meets its ceiling, and the one-pass
+parser remains a diagnostic rather than the maintained full workload.
+
+Raw records use the `ownerlocal-direct-copy-` prefix and the command-log
+suffix `-ownerlocal-direct-copy.log`, outside Git.
+
+## Repeated native preparation during the quiet escript
+
+A frame-pointer diagnostic attributes 60.70 percent of sampled cycles to
+native product preparation, including 30.68 percent under semantic function
+analysis. It is a diagnostic executable, not a qualified command-time sample.
+A separate instrumented diagnostic observes repeated complete preparations
+of OTP `beam_types` returning `Lowering`. The exact underlying refusal is
+`UnsupportedInitialization` at head 286. That immutable admission refusal
+should let the canonical scanner continue, rather than leave every hot call
+eligible to repeat whole-source preparation.
+
+The provider correction keeps inconsistent semantic failures retryable and
+allocation failures distinct. A complete no-definitions observation is reused
+only within the original bounded weak-generation directory; other heads of
+the same generation share it, while a reloaded generation qualifies anew.
+An owned product missing one head remains an entry-specific observation.
+The unchanged binary differential must establish completion and correctness;
+no improvement is inferred from the diagnostic counts alone.
+
+Raw records are `binary-module-frame-pointer-callers.txt`,
+`binary-module-source-preparation-outcomes.log`, and
+`binary-module-exact-lowering-refusals.log`, outside Git. Instrumentation is
+confined to the committed private diagnostic branch and frozen executables.

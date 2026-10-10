@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.242 s | 0.138 s | 1.75 |
+| Fib 35 | 0.239 s | 0.138 s | 1.73 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 2.155 s | 0.158 s | 13.64 |
-| Gen_server | 1.417 s | 0.205 s | 6.91 |
+| Ring | 1.637 s | 0.158 s | 10.36 |
+| Gen_server | 1.326 s | 0.205 s | 6.47 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -223,6 +223,26 @@ routes are disabled. These command rows therefore do not measure completed
 direct copy. The next ordinary send boundary must consume the existing
 OwnerLocal authority; enabling a different routing composition to exercise a
 consumer would not recover the measured product.
+
+The ordinary OwnerLocal consumer now uses the original arrival transaction,
+rooted Inbox row and one stopped-peer heap loan. Matched normal-release ring
+medians decrease from 2.071 to 1.637 seconds (20.96 percent), and gen_server
+from 1.388 to 1.326 seconds (4.47 percent). All answers match, and affected
+real-BEAM delivery, receive, capacity and root laws pass. Fib and one-pass
+parser establish no material gain. This is a completed boundary with a
+measured benefit, but messaging remains far above its recovery ceilings.
+
+The quiet binary escript supplies another structural failure. A diagnostic
+caller profile attributes 60.70 percent of sampled cycles to repeated native
+product preparation. A separate diagnostic observes repeated preparation of
+OTP `beam_types`, each ending at an unsupported initialization. The provider
+maps that immutable refusal to a retryable lowering failure, so hot calls
+repeat whole-source analysis instead of advancing the canonical scanner.
+The correction distinguishes unsupported admission from allocation and
+inconsistent semantic failures, and reuses a complete no-definitions result
+across heads of the exact weak callable generation. Neither diagnostic is a
+qualified timing result; the unchanged differential remains the correctness
+and completion check for this repair.
 
 Construction has a related operation-boundary mismatch. Ordinary cons, tuple
 and binary-match dispatch returns typed requests to owning settlement even
