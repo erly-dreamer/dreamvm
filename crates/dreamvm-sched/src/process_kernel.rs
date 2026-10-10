@@ -3877,6 +3877,104 @@ enum PreparedSelectedProcessFlag {
     },
 }
 
+// Commit one original OwnerLocal send through disjoint borrowed owners.
+#[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "lend the original disjoint owners of one send transaction"
+)]
+fn commit_owner_local_send_copy(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    containment: &mut PreparedRunningProcessBifContainment,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    route: dreamvm_process::PreparedResidentDeliveryRoute,
+    priority: bool,
+    message: dreamvm_term::ExecutionWord,
+    sender: &DreamPid,
+    vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
+    target_pid: DreamPid,
+    action: PreparedPendingResident,
+    mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
+) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
+    let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
+    let atoms = context.state.arc_atom_table();
+    let receive_vm = vm_registries;
+    let lease = context.state.term_domain_lease();
+    let mut published = false;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = context.residents.with_stopped_peer_terms(
+            &target_pid,
+            |peer, mut target, front_publication_ready| {
+                let Some((locator, batch)) =
+                    peer.inbox
+                        .prepare_same_owner_arrival(target.nil(), priority, from)
+                else {
+                    return false;
+                };
+                let accepted = target
+                    .with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
+                        let Some(copy) = copy else {
+                            return false;
+                        };
+                        peer.commit_owner_local_arrival_prepared_with_inbox(
+                            route.owner_local_message_batch(batch),
+                            &mut storage,
+                            |inbox| {
+                                let Some(slot) = inbox.prepare_same_owner_arrival_install(&locator)
+                                else {
+                                    return false;
+                                };
+                                let Ok(built) = copy.commit() else {
+                                    return false;
+                                };
+                                if slot.install(built).is_err() {
+                                    unreachable!(
+                                        "one prequalified copy fills its original receiver row"
+                                    );
+                                }
+                                true
+                            },
+                        )
+                        .is_ok()
+                    })
+                    .unwrap_or(false);
+                if !accepted {
+                    peer.inbox.cancel_same_owner_arrival(&locator);
+                }
+                published = accepted;
+                if accepted && front_publication_ready {
+                    publish_same_owner_message_front(
+                        peer,
+                        &mut target,
+                        lease,
+                        &atoms,
+                        receive_vm,
+                        &locator,
+                    );
+                }
+                accepted
+            },
+        );
+        if published {
+            // The original receiver owns the arrival before restoration.
+            // Never replay a send after that irreversible publication.
+            context.residents.commit_pending(action);
+            // As in the routed lane, a reported post-publication seat
+            // refusal does not withdraw the accepted original arrival.
+            drop(result);
+        }
+        published
+    }));
+    return match outcome {
+        Ok(true) => Err(()),
+        Ok(false) => Ok(route),
+        Err(incident) => {
+            containment.terminal.holder_drop_panic = Some(incident);
+            Err(())
+        }
+    };
+}
+
 /// Prevalidated owner-exit authority held across one visible direct-BIF effect.
 ///
 /// Preparation performs every fallible seat and attachment check before the
@@ -24554,72 +24652,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-        if let Some((target_pid, action, mut storage)) =
+        if let Some((target_pid, action, storage)) =
             route.prepare_owner_local_message_copy(&mut self.context)
         {
-            let from = dreamvm_resources::SelectedMessageFrom::Process(self.process().pid.clone());
-            let atoms = self.context.state.arc_atom_table();
-            let receive_vm = self.vm_registries;
-            let lease = self.context.state.term_domain_lease();
-            let mut published = false;
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let result = self.context.residents.with_stopped_peer_terms(
-                    &target_pid,
-                    |peer, mut target, front_publication_ready| {
-                        let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
-                            target.nil(), priority, from,
-                        ) else {
-                            return false;
-                        };
-                        let accepted = target.with_prepared_resident_graph_copy(
-                            source, lease, &[message], |copy| {
-                                let Some(copy) = copy else { return false; };
-                                peer.commit_owner_local_arrival_prepared_with_inbox(
-                                    route.owner_local_message_batch(batch),
-                                    &mut storage,
-                                    |inbox| {
-                                        let Some(slot) = inbox.prepare_same_owner_arrival_install(&locator) else {
-                                            return false;
-                                        };
-                                        let Ok(built) = copy.commit() else { return false; };
-                                        if slot.install(built).is_err() {
-                                            unreachable!("one prequalified copy fills its original receiver row");
-                                        }
-                                        true
-                                    },
-                                ).is_ok()
-                            },
-                        ).unwrap_or(false);
-                        if !accepted {
-                            peer.inbox.cancel_same_owner_arrival(&locator);
-                        }
-                        published = accepted;
-                        if accepted && front_publication_ready {
-                            publish_same_owner_message_front(
-                                peer, &mut target, lease, &atoms, receive_vm, &locator,
-                            );
-                        }
-                        accepted
-                    },
-                );
-                if published {
-                    // The original receiver owns the arrival before restoration.
-                    // Never replay a send after that irreversible publication.
-                    self.context.residents.commit_pending(action);
-                    // As in the routed lane, a reported post-publication seat
-                    // refusal does not withdraw the accepted original arrival.
-                    drop(result);
-                }
-                published
-            }));
-            return match outcome {
-                Ok(true) => Err(()),
-                Ok(false) => Ok(route),
-                Err(incident) => {
-                    containment.terminal.holder_drop_panic = Some(incident);
-                    Err(())
-                }
-            };
+            let sender = self.process().pid.clone();
+            return commit_owner_local_send_copy(
+                &mut self.context,
+                containment,
+                source,
+                route,
+                priority,
+                message,
+                &sender,
+                self.vm_registries,
+                target_pid,
+                action,
+                storage,
+            );
         }
         if route.same_owner_arrival_pid().is_none() {
             return Ok(route);
