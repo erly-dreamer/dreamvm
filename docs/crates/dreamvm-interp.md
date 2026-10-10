@@ -3090,3 +3090,11 @@ must match the immutable sealed site, actual cost model and current original
 holder source. This lexical binding carries no terms or independent reduction
 state. It is not a publication permit: the original paid-phase, pending Task
 seating and canonical Return continuation still govern activation.
+
+Sealed term consumption charges the original opcode before its fresh budget
+and epoch poll. The sole native holder records the exact source and paid
+phase for interruption or pending escape. Successful completion clears that
+phase and must select an original sealed successor. Partial map completion
+clears only the opcode phase and retains its canonical cursor for the next
+bounded step. Return retains its paid phase for the original return consumer;
+compound results never pass through the integer result publisher.

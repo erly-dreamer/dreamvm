@@ -16,6 +16,10 @@ pub enum NativeTermControlResult {
     RepeatOriginalOpcode,
     /// Original heap admission requests collection before this instruction.
     HeapCheckPending,
+    /// Original budget poll stops at the paid before-instruction source.
+    BudgetBeforeInstruction,
+    /// Original code epoch poll stops at the paid before-instruction source.
+    EpochBeforeInstruction,
     /// Return continues through the original native terminal publication.
     Return,
 }
@@ -368,5 +372,136 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         Ok(site)
+    }
+}
+
+impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
+    /// Consume one sealed operation with the original charge and poll phase.
+    ///
+    /// Interruption leaves the paid source in the original native holder. A
+    /// completed operation chooses only its sealed source successor; partial
+    /// map progress keeps the original opcode cursor instead of replaying it.
+    ///
+    /// # Errors
+    /// Refuses unqualified helper arguments or a workspace barrier before debit.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "original helper inputs and move-only escape custody remain explicit"
+    )]
+    pub fn consume_site(
+        &mut self,
+        ordinal: u32,
+        opcode_debit: u32,
+        poll_before_operation: bool,
+        workspace: &PreparedLexicalSemanticWorkspace,
+        lease: &SchedulerTermLease,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
+        let site = *self.qualify_site(ordinal, opcode_debit, poll_before_operation)?;
+        if !workspace.is_clear()
+            || workspace.has_instruction_barrier()
+            || !lease.belongs_to_vm(identity_domain)
+            || !self
+                .original
+                .request
+                .owner
+                .activated_module()
+                .belongs_to_vm(identity_domain)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let debit =
+            i32::try_from(opcode_debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let state = self
+            .original
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let already_paid = match state.paid {
+            None => false,
+            Some(paid) if state.source == site.source && paid == opcode_debit => true,
+            Some(_) => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        if !already_paid {
+            self.original.process.fcalls = self.original.process.fcalls.saturating_sub(debit);
+        }
+        let state = self
+            .original
+            .process
+            .native_local_call
+            .active
+            .as_mut()
+            .expect("qualified original native holder");
+        state.source = site.source;
+        state.resume = site.source.offset.index() as u64 + 1;
+        state.paid = Some(opcode_debit);
+        if self.original.process.fcalls <= 0 {
+            return Ok(NativeTermControlResult::BudgetBeforeInstruction);
+        }
+        if poll_before_operation
+            && self
+                .original
+                .code_epoch()
+                .load(std::sync::atomic::Ordering::Acquire)
+                != self
+                    .original
+                    .process
+                    .native_local_call
+                    .active
+                    .as_ref()
+                    .expect("qualified original native holder")
+                    .observed
+        {
+            return Ok(NativeTermControlResult::EpochBeforeInstruction);
+        }
+        let result = self.original.consume_term_control_site(
+            &site,
+            workspace,
+            lease,
+            identity_domain,
+            resolve_atom,
+        )?;
+        if let NativeTermControlResult::Completed { next_ip } = result {
+            let dreamvm_native_statepoint::TermControlFlow::Operation {
+                success, failure, ..
+            } = site.flow
+            else {
+                unreachable!("qualified operation site");
+            };
+            if ![success, failure].into_iter().flatten().any(|ordinal| {
+                self.plan
+                    .sites()
+                    .get(ordinal as usize)
+                    .is_some_and(|next| next.source.offset.index() == next_ip)
+            }) {
+                // Effects already belong to the original process. Report the
+                // original terminal error; never offer before-instruction replay.
+                return Ok(NativeTermControlResult::Pending(
+                    InterpError::MalformedLexicalOperand,
+                ));
+            }
+            self.original
+                .process
+                .native_local_call
+                .active
+                .as_mut()
+                .expect("original holder survives fitting completion")
+                .paid = None;
+            return Ok(NativeTermControlResult::Completed { next_ip });
+        }
+        if matches!(result, NativeTermControlResult::RepeatOriginalOpcode) {
+            self.original
+                .process
+                .native_local_call
+                .active
+                .as_mut()
+                .expect("original holder survives partial map completion")
+                .paid = None;
+        }
+        Ok(result)
     }
 }
