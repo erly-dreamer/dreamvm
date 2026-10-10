@@ -2134,3 +2134,45 @@ existing replacement path still handles unsupported generated families and
 capacity misses. Retained graph validation remains mandatory; the cut avoids
 replacement and rewriting unchanged coordinates when the combined import
 and result fit. This is correctness qualification, not measured recovery.
+
+### Integrated receive, native quantum and imported result measurement
+
+The integrated source builds in ordinary release without diagnostic features
+or compiler flags. Its frozen executable SHA-256 is
+`47d119d7ad21063589e60c47ba22f6d0479210d61c44511631ff6613aca87fda`.
+Existing command harnesses run three interleaved CPU-2 rounds against the
+adjacent Float/send/trace-phase normal release, pre-arc DREAM and pinned OTP.
+All answers agree; host samples show at least 96 percent idle.
+
+| Command | Integrated median ms | Adjacent median ms | Pre-arc ms | OTP ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fib | 229 | 257 | 96 | 138 |
+| Mutual | 156 | 140 | 64 | 99 |
+| Tail | 253 | 296 | 156 | 191 |
+| Ring | 1,148 | 1,261 | 159 | 112 |
+| Gen_server | 1,286 | 1,285 | 203 | 98 |
+
+Fib samples are 224/229/298 versus 252/257/318 milliseconds; the first
+round is high for both. Tail samples are 252/253/254 versus 290/296/300;
+ring is 1,145/1,148/1,157 versus 1,254/1,261/1,267. Tail improves 14.53
+percent and ring 8.96 percent. Gen_server samples overlap. The apparent
+mutual regression does not reproduce in five further interleaved rounds:
+integrated samples are 154/156/158/185/196 versus 159/160/161/167/193.
+The repeat establishes timing variation, not a mutual improvement or a
+repeatable regression. Its pre-arc and OTP medians are 63 and 100 ms.
+
+The existing paired Mix harness runs three CPU-2 rounds with one scheduler.
+Integrated rebuild samples are 43.987/43.781/43.939 seconds and no-op
+samples are 4.746/4.742/4.734. Pinned OTP rebuild samples are
+0.362/0.366/0.354 and no-op samples are 0.227/0.226/0.230. Every rebuild
+matches the reference artifact set and module names; every no-op compiles
+zero source and preserves its preceding subject's exact hashes. Host idle
+stays at least 95 percent. Against the preceding qualified campaign,
+rebuild improves 4.49 percent and no-op 22.40 percent. The boot proxy
+remains a different subject and is not subtracted.
+
+No recovery row meets its ceiling. The larger no-op gain supports removing
+fused result replacement, but this combined measurement does not isolate a
+single edit. Required retained graph validation and unsupported generated
+families remain; their remaining costs need current attribution. Raw build,
+identity, samples and host records use `receive-native-import-` outside Git.

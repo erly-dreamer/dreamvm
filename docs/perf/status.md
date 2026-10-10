@@ -15,19 +15,26 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.252 s | 0.139 s | 1.81 |
-| Mutual recursion | 0.160 s | 0.100 s | 1.60 |
-| Tail chain | 0.297 s | 0.190 s | 1.56 |
-| Ring | 1.254 s | 0.160 s | 7.84 |
-| Gen_server | 1.301 s | 0.211 s | 6.17 |
-| Mix app rebuild | 46.005 s | 4.539 s | 10.14 |
-| Mix no-op | 6.111 s | 1.078 s | 5.67 |
+| Fib 35 | 0.229 s | 0.139 s | 1.65 |
+| Mutual recursion | 0.158 s | 0.100 s | 1.58 |
+| Tail chain | 0.253 s | 0.190 s | 1.33 |
+| Ring | 1.148 s | 0.160 s | 7.18 |
+| Gen_server | 1.286 s | 0.211 s | 6.09 |
+| Mix app rebuild | 43.939 s | 4.539 s | 9.68 |
+| Mix no-op | 4.742 s | 1.078 s | 4.40 |
 
 These candidate rows use the same frozen ordinary release in separate
 same-host command and Mix campaigns. Recovery ceilings retain the qualified
 reference measurements. The
 [current runtime evidence](runs/c1-c3-current-runtime-2026-10-09.md) records
 source identities, matched inputs, references, variation and attribution limits.
+The combined receive, retained native quantum and fitting imported result cut
+improves tail command time by about fifteen percent and ring by about nine
+percent against its adjacent normal control. Mix no-op improves by about
+twenty-two percent and rebuild by about four percent against the preceding
+qualified campaign. Mutual timing varies and establishes no gain; gen_server
+samples overlap. These results do not assign savings to individual edits or
+explain the remaining application gap.
 No measured recovery row meets its ceiling. The last maintained full binary-parser run reaches its unchanged 120-second
 correctness limit without an answer. That row remains unqualified after the
 latest arithmetic cut; its completed one-pass diagnostic does not accept it.
