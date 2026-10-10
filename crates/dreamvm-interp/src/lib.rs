@@ -12011,7 +12011,22 @@ pub struct GetMapElementsSettlementRequest {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     owner: ExecutionModuleDispatchBorrow,
+    prepared_progress:
+        Option<Result<GetMapElementsOpcodeProgress, GetMapElementsSettlementFailure>>,
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+// Actual opcode progress has no resident word, strong source owner or loan.
+// The original holder inventories the selection and every semantic source.
+enum GetMapElementsOpcodeProgress {
+    Service {
+        allocation_retry: bool,
+    },
+    NeedResidentSemanticRoot {
+        admission: GetMapElementsSemanticRootAdmission,
+    },
+    Ready,
+    Missing,
 }
 
 impl core::fmt::Debug for GetMapElementsSettlementRequest {
@@ -12026,6 +12041,28 @@ impl core::fmt::Debug for GetMapElementsSettlementRequest {
 }
 
 impl GetMapElementsSettlementRequest {
+    /// Consume the original lexical opcode progress without advancing it again.
+    /// Its source words and selection remain in the original process holder.
+    /// # Errors
+    /// Returns the exact refusal produced by the original lexical transaction.
+    #[doc(hidden)]
+    pub fn take_prepared_opcode_progress(
+        &mut self,
+    ) -> Option<Result<GetMapElementsSettlementAction, GetMapElementsSettlementFailure>> {
+        self.prepared_progress.take().map(|progress| {
+            progress.map(|progress| match progress {
+                GetMapElementsOpcodeProgress::Service { allocation_retry } => {
+                    GetMapElementsSettlementAction::Service { allocation_retry }
+                }
+                GetMapElementsOpcodeProgress::NeedResidentSemanticRoot { admission } => {
+                    GetMapElementsSettlementAction::NeedResidentSemanticRoot { admission }
+                }
+                GetMapElementsOpcodeProgress::Ready => GetMapElementsSettlementAction::Ready,
+                GetMapElementsOpcodeProgress::Missing => GetMapElementsSettlementAction::Missing,
+            })
+        })
+    }
+
     /// Lend the exact activated-code qualification retained by this opcode.
     #[must_use]
     pub fn lexical_semantic_capability(&self) -> ActivatedModuleLiteralSemanticCapability<'_> {
@@ -56893,6 +56930,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
 
+                Err(DispatchStop::Error(InterpError::GetMapElementsSettlementRequested {
+                    request,
+                })) => {
+                    self.process.fcalls = fcalls;
+                    match self.try_settle_lexical_get_map_elements(request) {
+                        Ok(Ok(())) => {
+                            fcalls = self.process.fcalls;
+                            continue;
+                        }
+                        Ok(Err(failure)) => {
+                            self.save_dispatch_module();
+                            return Err(InterpError::GetMapElementsSettlementFailed(failure));
+                        }
+                        Err(request) => {
+                            self.save_dispatch_module();
+                            return Err(InterpError::GetMapElementsSettlementRequested { request });
+                        }
+                    }
+                }
+
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     request,
                 })) => {
@@ -59396,6 +59453,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         Err(InterpError::GetMapElementsSettlementRequested {
             request: GetMapElementsSettlementRequest {
+                prepared_progress: None,
                 generation: holder.generation,
                 resume_ip: ip,
                 owner: holder.owner.shared_dispatch_borrow(),
@@ -59737,6 +59795,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         Err(InterpError::GetMapElementsSettlementRequested {
             request: GetMapElementsSettlementRequest {
+                prepared_progress: None,
                 generation: holder.generation,
                 resume_ip: ip,
                 owner: holder.owner.shared_dispatch_borrow(),
@@ -60389,6 +60448,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         Err(InterpError::GetMapElementsSettlementRequested {
             request: GetMapElementsSettlementRequest {
+                prepared_progress: None,
                 generation: holder.generation,
                 resume_ip: ip,
                 owner: holder.owner.shared_dispatch_borrow(),
@@ -78921,6 +78981,109 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/jit/x86/instr_map.cpp
     /// emit_i_get_map_elements (line 422): binary-search key lookup.
+    #[allow(
+        clippy::result_large_err,
+        reason = "escape retains the original request and source-free semantic admission without allocating"
+    )]
+    fn try_settle_lexical_get_map_elements(
+        &mut self,
+        mut request: GetMapElementsSettlementRequest,
+    ) -> Result<Result<(), GetMapElementsSettlementFailure>, GetMapElementsSettlementRequest> {
+        if !self
+            .process
+            .resident_get_map_elements
+            .as_ref()
+            .is_some_and(|holder| holder.kind == ResidentMapQueryKind::GetMapElements)
+            || self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.lexical_semantics.as_ref())
+                .is_none_or(|semantic| {
+                    !semantic.workspace.is_clear() || semantic.workspace.has_instruction_barrier()
+                })
+        {
+            return Err(request);
+        }
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return Err(request);
+        };
+        let Some(terms) = ctx.term_context else {
+            return Err(request);
+        };
+        let progress = ctx.resident_ops.with_term_domain_lease(|lease| {
+            let action = self
+                .process
+                .start_or_resume_get_map_elements_settlement(&request, terms, lease)?;
+            match action {
+                GetMapElementsSettlementAction::Ready => {
+                    let selection = self.process.take_get_map_elements_selection(&request)?;
+                    let capability = request.lexical_semantic_capability();
+                    match terms.try_install_resident_get_map_elements_selection(
+                        lease,
+                        selection,
+                        &capability,
+                    ) {
+                        Ok(Ok(results)) => {
+                            // The original request is move-only. Complete using its
+                            // same identity, leaving this caller no escape obligation.
+                            Ok(Err(results))
+                        }
+                        Ok(Err(selection)) => {
+                            self.process
+                                .resident_get_map_elements
+                                .as_mut()
+                                .expect("validated original map holder")
+                                .selection = Some(selection);
+                            Ok(Ok(GetMapElementsOpcodeProgress::Ready))
+                        }
+                        Err((selection, failure)) => {
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(selection)
+                            }))
+                            .is_err()
+                            {
+                                return Err(GetMapElementsSettlementFailure::HeapInstall);
+                            }
+                            Err(match failure.rejection {
+                                dreamvm_term::RegionSetPersistentMapPairRejection::Allocation => {
+                                    GetMapElementsSettlementFailure::Allocation
+                                }
+                                _ => GetMapElementsSettlementFailure::HeapInstall,
+                            })
+                        }
+                    }
+                }
+                GetMapElementsSettlementAction::Service { allocation_retry } => {
+                    Ok(Ok(GetMapElementsOpcodeProgress::Service {
+                        allocation_retry,
+                    }))
+                }
+                GetMapElementsSettlementAction::NeedResidentSemanticRoot { admission } => {
+                    Ok(Ok(GetMapElementsOpcodeProgress::NeedResidentSemanticRoot {
+                        admission,
+                    }))
+                }
+                GetMapElementsSettlementAction::Missing => {
+                    Ok(Ok(GetMapElementsOpcodeProgress::Missing))
+                }
+                _ => unreachable!("the original GetMapElements opcode cannot produce a BIF action"),
+            }
+        });
+        match progress {
+            Ok(Err(results)) => Ok(self
+                .process
+                .finish_get_map_elements_settlement(request, results)),
+            Ok(Ok(progress)) => {
+                request.prepared_progress = Some(Ok(progress));
+                Err(request)
+            }
+            Err(failure) => {
+                request.prepared_progress = Some(Err(failure));
+                Err(request)
+            }
+        }
+    }
+
     /// Opcode helper for [`Instruction::GetMapElements`].
     #[allow(clippy::ptr_arg)]
     fn op_get_map_elements(
@@ -85928,6 +86091,7 @@ mod tests {
             result_complete: false,
         });
         let request = GetMapElementsSettlementRequest {
+            prepared_progress: None,
             generation,
             resume_ip: 0,
             owner: dispatch,

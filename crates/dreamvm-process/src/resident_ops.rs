@@ -1432,6 +1432,27 @@ trait CurrentProcessHeapBackend {
         dreamvm_gc::ProcessRegionTermTailBuildFailure<dreamvm_atom_table::AtomTableError>,
     >;
 
+    #[allow(
+        clippy::type_complexity,
+        clippy::result_large_err,
+        reason = "the original selection remains owned on miss and refusal"
+    )]
+    fn try_install_resident_get_map_elements_selection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        selection: dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+    ) -> Result<
+        Result<
+            dreamvm_gc::ProcessBuiltTermCohort,
+            dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        >,
+        (
+            dreamvm_term::PreparedGetMapElementsSelectionBatch,
+            dreamvm_term::RegionSetPersistentMapPairFailure<core::convert::Infallible>,
+        ),
+    >;
+
     fn nil(&self) -> ExecutionWord;
     fn small_word(&self, value: i64) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError>;
     fn atom_word(
@@ -1869,6 +1890,29 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         self.try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
             atoms.intern(atom.as_str())
         })
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        clippy::result_large_err,
+        reason = "the original selection remains owned on miss and refusal"
+    )]
+    fn try_install_resident_get_map_elements_selection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        selection: dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+    ) -> Result<
+        Result<
+            dreamvm_gc::ProcessBuiltTermCohort,
+            dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        >,
+        (
+            dreamvm_term::PreparedGetMapElementsSelectionBatch,
+            dreamvm_term::RegionSetPersistentMapPairFailure<core::convert::Infallible>,
+        ),
+    > {
+        self.try_install_resident_get_map_elements_selection(lease, selection, capability)
     }
 
     fn nil(&self) -> ExecutionWord {
@@ -2719,6 +2763,36 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap
             .borrow_mut()
             .try_stateless_term_tail_build(lease, plan, pins, atoms)
+    }
+
+    /// Resolve one original resident map selection without moving its source.
+    /// A miss or refusal returns that same selection to its owning transaction.
+    /// # Errors
+    /// Returns the canonical activation, pin or allocation refusal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        clippy::result_large_err,
+        reason = "the original selection remains owned on miss and refusal"
+    )]
+    pub fn try_install_resident_get_map_elements_selection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        selection: dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+    ) -> Result<
+        Result<
+            dreamvm_gc::ProcessBuiltTermCohort,
+            dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        >,
+        (
+            dreamvm_term::PreparedGetMapElementsSelectionBatch,
+            dreamvm_term::RegionSetPersistentMapPairFailure<core::convert::Infallible>,
+        ),
+    > {
+        self.heap
+            .borrow_mut()
+            .try_install_resident_get_map_elements_selection(lease, selection, capability)
     }
 
     /// Bind one exact process term scope for this run slice.

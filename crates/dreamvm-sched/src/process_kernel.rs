@@ -32093,14 +32093,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        request: dreamvm_interp::GetMapElementsSettlementRequest,
+        mut request: dreamvm_interp::GetMapElementsSettlementRequest,
     ) -> RunningGetMapElementsSettlement {
         use dreamvm_gc::ProcessRegionPersistentMapPairFailure as InstallFailure;
         use dreamvm_interp::{
             GetMapElementsSettlementAction as Action, GetMapElementsSettlementFailure as Failure,
         };
 
-        let action = {
+        let action = if let Some(progress) = request.take_prepared_opcode_progress() {
+            progress
+        } else {
             let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
             let lease = self.context.state.term_domain_lease();
             task.interp

@@ -2331,6 +2331,15 @@ map and accumulator identities, ready entry, direction, cursor and admission
 state validate before projection. The existing result partition still commits
 the accumulator and snapshot progress together after the heap result commits.
 
+Ordinary GetMapElements drives one original bounded semantic slice inside its
+Dispatcher term lender. A resident fitting selection publishes the current
+pair through the existing destination partition; later pairs and missing keys
+retain the original per-pair IP, opcode debit and failure schedule. A moving
+selection stays in its original inventoried holder. Service, semantic child
+admission and refusal hand off their already-produced source-free progress with
+the original request, so scheduler settlement does not repeat work or debit.
+Other map-query BIFs retain their existing owning settlement.
+
 GetMapElements semantic descendant admission lends its original retained role
 and exact nil tail slot only after rechecking the current request owner,
 generation, IP, pending need and holder admission. Projection failure restores

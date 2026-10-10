@@ -2648,3 +2648,9 @@ without opening a heap inventory. It freshly checks the original Inbox candidate
 and uses the same prepared removal proof and commit as owning settlement. Active
 sequential tokens, candidate trace tokens and armed receive timers retain the
 original owning path. A miss mutates no candidate or timeout state.
+
+The original ProcessTermContext lender can resolve a completed resident map
+selection through the canonical nonmoving GC installer. The returned cohort
+remains opaque until the interpreter publishes its preadmitted destination;
+miss and refusal retain the exact selection. This delegation grants no moving
+heap access, replacement root inventory or additional source ownership.

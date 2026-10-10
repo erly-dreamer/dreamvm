@@ -6382,3 +6382,9 @@ and heap borrowers before dropping that control, catches retirement panic in
 the existing incident path, and only then resumes bytecode or settles failure.
 Yield and parked external callers transfer their existing control without
 retirement. No provider destructor is treated as harmless under an active loan.
+
+GetMapElements settlement consumes progress already produced inside the
+original Dispatcher lender when present. It resumes neither the semantic slice
+nor its work charge twice. Selection pins remain in the original interpreter
+holder until the canonical resident or complete-root moving installer consumes
+them; semantic child admission retains its original source-free receipt.
