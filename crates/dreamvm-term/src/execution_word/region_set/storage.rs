@@ -71959,7 +71959,7 @@ mod tests {
                 make_plan(),
                 RegionSetFragmentInstallVHeapBase::default(),
             )
-            .unwrap()
+            .unwrap_or_else(|(_, rejection)| panic!("float append refusal: {rejection:?}"))
             .err()
             .expect("an empty owner cannot append the compound float");
         assert_eq!(owner_projection_state(&owner), before);
@@ -71984,7 +71984,7 @@ mod tests {
                 plan,
                 RegionSetFragmentInstallVHeapBase::default(),
             )
-            .unwrap()
+            .unwrap_or_else(|(_, rejection)| panic!("reserved float refusal: {rejection:?}"))
             .ok()
             .expect("reserved float and tuple must append");
         assert!(commit.rewritten_existing_roots.is_none());
