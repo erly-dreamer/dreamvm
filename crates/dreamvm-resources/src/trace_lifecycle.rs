@@ -668,7 +668,7 @@ impl TraceLifecyclePermit {
     /// The closure may allocate no storage, retire no source, acquire no new
     /// admission, invoke no callback, and wait for no future or control ACK.
     pub fn with_publication<R>(&self, publish: impl FnOnce() -> R) -> Option<R> {
-        let state = self
+        let _state = self
             .owner
             .state
             .lock()
