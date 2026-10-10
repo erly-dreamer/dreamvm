@@ -125,6 +125,46 @@ refusals preserve the interpreter's lease without entering generated code.
 
 ### Opening and performance acceptance
 
+#### Generated external caller continuation
+
+Select the next coverage boundary as a complete generated scalar caller across
+ordinary external dispatch and return. The first consumer is the committed
+`jit_callext_native_a:hot/1` fixture. Its normal calls and final tail call must
+retain their original interpreter semantics. This decision authorizes the
+bounded implementation; it does not qualify a new running product or gain.
+
+Use the existing before-instruction Deopt publication at an independently
+qualified external-call packet action. Deopt still means reconstruct and
+execute the original bytecode instruction. No new numeric exit, imported
+machine call or fused cross-module authority is selected. The packet binds
+the actual import MFA and arity, source, initialized slots, paid debit and
+normal-call successor. Its complete canonical encoding and fingerprint must
+include that action; an existing digest cannot stand in for the extension.
+
+The interpreter resolves the actual callee and commits its ordinary owner,
+return frame or tail repair. A normal call may attach inert caller control to
+that exact committed return frame. All current and parent terms reconstruct
+into the canonical interpreter inventory before executable banks retire. The
+attachment retains only control, exact binding and successor qualification,
+never hidden pre-call X values or another root inventory. An active native
+callee and its parked caller have distinct move-only control custody under
+the same process and generation authorities.
+
+After the ordinary Return debit, poll, owner and Y restoration, consuming the
+actual frame attachment may nominate a fresh native resume at the certified
+successor. Resume reads actual X0 and restored live Y. It must not resurrect
+X registers clobbered by the callee. Unproved successor initialization refuses.
+Successful tail dispatch retires caller control without a return attachment.
+Exception unwind retires control with its original frame. Interruption,
+incompatible values and admission refusal continue at the committed bytecode
+position without undoing the return or charging a completed debit again.
+
+Acceptance requires real normal and tail calls, return and exception unwind,
+overflow and noninteger fallback, interruption, storage refusal, purge and
+generation retirement, complete root and whole-owner custody, and measured
+external-call recovery. The existing leaf nomination proof does not satisfy
+this caller boundary.
+
 The replacement invocation feature is `execution-word-jit` in its owning
 backend crate. It inherits no activation evidence from `unsafe-jit` or the
 retired product. New invocation unsafe stays confined to its private audited
