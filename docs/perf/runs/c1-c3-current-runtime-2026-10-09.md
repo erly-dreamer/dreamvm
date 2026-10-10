@@ -2427,3 +2427,13 @@ force. The new compiler failure blocks acceptance despite the narrow laws;
 trace the lexical producer and dispatch continuation before combining another
 change. External command and compiler records use
 `lexical-map-update-bounded-`.
+
+The unchanged one-round compiler reproduction fails again. Error-only
+qualification diagnostics locate the later fault at opcode nomination:
+an original lookup holder still names instruction 541 while execution
+reaches another lookup at instruction 517, with no prepared selection.
+This excludes candidate comparison or final publication as the immediate
+stale-request origin. Identify the control continuation that changes
+instruction position while that holder remains live; do not relax its
+qualification. The separately committed yielding map-construction correction
+is isolated from this reproduction and remains unintegrated.
