@@ -2776,7 +2776,7 @@ impl<'scope> ProcessTermContext<'scope> {
         reason = "the original selection remains owned on miss and refusal"
     )]
     pub fn try_install_resident_get_map_elements_selection(
-        &mut self,
+        &self,
         lease: &SchedulerTermLease,
         selection: dreamvm_term::PreparedGetMapElementsSelectionBatch,
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
