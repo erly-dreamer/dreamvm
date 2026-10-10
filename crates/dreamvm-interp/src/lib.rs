@@ -57134,6 +57134,509 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 // Dispatch returns move-only scheduler handoffs through InterpError; preserve
 // those inline after effects and when allocation admission is refused.
 #[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
+fn shared_selected_semantic_pair<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &ActivatedExecutionModule,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    context: &mut ProcessBifLexicalSemantics<'_>,
+    lease: &SchedulerTermLease,
+    left_coordinate: &Operand,
+    resident_left: Option<ProcessWord>,
+    right_coordinate: &Operand,
+    resident_right: Option<ProcessWord>,
+    ip: usize,
+    fcalls: &mut i32,
+    purpose: PreparedLexicalSemanticPurpose,
+) -> Result<PreparedLexicalSemanticResult, InterpError> {
+    const SEMANTIC_SLICE_WORK: usize = 64;
+    context
+        .workspace
+        .begin_instruction_barrier(ip, purpose)
+        .map_err(InterpError::LexicalSemanticFailure)?;
+
+    match context.workspace.try_reserve_pair_capacity(1, 0) {
+        Ok(()) => {}
+        Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+            return Err(InterpError::LexicalSemanticService {
+                resume_ip: ip,
+                allocation_retry: true,
+            });
+        }
+        Err(rejection) => {
+            context.workspace.finish_instruction_barrier();
+            return Err(InterpError::LexicalSemanticFailure(rejection));
+        }
+    }
+
+    if context.workspace.pending_pair_capacity().is_some() {
+        match context.workspace.try_reserve_pending_pair_capacity() {
+            Ok(()) => {}
+            Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                return Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry: true,
+                });
+            }
+            Err(rejection) => {
+                context.workspace.finish_instruction_barrier();
+                return Err(InterpError::LexicalSemanticFailure(rejection));
+            }
+        }
+    }
+
+    if *context.read_used_this_lease {
+        return Err(InterpError::LexicalSemanticService {
+            resume_ip: ip,
+            allocation_retry: false,
+        });
+    }
+
+    let left = match resident_left {
+        Some(left) => LexicalSemanticOperand::Resident(left),
+        None => match resolve_lexical_semantic_operand(left_coordinate, process, module) {
+            Ok(left) => left,
+            Err(rejection) => {
+                context.workspace.finish_instruction_barrier();
+                return Err(rejection);
+            }
+        },
+    };
+    let right = match resident_right {
+        Some(right) => LexicalSemanticOperand::Resident(right),
+        None => match resolve_lexical_semantic_operand(right_coordinate, process, module) {
+            Ok(right) => right,
+            Err(rejection) => {
+                context.workspace.finish_instruction_barrier();
+                return Err(rejection);
+            }
+        },
+    };
+    let capability = module.lexical_semantic_capability();
+    let work_budget = usize::try_from((*fcalls).max(1))
+        .unwrap_or(1)
+        .min(SEMANTIC_SLICE_WORK);
+    *context.read_used_this_lease = true;
+    let resident_left = match left {
+        LexicalSemanticOperand::Resident(word) => Some(word),
+        LexicalSemanticOperand::Activated(_) => None,
+    };
+    let resident_right = match right {
+        LexicalSemanticOperand::Resident(word) => Some(word),
+        LexicalSemanticOperand::Activated(_) => None,
+    };
+    if resident_left.is_some() || resident_right.is_some() {
+        let (left_role, right_role) =
+            match process.prepare_resident_lexical_pair(ip, purpose, resident_left, resident_right)
+            {
+                Ok(roles) => roles,
+                Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                    return Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: true,
+                    });
+                }
+                Err(rejection) => {
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    return Err(InterpError::LexicalSemanticFailure(rejection));
+                }
+            };
+        let progress = start_or_resume_rooted_lexical_semantic_operands(
+            terms,
+            lease,
+            &mut process.resident_lexical_semantic,
+            ip,
+            &capability,
+            purpose,
+            &left,
+            left_role,
+            &right,
+            right_role,
+            work_budget,
+        )
+        .inspect_err(|_error| {
+            process.finish_resident_lexical_semantic();
+        })?;
+        return match progress {
+            Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry: false,
+                })
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                work_charged,
+                ..
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                    process
+                        .resident_lexical_semantic
+                        .semantics
+                        .try_reserve_pending_pair_capacity(),
+                    ip,
+                ) {
+                    Ok(allocation_retry) => allocation_retry,
+                    Err(error) => {
+                        process.finish_resident_lexical_semantic();
+                        if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                            context.workspace.finish_instruction_barrier();
+                        }
+                        return Err(error);
+                    }
+                };
+                Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry,
+                })
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                work_charged,
+                ..
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                    process
+                        .resident_lexical_semantic
+                        .semantics
+                        .try_reserve_pending_binding_capacity(),
+                    ip,
+                ) {
+                    Ok(allocation_retry) => allocation_retry,
+                    Err(error) => {
+                        process.finish_resident_lexical_semantic();
+                        if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                            context.workspace.finish_instruction_barrier();
+                        }
+                        return Err(error);
+                    }
+                };
+                Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry,
+                })
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                work_charged,
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                    process
+                        .resident_lexical_semantic
+                        .semantics
+                        .try_reserve_pending_resident_identity_capacity(),
+                    ip,
+                ) {
+                    Ok(allocation_retry) => allocation_retry,
+                    Err(error) => {
+                        process.finish_resident_lexical_semantic();
+                        if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                            context.workspace.finish_instruction_barrier();
+                        }
+                        return Err(error);
+                    }
+                };
+                Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry,
+                })
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                work_charged,
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                    process
+                        .resident_lexical_semantic
+                        .semantics
+                        .try_reserve_pending_hybrid_schedule_capacity(),
+                    ip,
+                ) {
+                    Ok(allocation_retry) => allocation_retry,
+                    Err(error) => {
+                        process.finish_resident_lexical_semantic();
+                        if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                            context.workspace.finish_instruction_barrier();
+                        }
+                        return Err(error);
+                    }
+                };
+                Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry,
+                })
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                let admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
+                    Ok(admission) => admission,
+                    Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                        return Err(InterpError::LexicalSemanticService {
+                            resume_ip: ip,
+                            allocation_retry: true,
+                        });
+                    }
+                    Err(rejection) => {
+                        process.finish_resident_lexical_semantic();
+                        context.workspace.finish_instruction_barrier();
+                        return Err(InterpError::LexicalSemanticFailure(rejection));
+                    }
+                };
+                Err(InterpError::LexicalSemanticRootRequested {
+                    resume_ip: ip,
+                    admission,
+                })
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                work_charged,
+                duplicate_role,
+                canonical_role,
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                let holder = &mut process.resident_lexical_semantic;
+                if duplicate_role.checked_add(1) != Some(holder.roots.len())
+                    || canonical_role >= duplicate_role
+                    || holder.semantic_root_admission.is_some()
+                {
+                    holder.clear();
+                    return Err(InterpError::LexicalSemanticFailure(
+                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                    ));
+                }
+                holder.roots.pop();
+                Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry: false,
+                })
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
+                work_charged,
+                equal,
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                process.finish_resident_lexical_semantic();
+                context.workspace.finish_instruction_barrier();
+                release_completed_lexical_semantic_read(
+                    &process.resident_lexical_semantic,
+                    context,
+                    *fcalls,
+                );
+                Ok(PreparedLexicalSemanticResult::Equality(equal))
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                work_charged,
+                order,
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                process.finish_resident_lexical_semantic();
+                context.workspace.finish_instruction_barrier();
+                release_completed_lexical_semantic_read(
+                    &process.resident_lexical_semantic,
+                    context,
+                    *fcalls,
+                );
+                Ok(PreparedLexicalSemanticResult::Ordering(order))
+            }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                work_charged,
+                selected,
+            }) => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                process.finish_resident_lexical_semantic();
+                Ok(PreparedLexicalSemanticResult::Membership(selected))
+            }
+            Ok(
+                PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. },
+            ) => {
+                process.finish_resident_lexical_semantic();
+                Err(InterpError::LexicalSemanticFailure(
+                    PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                ))
+            }
+            Err(failure) => {
+                charge_lexical_semantic_work(fcalls, failure.work_charged);
+                let rejection = match failure.rejection {
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(rejection) => {
+                        map_map_update_semantic_plan_rejection_to_lexical(rejection)
+                    }
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                        rejection,
+                    ) => rejection,
+                };
+                process.finish_resident_lexical_semantic();
+                match rejection {
+                    PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
+                    | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
+                        Err(InterpError::LexicalSemanticService {
+                            resume_ip: ip,
+                            allocation_retry: false,
+                        })
+                    }
+                    rejection => {
+                        context.workspace.finish_instruction_barrier();
+                        Err(InterpError::LexicalSemanticFailure(rejection))
+                    }
+                }
+            }
+        };
+    }
+    let attempt = match start_or_resume_lexical_semantic_operands(
+        terms,
+        context.workspace,
+        &capability,
+        purpose,
+        &left,
+        &right,
+        work_budget,
+    ) {
+        Ok(attempt) => attempt,
+        Err(rejection) => {
+            context.workspace.finish_instruction_barrier();
+            return Err(rejection);
+        }
+    };
+    match attempt {
+        Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged }) => {
+            charge_lexical_semantic_work(fcalls, work_charged);
+            Err(InterpError::LexicalSemanticService {
+                resume_ip: ip,
+                allocation_retry: false,
+            })
+        }
+        Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+            work_charged,
+            required_tasks: _,
+            required_seen: _,
+        }) => {
+            charge_lexical_semantic_work(fcalls, work_charged);
+            let allocation_retry = match context.workspace.try_reserve_pending_pair_capacity() {
+                Ok(()) => false,
+                Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => true,
+                Err(rejection) => {
+                    context.workspace.finish_instruction_barrier();
+                    return Err(InterpError::LexicalSemanticFailure(rejection));
+                }
+            };
+            Err(InterpError::LexicalSemanticService {
+                resume_ip: ip,
+                allocation_retry,
+            })
+        }
+        Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+            work_charged,
+            result,
+        }) => {
+            charge_lexical_semantic_work(fcalls, work_charged);
+            if !matches!(
+                purpose,
+                PreparedLexicalSemanticPurpose::MapMembership
+                    | PreparedLexicalSemanticPurpose::GetMapElements
+            ) {
+                context.workspace.finish_instruction_barrier();
+            }
+            release_completed_lexical_semantic_read(
+                &process.resident_lexical_semantic,
+                context,
+                *fcalls,
+            );
+            Ok(result)
+        }
+        Err(failure) => {
+            charge_lexical_semantic_work(fcalls, failure.work_charged);
+            match failure.rejection {
+                PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
+                | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: false,
+                    })
+                }
+                rejection => {
+                    context.workspace.finish_instruction_barrier();
+                    Err(InterpError::LexicalSemanticFailure(rejection))
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::result_large_err, reason = "original lexical inputs and move-only pending custody remain explicit")]
+fn shared_selected_equality<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &ActivatedExecutionModule,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    context: &mut ProcessBifLexicalSemantics<'_>,
+    lease: &SchedulerTermLease,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+    left: &Operand,
+    right: &Operand,
+    ip: usize,
+    fcalls: &mut i32,
+    purpose: PreparedLexicalSemanticPurpose,
+) -> Result<bool, InterpError> {
+    if purpose == PreparedLexicalSemanticPurpose::ExactEquality {
+        let holder = &process.resident_lexical_semantic;
+        let clear = holder.identity.is_none()
+            && holder.roots.is_empty()
+            && holder.semantic_root_admission.is_none()
+            && holder.semantics.is_clear()
+            && context.workspace.is_clear()
+            && !context.workspace.has_instruction_barrier();
+        let same_vm = module.belongs_to_vm(identity_domain);
+        if clear && same_vm {
+            let left = with_lexical_operand(left, process, module, terms, |term| {
+                term.exact_immediate()
+                    .map_err(|_| InterpError::MalformedLexicalOperand)
+            })?;
+            let right = with_lexical_operand(right, process, module, terms, |term| {
+                term.exact_immediate()
+                    .map_err(|_| InterpError::MalformedLexicalOperand)
+            })?;
+            let equal = match (&left, &right) {
+                (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => {
+                    Some(left == right)
+                }
+                (
+                    LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
+                    LexicalExactProbe::OtherClass(class),
+                )
+                | (
+                    LexicalExactProbe::OtherClass(class),
+                    LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
+                ) if *class != LexicalTermClass::Atom => Some(false),
+                (
+                    LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
+                    LexicalExactProbe::OtherClass(class),
+                )
+                | (
+                    LexicalExactProbe::OtherClass(class),
+                    LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
+                ) if *class != LexicalTermClass::Nil => Some(false),
+                _ => None,
+            };
+            if let Some(equal) = equal {
+                return Ok(equal);
+            }
+        }
+    }
+    match shared_selected_semantic_pair(
+        process, module, terms, context, lease, left, None, right, None, ip, fcalls, purpose,
+    )? {
+        PreparedLexicalSemanticResult::Equality(equal) => Ok(equal),
+        _ => Err(InterpError::LexicalSemanticFailure(
+            PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+        )),
+    }
+}
+
+#[allow(clippy::result_large_err)]
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Create a new dispatcher for one scheduler slot.
     ///
@@ -59785,530 +60288,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     #[allow(clippy::too_many_arguments)]
     fn selected_semantic_pair_with_resident_operands(
-        &mut self,
-        left_coordinate: &Operand,
-        resident_left: Option<ProcessWord>,
-        right_coordinate: &Operand,
-        resident_right: Option<ProcessWord>,
-        ip: usize,
-        fcalls: &mut i32,
-        purpose: PreparedLexicalSemanticPurpose,
+        &mut self, left_coordinate: &Operand, resident_left: Option<ProcessWord>,
+        right_coordinate: &Operand, resident_right: Option<ProcessWord>,
+        ip: usize, fcalls: &mut i32, purpose: PreparedLexicalSemanticPurpose,
     ) -> Result<PreparedLexicalSemanticResult, InterpError> {
-        const SEMANTIC_SLICE_WORK: usize = 64;
-
-        let Self {
-            process,
-            cur_module,
-            proc_ctx,
-            ..
-        } = self;
-        let proc_ctx = proc_ctx
-            .as_deref_mut()
-            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
-        let terms = proc_ctx
-            .term_context
-            .ok_or(InterpError::MissingLexicalTermLender)?;
-        let context = proc_ctx
-            .lexical_semantics
-            .as_mut()
-            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
-        context
-            .workspace
-            .begin_instruction_barrier(ip, purpose)
-            .map_err(InterpError::LexicalSemanticFailure)?;
-
-        match context.workspace.try_reserve_pair_capacity(1, 0) {
-            Ok(()) => {}
-            Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
-                return Err(InterpError::LexicalSemanticService {
-                    resume_ip: ip,
-                    allocation_retry: true,
-                });
-            }
-            Err(rejection) => {
-                context.workspace.finish_instruction_barrier();
-                return Err(InterpError::LexicalSemanticFailure(rejection));
-            }
-        }
-
-        if context.workspace.pending_pair_capacity().is_some() {
-            match context.workspace.try_reserve_pending_pair_capacity() {
-                Ok(()) => {}
-                Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
-                    return Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry: true,
-                    });
-                }
-                Err(rejection) => {
-                    context.workspace.finish_instruction_barrier();
-                    return Err(InterpError::LexicalSemanticFailure(rejection));
-                }
-            }
-        }
-
-        if *context.read_used_this_lease {
-            return Err(InterpError::LexicalSemanticService {
-                resume_ip: ip,
-                allocation_retry: false,
-            });
-        }
-
-        let module = cur_module.activated_module();
-        let left = match resident_left {
-            Some(left) => LexicalSemanticOperand::Resident(left),
-            None => match resolve_lexical_semantic_operand(left_coordinate, process, module) {
-                Ok(left) => left,
-                Err(rejection) => {
-                    context.workspace.finish_instruction_barrier();
-                    return Err(rejection);
-                }
-            },
-        };
-        let right = match resident_right {
-            Some(right) => LexicalSemanticOperand::Resident(right),
-            None => match resolve_lexical_semantic_operand(right_coordinate, process, module) {
-                Ok(right) => right,
-                Err(rejection) => {
-                    context.workspace.finish_instruction_barrier();
-                    return Err(rejection);
-                }
-            },
-        };
-        let capability = module.lexical_semantic_capability();
-        let work_budget = usize::try_from((*fcalls).max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
-        *context.read_used_this_lease = true;
-        let resident_left = match left {
-            LexicalSemanticOperand::Resident(word) => Some(word),
-            LexicalSemanticOperand::Activated(_) => None,
-        };
-        let resident_right = match right {
-            LexicalSemanticOperand::Resident(word) => Some(word),
-            LexicalSemanticOperand::Activated(_) => None,
-        };
-        if resident_left.is_some() || resident_right.is_some() {
-            let (left_role, right_role) = match process.prepare_resident_lexical_pair(
-                ip,
-                purpose,
-                resident_left,
-                resident_right,
-            ) {
-                Ok(roles) => roles,
-                Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
-                    return Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry: true,
-                    });
-                }
-                Err(rejection) => {
-                    process.finish_resident_lexical_semantic();
-                    context.workspace.finish_instruction_barrier();
-                    return Err(InterpError::LexicalSemanticFailure(rejection));
-                }
-            };
-            let progress = proc_ctx
-                .resident_ops
-                .with_term_domain_lease(|lease| {
-                    start_or_resume_rooted_lexical_semantic_operands(
-                        terms,
-                        lease,
-                        &mut process.resident_lexical_semantic,
-                        ip,
-                        &capability,
-                        purpose,
-                        &left,
-                        left_role,
-                        &right,
-                        right_role,
-                        work_budget,
-                    )
-                })
-                .inspect_err(|_error| {
-                    process.finish_resident_lexical_semantic();
-                })?;
-            return match progress {
-                Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry: false,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
-                    work_charged,
-                    ..
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
-                        process
-                            .resident_lexical_semantic
-                            .semantics
-                            .try_reserve_pending_pair_capacity(),
-                        ip,
-                    ) {
-                        Ok(allocation_retry) => allocation_retry,
-                        Err(error) => {
-                            process.finish_resident_lexical_semantic();
-                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
-                                context.workspace.finish_instruction_barrier();
-                            }
-                            return Err(error);
-                        }
-                    };
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                    work_charged,
-                    ..
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
-                        process
-                            .resident_lexical_semantic
-                            .semantics
-                            .try_reserve_pending_binding_capacity(),
-                        ip,
-                    ) {
-                        Ok(allocation_retry) => allocation_retry,
-                        Err(error) => {
-                            process.finish_resident_lexical_semantic();
-                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
-                                context.workspace.finish_instruction_barrier();
-                            }
-                            return Err(error);
-                        }
-                    };
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
-                    work_charged,
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
-                        process
-                            .resident_lexical_semantic
-                            .semantics
-                            .try_reserve_pending_resident_identity_capacity(),
-                        ip,
-                    ) {
-                        Ok(allocation_retry) => allocation_retry,
-                        Err(error) => {
-                            process.finish_resident_lexical_semantic();
-                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
-                                context.workspace.finish_instruction_barrier();
-                            }
-                            return Err(error);
-                        }
-                    };
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
-                    work_charged,
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
-                        process
-                            .resident_lexical_semantic
-                            .semantics
-                            .try_reserve_pending_hybrid_schedule_capacity(),
-                        ip,
-                    ) {
-                        Ok(allocation_retry) => allocation_retry,
-                        Err(error) => {
-                            process.finish_resident_lexical_semantic();
-                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
-                                context.workspace.finish_instruction_barrier();
-                            }
-                            return Err(error);
-                        }
-                    };
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
-                    work_charged,
-                    need,
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    let admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
-                        Ok(admission) => admission,
-                        Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
-                            return Err(InterpError::LexicalSemanticService {
-                                resume_ip: ip,
-                                allocation_retry: true,
-                            });
-                        }
-                        Err(rejection) => {
-                            process.finish_resident_lexical_semantic();
-                            context.workspace.finish_instruction_barrier();
-                            return Err(InterpError::LexicalSemanticFailure(rejection));
-                        }
-                    };
-                    Err(InterpError::LexicalSemanticRootRequested {
-                        resume_ip: ip,
-                        admission,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
-                    work_charged,
-                    duplicate_role,
-                    canonical_role,
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    let holder = &mut process.resident_lexical_semantic;
-                    if duplicate_role.checked_add(1) != Some(holder.roots.len())
-                        || canonical_role >= duplicate_role
-                        || holder.semantic_root_admission.is_some()
-                    {
-                        holder.clear();
-                        return Err(InterpError::LexicalSemanticFailure(
-                            PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-                        ));
-                    }
-                    holder.roots.pop();
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: ip,
-                        allocation_retry: false,
-                    })
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
-                    work_charged,
-                    equal,
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    process.finish_resident_lexical_semantic();
-                    context.workspace.finish_instruction_barrier();
-                    release_completed_lexical_semantic_read(
-                        &process.resident_lexical_semantic,
-                        context,
-                        *fcalls,
-                    );
-                    Ok(PreparedLexicalSemanticResult::Equality(equal))
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
-                    work_charged,
-                    order,
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    process.finish_resident_lexical_semantic();
-                    context.workspace.finish_instruction_barrier();
-                    release_completed_lexical_semantic_read(
-                        &process.resident_lexical_semantic,
-                        context,
-                        *fcalls,
-                    );
-                    Ok(PreparedLexicalSemanticResult::Ordering(order))
-                }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                    work_charged,
-                    selected,
-                }) => {
-                    charge_lexical_semantic_work(fcalls, work_charged);
-                    process.finish_resident_lexical_semantic();
-                    Ok(PreparedLexicalSemanticResult::Membership(selected))
-                }
-                Ok(
-                    PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
-                    | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
-                    | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. },
-                ) => {
-                    process.finish_resident_lexical_semantic();
-                    Err(InterpError::LexicalSemanticFailure(
-                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-                    ))
-                }
-                Err(failure) => {
-                    charge_lexical_semantic_work(fcalls, failure.work_charged);
-                    let rejection = match failure.rejection {
-                        dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(
-                            rejection,
-                        ) => map_map_update_semantic_plan_rejection_to_lexical(rejection),
-                        dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Semantic(
-                            rejection,
-                        ) => rejection,
-                    };
-                    process.finish_resident_lexical_semantic();
-                    match rejection {
-                        PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
-                        | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
-                            Err(InterpError::LexicalSemanticService {
-                                resume_ip: ip,
-                                allocation_retry: false,
-                            })
-                        }
-                        rejection => {
-                            context.workspace.finish_instruction_barrier();
-                            Err(InterpError::LexicalSemanticFailure(rejection))
-                        }
-                    }
-                }
-            };
-        }
-        let attempt = match start_or_resume_lexical_semantic_operands(
-            terms,
-            context.workspace,
-            &capability,
-            purpose,
-            &left,
-            &right,
-            work_budget,
-        ) {
-            Ok(attempt) => attempt,
-            Err(rejection) => {
-                context.workspace.finish_instruction_barrier();
-                return Err(rejection);
-            }
-        };
-        match attempt {
-            Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
-                Err(InterpError::LexicalSemanticService {
-                    resume_ip: ip,
-                    allocation_retry: false,
-                })
-            }
-            Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
-                work_charged,
-                required_tasks: _,
-                required_seen: _,
-            }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
-                let allocation_retry = match context.workspace.try_reserve_pending_pair_capacity() {
-                    Ok(()) => false,
-                    Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => true,
-                    Err(rejection) => {
-                        context.workspace.finish_instruction_barrier();
-                        return Err(InterpError::LexicalSemanticFailure(rejection));
-                    }
-                };
-                Err(InterpError::LexicalSemanticService {
-                    resume_ip: ip,
-                    allocation_retry,
-                })
-            }
-            Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
-                work_charged,
-                result,
-            }) => {
-                charge_lexical_semantic_work(fcalls, work_charged);
-                if !matches!(
-                    purpose,
-                    PreparedLexicalSemanticPurpose::MapMembership
-                        | PreparedLexicalSemanticPurpose::GetMapElements
-                ) {
-                    context.workspace.finish_instruction_barrier();
-                }
-                release_completed_lexical_semantic_read(
-                    &process.resident_lexical_semantic,
-                    context,
-                    *fcalls,
-                );
-                Ok(result)
-            }
-            Err(failure) => {
-                charge_lexical_semantic_work(fcalls, failure.work_charged);
-                match failure.rejection {
-                    PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
-                    | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
-                        Err(InterpError::LexicalSemanticService {
-                            resume_ip: ip,
-                            allocation_retry: false,
-                        })
-                    }
-                    rejection => {
-                        context.workspace.finish_instruction_barrier();
-                        Err(InterpError::LexicalSemanticFailure(rejection))
-                    }
-                }
-            }
-        }
+        let Self { process, cur_module, proc_ctx, .. } = self;
+        let proc_ctx = proc_ctx.as_deref_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        let terms = proc_ctx.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
+        let context = proc_ctx.lexical_semantics.as_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        proc_ctx.resident_ops.with_term_domain_lease(|lease| {
+            shared_selected_semantic_pair(process, cur_module.activated_module(), terms, context, lease,
+                left_coordinate, resident_left, right_coordinate, resident_right, ip, fcalls, purpose)
+        })
     }
 
     fn selected_equality(
-        &mut self,
-        left: &Operand,
-        right: &Operand,
-        ip: usize,
-        fcalls: &mut i32,
+        &mut self, left: &Operand, right: &Operand, ip: usize, fcalls: &mut i32,
         purpose: PreparedLexicalSemanticPurpose,
     ) -> Result<bool, InterpError> {
-        if purpose == PreparedLexicalSemanticPurpose::ExactEquality {
-            let holder = &self.process.resident_lexical_semantic;
-            let clear = holder.identity.is_none()
-                && holder.roots.is_empty()
-                && holder.semantic_root_admission.is_none()
-                && holder.semantics.is_clear()
-                && self
-                    .proc_ctx
-                    .as_deref()
-                    .and_then(|ctx| ctx.lexical_semantics.as_ref())
-                    .is_some_and(|ctx| {
-                        ctx.workspace.is_clear() && !ctx.workspace.has_instruction_barrier()
-                    });
-            let same_vm = self.proc_ctx.as_deref().is_some_and(|context| {
-                self.cur_module
-                    .activated_module()
-                    .belongs_to_vm(context.services.identity_domain())
-            });
-            if clear
-                && same_vm
-                && let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
-            {
-                let module = self.cur_module.activated_module();
-                let left = with_lexical_operand(left, self.process, module, terms, |term| {
-                    term.exact_immediate()
-                        .map_err(|_| InterpError::MalformedLexicalOperand)
-                })?;
-                let right = with_lexical_operand(right, self.process, module, terms, |term| {
-                    term.exact_immediate()
-                        .map_err(|_| InterpError::MalformedLexicalOperand)
-                })?;
-                let equal = match (&left, &right) {
-                    (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => {
-                        Some(left == right)
-                    }
-                    (
-                        LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
-                        LexicalExactProbe::OtherClass(class),
-                    )
-                    | (
-                        LexicalExactProbe::OtherClass(class),
-                        LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
-                    ) if *class != LexicalTermClass::Atom => Some(false),
-                    (
-                        LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
-                        LexicalExactProbe::OtherClass(class),
-                    )
-                    | (
-                        LexicalExactProbe::OtherClass(class),
-                        LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
-                    ) if *class != LexicalTermClass::Nil => Some(false),
-                    _ => None,
-                };
-                if let Some(equal) = equal {
-                    return Ok(equal);
-                }
-            }
-        }
-        match self.selected_semantic_pair(left, right, ip, fcalls, purpose)? {
-            PreparedLexicalSemanticResult::Equality(equal) => Ok(equal),
-            _ => Err(InterpError::LexicalSemanticFailure(
-                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-            )),
-        }
+        let Self { process, cur_module, proc_ctx, .. } = self;
+        let proc_ctx = proc_ctx.as_deref_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        let terms = proc_ctx.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
+        let context = proc_ctx.lexical_semantics.as_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        let domain = proc_ctx.services.identity_domain();
+        proc_ctx.resident_ops.with_term_domain_lease(|lease| {
+            shared_selected_equality(process, cur_module.activated_module(), terms, context, lease, domain, left, right, ip, fcalls, purpose)
+        })
     }
 
     fn selected_arithmetic_order(

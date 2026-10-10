@@ -686,7 +686,8 @@ pub struct NativeTermControlInvocationScope<
     P: SchedulingPolicy,
 > {
     loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
-    workspace: &'services PreparedLexicalSemanticWorkspace,
+    workspace: &'services mut PreparedLexicalSemanticWorkspace,
+    read_used_this_lease: &'services mut bool,
     lease: &'services SchedulerTermLease,
     identity_domain: &'services dreamvm_term::VmIdentityDomain,
     atoms: &'services dreamvm_atom_table::AtomTable,
@@ -703,7 +704,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     /// Refuses a workspace barrier or foreign VM before any effects.
     pub fn new(
         loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
-        workspace: &'services PreparedLexicalSemanticWorkspace,
+        workspace: &'services mut PreparedLexicalSemanticWorkspace,
+        read_used_this_lease: &'services mut bool,
         lease: &'services SchedulerTermLease,
         identity_domain: &'services dreamvm_term::VmIdentityDomain,
         atoms: &'services dreamvm_atom_table::AtomTable,
@@ -725,6 +727,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         Ok(Self {
             loan,
             workspace,
+            read_used_this_lease,
             lease,
             identity_domain,
             atoms,
@@ -890,6 +893,96 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         Ok(None)
     }
 
+    fn consume_exact_guard(
+        &mut self,
+        site: dreamvm_native_statepoint::TermControlSite,
+    ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
+        if let Some(stop) =
+            charge_and_poll_term_site(self.loan.original.process, self.epoch, &site, self.steps)?
+        {
+            return Ok(stop);
+        }
+        let owner = self.loan.original.request.owner.shared_dispatch_borrow();
+        let instruction = self
+            .loan
+            .binding
+            .resolve_instruction(site.source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let (fail, a, b, negate) = match instruction {
+            Instruction::IsEqExact { fail, a, b } => (*fail, a, b, false),
+            Instruction::IsNeExact { fail, a, b } => (*fail, a, b, true),
+            _ => return Ok(NativeTermControlResult::BeforeInstructionDeopt),
+        };
+        let process = &mut *self.loan.original.process;
+        let terms = dreamvm_process::ProcessTermContext::new(self.loan.original.scope);
+        let mut context = ProcessBifLexicalSemantics {
+            workspace: self.workspace,
+            read_used_this_lease: self.read_used_this_lease,
+        };
+        let mut fcalls = process.fcalls;
+        let source_ip = process.ip;
+        let result = shared_selected_equality(
+            process,
+            owner.activated_module(),
+            &terms,
+            &mut context,
+            self.lease,
+            self.identity_domain,
+            a,
+            b,
+            source_ip,
+            &mut fcalls,
+            PreparedLexicalSemanticPurpose::ExactEquality,
+        );
+        process.fcalls = fcalls;
+        let equal = match result {
+            Ok(equal) => equal,
+            Err(error) => return Ok(NativeTermControlResult::Pending(error)),
+        };
+        let passed = equal != negate;
+        let dreamvm_native_statepoint::TermControlFlow::Operation {
+            success, failure, ..
+        } = site.flow
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        if !passed && failure.is_none() {
+            return Ok(NativeTermControlResult::BeforeInstructionDeopt);
+        }
+        let next_ip = if passed {
+            process.ip + 1
+        } else {
+            if fail == Label::NO_FAIL {
+                return Ok(NativeTermControlResult::Pending(
+                    InterpError::GuardFailedNoBranch,
+                ));
+            }
+            match resolve_label(owner.module(), fail) {
+                Ok(ip) => ip,
+                Err(error) => return Ok(NativeTermControlResult::Pending(error)),
+            }
+        };
+        if ![success, failure].into_iter().flatten().any(|ordinal| {
+            self.loan
+                .plan
+                .sites()
+                .get(ordinal as usize)
+                .is_some_and(|next| next.source.offset.index() == next_ip)
+        }) {
+            return Ok(NativeTermControlResult::Pending(
+                InterpError::MalformedLexicalOperand,
+            ));
+        }
+        process.ip = next_ip;
+        process
+            .native_local_call
+            .active
+            .as_mut()
+            .expect("qualified original guard holder")
+            .paid = None;
+        Ok(NativeTermControlResult::Completed { next_ip })
+    }
+
     /// Consume the exact helper obligation and retain every escaping outcome.
     ///
     /// # Errors
@@ -975,17 +1068,29 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 return Ok(step);
             }
             self.steps = self.steps.saturating_add(1);
-            self.loan.consume_site(
-                ordinal,
-                opcode_debit,
-                poll_before_operation,
-                self.steps,
-                self.epoch,
-                self.workspace,
-                self.lease,
-                self.identity_domain,
-                |atom: erly_symbols::Atom| self.atoms.intern(atom.as_str()),
-            )?
+            if matches!(
+                site.flow,
+                dreamvm_native_statepoint::TermControlFlow::Operation {
+                    operation: dreamvm_native_statepoint::TermControlOperation::ExactEqualityGuard,
+                    ..
+                }
+            ) {
+                self.loan
+                    .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
+                self.consume_exact_guard(site)?
+            } else {
+                self.loan.consume_site(
+                    ordinal,
+                    opcode_debit,
+                    poll_before_operation,
+                    self.steps,
+                    self.epoch,
+                    self.workspace,
+                    self.lease,
+                    self.identity_domain,
+                    |atom: erly_symbols::Atom| self.atoms.intern(atom.as_str()),
+                )?
+            }
         };
         let step = match &result {
             NativeTermControlResult::Completed { next_ip } => {
@@ -1021,6 +1126,9 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                         | InterpError::PutTupleConstructionRequested { .. }
                         | InterpError::TupleElementProjectionRequested { .. }
                         | InterpError::OperandMaterializationRequested { .. }
+                        | InterpError::LexicalSemanticService { .. }
+                        | InterpError::LexicalSemanticRootRequested { .. }
+                        | InterpError::LexicalSemanticWorkspaceRequested { .. }
                 ) {
                     NativeTermControlStep::Pending
                 } else {

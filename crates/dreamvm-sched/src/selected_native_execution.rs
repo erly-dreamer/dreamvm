@@ -210,11 +210,13 @@ impl<'store> SelectedNativeRunLease<'store> {
                         dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
                     )
                 })?;
+                let mut lexical_semantic_read_used = false;
                 task.with_optional_lexical_semantic_workspace(|process, workspace, _home| {
                     SelectedNativeRunScope::new(
                         process,
                         &mut heap,
-                        workspace.as_deref(),
+                        workspace,
+                        &mut lexical_semantic_read_used,
                         term_lease,
                         identity_domain,
                         &environment.atom_table,
@@ -256,7 +258,8 @@ impl<'store> SelectedNativeRunLease<'store> {
 pub struct SelectedNativeRunScope<'scope, 'heap> {
     process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
     heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
-    workspace: Option<&'scope dreamvm_term::PreparedLexicalSemanticWorkspace>,
+    workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
+    read_used_this_lease: &'scope mut bool,
     term_lease: &'scope dreamvm_term::SchedulerTermLease,
     identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     atoms: &'scope dreamvm_atom_table::AtomTable,
@@ -266,7 +269,8 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
     pub(crate) fn new(
         process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
-        workspace: Option<&'scope dreamvm_term::PreparedLexicalSemanticWorkspace>,
+        workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
+        read_used_this_lease: &'scope mut bool,
         term_lease: &'scope dreamvm_term::SchedulerTermLease,
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
         atoms: &'scope dreamvm_atom_table::AtomTable,
@@ -276,6 +280,7 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             process,
             heap,
             workspace,
+            read_used_this_lease,
             term_lease,
             identity_domain,
             atoms,
@@ -301,15 +306,19 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             >,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
-        let workspace = self.workspace.ok_or(SelectedNativeLoanRefusal::Entry(
-            dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
-        ))?;
+        let workspace = self
+            .workspace
+            .as_deref_mut()
+            .ok_or(SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+            ))?;
         self.process
             .with_native_local_call_entry(request, self.heap, |mut original| {
                 original.with_term_control_plan(plan, |mut sealed| {
                     let mut invocation = dreamvm_interp::NativeTermControlInvocationScope::new(
                         &mut sealed,
                         workspace,
+                        self.read_used_this_lease,
                         self.term_lease,
                         self.identity_domain,
                         self.atoms,

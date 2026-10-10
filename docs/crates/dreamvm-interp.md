@@ -3144,6 +3144,7 @@ destructor or unwind crosses its C ABI boundary.
 Scoped term tail-call escapes normalize original zero-cost source markers
 before seating the actual call coordinate. They leave the call unpaid for
 ordinary dispatch, which retains trace, intercept and callee admission.
-Register swaps reuse the canonical resident register writer. Exact compound
-guards require the original mutable lexical workspace and read allowance;
-the shared semantic consumer remains the required join before activation.
+Register swaps reuse the canonical resident register writer. Exact guards share the ordinary semantic producer and settler, including
+the mutable Task workspace, instruction barrier, resident roots and original
+per-quantum read allowance. Pending compound comparisons retain their original
+holder and work debit for ordinary same-slot service.

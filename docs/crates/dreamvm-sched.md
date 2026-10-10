@@ -6431,3 +6431,8 @@ A secondary control or output retirement incident remains contained by the
 existing incident policy. The original same-slot incident finish prevents
 ordinary bytecode from running before terminal containment; no Task error
 bank, new queue or generated context field participates.
+
+Scoped exact guards borrow the same mutable Task lexical workspace and
+per-quantum read allowance as ordinary dispatch. Cold entry starts that
+allowance inside its original active resident callback; retained native resume
+uses the existing slot allowance. Neither borrow survives an operation escape.

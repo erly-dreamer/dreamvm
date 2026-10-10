@@ -6756,7 +6756,7 @@ impl Scheduler {
                             let (outcome, retirement) = task.with_optional_lexical_semantic_workspace(
                                 |process, workspace, _home| {
                                     continuation.resume_in_scope(crate::SelectedNativeRunScope::new(
-                                        process, &mut heap_scope, workspace.as_deref(),
+                                        process, &mut heap_scope, workspace, &mut lexical_semantic_read_used,
                                         active_kernel.native_term_lease(), active_kernel.identity_domain(),
                                         &slot.env.atom_table, slot.env.code_load_epoch.as_atomic(),
                                     )).into_parts()
