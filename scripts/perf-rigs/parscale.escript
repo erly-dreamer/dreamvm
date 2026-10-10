@@ -1,12 +1,11 @@
 #!/usr/bin/env escript
 %%! -noshell
-%% Compute-parallel scaling repro for R6 #31.
-%% N top-level workers, each the root of a binary tree of depth D; every node
-%% does W busy iterations. All N roots are born on the escript-main scheduler
-%% (the clump). The retired steal-on experiment used this shape to measure
-%% redistribution and secondary child clumps. Under current fixed residency it
-%% remains a historical negative control. Prints wall-clock ms to drain the
-%% whole forest.
+%% Compute-parallel scaling workload.
+%% N top-level workers each root a binary tree of depth D; every node does W
+%% busy iterations. Ordinary BEAM births select currently online scheduler
+%% homes. Measure observed placement and time to drain the whole forest before
+%% claiming a scaling benefit. The Rust parscale example separately seeds its
+%% workers through one explicitly selected scheduler.
 main([NS, DS, WS]) ->
     N = list_to_integer(NS),
     D = list_to_integer(DS),

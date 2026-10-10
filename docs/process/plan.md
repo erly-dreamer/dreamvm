@@ -211,12 +211,11 @@ directions rather than merely non-conflicting. What remains at that row is the
 toolchain-gated SCTP level and the un-intercepted `setopt_native`/`getopt_native`
 /`bind/3`/`peeloff/2`/`socknames/2`/`peernames/2` entry points.
 
-A structural note worth carrying: several rows are UNREACHABLE rather than
-unimplemented. `group_leader/2`'s asynchrony on a sibling-owned target is real
-and registered, but fixed residency homes every spawned process on scheduler 1,
-so no observable exists today. That row and its family un-hide the moment
-placement spreads, which is what the resident and transfer authority above
-builds.
+Ordinary BEAM births now spread across currently online scheduler homes.
+Cross-home `group_leader/2` and related parity claims must therefore be checked
+against the selected arrival and resident routes. Existing residents retain
+their admission home; online-scheduler reductions still need the complete
+execution and accounting boundary described in the scheduler scope.
 
 The highest-leverage next step is not a row. It is generalising the
 option-and-key-level sweep the inet work demonstrated: an accepted-but-ignored
