@@ -1864,3 +1864,25 @@ its actual request/result transfers before claiming a structural benefit.
 The external records use `integrated-front-physical-`, with command logs
 ending in `-integrated-front-physical.log`. Strict scheduler library clippy
 also passes in `integrated-front-physical-lib-clippy.log`.
+
+## Remaining CLI failure batch after native admission repair
+
+The seven previously unresolved CLI failures all pass in one serialized
+nextest batch that reports every failure and retains the original deadlines.
+Protocol consolidation completes in 63.440 seconds, flat-body memory in
+38.733, ETS advanced in 94.668, IEx listing in 22.842, Mnesia advanced in
+99.144, xmerl in 19.370 and TLS close/receive in 102.414 seconds. The external
+record is `integrated-remaining-cli-failure-batch.log`. This clears the affected
+quiet-host cases; final workspace acceptance still needs the integrated sweep.
+The earlier full-sweep timeouts do not establish incorrect result semantics or
+an observed flat-body RSS violation.
+
+Source review also distinguishes the next borrowed-send cut's workload
+coverage. Ring's hot direct-PID Send opcode qualifies. The maintained
+gen_server request instead uses finite-timeout `send/3` with `[noconnect]`,
+and its reply targets a monitor alias. Both remain on owning settlement.
+The request can retain its canonical option and completion preparation in
+the borrowed path. An alias reply must retain alias-signal custody and receiver
+signal order; resolving it to an ordinary PID message would bypass alias
+deactivation semantics. A ring result therefore cannot establish gen_server
+recovery.
