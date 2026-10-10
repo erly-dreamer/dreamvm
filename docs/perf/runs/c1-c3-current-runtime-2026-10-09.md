@@ -144,6 +144,18 @@ The preceding product already has OTP gaps. Making the current runtime faster
 than that reference is the immediate regression-recovery boundary; it is not
 OTP parity. The C1/C3 performance objective remains unfinished.
 
+## Startup control
+
+A quiet-host follow-up uses the existing interleaved runner and the same fib
+fixture with argument zero. Frozen authority-closeout, hot-path, pre-arc and
+pinned OTP executables all return zero. Three alternating rounds on CPU 2
+have whole-command medians of 109, 109, 55 and 122 milliseconds respectively.
+No build runs concurrently. This is a diagnostic control, not another
+maintained performance row or a JIT performance result. The current startup
+floor is below the pinned OTP full fib workload time, so startup alone does
+not rule out meeting that row's recovery bar. Generated execution and its
+complete command time still need measurement.
+
 ## Next work
 
 1. Remove evidenced repeated work in ordinary calls, message delivery and
