@@ -46,8 +46,12 @@ All contexts begin with the existing `AbiHeader`. The owning Rust types,
 
 The invocation scope borrows the original sealed execution loan, lexical
 workspace, scheduler term lease, VM identity and atom resolver. Its single
-move-only escape slot retains the actual pending or Return request until the
-outer consumer restores the borrower and takes it. It stores no duplicate
+move-only escape slot retains the actual pending or Return request and any
+caught framework panic until the outer consumer restores the borrower and
+takes them together. Catching a panic cannot replace or drop normal output.
+No panic or arbitrary payload destructor may cross the helper's C boundary.
+The original scheduler incident path handles the payload after restoration.
+The scope stores no duplicate
 term bank, roots, generation authority or paid phase. Replacing the draft's
 primitive loan reference with this complete scope is an activation prerequisite.
 Generated code never accesses the scope's internal Rust layout.
@@ -66,8 +70,10 @@ operation(runtime_context*, code_context*, frame_context*, site_ordinal:u32,
 
 The runtime installs this pointer only inside the owning scoped bridge. Debit
 and poll constants are checked observations of the sealed source plan and
-actual cost model. The poll encoding accepts only zero and one. No raw term
-word or destination address crosses this boundary.
+actual cost model. A terminal pre-call escape has a zero debit because it
+seats, but does not execute, the original `CallOnly`. Ordinary dispatch owns
+that call's fee and effects. The poll encoding accepts only zero and one.
+No raw term word or destination address crosses this boundary.
 
 ### Source and object commitments
 
@@ -118,6 +124,12 @@ qualifies canonical IP through sealed direct edges before each primitive.
 Debugger instrumentation and unsupported direct semantics deopt at their
 original source before effects. Source advancement is never an arbitrary IP
 setter. Every fitting result must name an original sealed successor.
+
+Exact equality guards and register swaps consume the same canonical
+interpreter operations and original semantic holder. A terminal `CallOnly`
+escape normalizes intervening original zero-cost markers, seats the exact
+unpaid call source and returns to ordinary dispatch. It performs no call,
+trace admission, frame transition, intercept or callee nomination itself.
 
 Use the original cost model, preemption policy, yield strategy, allocation
 pressure and bounded slot-step accounting. An invocation-local step counter
