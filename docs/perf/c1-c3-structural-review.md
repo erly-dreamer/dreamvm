@@ -46,6 +46,12 @@ revisiting [native coverage and execution policy](../plans/runtime-architecture-
 
 ## Comparison boundary
 
+The subsequent [broader runtime measurements](runs/c1-c3-broader-runtime-2026-10-11.md)
+extend this review beyond compiler and message work. The full authored ETF
+roundtrip is about 56.8 times the historical product's raw task time and
+contains no maps. This selects conversion, installation and compound equality
+for current caller attribution; it does not yet isolate their contributions.
+
 "Ordinary default" means the current C1/C3 runtime with its bounded integer
 JIT. "Term experiment" means the same source with only the direct,
 default-off `dreamvm-jit-cranelift/scoped-term-control-jit` feature added.

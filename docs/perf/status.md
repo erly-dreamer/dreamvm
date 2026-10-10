@@ -48,6 +48,14 @@ also needs current qualification.
 
 ## Structural recovery assessment
 
+The [broader runtime measurements](runs/c1-c3-broader-runtime-2026-10-11.md)
+extend the current investigation to the full authored ETF roundtrip. Current
+ordinary execution uses 46.049 seconds of raw task time against 0.811 seconds
+for a fresh pre-arc rerun, with matching pinned-OTP answers. Net instructions
+and cycles are 172.13 and 487.80 times OTP. This map-free workload selects
+conversion, installation and compound equality for current attribution; it
+does not identify their separate shares.
+
 The performance objective is not established by the authority cut. The current
 evidence separates necessary ownership costs from implementation choices that
 can erase the expected benefit of compact storage:
