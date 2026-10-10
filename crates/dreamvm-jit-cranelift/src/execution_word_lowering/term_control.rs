@@ -721,8 +721,7 @@ pub(crate) fn emit_prepared_term_control_definitions(
         object.declare_function(thunk_name, Linkage::Local, &thunk_context.func.signature)?;
     let thunk_ref = object.declare_func_in_func(thunk, &mut draft.context.func);
     for receipt in &draft.calls {
-        let InstructionData::CallIndirect { args, .. } =
-            draft.context.func.dfg.insts[receipt.call]
+        let InstructionData::CallIndirect { args, .. } = draft.context.func.dfg.insts[receipt.call]
         else {
             return Err(TermControlRejection::Semantic.into());
         };

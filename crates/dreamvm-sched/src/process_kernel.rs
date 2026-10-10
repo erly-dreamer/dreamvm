@@ -17866,7 +17866,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.context.state.term_domain_lease()
     }
 
-
     pub(crate) fn process(&self) -> &dreamvm_process::Process {
         self.context
             .residents
@@ -61324,8 +61323,12 @@ impl ProcessKernel {
         } else {
             None
         };
-        let capsule = crate::SelectedNativeRunLease::new(lease, environment,
-            self.state.term_domain_lease(), self.state.identity_domain());
+        let capsule = crate::SelectedNativeRunLease::new(
+            lease,
+            environment,
+            self.state.term_domain_lease(),
+            self.state.identity_domain(),
+        );
         let result = match continuation {
             Some(continuation) if returned => {
                 drop(request);

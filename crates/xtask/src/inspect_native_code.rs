@@ -1031,7 +1031,9 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::ExecutionWordIntegerBody => "execution-word-integer-body",
         NativeFunctionRole::ScopedTermControlEntry => "scoped-term-control-entry",
         NativeFunctionRole::ScopedTermControlBody => "scoped-term-control-body",
-        NativeFunctionRole::ScopedTermControlOperationThunk => "scoped-term-control-operation-thunk",
+        NativeFunctionRole::ScopedTermControlOperationThunk => {
+            "scoped-term-control-operation-thunk"
+        }
     }
 }
 
