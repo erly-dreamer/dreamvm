@@ -1,5 +1,15 @@
 //! Process ownership shared by native-only and BEAM-capable runtimes.
 
+/// Side work present in the original idle send holder, not permission to run it.
+#[cfg(feature = "beam")]
+#[derive(Default)]
+pub(crate) struct SelectedSendSideConsumers {
+    pub(crate) retirement: bool,
+    pub(crate) channel_reply: bool,
+    pub(crate) port_trace: bool,
+    pub(crate) custom_trace: bool,
+}
+
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -69908,6 +69918,63 @@ impl ProcessKernel {
         scheduler_id: u32,
     ) {
         self.selected_tracer_runtime = Some((Arc::new(context), scheduler_id));
+    }
+
+    /// Nominate side consumers from the original idle holder without opening
+    /// another heap/root scope. Each nominated consumer still takes its own
+    /// current lease and qualifies the exact source before changing it.
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_send_side_consumers(
+        &mut self,
+        pid: &DreamPid,
+    ) -> std::thread::Result<SelectedSendSideConsumers> {
+        use crate::task::{
+            PendingResidentMaterialization as Purpose, PendingResidentOrdinarySendTrace as Trace,
+            PendingResidentSend as Send, PendingResidentSendPayload as Payload,
+        };
+        self.residents
+            .claim_current_thread()
+            .map_err(|error| Box::new(error) as crate::host_attachment::HostPanic)?;
+        self.residents
+            .with_beam_task(pid, |task| {
+                match task.pending_resident_materialization.as_ref() {
+                    Some(Purpose::Send(Send::RetiringNoProcess { .. })) => {
+                        SelectedSendSideConsumers {
+                            retirement: true,
+                            ..Default::default()
+                        }
+                    }
+                    Some(Purpose::Send(Send::Prepared {
+                        ordinary, payload, ..
+                    })) => {
+                        SelectedSendSideConsumers {
+                            // Nominate by payload family, not cached readiness.
+                            channel_reply: matches!(payload, Payload::ChannelReplyReady { .. }),
+                            port_trace: ordinary.iter().any(|entry| {
+                                matches!(
+                                    entry,
+                                    Trace::RoutedPort(_)
+                                        | Trace::PortBatch { .. }
+                                        | Trace::PortBatched(_)
+                                )
+                            }),
+                            custom_trace: ordinary.iter().any(|entry| {
+                                matches!(
+                                    entry,
+                                    Trace::CustomRecipe { .. }
+                                        | Trace::ModuleEvent(_)
+                                        | Trace::CallbackReady(_)
+                                        | Trace::PreparedModuleEvent(_)
+                                )
+                            }),
+                            ..Default::default()
+                        }
+                    }
+                    _ => SelectedSendSideConsumers::default(),
+                }
+            })
+            .map(|nomination| nomination.unwrap_or_default())
+            .map_err(|error| Box::new(error) as crate::host_attachment::HostPanic)
     }
 
     #[cfg(feature = "beam")]

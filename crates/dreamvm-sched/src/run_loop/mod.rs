@@ -4659,12 +4659,8 @@ impl Scheduler {
 
     /// Prepare or advance one exact send route with every resident lease restored.
     fn drive_selected_send_trace_callback(&mut self, pid: &DreamPid) {
-        match self.kernel.retire_selected_send_no_process(pid) {
-            Ok(true) => {
-                self.nominate_selected_resident_service(pid, 0);
-                return;
-            }
-            Ok(false) => {}
+        let consumers = match self.kernel.selected_send_side_consumers(pid) {
+            Ok(consumers) => consumers,
             Err(incident) => {
                 self.terminate_process_immediately_with_incident(
                     pid,
@@ -4672,40 +4668,64 @@ impl Scheduler {
                     incident,
                 );
                 return;
+            }
+        };
+        if consumers.retirement {
+            match self.kernel.retire_selected_send_no_process(pid) {
+                Ok(true) => {
+                    self.nominate_selected_resident_service(pid, 0);
+                    return;
+                }
+                Ok(false) => {}
+                Err(incident) => {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return;
+                }
             }
         }
-        match self.kernel.drive_selected_send_channel_reply(pid) {
-            Ok(true) => {
-                self.nominate_selected_resident_service(pid, 0);
-                return;
-            }
-            Ok(false) => {}
-            Err(incident) => {
-                self.terminate_process_immediately_with_incident(
-                    pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
-                return;
+        if consumers.channel_reply {
+            match self.kernel.drive_selected_send_channel_reply(pid) {
+                Ok(true) => {
+                    self.nominate_selected_resident_service(pid, 0);
+                    return;
+                }
+                Ok(false) => {}
+                Err(incident) => {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return;
+                }
             }
         }
-        match self
-            .kernel
-            .drive_selected_send_port_trace(pid, &mut self.io.port_table)
-        {
-            Ok(true) => {
-                self.nominate_selected_resident_service(pid, 0);
-                return;
+        if consumers.port_trace {
+            match self
+                .kernel
+                .drive_selected_send_port_trace(pid, &mut self.io.port_table)
+            {
+                Ok(true) => {
+                    self.nominate_selected_resident_service(pid, 0);
+                    return;
+                }
+                Ok(false) => {}
+                Err(incident) => {
+                    self.terminate_process_immediately_with_incident(
+                        pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return;
+                }
             }
-            Ok(false) => {}
-            Err(incident) => {
-                self.terminate_process_immediately_with_incident(
-                    pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
-                return;
-            }
+        }
+        if !consumers.custom_trace {
+            return;
         }
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         let Some((context, scheduler_id)) = self.kernel.selected_tracer_runtime() else {

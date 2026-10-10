@@ -6101,3 +6101,12 @@ A synchronous quota refusal whose exception builder needs holder or root
 storage retains its original call and request in the existing local-spawn
 materialization. Its dedicated refusal phase retries only exception settlement;
 a later quota release cannot turn that already refused operation into a birth.
+
+Pending send side work is nominated once from the original idle resident Task
+using the Store's owner-thread metadata observation. Ordinary sends skip the
+no-process retirement, channel reply, Port trace and custom callback consumers
+when their original holder contains no matching work. Nomination carries no
+root or execution permission: selected consumers retain their current lease,
+source qualification and original order. Channel nomination records the payload
+family rather than readiness; mixed Port and custom traces retain their original
+prefix progression and retry behavior.
