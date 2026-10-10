@@ -735,3 +735,22 @@ multiple temporary result and operand buffers for every field match.
 The next cut borrows command metadata from the original retained instruction
 owner. Raw profile data remains outside Git as
 `context-source-reuse-binparse-profile.data`.
+
+## Borrowed commands and inline parser scratch
+
+The combined selected cut removes per-opcode command cloning and the
+temporary combined operand vector. Small extracted-value and result-ordinal
+lists use existing inline scratch storage, with fallible spill for wider
+groups. The fitting HAMT binary-accounting cut is also present. Affected
+real-BEAM mismatch and pinned-OTP bitfield tests pass.
+
+The unchanged maintained binary-parse row still produces no answer before
+its 120-second correctness deadline. These source cuts therefore establish
+no measured parser recovery. The timeout remains open; further temporary
+allocation reductions alone are not qualified as sufficient. Native default
+qualification and the message and application performance gaps remain open.
+
+The executable SHA-256 is
+`0993b4b6d594b5b3a969871bfd334ee08f4c828a6d1f4ceac7d1271251f7e485`.
+Raw output remains outside Git as `borrowed-inline-match-binary-parse.log`.
+Subsequent test-only refusal diagnostic changes are absent from this binary.
