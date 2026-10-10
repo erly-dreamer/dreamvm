@@ -848,17 +848,17 @@ index. The arena, resident body, membership, execution union, `RunLease`, and
 `ResidentQuiescence` all belong here at layer 7 because only this crate may
 compose layer-6 `Process` with tasks, run lanes, hosts, and fibers.
 
-An inactive owner-transfer boundary retains a nonrunnable `Migrating` seat
+The owner-transfer boundary retains a nonrunnable `Migrating` seat
 in the same arena and intrusive lane. The original source worker continues
 servicing other residents while adjacency changes update this exact rollback
 seat. Pending locators remain in their canonical indices and are skipped until
 source restoration or target acknowledgement. Restoration reseats the original
 box and restamps these retained locators under the prepared source route guard.
 Only actual destination seating followed by pinned route publication mints the
-move-only acknowledgement that frees the source placeholder. These primitives
-do not enable movement: complete original task and heap custody, preadmitted
-inverse rollback storage, and source timer/effect forwarding remain prerequisites.
-No `RunLease` travels between workers.
+move-only acknowledgement that frees the source placeholder. Production
+movement consumes complete original task and heap custody, preadmitted inverse
+rollback storage, and source timer/effect forwarding. No `RunLease` travels
+between workers.
 
 `RunLease<'store>` owns the extracted box and exclusively borrows the whole
 resident store rather than one arena or map entry. Normal dispositions
@@ -2774,27 +2774,26 @@ With one scheduler, routes remain disabled. Exact resident-address
 revalidation appends the prebuilt batch to the process's same arrival-owner
 slot and coalesces its `Action`; it does not create an `Arc`, ingress, route, or
 notice. Stale or exiting targets return the intact batch to purpose-specific
-retirement. There is no migration request, split-record payload, transit
-buffer, or interval where a route names a destination whose resident has not
-arrived.
+retirement. Owner evacuation uses a distinct scheduler-owned lane carrying the
+original complete resident flight and its exact acknowledgement or refusal.
 
-Every resident remains on its admission scheduler until process close or VM
-teardown. An ordinary fresh BEAM child is admitted round-robin across currently
-online homes; an explicit scheduler option selects its admission home. Siblings
-can observe run-queue depth for VM statistics but cannot remove another owner's
-token.
-Reducing `schedulers_online` keeps the worker available for ingress, timers,
-finalizers and control traffic. Explicitly bound residents stay queued without
-execution on an offline home until it returns online. Unbound residents remain
-eligible for local execution, which diverges from OTP. New ordinary BEAM births
-select a currently online home. The reported online topology is therefore only
-partially enforced until owner-granted transfer can move complete unbound
-residents, including those still awaiting spawn execution. A pinned OTP reduction from four
-online schedulers to one moves an unbound child's execution to scheduler one,
-while a process bound to scheduler four remains suspended until that scheduler
-returns online. A shared capacity counter alone cannot preserve scheduler ID
-or physical accounting. Default birth spreading remains an unaccepted
-checkpoint until this production execution boundary closes.
+An ordinary fresh BEAM child is admitted round-robin across currently online
+homes; an explicit scheduler option selects its admission home. Reducing
+`schedulers_online` keeps each worker available for ingress, timers, finalizers
+and control traffic, but blocks fresh ordinary execution on physical offline
+homes. Unbound ordinary BEAM residents, including original pending spawn
+intents, move through the owner-granted complete handoff to an online home.
+Explicitly bound residents retain their original seats without opcode execution
+until their home returns online. Existing accepted trace settlement and
+already-open slot receipts may finish without admitting new opcodes. The
+original online count is published at request activation; the BIF result waits
+for physical-home acknowledgements after evacuation and suspension.
+
+The pinned OTP reduction from four online schedulers to one moves an unbound
+child's execution to scheduler one, while a process bound to scheduler four
+remains suspended until that scheduler returns online. A shared capacity
+counter cannot preserve scheduler ID or physical accounting. Siblings observe
+run-queue depth for statistics without stealing another owner's token.
 
 Node-wide reads still collect one contribution from each scheduler-owned table
 and restore OTP's global ordering after collection. System-info and ETS views
@@ -2803,14 +2802,14 @@ every scheduler so an offline sibling cannot yield a plausible partial VM
 report. Sibling port tables share one atomic port-ID sequence, keeping port
 identities node-unique without sharing mutable tables.
 
-This local-only policy is the correct core fallback selected by the C3 plan. It
-deletes the old handoff that moved `Process` and `Task` through parallel
-authorities rather than adapting it to `ProcessState`. Later movement must
-consume one complete boxed resident through `RunLease`, exact quiescence, an
-owner grant, a transfer fence, and bounded recovery. It cannot restore thief
-selection or split record transport. Do not describe `+S N` as universal
-linear scaling; fixed placement, workload shape, and scheduler-local resources
-still matter.
+Owner-granted movement replaces the old split `Process` and `Task` handoff.
+The source retains one canonical placeholder and an allocation-free inverse;
+the destination installs the complete body before publishing its route, then
+restamps the original arrival claim before releasing execution membership.
+Refusal retains the original flight or exact target-local installed custody.
+There is no thief selection or split record transport. `+S N` does not imply
+universal linear scaling: workload shape and scheduler-local resources still
+matter.
 
 ### Owner-grant decision packet
 
@@ -5839,7 +5838,7 @@ sources; no node-name scan retires replacement monitors.
 
 ### Normal scheduler online completion custody
 
-The scheduler-owned online request draft references the original VM registry
+The scheduler-owned online request references the original VM registry
 count. It reserves its queued request, physical-home acknowledgements and one
 reply slot before the original Task call changes. Activation publishes that
 same count and retains the exact previous value; concurrent requests activate
@@ -5852,14 +5851,14 @@ same operation and only then enqueues the original stopped Task. An active or
 Moving owner retains early control custody until the original holder is seated.
 A home acknowledgement requires its open slot to finish and its unbound owners
 to be transferred, with bound offline owners suspended. Transfer offers and
-queue acceptance are insufficient. This request join remains inactive until
-the complete production evacuation drains consume that acknowledgement.
+queue acceptance are insufficient. The original production worker drain
+consumes this acknowledgement before completing the request.
 
 The fixed topology gives each physical scheduler one movement receiver and
 shared routes to those original receivers. The persistent ProcessKernel owns
 its source inverse and target-local refusal custody between control turns.
-Construction of these lanes does not install the online request controller or
-admit movement; the complete source and destination drains must close first.
+Scheduler-set construction attaches the sole original online request
+controller and these complete source and destination drains.
 
 Source withdrawal preadmits the original timer cancellations, inverse storage
 and offer/reply queue entries before changing ownership. The original arrival
@@ -5868,8 +5867,8 @@ The source inverse is retained before offer publication. Refusal restores the
 original heap and body through that inverse, then releases its evolving source
 seat only after the original arrival fence restamps successfully. Destination
 acknowledgement retires the original source placeholder before its empty inverse
-storage is dropped. These consumers remain inactive until the worker join is
-complete.
+storage is dropped. Worker service runs outside ordinary execution leases and
+preserves pending custody through halt and quiescence drains.
 
 Ordinary BEAM startup release and close requests retain their original receiver
 front while the exact route is Moving or the canonical arrival gate is closed.
@@ -5972,8 +5971,8 @@ storage retains the original empty body and Task allocations. Target seats
 are preadmitted before the unique heap receipt is consumed. Task restoration
 refusal rejoins the original heap flight, or retains the exact installed heap
 and receipt if that undo also refuses. Source inverse restoration allocates
-nothing. These custody methods remain inactive until the production source
-admission and existing queue protocol consume the complete boundary.
+nothing. Production source admission and the original scheduler-owned queue
+protocol consume this complete boundary.
 
 Ordinary GC and migration proof minting consume the same exhaustive Store
 detached-field classification. It borrows only metadata and performs no root
@@ -6291,4 +6290,5 @@ queue publication. Rejection retains the whole original flight and source
 inverse for unstarted rollback. Accepted publication records the original
 cross-scheduler activity before releasing halt admission. No user retirement,
 allocation or callback into halt occurs under that mutex. The controller
-remains inactive until the complete physical-owner drain is connected.
+is attached only together with the complete physical-owner drain and ordinary
+offline execution gate.

@@ -4214,35 +4214,7 @@ impl ResidentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn has_online_queued(&self, online_count: usize) -> bool {
-        if self.home < online_count {
-            return self.has_queued();
-        }
-        for lane in &self.lanes {
-            let mut next = lane.head;
-            while next != SlotId::NONE {
-                let slot = &self.arena[next.index()];
-                let Some(gap) = slot.membership.linked_gap() else {
-                    unreachable!("a run lane contains only queued residents")
-                };
-                if matches!(slot.membership, Membership::Migrating { .. }) {
-                    next = gap.next;
-                    continue;
-                }
-                let body = slot
-                    .body
-                    .as_ref()
-                    .expect("a queued resident retains its body");
-                if body
-                    .process
-                    .scheduler_binding()
-                    .is_none_or(|home| home <= online_count)
-                {
-                    return true;
-                }
-                next = gap.next;
-            }
-        }
-        false
+        self.home < online_count && self.has_queued()
     }
 
     #[cfg(feature = "beam")]
@@ -7292,96 +7264,8 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        self.next_lease_generation
-            .0
-            .checked_add(1)
-            .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
-        for lane in [QueueLane::Max, QueueLane::High, QueueLane::Normal] {
-            let mut next = self.lanes[lane.index()].head;
-            let mut selected = None;
-            let mut selected_count = u8::MAX;
-            let mut eligible_count = 0_usize;
-            // Validate the complete inspected lane before changing countdowns.
-            while next != SlotId::NONE {
-                let membership = self.arena[next.index()].membership;
-                let Some(gap) = membership.linked_gap() else {
-                    return Err(ResidentSeatError::StaleDirectory);
-                };
-                if gap.lane != lane || gap.schedule_count == 0 {
-                    return Err(ResidentSeatError::StaleDirectory);
-                }
-                self.prevalidate_gap(next, gap)?;
-                if matches!(membership, Membership::Migrating { .. }) {
-                    next = gap.next;
-                    continue;
-                }
-                let address = self.current_address(next)?;
-                let body = self.arena[next.index()]
-                    .body
-                    .as_ref()
-                    .ok_or(ResidentSeatError::StaleDirectory)?;
-                if body
-                    .process
-                    .scheduler_binding()
-                    .is_none_or(|home| home <= online_count)
-                {
-                    eligible_count += 1;
-                    if gap.schedule_count < selected_count {
-                        selected = Some(address);
-                        selected_count = gap.schedule_count;
-                    }
-                }
-                next = gap.next;
-            }
-            let Some(address) = selected else {
-                continue;
-            };
-            if eligible_count == 1 {
-                return Ok(Some(self.lease_prevalidated(address)));
-            }
-            // Apply the ordinary low-priority countdown only to eligible work.
-            // Bound entries retain their membership, order and countdown.
-            for _ in 0..selected_count {
-                let tail = self.lanes[lane.index()].tail;
-                let mut slot = self.lanes[lane.index()].head;
-                while slot != SlotId::NONE {
-                    let membership = self.arena[slot.index()].membership;
-                    let Some(gap) = membership.linked_gap() else {
-                        unreachable!("the inspected run lane remains queued")
-                    };
-                    let next = gap.next;
-                    if matches!(membership, Membership::Migrating { .. }) {
-                        if slot == tail {
-                            break;
-                        }
-                        slot = next;
-                        continue;
-                    }
-                    let body = self.arena[slot.index()].body.as_ref().unwrap();
-                    if body
-                        .process
-                        .scheduler_binding()
-                        .is_none_or(|home| home <= online_count)
-                    {
-                        if slot == address.slot && gap.schedule_count == 1 {
-                            return Ok(Some(self.lease_prevalidated(address)));
-                        }
-                        let count = gap
-                            .schedule_count
-                            .checked_sub(1)
-                            .expect("earlier eligible work has a positive countdown");
-                        self.unlink_queued_prevalidated(slot);
-                        let current_tail = self.lanes[lane.index()].tail;
-                        self.enqueue_existing_tail(slot, lane, count, current_tail);
-                    }
-                    if slot == tail {
-                        break;
-                    }
-                    slot = next;
-                }
-            }
-            unreachable!("a validated eligible countdown selects its resident");
-        }
+        // Original queue membership remains untouched until evacuation or
+        // explicit binding restoration. An offline home admits no new slot.
         Ok(None)
     }
 
@@ -12788,9 +12672,7 @@ mod tests {
         let (unbound, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let bound_address = fixture.store.observe(&bound).unwrap().unwrap();
         let bound_membership = fixture.store.arena[bound_address.slot.index()].membership;
-        let lease = fixture.store.dequeue_online(1).unwrap().unwrap();
-        assert_eq!(lease.process().pid, unbound);
-        lease.finish_parked();
+        assert!(!fixture.store.has_online_queued(1));
         assert!(fixture.store.dequeue_online(1).unwrap().is_none());
         assert_eq!(
             fixture.store.arena[bound_address.slot.index()].membership,
@@ -12799,25 +12681,29 @@ mod tests {
         let lease = fixture.store.dequeue_online(2).unwrap().unwrap();
         assert_eq!(lease.process().pid, bound);
         lease.finish_parked();
+        let lease = fixture.store.dequeue_online(2).unwrap().unwrap();
+        assert_eq!(lease.process().pid, unbound);
+        lease.finish_parked();
     }
 
     #[cfg(feature = "beam")]
     #[test]
-    fn online_dequeue_keeps_low_priority_rotation_among_eligible_work() {
+    fn offline_dequeue_preserves_original_priority_rotation() {
         let mut fixture = Fixture::new();
         fixture.store.home = 1;
         let bound = fixture.seat_bound(ProcessPriority::Normal, 2);
         let (low, _) = fixture.seat(ProcessPriority::Low, InitialMembership::Queued);
         let (normal, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
-        let lease = fixture.store.dequeue_online(1).unwrap().unwrap();
-        assert_eq!(lease.process().pid, normal);
-        lease.finish_parked();
-        let lease = fixture.store.dequeue_online(1).unwrap().unwrap();
-        assert_eq!(lease.process().pid, low);
-        lease.finish_parked();
+        assert!(!fixture.store.has_online_queued(1));
         assert!(fixture.store.dequeue_online(1).unwrap().is_none());
         let lease = fixture.store.dequeue_online(2).unwrap().unwrap();
         assert_eq!(lease.process().pid, bound);
+        lease.finish_parked();
+        let lease = fixture.store.dequeue_online(2).unwrap().unwrap();
+        assert_eq!(lease.process().pid, normal);
+        lease.finish_parked();
+        let lease = fixture.store.dequeue_online(2).unwrap().unwrap();
+        assert_eq!(lease.process().pid, low);
         lease.finish_parked();
     }
 

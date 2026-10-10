@@ -3656,9 +3656,11 @@ impl Scheduler {
 
     /// Whether this scheduler is currently online per `schedulers_online`.
     ///
-    /// Schedulers `1..=schedulers_online` are reported online. A scheduler whose
-    /// id exceeds the count is reported offline but, under pinned residency,
-    /// still owns and drives its complete local event loop. The primary
+    /// Schedulers `1..=schedulers_online` admit ordinary process execution.
+    /// An offline physical owner drains control and timers, transfers unbound
+    /// BEAM residents to an online owner, and suspends explicitly bound
+    /// residents until their home returns online. Already accepted lifecycle
+    /// settlement can finish without running new opcodes. The primary
     /// (`id == 1`) is always online (`online >= 1`).
     pub fn is_online(&self) -> bool {
         (self.id.get() as usize) <= self.online_scheduler_count()

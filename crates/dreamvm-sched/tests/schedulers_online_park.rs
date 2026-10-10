@@ -1,9 +1,8 @@
-//! `schedulers_online` is reporting-only under pinned residency.
+//! Offline physical owners drain original control and evacuation custody.
 //!
-//! A physical worker above the reported online count still owns and fully
-//! drives its residents, timers, distribution ingress, and fresh children. It
-//! does not evacuate that work or pull work from a sibling. An empty worker
-//! reports `Drained` and follows the ordinary bounded park path.
+//! Unbound ordinary BEAM owners move to an online physical home before their
+//! next opcode. Explicitly bound residents retain their original seats until
+//! that home is online again. Timers and ingress retain their original owners.
 
 use std::sync::atomic::Ordering;
 
@@ -33,6 +32,16 @@ fn spawn_fixture(
     entry: &str,
     args: Vec<OwnedTerm>,
 ) -> dreamvm_term::Pid {
+    spawn_fixture_with_opts(scheduler, fixture, entry, args, SpawnOpts::default())
+}
+
+fn spawn_fixture_with_opts(
+    scheduler: &mut Scheduler,
+    fixture: &str,
+    entry: &str,
+    args: Vec<OwnedTerm>,
+    opts: SpawnOpts,
+) -> dreamvm_term::Pid {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
         .expect("parse committed fixture");
     let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
@@ -41,7 +50,7 @@ fn spawn_fixture(
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate committed fixture");
     let function = scheduler.atom_table().intern(entry).expect("entry atom");
-    scheduler.spawn_activated_module(module, EntryPoint { function, args }, SpawnOpts::default())
+    scheduler.spawn_activated_module(module, EntryPoint { function, args }, opts)
 }
 
 fn spawn_parked_receiver(scheduler: &mut Scheduler) -> dreamvm_term::Pid {
@@ -79,37 +88,90 @@ fn set_online(scheduler: &Scheduler, count: usize) {
 }
 
 #[test]
-fn reported_offline_owner_runs_pinned_runnable_residue() {
+fn offline_unbound_owner_moves_before_ordinary_dispatch() {
     on_beam_stack(
-        "reported_offline_owner_runs_pinned_runnable_residue",
-        reported_offline_owner_runs_pinned_runnable_residue_on_stack,
+        "offline_unbound_owner_moves_before_ordinary_dispatch",
+        offline_unbound_owner_moves_before_ordinary_dispatch_on_stack,
     );
 }
 
-fn reported_offline_owner_runs_pinned_runnable_residue_on_stack() {
+fn offline_unbound_owner_moves_before_ordinary_dispatch_on_stack() {
     let mut schedulers = build_schedulers(2);
     let pid = spawn_fixture(&mut schedulers[1], "signal_drain_sites", "spin", vec![]);
-
+    assert_eq!(
+        schedulers[1].test_with_resident(&pid, |p| p.reductions),
+        Some(0)
+    );
     set_online(&schedulers[0], 1);
-    assert!(!schedulers[1].is_online());
-    assert!(schedulers[1].test_contains_resident(&pid));
-    assert!(!schedulers[0].test_contains_resident(&pid));
+    for _ in 0..64 {
+        for scheduler in &mut schedulers {
+            let _ = scheduler.run_one();
+        }
+        if schedulers[0]
+            .test_with_resident(&pid, |p| p.reductions)
+            .is_some_and(|n| n > 0)
+            && !schedulers[1].test_contains_resident(&pid)
+        {
+            break;
+        }
+    }
+    assert!(
+        schedulers[0]
+            .test_with_resident(&pid, |p| p.reductions)
+            .is_some_and(|n| n > 0)
+    );
+    assert!(!schedulers[1].test_contains_resident(&pid));
+    assert_eq!(
+        schedulers[0].test_with_resident(&pid, |p| p.scheduler_binding()),
+        Some(None)
+    );
+}
 
-    for _ in 0..8 {
+#[test]
+fn offline_bound_owner_suspends_until_original_home_returns() {
+    on_beam_stack(
+        "offline_bound_owner_suspends_until_original_home_returns",
+        offline_bound_owner_suspends_until_original_home_returns_on_stack,
+    );
+}
+
+fn offline_bound_owner_suspends_until_original_home_returns_on_stack() {
+    let mut schedulers = build_schedulers(2);
+    let pid = spawn_fixture_with_opts(
+        &mut schedulers[1],
+        "signal_drain_sites",
+        "spin",
+        vec![],
+        SpawnOpts {
+            scheduler_binding: core::num::NonZeroUsize::new(2),
+            ..SpawnOpts::default()
+        },
+    );
+    set_online(&schedulers[0], 1);
+    for _ in 0..16 {
+        for scheduler in &mut schedulers {
+            let _ = scheduler.run_one();
+        }
+    }
+    assert_eq!(
+        schedulers[1].test_with_resident(&pid, |p| p.reductions),
+        Some(0)
+    );
+    assert!(!schedulers[0].test_contains_resident(&pid));
+    set_online(&schedulers[0], 2);
+    for _ in 0..16 {
         let _ = schedulers[1].run_one();
     }
-
-    let reductions = schedulers[1]
-        .test_with_resident(&pid, |process| process.reductions)
-        .expect("reported-offline owner retains its admitted resident");
     assert!(
-        reductions > 0,
-        "pinned runnable residue must make progress on its reported-offline owner"
+        schedulers[1]
+            .test_with_resident(&pid, |p| p.reductions)
+            .is_some_and(|n| n > 0)
     );
-    assert!(
-        !schedulers[0].test_contains_resident(&pid),
-        "online-count reporting must not transfer the resident to a sibling"
+    assert_eq!(
+        schedulers[1].test_with_resident(&pid, |p| p.scheduler_binding()),
+        Some(Some(2))
     );
+    assert!(!schedulers[0].test_contains_resident(&pid));
 }
 
 #[test]
@@ -173,12 +235,20 @@ fn reported_offline_owner_drains_due_timer_for_waiting_resident_on_stack() {
 
     let mut exited = false;
     for _ in 0..8 {
-        if matches!(schedulers[1].run_one(), RunResult::Exited(ref p, _, _) if p == &pid) {
-            exited = true;
+        for scheduler in &mut schedulers {
+            if matches!(scheduler.run_one(), RunResult::Exited(ref p, _, _) if p == &pid) {
+                exited = true;
+                break;
+            }
+        }
+        if exited {
             break;
         }
     }
-    assert!(exited, "a reported-offline owner must fire its due timer");
+    assert!(
+        exited,
+        "the original timer owner must fire and the online resident must receive"
+    );
 }
 
 #[test]
@@ -205,16 +275,21 @@ fn reported_offline_owner_drains_distribution_ingress_for_waiting_resident_on_st
 
     let mut returned = None;
     for _ in 0..8 {
-        if let RunResult::Exited(exited, _, value) = schedulers[1].run_one()
-            && exited == pid
-        {
-            returned = Some(value);
+        for scheduler in &mut schedulers {
+            if let RunResult::Exited(exited, _, value) = scheduler.run_one()
+                && exited == pid
+            {
+                returned = Some(value);
+                break;
+            }
+        }
+        if returned.is_some() {
             break;
         }
     }
     assert!(
         returned.as_ref().and_then(OwnedTerm::as_portable_small) == Some(91),
-        "a reported-offline owner must drain distribution ingress and run the target"
+        "the original ingress owner must deliver to the evacuated online target"
     );
 }
 
@@ -271,7 +346,7 @@ fn reported_offline_resident_can_admit_an_online_child_on_stack() {
     }
     assert!(
         !children.is_empty(),
-        "the reported-offline parent's real BEAM slice must admit its child"
+        "the evacuated parent's real BEAM slice must admit its child"
     );
     for child in children {
         assert!(schedulers[0].test_contains_resident(&child));

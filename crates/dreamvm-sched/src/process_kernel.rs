@@ -61474,6 +61474,7 @@ impl ProcessKernel {
         // Exact restoration finishes the already-open slot's cleanup and
         // settlement receipts. Binding suspension starts at the next slot.
         if exact.is_none()
+            && !trace_lifecycle_progress
             && lease
                 .process()
                 .scheduler_binding()
