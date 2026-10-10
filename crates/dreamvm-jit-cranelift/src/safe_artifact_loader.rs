@@ -186,8 +186,10 @@ enum SafeArtifactLoadError {
         architecture: &'static str,
         operating_system: &'static str,
     },
-    #[error("artifact product {actual:?} is not the admitted executable product")]
-    UnsupportedProduct { actual: NativeExecutionProduct },
+    #[error(
+        "selected integer artifact ABI or layout commitment differs from this physical provider"
+    )]
+    IntegerProductCommitment,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -4241,10 +4243,22 @@ fn load_parts_with_hooks(
     let build_scratch = TrackedScratchOwner::new(accounting.clone());
 
     manifest.validate_object(&object)?;
-    if manifest.key().dimensions().product != NativeExecutionProduct::LegacyOwningAbi12 {
-        return Err(SafeArtifactLoadError::UnsupportedProduct {
-            actual: manifest.key().dimensions().product,
-        });
+    match manifest.key().dimensions().product {
+        NativeExecutionProduct::LegacyOwningAbi12 => {}
+        NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+            use crate::execution_word_lowering::entry_adapter::{
+                integer_provider_layout_fingerprint, integer_provider_requirements,
+            };
+            let (_, layout) = manifest
+                .key()
+                .execution_word_integer_fingerprints()
+                .map_err(|_| SafeArtifactLoadError::IntegerProductCommitment)?;
+            if layout != integer_provider_layout_fingerprint()
+                || manifest.abi() != integer_provider_requirements()
+            {
+                return Err(SafeArtifactLoadError::IntegerProductCommitment);
+            }
+        }
     }
     if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {
         return Err(SafeArtifactLoadError::UnsupportedTarget);

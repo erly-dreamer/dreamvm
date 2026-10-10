@@ -1751,3 +1751,9 @@ admission and release together with the artifact. Source-only dedup is limited
 to the deterministic lowest eligible integer entry per source, selected before
 admission; no eligible region produces a typed interpreter bypass. This is
 partial region coverage and does not claim whole-module native execution.
+
+Safe physical loading accepts the selected integer product only with its
+required key commitments, exact actual adapter requirements and recomputed
+layout fingerprint. The manifest's selected graph and existing physical ELF
+and relocation checks remain required before mapping. This admission creates
+an owned sealed artifact; it grants no invocation or generation authority.
