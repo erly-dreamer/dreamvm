@@ -709,3 +709,20 @@ The executable SHA-256 is
 Raw output remains outside Git as `amortized-import-indexed-cold-macro.log`.
 The next binary-matching source-view cut and test-only migration cleanup
 are absent from this frozen executable.
+
+## Cursor source reuse
+
+The selected cursor cut retains the original qualified immutable binary
+view when publishing a distinct advanced match context. Moving and fitting
+alias laws preserve the original cursor, exact lease and source view;
+the affected real-BEAM matching and wide-bitfield oracle tests pass.
+
+The unchanged maintained binary-parse row still exits without an answer
+at its 120-second correctness limit. This establishes no measured speedup
+and no differing computed result. The next diagnosis samples the actual
+parser, including its field walk and binary matches and splits, rather
+than assuming that cursor construction accounts for the whole workload.
+
+The executable SHA-256 is
+`a81b0f6e90aeacd4ff2da49f1f932fe374748dfbb824a3ab30e000da6e913524`.
+Raw output remains outside Git as `context-source-reuse-binary-parse.log`.
