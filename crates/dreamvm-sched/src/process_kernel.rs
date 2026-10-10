@@ -96476,9 +96476,11 @@ mod tests {
         let entry = scheduler
             .prepare_selected_direct_entry(scheduler.atom_table().intern("run").unwrap(), &[])
             .unwrap();
-        scheduler.set_max_processes(1);
+        let baseline = scheduler.test_resident_count();
         let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
-        assert_eq!(scheduler.kernel.residents.resident_count(), 1);
+        let full = scheduler.test_resident_count();
+        assert_eq!(full, baseline + 1);
+        scheduler.set_max_processes(full as u32);
         REJECT_NEXT_SPAWN_LIMIT_ARGUMENT_STORAGE.with(|reject| reject.set(true));
         let mut refused = None;
         for _ in 0..400 {
@@ -96527,14 +96529,14 @@ mod tests {
             !REJECT_NEXT_SPAWN_LIMIT_ARGUMENT_STORAGE.with(Cell::get),
             "actual exception argument reservation consumed its storage refusal"
         );
-        assert_eq!(scheduler.kernel.residents.resident_count(), 1);
+        assert_eq!(scheduler.test_resident_count(), full);
         assert!(scheduler.kernel.resident_pid(&pid).is_some());
         // Reopening quota must not turn this original decided refusal into birth.
-        scheduler.set_max_processes(2);
+        scheduler.set_max_processes(full as u32 + 1);
         let mut result = None;
         for _ in 0..400 {
             assert!(
-                scheduler.kernel.residents.resident_count() <= 1,
+                scheduler.test_resident_count() <= full,
                 "decided refusal never admits a child after quota release"
             );
             match scheduler.run_one() {
@@ -96551,7 +96553,7 @@ mod tests {
         assert!(
             matches!(result, Some(erly_etf::Term::Atom(ref atom)) if atom.as_str() == "system_limit")
         );
-        assert_eq!(scheduler.kernel.residents.resident_count(), 0);
+        assert_eq!(scheduler.test_resident_count(), baseline);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
