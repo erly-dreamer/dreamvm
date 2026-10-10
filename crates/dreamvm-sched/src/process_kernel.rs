@@ -35701,7 +35701,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         if pins.is_empty() && plan.is_rootless_pid_build() {

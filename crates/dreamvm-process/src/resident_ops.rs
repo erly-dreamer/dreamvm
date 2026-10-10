@@ -1331,7 +1331,7 @@ trait CurrentProcessHeapBackend {
         &mut self,
         lease: &SchedulerTermLease,
         plan: dreamvm_term::PreparedTermBuildPlan,
-        pins: Vec<RegionSetPinnedTerm>,
+        pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
         atoms: &dreamvm_atom_table::AtomTable,
     ) -> Result<
         dreamvm_gc::ProcessRegionTermTailBuildAttempt,
@@ -1735,7 +1735,7 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         plan: dreamvm_term::PreparedTermBuildPlan,
-        pins: Vec<RegionSetPinnedTerm>,
+        pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
         atoms: &dreamvm_atom_table::AtomTable,
     ) -> Result<
         dreamvm_gc::ProcessRegionTermTailBuildAttempt,
@@ -2509,7 +2509,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         plan: dreamvm_term::PreparedTermBuildPlan,
-        pins: Vec<RegionSetPinnedTerm>,
+        pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
         atoms: &dreamvm_atom_table::AtomTable,
     ) -> Result<
         dreamvm_gc::ProcessRegionTermTailBuildAttempt,
