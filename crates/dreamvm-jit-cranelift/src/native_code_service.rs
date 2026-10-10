@@ -2390,6 +2390,103 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    fn real_scheduler_fib_native(
+        n: i32,
+        capacity: usize,
+    ) -> execution_word_invocation::observation::Counts {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider
+            .upgrade()
+            .expect("original construction retains service");
+        let waiter = pending(service.request_module(
+            &module,
+            Arc::new(bifs.clone()),
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original joined callable publication");
+        let function = scheduler.atom_table().intern("fib").expect("fib atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[erly_etf::Term::Integer(n)])
+            .expect("original direct entry");
+        let pid = scheduler.spawn_activated_module(activated, entry, Default::default());
+        execution_word_invocation::observation::begin(source, capacity);
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    let actual =
+                        dreamvm_etf::owned_to_etf(value).expect("original selected result");
+                    let actual = match actual {
+                        erly_etf::Term::Integer(value) => i64::from(value),
+                        erly_etf::Term::SmallInteger(value) => i64::from(value),
+                        other => panic!("unexpected fib value {other:?}"),
+                    };
+                    let expected = (0..n)
+                        .fold((0i64, 1i64), |(previous, next), _| (next, previous + next))
+                        .0;
+                    assert_eq!(actual, expected);
+                    return execution_word_invocation::observation::snapshot();
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("real native fib raised {error:?}")
+                }
+                _ => {}
+            }
+        }
+        panic!("real native fib did not finish within its bounded scheduler steps")
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_fib_native_yield_resume() {
+        let counts = real_scheduler_fib_native(18, 256);
+        assert!(counts.calls > 0, "actual generated calls: {counts:?}");
+        assert!(counts.exits[0] > 0, "actual generated return: {counts:?}");
+        assert!(counts.exits[1] > 0, "actual generated yield: {counts:?}");
+        assert!(
+            counts.resumes > 0,
+            "original continuation resumed: {counts:?}"
+        );
+        assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_fib_native_parent_capacity_deopt() {
+        let counts = real_scheduler_fib_native(12, 1);
+        assert!(counts.calls > 0, "actual generated calls: {counts:?}");
+        assert!(
+            counts.exits[3] > 0,
+            "real bounded parent bank deopt: {counts:?}"
+        );
+        assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[test]
     fn real_fib_service_bindings_reuse_exact_generations_and_retire_after_last_activation() {
         use dreamvm_code_server::{ModuleGeneration, NativeGenerationBindingRejection};

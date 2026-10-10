@@ -41,15 +41,26 @@ impl NativeCodeServiceBackendFactory for LifecycleFactory {
 }
 impl SelectedNativeServiceBackendFactory for SelectedFactory {
     fn build(&self, plan: VmNativeTextPlan) -> SelectedNativeServiceConstruction {
-        let handoff = Arc::new(Mutex::new(None));
-        let owner =
-            NativeCodeServiceFactory::new(LifecycleFactory(Arc::clone(&handoff))).build(plan);
-        let service = lock(&handoff)
-            .take()
-            .expect("original lifecycle issues its weak provider");
-        SelectedNativeServiceConstruction::new(owner, Arc::new(Executor { service }))
+        build_selected(plan).0
     }
 }
+pub(super) fn build_selected(
+    plan: VmNativeTextPlan,
+) -> (SelectedNativeServiceConstruction, Weak<NativeCodeService>) {
+    let handoff = Arc::new(Mutex::new(None));
+    let owner = NativeCodeServiceFactory::new(LifecycleFactory(Arc::clone(&handoff))).build(plan);
+    let service = lock(&handoff)
+        .take()
+        .expect("original lifecycle issues its weak provider");
+    let construction = SelectedNativeServiceConstruction::new(
+        owner,
+        Arc::new(Executor {
+            service: service.clone(),
+        }),
+    );
+    (construction, service)
+}
+
 struct Executor {
     service: Weak<NativeCodeService>,
 }
@@ -153,6 +164,17 @@ impl Scratch {
         let capacity = usize::try_from(packet.maximum_parent_records())
             .ok()?
             .min(256);
+        #[cfg(test)]
+        let capacity = capacity.min(observation::capacity(
+            binding
+                .binding
+                .admission
+                .as_ref()?
+                .module()
+                .module()
+                .metadata
+                .source_identity,
+        ));
         let mut parents = Vec::new();
         parents.try_reserve_exact(capacity.checked_mul(2)?).ok()?;
         parents.resize(capacity * 2, 0);
@@ -295,6 +317,8 @@ fn execute(
             entry(runtime, code, frame)
         }
     };
+    #[cfg(test)]
+    observation::record(module.metadata.source_identity, initial.resume != 0, status);
     if status == 4 {
         let unchanged_parents = scratch
             .typed_parents
@@ -382,4 +406,60 @@ fn execute(
     // Interrupt deopts to ordinary bytecode, which processes changed code/trace
     // policy. Only an unchanged-epoch reduction yield retains native control.
     Ok(status == 1)
+}
+
+#[cfg(test)]
+pub(super) mod observation {
+    use super::*;
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::native_code_service) struct Counts {
+        pub calls: u64,
+        pub resumes: u64,
+        pub exits: [u64; 5],
+    }
+    #[derive(Clone, Copy)]
+    struct Watch {
+        source: Option<RawBeamSha256>,
+        capacity: usize,
+        counts: Counts,
+    }
+    std::thread_local! {
+        static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
+            source:None,capacity:256,counts:Counts{calls:0,resumes:0,exits:[0;5]}
+        }) };
+    }
+    pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
+        WATCH.set(Watch {
+            source: Some(source),
+            capacity,
+            counts: Counts {
+                calls: 0,
+                resumes: 0,
+                exits: [0; 5],
+            },
+        });
+    }
+    pub(in crate::native_code_service) fn snapshot() -> Counts {
+        WATCH.get().counts
+    }
+    pub(super) fn capacity(source: BeamSourceIdentity) -> usize {
+        let watch = WATCH.get();
+        if matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {
+            watch.capacity
+        } else {
+            256
+        }
+    }
+    pub(super) fn record(source: BeamSourceIdentity, resumed: bool, status: u32) {
+        let mut watch = WATCH.get();
+        if !matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {
+            return;
+        }
+        watch.counts.calls += 1;
+        watch.counts.resumes += u64::from(resumed);
+        if let Some(count) = watch.counts.exits.get_mut(status as usize) {
+            *count += 1;
+        }
+        WATCH.set(watch);
+    }
 }
