@@ -202,6 +202,9 @@ pub fn verify_integer_recursion_parent_schema<'execution>(
 
 impl IntegerRecursionParentSchema<'_> {
     /// Bind only to exactly the same complete semantic IR.
+    ///
+    /// # Errors
+    /// Returns a binding rejection if any semantic member or ordering differs.
     pub fn bind(
         &self,
         execution: &[CompilerExecutionIr],
@@ -228,6 +231,10 @@ impl IntegerRecursionParentSchema<'_> {
     /// `words` covers the full allocated record bank, including inactive rows.
     /// Only the exact active prefix contributes roots. This does not qualify
     /// the term words against a heap or establish code/run-lease authority.
+    ///
+    /// # Errors
+    /// Rejects an invalid allocated extent, excessive active count or capacity,
+    /// or an active return coordinate absent from the verified directory.
     pub fn verify_records<'schema, 'words>(
         &'schema self,
         words: &'words [u64],
@@ -286,6 +293,11 @@ impl VerifiedIntegerRecursionParentRecords<'_, '_> {
     }
 
     /// Exact semantic reconstruction action of each active parent, in order.
+    ///
+    /// # Panics
+    /// Iteration panics if an independently verified coordinate no longer
+    /// resolves in its immutable schema, indicating an implementation invariant
+    /// violation. The borrowed record bank cannot change while this view lives.
     pub fn actions(&self) -> impl Iterator<Item = &ExecutionAction> {
         self.words
             .chunks_exact(RECORD_WORDS)

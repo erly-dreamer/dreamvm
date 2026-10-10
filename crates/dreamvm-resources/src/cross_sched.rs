@@ -3829,6 +3829,10 @@ impl<T> Sender<T> {
     ///
     /// # Errors
     /// Returns the original value on allocation refusal or receiver closure.
+    ///
+    /// # Panics
+    /// Panics if the prepared single-value batch loses its unpublished entry,
+    /// violating the channel's internal custody invariant.
     pub fn try_send_recovering(&self, value: T) -> Result<(), T> {
         let mut batch = match PreparedOwnedBatch::try_with_capacity(1) {
             Ok(batch) => batch,

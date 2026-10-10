@@ -108,6 +108,10 @@ impl IntegerRecursionInitialization {
 ///
 /// # Errors
 /// Unsupported operations, malformed CFG and bounded storage/work refusal reject.
+///
+/// # Panics
+/// Panics if a queued worklist node has no initialization state, indicating an
+/// internal worklist invariant violation. Input rejection remains a typed error.
 pub fn prove_integer_recursion_initialization(
     module: &DreamModule,
     function: &FunctionIr,

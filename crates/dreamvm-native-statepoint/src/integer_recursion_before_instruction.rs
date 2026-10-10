@@ -234,6 +234,9 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
 
 impl IntegerRecursionBeforeInstructionSchema<'_> {
     /// Exact semantic rebound; equal source bytes alone do not establish binding.
+    ///
+    /// # Errors
+    /// Returns a binding rejection if any semantic member or ordering differs.
     pub fn bind(
         &self,
         execution: &[CompilerExecutionIr],
@@ -250,6 +253,10 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
     }
     /// Independent exact source and actual current-bank extent verification.
     /// A later term-owner loan must qualify the resulting root locations.
+    ///
+    /// # Errors
+    /// Rejects banks other than two X words and one spill word, or a source
+    /// absent from the certified current-frame sites.
     pub fn verify_current_frame(
         &self,
         source: InstructionSource,
@@ -905,6 +912,11 @@ impl OwnedIntegerRecursionParentRecords<'_, '_> {
     }
     /// Exact retained semantic actions for active parent records in stack order.
     /// The iterator reports the active count without allocating an action copy.
+    ///
+    /// # Panics
+    /// Iteration panics if a verified coordinate or its sealed call-return
+    /// action is absent, indicating an implementation invariant violation.
+    /// The packet and borrowed record bank remain immutable while this view lives.
     pub fn actions(&self) -> impl ExactSizeIterator<Item = &dreamvm_ir::ExecutionAction> {
         self.words
             .chunks_exact(2)
