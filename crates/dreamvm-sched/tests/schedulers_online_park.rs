@@ -219,14 +219,14 @@ fn reported_offline_owner_drains_distribution_ingress_for_waiting_resident_on_st
 }
 
 #[test]
-fn reported_offline_resident_can_admit_a_local_child() {
+fn reported_offline_resident_can_admit_an_online_child() {
     on_beam_stack(
-        "reported_offline_resident_can_admit_a_local_child",
-        reported_offline_resident_can_admit_a_local_child_on_stack,
+        "reported_offline_resident_can_admit_an_online_child",
+        reported_offline_resident_can_admit_an_online_child_on_stack,
     );
 }
 
-fn reported_offline_resident_can_admit_a_local_child_on_stack() {
+fn reported_offline_resident_can_admit_an_online_child_on_stack() {
     let mut schedulers = build_schedulers(2);
     let repr =
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_spawn_burst"))
@@ -235,7 +235,10 @@ fn reported_offline_resident_can_admit_a_local_child_on_stack() {
     let module = schedulers[1]
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("spawn burst fixture activates");
-    let baseline = schedulers[1].test_resident_pids();
+    let baseline: Vec<_> = schedulers
+        .iter()
+        .flat_map(|scheduler| scheduler.test_resident_pids())
+        .collect();
     let function = schedulers[1]
         .atom_table()
         .intern("run")
@@ -252,10 +255,12 @@ fn reported_offline_resident_can_admit_a_local_child_on_stack() {
 
     let mut children = Vec::new();
     for _ in 0..64 {
-        let _ = schedulers[1].run_one();
-        children = schedulers[1]
-            .test_resident_pids()
-            .into_iter()
+        for scheduler in &mut schedulers {
+            let _ = scheduler.run_one();
+        }
+        children = schedulers
+            .iter()
+            .flat_map(|scheduler| scheduler.test_resident_pids())
             .filter(|pid| !baseline.contains(pid) && pid != &parent)
             .collect();
         if !children.is_empty() {
@@ -267,8 +272,8 @@ fn reported_offline_resident_can_admit_a_local_child_on_stack() {
         "the reported-offline parent's real BEAM slice must admit its child"
     );
     for child in children {
-        assert!(schedulers[1].test_contains_resident(&child));
-        assert!(schedulers[1].has_task(&child));
-        assert!(!schedulers[0].test_contains_resident(&child));
+        assert!(schedulers[0].test_contains_resident(&child));
+        assert!(schedulers[0].has_task(&child));
+        assert!(!schedulers[1].test_contains_resident(&child));
     }
 }

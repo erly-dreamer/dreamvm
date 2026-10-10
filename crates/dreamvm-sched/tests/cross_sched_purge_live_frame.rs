@@ -162,11 +162,15 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
         }
     }
 
-    let identity_domain = schedulers[HOLDER_HOME].vm_identity_domain();
-    let baseline: HashSet<_> = schedulers[HOLDER_HOME]
-        .test_resident_pids()
-        .into_iter()
-        .map(|pid| local_pid_key(&pid, identity_domain))
+    let baseline: HashSet<_> = schedulers
+        .iter()
+        .flat_map(|scheduler| {
+            scheduler
+                .test_resident_pids()
+                .into_iter()
+                .map(|pid| local_pid_key(&pid, scheduler.vm_identity_domain()))
+                .collect::<Vec<_>>()
+        })
         .collect();
     let bootstrap_fn = schedulers[HOLDER_HOME]
         .atom_table()
@@ -191,33 +195,37 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
         .expect("intern worker name");
     let holders = (0..2_000)
         .find_map(|_| {
-            let parked: Vec<_> = schedulers[HOLDER_HOME]
-                .test_resident_pids()
-                .into_iter()
-                .filter(|pid| {
-                    !baseline.contains(&local_pid_key(
-                        pid,
-                        schedulers[HOLDER_HOME].vm_identity_domain(),
-                    ))
-                })
-                .filter(|pid| {
-                    schedulers[HOLDER_HOME]
-                        .test_with_resident(pid, |process| process.status == ProcessStatus::Waiting)
-                        .unwrap_or(false)
+            let parked: Vec<_> = schedulers
+                .iter()
+                .flat_map(|scheduler| {
+                    scheduler
+                        .test_resident_pids()
+                        .into_iter()
+                        .filter(|pid| {
+                            !baseline.contains(&local_pid_key(pid, scheduler.vm_identity_domain()))
+                                && scheduler
+                                    .test_with_resident(pid, |process| {
+                                        process.status == ProcessStatus::Waiting
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             if parked.len() < expected_holders {
-                match schedulers[HOLDER_HOME].run_one() {
-                    RunResult::Exception(pid, error) => reject_peer_exception(&pid, &error),
-                    RunResult::Exited(pid, reason, _)
-                        if !matches!(reason, SchedulerExitReason::Normal) =>
-                    {
-                        panic!("bootstrap peer {pid:?} exited {reason:?}");
+                for scheduler in &mut schedulers {
+                    match scheduler.run_one() {
+                        RunResult::Exception(pid, error) => reject_peer_exception(&pid, &error),
+                        RunResult::Exited(pid, reason, _)
+                            if !matches!(reason, SchedulerExitReason::Normal) =>
+                        {
+                            panic!("bootstrap peer {pid:?} exited {reason:?}")
+                        }
+                        RunResult::NodeTerminated(reason) => {
+                            panic!("node terminated before old-frame holder parked: {reason:?}")
+                        }
+                        _ => {}
                     }
-                    RunResult::NodeTerminated(reason) => {
-                        panic!("node terminated before old-frame holder parked: {reason:?}");
-                    }
-                    _ => {}
                 }
             }
             (parked.len() >= expected_holders).then_some(parked)
@@ -231,11 +239,12 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     };
     {
         let mut homes = placement.lock().expect("placement poisoned");
-        for parked in &holders {
-            homes.insert(
-                local_pid_key(parked, schedulers[HOLDER_HOME].vm_identity_domain()),
-                HOLDER_HOME,
-            );
+        for (home, scheduler) in schedulers.iter().enumerate() {
+            for parked in &holders {
+                if scheduler.test_contains_resident(parked) {
+                    homes.insert(local_pid_key(parked, scheduler.vm_identity_domain()), home);
+                }
+            }
         }
     }
     let vm_live =
@@ -441,9 +450,10 @@ fn hard_purge_reaps_every_victim_across_bounded_kill_batches() {
         "returning hard purge must have reaped all 12 holders, including the second batch"
     );
     assert!(
-        victims
+        victims.iter().all(|pid| scenario
+            .schedulers
             .iter()
-            .all(|pid| !scenario.schedulers[HOLDER_HOME].test_contains_resident(pid)),
+            .all(|scheduler| !scheduler.test_contains_resident(pid))),
         "no old-code victim may remain resident after the completion barrier"
     );
 }

@@ -277,18 +277,19 @@ fn drive_caller_with_shared_process_limit(
     let limit = live_before + extra_slots;
     schedulers[0].set_max_processes(limit);
 
-    let mut primary = schedulers.remove(0);
     for _ in 0..50_000 {
-        match primary.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => {
-                return (
-                    dreamvm_etf::owned_to_etf(value).expect("export result"),
-                    limit,
-                );
+        for scheduler in &mut schedulers {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, _, value) if pid == entry => {
+                    return (
+                        dreamvm_etf::owned_to_etf(value).expect("export result"),
+                        limit,
+                    );
+                }
+                RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
+                RunResult::Drained => scheduler.park_for_io_public(1),
+                _ => {}
             }
-            RunResult::Exception(pid, err) if pid == entry => entry_exception(err),
-            RunResult::Drained => primary.park_for_io_public(1),
-            _ => {}
         }
     }
     panic!("entry did not reach a terminal state in 50000 slots")

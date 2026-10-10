@@ -231,8 +231,8 @@ fn embedded_vm_reports_and_stops_its_scheduler_topology() {
     assert_eq!(schedulers, 3);
     assert_eq!(online, 2);
     assert_eq!(
-        scheduler_mask, 0b1,
-        "fresh descendants remain pinned to their admission owner"
+        scheduler_mask, 0b11,
+        "ordinary births occupy both online admission homes"
     );
     let parked_mask: i64 = vm
         .node()
@@ -244,8 +244,8 @@ fn embedded_vm_reports_and_stops_its_scheduler_topology() {
         )
         .expect("park work across schedulers");
     assert_eq!(
-        parked_mask, 0b1,
-        "parked descendants retain their fixed admission owner"
+        parked_mask, 0b11,
+        "parked descendants retain their online admission homes"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
