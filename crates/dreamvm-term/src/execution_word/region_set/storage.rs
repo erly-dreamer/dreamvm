@@ -2551,6 +2551,24 @@ impl RegionSetConsBuildLoan<'_> {
     pub fn atom(&self, atom: &AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
         self.owner.atom_word(atom)
     }
+    /// Resolve one original literal atom and retain canonical identity checks.
+    /// # Errors
+    /// Rejects resolver failure, identity mismatch, generation or reserved bits,
+    /// and an index outside the canonical atom payload.
+    pub fn resolve_atom<R: TermBuildAtomResolver>(
+        &self,
+        original: Atom,
+        resolver: &mut R,
+    ) -> Result<ExecutionWord, TermBuildPlanPreparationRejection<R::Error>> {
+        let resolved = resolver
+            .resolve(original.clone())
+            .map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
+        if resolved.atom() != &original || resolved.generation() != 0 || resolved.reserved() != 0 {
+            return Err(TermBuildPlanPreparationRejection::AtomIdentity);
+        }
+        self.atom(&resolved)
+            .map_err(TermBuildPlanPreparationRejection::ImmediateWord)
+    }
     /// Return canonical nil.
     pub fn nil(&self) -> ExecutionWord {
         self.owner.nil_word()
@@ -87363,6 +87381,24 @@ mod tests {
             young_binary_words: 0,
             old_binary_words: 0,
         };
+        let untouched = owner_projection_state(&owner);
+        let original = atom("cons_original");
+        for resolved in [
+            atom("cons_other"),
+            AtomIndex::pack(original.atom().clone(), 0, 1),
+        ] {
+            let refusal = owner.try_rooted_cons_build(&domain.lease, base, |loan| {
+                loan.validate_publication().unwrap();
+                let word =
+                    loan.resolve_atom(original.atom().clone(), &mut |_| Ok::<_, ()>(resolved))?;
+                Ok::<_, TermBuildPlanPreparationRejection<()>>([word, loan.nil()])
+            });
+            assert!(matches!(
+                refusal,
+                Ok(Err(TermBuildPlanPreparationRejection::AtomIdentity))
+            ));
+            assert_eq!(owner_projection_state(&owner), untouched);
+        }
         let first = owner
             .try_rooted_cons_build(&domain.lease, base, |loan| {
                 loan.validate_publication().unwrap();

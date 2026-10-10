@@ -31477,11 +31477,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .activated_module()
                                 .atom(*index)
                                 .expect("literal atom was validated before destination admission");
-                            let atom = resolve_atom
-                                .resolve(atom.atom().clone())
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                             words[ordinal] = loan
-                                .atom(&atom)
+                                .resolve_atom(atom.atom().clone(), &mut resolve_atom)
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         }
                     }
