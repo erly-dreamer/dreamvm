@@ -66,8 +66,8 @@ pub use integer_recursion_parents::{
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
 };
 pub use term_control::{
-    TermControlFlow, TermControlOperation, TermControlPlan, TermControlRejection, TermControlSite,
-    prepare_term_control_plan,
+    TermControlFlow, TermControlOperation, TermControlPlan, TermControlReadSpan,
+    TermControlRejection, TermControlSite, prepare_term_control_plan,
 };
 
 /// Current static statepoint descriptor schema.

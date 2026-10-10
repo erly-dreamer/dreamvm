@@ -64,12 +64,28 @@ pub struct TermControlSite {
     pub poll_before_operation: bool,
 }
 
+/// Ordered original tuple read operations sharing one scoped source loan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermControlReadSpan {
+    /// Original tagged-tuple guard ordinal.
+    pub start: u32,
+    /// Original fitting heap-check ordinal.
+    pub heap: u32,
+    /// Original tuple projection ordinal.
+    pub projection: u32,
+    /// Exact successor after the projection completes.
+    pub terminal_success: u32,
+    /// Original guard failure edge, absent for before-instruction deopt.
+    pub guard_failure: Option<u32>,
+}
+
 /// Owned semantic plan for the actual inactive clause-control emitter.
 /// No term words, roots, callable lease or publication receipt are retained.
 pub struct TermControlPlan {
     execution: CompilerExecutionIr,
     sites: Vec<TermControlSite>,
     entry: u32,
+    read_spans: Vec<TermControlReadSpan>,
     fingerprint: [u8; 32],
 }
 
@@ -81,6 +97,14 @@ impl TermControlPlan {
     /// Original reachable sites in source order.
     pub fn sites(&self) -> &[TermControlSite] {
         &self.sites
+    }
+    /// Source-bound read span starting at this exact original ordinal.
+    pub fn read_span(&self, start: u32) -> Option<&TermControlReadSpan> {
+        self.read_spans.iter().find(|span| span.start == start)
+    }
+    /// Ordered read spans committed by this plan.
+    pub fn read_spans(&self) -> &[TermControlReadSpan] {
+        &self.read_spans
     }
     /// Canonical exact semantic and ordered control commitment.
     /// This digest grants no generation or runtime invocation authority.
@@ -257,12 +281,77 @@ pub fn prepare_term_control_plan(
         .position(|site| site.source.offset.index() == entry_ip)
         .and_then(|entry| u32::try_from(entry).ok())
         .ok_or(TermControlRejection::Semantic)?;
+    let mut read_spans = Vec::new();
+    read_spans
+        .try_reserve_exact(sites.len())
+        .map_err(|_| TermControlRejection::Storage)?;
+    for (ordinal, site) in sites.iter().enumerate() {
+        let TermControlFlow::Operation {
+            operation: TermControlOperation::TupleTest,
+            success: Some(heap),
+            failure: guard_failure,
+        } = site.flow
+        else {
+            continue;
+        };
+        if heap as usize != ordinal + 1 {
+            continue;
+        }
+        let Some(heap_site) = sites.get(heap as usize) else {
+            continue;
+        };
+        let TermControlFlow::Operation {
+            operation: TermControlOperation::HeapCheck,
+            success: Some(projection),
+            failure: None,
+        } = heap_site.flow
+        else {
+            continue;
+        };
+        if projection != heap + 1 {
+            continue;
+        }
+        let Some(projection_site) = sites.get(projection as usize) else {
+            continue;
+        };
+        let TermControlFlow::Operation {
+            operation: TermControlOperation::TupleProjection,
+            success: Some(terminal_success),
+            failure: None,
+        } = projection_site.flow
+        else {
+            continue;
+        };
+        let Some(Instruction::IsTaggedTuple { src, .. }) =
+            module.instructions.get(site.source.offset.index())
+        else {
+            continue;
+        };
+        let Some(Instruction::GetTupleElement {
+            src: projected_src, ..
+        }) = module
+            .instructions
+            .get(projection_site.source.offset.index())
+        else {
+            continue;
+        };
+        if src != projected_src {
+            continue;
+        }
+        read_spans.push(TermControlReadSpan {
+            start: ordinal as u32,
+            heap,
+            projection,
+            terminal_success,
+            guard_failure,
+        });
+    }
     use sha2::{Digest, Sha256};
     let execution_digest =
         crate::integer_recursion_before_instruction::term_control_execution_fingerprint(&execution)
             .map_err(|_| TermControlRejection::Unsupported)?;
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.term-control.plan.v1\0");
+    digest.update(b"DREAM.term-control.plan.v2\0");
     digest.update(execution_digest);
     digest.update(entry.to_le_bytes());
     digest.update((sites.len() as u64).to_le_bytes());
@@ -299,11 +388,25 @@ pub fn prepare_term_control_plan(
             }
         }
     }
+    digest.update((read_spans.len() as u64).to_le_bytes());
+    for span in &read_spans {
+        for ordinal in [
+            span.start,
+            span.heap,
+            span.projection,
+            span.terminal_success,
+        ] {
+            digest.update(ordinal.to_le_bytes());
+        }
+        digest.update(u32::from(span.guard_failure.is_some()).to_le_bytes());
+        digest.update(span.guard_failure.unwrap_or(0).to_le_bytes());
+    }
     let fingerprint = digest.finalize().into();
     Ok(TermControlPlan {
         execution,
         sites,
         entry,
+        read_spans,
         fingerprint,
     })
 }

@@ -210,7 +210,10 @@ impl TermControlDraft {
                 return Err(TermControlRejection::Semantic);
             }
             let targets = [
-                success.map_or(self.exits[0], |target| self.source_blocks[target as usize]),
+                self.plan.read_span(ordinal as u32).map_or_else(
+                    || success.map_or(self.exits[0], |target| self.source_blocks[target as usize]),
+                    |span| self.source_blocks[span.terminal_success as usize],
+                ),
                 failure.map_or(self.exits[4], |target| self.source_blocks[target as usize]),
                 self.exits[1],
                 self.exits[2],
@@ -366,6 +369,15 @@ mod tests {
                 ..
             }
         )));
+        let span = draft
+            .plan
+            .read_spans()
+            .first()
+            .expect("actual ordered tuple read span");
+        assert_eq!(span.heap, span.start + 1);
+        assert_eq!(span.projection, span.heap + 1);
+        assert_eq!(draft.plan.read_span(span.start), Some(span));
+        assert!(span.terminal_success > span.projection);
         for call in &draft.calls {
             assert!(matches!(
                 draft.plan.sites()[call.ordinal as usize].flow,
@@ -537,11 +549,14 @@ pub(crate) fn lower_term_control(
                 );
                 let outcome = builder.inst_results(call)[0];
                 let targets = [
-                    match success {
-                        Some(target) => blocks[target as usize],
-                        None if operation == TermControlOperation::Return => returned,
-                        None => invalid,
-                    },
+                    plan.read_span(ordinal as u32).map_or_else(
+                        || match success {
+                            Some(target) => blocks[target as usize],
+                            None if operation == TermControlOperation::Return => returned,
+                            None => invalid,
+                        },
+                        |span| blocks[span.terminal_success as usize],
+                    ),
                     failure.map_or(deopt, |target| blocks[target as usize]),
                     pending,
                     terminal,
