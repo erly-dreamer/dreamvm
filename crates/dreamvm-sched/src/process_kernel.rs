@@ -60462,6 +60462,8 @@ pub struct ProcessKernel {
     beam_birth_cursor: Cell<usize>,
     #[cfg(feature = "beam")]
     online_transitions: Option<Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
+    #[cfg(feature = "beam")]
+    migration_home: Option<crate::offline_evacuation::MigrationHome>,
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -61430,6 +61432,8 @@ impl ProcessKernel {
             beam_birth_cursor,
             #[cfg(feature = "beam")]
             online_transitions,
+            #[cfg(feature = "beam")]
+            migration_home: _,
             spawn_child_tx: _,
             spawn_child_rx: _,
             host_attachments,
@@ -70614,6 +70618,8 @@ impl ProcessKernel {
             beam_birth_cursor: Cell::new(home),
             #[cfg(feature = "beam")]
             online_transitions: None,
+            #[cfg(feature = "beam")]
+            migration_home: None,
             spawn_child_tx,
             spawn_child_rx,
             host_attachments: HostAttachmentStore::new(identity_domain.clone()),
@@ -71727,6 +71733,14 @@ impl ProcessKernel {
             vm.memory_accounting
                 .context(dreamvm_alloc::AllocationCategory::Processes)
         })
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_migration_home(
+        &mut self,
+        home: crate::offline_evacuation::MigrationHome,
+    ) {
+        self.migration_home = Some(home);
     }
 
     #[cfg(feature = "beam")]

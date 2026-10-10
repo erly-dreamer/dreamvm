@@ -5831,6 +5831,13 @@ impl Scheduler {
         );
     }
 
+    pub(crate) fn install_migration_home(
+        &mut self,
+        home: crate::offline_evacuation::MigrationHome,
+    ) {
+        self.kernel.install_migration_home(home);
+    }
+
     pub(crate) fn install_online_transitions(
         &mut self,
         transitions: Arc<crate::offline_evacuation::SchedulerOnlineTransitions>,

@@ -449,8 +449,14 @@ fn wire_scheduler_refs(
         .collect();
     scheds[0].install_crashdump_targets(crashdump_targets);
     let cross_sched_activity = Arc::new(dreamvm_resources::CrossSchedulerActivity::new(n));
+    let migration_homes = crate::offline_evacuation::MigrationHome::topology(&notifies);
 
-    for (home, scheduler) in scheds.iter_mut().enumerate() {
+    for ((home, scheduler), migration_home) in scheds
+        .iter_mut()
+        .enumerate()
+        .zip(migration_homes)
+    {
+        scheduler.install_migration_home(migration_home);
         scheduler.install_substrate_query_router(home, query_senders.clone(), notifies.clone());
         scheduler.install_process_capacity_notifies(notifies.clone());
 

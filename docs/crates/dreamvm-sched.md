@@ -5855,6 +5855,12 @@ to be transferred, with bound offline owners suspended. Transfer offers and
 queue acceptance are insufficient. This request join remains inactive until
 the complete production evacuation drains consume that acknowledgement.
 
+The fixed topology gives each physical scheduler one movement receiver and
+shared routes to those original receivers. The persistent ProcessKernel owns
+its source inverse and target-local refusal custody between control turns.
+Construction of these lanes does not install the online request controller or
+admit movement; the complete source and destination drains must close first.
+
 ### Original resident body allocation during owner transfer
 
 The Store migration carrier preserves either the original active BEAM Task or

@@ -414,6 +414,37 @@ pub(crate) struct MigrationHome {
 }
 
 impl MigrationHome {
+    /// Give each physical owner its sole movement consumer. The shared routes
+    /// carry only the original complete flight and its exact response.
+    pub(crate) fn topology(wakes: &[Arc<tokio::sync::Notify>]) -> Vec<Self> {
+        let (routes, receivers): (Vec<_>, Vec<_>) = wakes
+            .iter()
+            .map(|wake| {
+                let (sender, receiver) =
+                    dreamvm_resources::cross_sched::Channel::<MigrationEnvelope>::new();
+                (
+                    MigrationRoute {
+                        sender,
+                        wake: Arc::clone(wake),
+                    },
+                    receiver,
+                )
+            })
+            .unzip();
+        let routes: Arc<[MigrationRoute]> = routes.into();
+        receivers
+            .into_iter()
+            .enumerate()
+            .map(|(home, receiver)| Self {
+                home,
+                receiver,
+                routes: Arc::clone(&routes),
+                source: None,
+                target: None,
+            })
+            .collect()
+    }
+
     pub(crate) fn prepare_reply(&self) -> Result<MigrationReply, ()> {
         let route = self.routes.get(self.home).ok_or(())?;
         Ok(MigrationReply {
