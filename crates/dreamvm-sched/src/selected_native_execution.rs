@@ -509,7 +509,9 @@ pub enum SelectedNativeOutcome {
     /// Yield after publishing the complete current and parent roots.
     Yield(Box<dyn SelectedNativeContinuation>),
     /// Generated execution violates its independently checked packet contract.
-    ProtocolFailure,
+    ProtocolFailure {
+        displaced: Option<dreamvm_interp::NativeTermControlResult>,
+    },
 }
 
 impl<'store> SelectedNativeRunResult<'store> {

@@ -59284,7 +59284,9 @@ pub(crate) enum NativeStepOutcome {
         displaced: Option<dreamvm_interp::NativeTermControlResult>,
     },
     Yield,
-    ProtocolFailure,
+    ProtocolFailure {
+        displaced: Option<dreamvm_interp::NativeTermControlResult>,
+    },
 }
 
 /// Ownership point for DREAM process identity and lifecycle semantics.
@@ -61377,14 +61379,14 @@ impl ProcessKernel {
                     crate::SelectedNativeOutcome::Return(request) => {
                         match task.interp.install_native_term_return(request) {
                             Ok(()) => NativeStepOutcome::ContinueBytecode,
-                            Err(_request) => NativeStepOutcome::ProtocolFailure,
+                            Err(_request) => NativeStepOutcome::ProtocolFailure { displaced: None },
                         }
                     }
                     crate::SelectedNativeOutcome::ContinueBytecode => {
                         NativeStepOutcome::ContinueBytecode
                     }
-                    crate::SelectedNativeOutcome::ProtocolFailure => {
-                        NativeStepOutcome::ProtocolFailure
+                    crate::SelectedNativeOutcome::ProtocolFailure { displaced } => {
+                        NativeStepOutcome::ProtocolFailure { displaced }
                     }
                 };
                 (task.interp.fcalls, outcome)

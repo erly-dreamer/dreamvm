@@ -283,7 +283,7 @@ impl SelectedNativeContinuation for Continuation {
             SelectedNativeScopedRunResult::new(finish_invocation(self, result), None)
         } else {
             let outcome = if matches!(result, Ok(Err(()))) {
-                SelectedNativeOutcome::ProtocolFailure
+                SelectedNativeOutcome::ProtocolFailure { displaced: None }
             } else {
                 SelectedNativeOutcome::ContinueBytecode
             };
@@ -354,7 +354,7 @@ fn finish_invocation(
             SelectedNativeOutcome::ParkExternal(prepared.park(continuation))
         }
         Ok(Ok(NativeExit::Bytecode)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
-        Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure,
+        Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
     }
 }
 

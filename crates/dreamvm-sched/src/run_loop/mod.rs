@@ -958,16 +958,33 @@ fn settle_restored_native_outcome(
         crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced } => {
             // Both the generated lender and the original RunLease have ended.
             // Retire normal escape custody before seating the primary incident.
-            if let Err(secondary) = std::panic::catch_unwind(
-                std::panic::AssertUnwindSafe(|| drop(displaced)),
-            ) {
+            if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced)))
+            {
                 crate::host_attachment::retire_panic_contained(secondary);
             }
             // The existing incident Drop contains an independent control
             // retirement panic before the original primary incident is seated.
             drop(incident.take());
-            *incident = Some(crate::PendingSelectedSlotIncident::new(pid.clone(), payload));
+            *incident = Some(crate::PendingSelectedSlotIncident::new(
+                pid.clone(),
+                payload,
+            ));
             None
+        }
+        crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced } => {
+            // Original result custody retires only after the lender is restored.
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced)))
+            {
+                drop(incident.take());
+                *incident = Some(crate::PendingSelectedSlotIncident::new(
+                    pid.clone(),
+                    payload,
+                ));
+                return None;
+            }
+            Some(crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: None })
         }
         outcome => Some(outcome),
     }
@@ -6776,24 +6793,33 @@ impl Scheduler {
                                     task.parked_native_callers.push(control);
                                     crate::process_kernel::NativeStepOutcome::ContinueBytecode
                                 }
-                                crate::SelectedNativeOutcome::Pending(error) => crate::process_kernel::NativeStepOutcome::Pending(error),
-                                crate::SelectedNativeOutcome::FrameworkPanic { payload, displaced } =>
-                                    crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced },
+                                crate::SelectedNativeOutcome::Pending(error) => {
+                                    crate::process_kernel::NativeStepOutcome::Pending(error)
+                                }
+                                crate::SelectedNativeOutcome::FrameworkPanic {
+                                    payload,
+                                    displaced,
+                                } => crate::process_kernel::NativeStepOutcome::FrameworkPanic {
+                                    payload,
+                                    displaced,
+                                },
                                 crate::SelectedNativeOutcome::Return(request) => {
                                     match task.interp.install_native_term_return(request) {
                                         Ok(()) => crate::process_kernel::NativeStepOutcome::ContinueBytecode,
-                                        Err(_request) => crate::process_kernel::NativeStepOutcome::ProtocolFailure,
+                                        Err(_request) => crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: None },
                                     }
                                 }
                                 crate::SelectedNativeOutcome::ContinueBytecode => {
                                     crate::process_kernel::NativeStepOutcome::ContinueBytecode
                                 }
-                                crate::SelectedNativeOutcome::ProtocolFailure => {
-                                    crate::process_kernel::NativeStepOutcome::ProtocolFailure
+                                crate::SelectedNativeOutcome::ProtocolFailure { displaced } => {
+                                    crate::process_kernel::NativeStepOutcome::ProtocolFailure {
+                                        displaced,
+                                    }
                                 }
                             });
                             if retirement.is_some() || matches!(native_settlement,
-                                Some(crate::process_kernel::NativeStepOutcome::FrameworkPanic { .. })) {
+                                Some(crate::process_kernel::NativeStepOutcome::FrameworkPanic { .. } | crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: Some(_) })) {
                                 native_retirement.replace(Some((
                                     retirement,
                                     native_settlement.take().expect("published native outcome"),
@@ -6811,7 +6837,7 @@ impl Scheduler {
                         }
                         if matches!(
                             native_settlement,
-                            Some(crate::process_kernel::NativeStepOutcome::ProtocolFailure)
+                            Some(crate::process_kernel::NativeStepOutcome::ProtocolFailure { .. })
                         ) {
                             native_settlement.take();
                             active_kernel.install_running_resident_transaction_failure(
@@ -6833,8 +6859,13 @@ impl Scheduler {
                                 Some(operand_materialization_elapsed),
                             );
                         }
-                        if matches!(native_settlement, Some(crate::process_kernel::NativeStepOutcome::Pending(_))) {
-                            let Some(crate::process_kernel::NativeStepOutcome::Pending(error)) = native_settlement.take() else {
+                        if matches!(
+                            native_settlement,
+                            Some(crate::process_kernel::NativeStepOutcome::Pending(_))
+                        ) {
+                            let Some(crate::process_kernel::NativeStepOutcome::Pending(error)) =
+                                native_settlement.take()
+                            else {
                                 unreachable!("matched original native pending request");
                             };
                             break (
@@ -10742,7 +10773,9 @@ impl Scheduler {
                     continuation.2 = fcalls;
                     continuation.4 += started.elapsed();
                     same_slot_native_settlement = settle_restored_native_outcome(
-                        outcome, &continuation.0, &mut same_slot_incident,
+                        outcome,
+                        &continuation.0,
+                        &mut same_slot_incident,
                     );
                     same_slot = Some(continuation);
                     continue;
@@ -10759,7 +10792,9 @@ impl Scheduler {
                         ));
                     }
                     same_slot_native_settlement = settle_restored_native_outcome(
-                        outcome, &continuation.0, &mut same_slot_incident,
+                        outcome,
+                        &continuation.0,
+                        &mut same_slot_incident,
                     );
                     same_slot = Some(continuation);
                     continue;

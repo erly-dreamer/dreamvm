@@ -6436,3 +6436,11 @@ Scoped exact guards borrow the same mutable Task lexical workspace and
 per-quantum read allowance as ordinary dispatch. Cold entry starts that
 allowance inside its original active resident callback; retained native resume
 uses the existing slot allowance. Neither borrow survives an operation escape.
+
+A generated protocol failure may retain the original displaced term result
+in its native outcome until the same restoration boundary. Scoped entry
+uses the original deferred retirement stop when that result exists, even
+without a retired continuation. Cold entry restores before forwarding.
+Post-restoration retirement contains destructor incidents through the
+original slot incident; the protocol failure otherwise retains its existing
+terminal policy. Integer protocol failures carry no displaced result.
