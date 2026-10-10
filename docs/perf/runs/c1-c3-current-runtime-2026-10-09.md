@@ -2437,3 +2437,13 @@ stale-request origin. Identify the control continuation that changes
 instruction position while that holder remains live; do not relax its
 qualification. The separately committed yielding map-construction correction
 is isolated from this reproduction and remains unintegrated.
+
+Source tracing identifies the crossed boundary. Selected map BIF calls share
+the completion named Opcode with actual associative/exact bytecode updates.
+A tail map BIF arms its original return for the next dispatcher entry. The
+lexical completion incorrectly continues the current loop before that return,
+allowing unrelated bytecode and a newer lookup holder to execute first.
+Qualify the actual activated producer instruction before driving the fitting
+update; return BIF requests intact to their original consumer. Independent
+source review agrees. Temporary fault diagnostics are removed. The corrected
+normal release and dedicated real tail-call law remain pending.
