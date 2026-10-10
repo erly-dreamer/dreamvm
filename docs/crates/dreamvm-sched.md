@@ -1,5 +1,13 @@
 # dreamvm-sched
 
+The physical migration home has one canonical owning Box installed in the
+original VM System allocation context before execution. Topology construction
+already uses infallible Vec, Arc and channel admission; this allocation follows
+that same contract. Ordinary slot service takes and restores only the Box,
+without moving the complete inline source, target, refusal or inverse carriers.
+Migration phases and their preadmitted after-effect rollback storage remain
+unchanged. No idle predicate or alternate migration authority is introduced.
+
 Inbound PID link, monitor and demonitor events use the existing dist-event
 forwarding lane when installed. Without that lane, their typed relationship
 producers still prepare the original directory-qualified recipient ingress,

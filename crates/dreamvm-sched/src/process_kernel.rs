@@ -60632,7 +60632,7 @@ pub struct ProcessKernel {
     #[cfg(feature = "beam")]
     online_transitions: Option<Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
     #[cfg(feature = "beam")]
-    migration_home: Option<crate::offline_evacuation::MigrationHome>,
+    migration_home: Option<Box<crate::offline_evacuation::MigrationHome>>,
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -72485,7 +72485,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn install_migration_home(
         &mut self,
-        home: crate::offline_evacuation::MigrationHome,
+        home: Box<crate::offline_evacuation::MigrationHome>,
     ) {
         self.migration_home = Some(home);
     }

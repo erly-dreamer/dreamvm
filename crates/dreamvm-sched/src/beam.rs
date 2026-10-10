@@ -5837,7 +5837,16 @@ impl Scheduler {
         &mut self,
         home: crate::offline_evacuation::MigrationHome,
     ) {
-        self.kernel.install_migration_home(home);
+        // Topology installation is infallible and precedes execution, like its
+        // original Vec, Arc and channel construction. This sole cold owner
+        // keeps complete inverse custody inline without per-slot copies.
+        let _accounting = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::System)
+            .enter();
+        self.kernel.install_migration_home(Box::new(home));
     }
 
     pub(crate) fn install_online_transitions(
