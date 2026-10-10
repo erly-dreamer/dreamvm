@@ -6656,6 +6656,7 @@ impl Scheduler {
                                             }),
                                             process_bif_table: &slot.env.bifs.process_bif_table,
                                             native_entry_lookup: Some(slot.env.as_ref()),
+                                            native_local_entry_available: false,
                                             atom_table: &slot.env.atom_table,
                                             prepared_code: Arc::clone(
                                                 &slot.env.vm_registries.prepared_code,

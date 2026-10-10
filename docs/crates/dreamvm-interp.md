@@ -2876,3 +2876,27 @@ coordinates keep their original generation and code owner; nested build plans,
 pins and owned continuation holders reuse their canonical transfer seams.
 Qualification joins the original publication and lease and grants no execution
 permission or alternate root inventory.
+
+The selected native local-call producer runs after ordinary accepted Call or
+CallOnly tracing, frame setup, callee installation and local interception.
+Nomination remains off until the scheduler supplies its actual bound consumer.
+The opaque request retains the original callable dispatch record and a unique
+accepted-call nonce. Activated and pending-on-load owners cannot mint it.
+Cold misses continue at the installed callee without replaying call effects or
+its already-paid instruction debit.
+
+The scoped integer loan borrows the original interpreter and ProcessTermScope.
+It projects Small, Nil and NonValue scalars, never executable words or another
+process owner. Before-instruction publication joins exact packet source,
+initialized roles, frame extent, parent return actions and instruction debit.
+All validation and stack admission precede publication. Parent terms normalize
+into original Y slots and ordinary call frames before suspension, so the
+existing complete RootInventory remains canonical. Only source coordinates,
+base extents, resume phase and paid debit stay in the original scalar control
+holder, which the whole interpreter transfer preserves intact. Completed
+native returns rejoin the ordinary return consumer once.
+
+The loan borrows the VM's existing code epoch atomic. Code publication and the
+existing trace-pattern barrier invalidate that epoch; ordinary signals retain
+the interpreter's bounded slot and reduction boundaries. It introduces no
+replacement purge lifecycle or independent interrupt owner.

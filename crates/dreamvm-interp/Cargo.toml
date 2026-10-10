@@ -66,6 +66,7 @@ dreamvm-ets = { path = "../dreamvm-ets" }
 # in dreamvm-sched at the GC trigger site, the reader (`gc_totals`) here.
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-native-statepoint = { path = "../dreamvm-native-statepoint" }
 # Port BIF dispatch (same layer 7; same-layer DAG edge is permitted per the
 # erly-equivalent rule). `ProcessBifCtx::port_table` mirrors the
 # `ets_registry` shape: a `&mut PortTable` threaded from the scheduler so the
