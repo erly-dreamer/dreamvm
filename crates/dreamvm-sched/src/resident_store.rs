@@ -199,6 +199,7 @@ enum LeaseOrigin {
 enum Membership {
     Parked,
     Queued(QueueGap),
+    #[cfg(test)]
     Migrating {
         transfer: LeaseGeneration,
         origin: LeaseOrigin,
@@ -223,8 +224,9 @@ enum Membership {
 impl Membership {
     fn linked_gap(self) -> Option<QueueGap> {
         match self {
-            Self::Queued(gap)
-            | Self::Migrating {
+            Self::Queued(gap) => Some(gap),
+            #[cfg(test)]
+            Self::Migrating {
                 origin: LeaseOrigin::Queued(gap),
                 ..
             } => Some(gap),
@@ -234,8 +236,9 @@ impl Membership {
 
     fn replace_linked_gap(&mut self, gap: QueueGap) {
         match self {
-            Self::Queued(current)
-            | Self::Migrating {
+            Self::Queued(current) => *current = gap,
+            #[cfg(test)]
+            Self::Migrating {
                 origin: LeaseOrigin::Queued(current),
                 ..
             } => *current = gap,
@@ -249,6 +252,7 @@ impl Membership {
             Self::Queued(gap) => {
                 let _: &QueueGap = gap;
             }
+            #[cfg(test)]
             Self::Migrating { transfer, origin } => {
                 let _: &LeaseGeneration = transfer;
                 let _: &LeaseOrigin = origin;
@@ -1983,7 +1987,6 @@ impl ResidentBodyOwnerTransfer {
     }
 }
 
-#[cfg(test)]
 impl ResidentStore {
     /// Exhaustive classification shared by ordinary GC and owner transfer.
     /// This borrows metadata only; it neither visits roots nor scans residents.
@@ -2073,6 +2076,7 @@ impl ResidentStore {
     /// Preadmit whole Task conversion while the original body remains seated.
     /// The source producer also preadmits every armed timer cancellation before
     /// withdrawing the body; that custody travels in the original Process.
+    #[cfg(test)]
     pub(crate) fn prepare_migration_body_owner_storage(
         &mut self,
         route: &ResolvedPidRoute,
@@ -2148,6 +2152,7 @@ impl ResidentStore {
     /// The callback uses actual State/native/terminal authorities and the
     /// existing inventory admission. It may not publish, execute or collect.
     /// Inventory refusal returns the intact original payload and forward storage.
+    #[cfg(test)]
     pub(crate) fn prepare_migration_body_owner_transfer<InventoryError>(
         &self,
         source: &ResidentMigrationSource,
@@ -3121,13 +3126,21 @@ impl ResidentStore {
     }
 
     fn is_migration_address(&self, address: ResidentAddress) -> bool {
-        self.arena.get(address.slot.index()).is_some_and(|slot| {
-            slot.key == address.key
-                && slot.directory_generation == Some(address.directory)
-                && slot.resident_generation == address.resident
-                && slot.slot_generation == address.slot_generation
-                && matches!(slot.membership, Membership::Migrating { .. })
-        })
+        #[cfg(not(test))]
+        {
+            let _ = address;
+            false
+        }
+        #[cfg(test)]
+        {
+            self.arena.get(address.slot.index()).is_some_and(|slot| {
+                slot.key == address.key
+                    && slot.directory_generation == Some(address.directory)
+                    && slot.resident_generation == address.resident
+                    && slot.slot_generation == address.slot_generation
+                    && matches!(slot.membership, Membership::Migrating { .. })
+            })
+        }
     }
 
     fn first_local_pending(&self, pending: &PendingResidentIndex) -> Option<ResidentAddress> {
@@ -3509,6 +3522,7 @@ impl ResidentStore {
                 let Some(gap) = slot.membership.linked_gap() else {
                     unreachable!("a run lane contains only queued residents")
                 };
+                #[cfg(test)]
                 if matches!(slot.membership, Membership::Migrating { .. }) {
                     next = gap.next;
                     continue;
@@ -3599,8 +3613,9 @@ impl ResidentStore {
                 self.wake_observation.record_enqueue();
                 Ok(true)
             }
-            Membership::Migrating { .. }
-            | Membership::Leased { .. }
+            #[cfg(test)]
+            Membership::Migrating { .. } => Err(ResidentSeatError::StaleDirectory),
+            Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => Err(ResidentSeatError::StaleDirectory),
@@ -4318,6 +4333,7 @@ impl ResidentStore {
         let Some(slot) = self.index.get(&key).copied() else {
             return Ok(None);
         };
+        #[cfg(test)]
         if matches!(
             self.arena[slot.index()].membership,
             Membership::Migrating { .. }
@@ -4528,6 +4544,7 @@ impl ResidentStore {
                         .arena
                         .get(slot_id.index())
                         .ok_or(ResidentSeatError::StaleDirectory)?;
+                    #[cfg(test)]
                     if matches!(slot.membership, Membership::Migrating { .. }) {
                         return Ok(None);
                     }
@@ -6496,6 +6513,7 @@ impl ResidentStore {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(next, gap)?;
+                #[cfg(test)]
                 if matches!(membership, Membership::Migrating { .. }) {
                     next = gap.next;
                     continue;
@@ -6535,6 +6553,7 @@ impl ResidentStore {
                         unreachable!("the inspected run lane remains queued")
                     };
                     let next = gap.next;
+                    #[cfg(test)]
                     if matches!(membership, Membership::Migrating { .. }) {
                         if slot == tail {
                             break;
@@ -6591,6 +6610,7 @@ impl ResidentStore {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(next, gap)?;
+                #[cfg(test)]
                 if matches!(membership, Membership::Migrating { .. }) {
                     next = gap.next;
                     continue;
@@ -6627,8 +6647,11 @@ impl ResidentStore {
         let origin = match self.arena[address.slot.index()].membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
-            Membership::Migrating { .. }
-            | Membership::Leased { .. }
+            #[cfg(test)]
+            Membership::Migrating { .. } => {
+                return Err(ResidentSeatError::StaleDirectory);
+            },
+            Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => {
@@ -6904,6 +6927,7 @@ impl ResidentStore {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(slot, gap)?;
+                #[cfg(test)]
                 if matches!(membership, Membership::Migrating { .. }) {
                     if gap.next == SlotId::NONE {
                         break;
@@ -7062,8 +7086,11 @@ impl ResidentStore {
         let origin = match slot.membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
-            Membership::Migrating { .. }
-            | Membership::Leased { .. }
+            #[cfg(test)]
+            Membership::Migrating { .. } => {
+                return Err(ResidentSeatError::StaleDirectory);
+            },
+            Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => {
@@ -10614,8 +10641,9 @@ impl<'store> PeerPairWithdrawal<'store> {
         match store.arena[address.slot.index()].membership {
             Membership::Parked => Ok(()),
             Membership::Queued(gap) => store.prevalidate_gap(address.slot, gap),
-            Membership::Migrating { .. }
-            | Membership::Leased { .. }
+            #[cfg(test)]
+            Membership::Migrating { .. } => Err(ResidentSeatError::StaleDirectory),
+            Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => Err(ResidentSeatError::StaleDirectory),
@@ -10777,8 +10805,11 @@ impl<'store> PeerWithdrawal<'store> {
                 store.prevalidate_gap(address.slot, gap)?;
                 LeaseOrigin::Queued(gap)
             }
-            Membership::Migrating { .. }
-            | Membership::Leased { .. }
+            #[cfg(test)]
+            Membership::Migrating { .. } => {
+                return Err(ResidentSeatError::StaleDirectory);
+            },
+            Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
             | Membership::RecoveryPending { .. } => {
