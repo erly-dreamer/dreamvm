@@ -1,0 +1,254 @@
+//! Exact source plan consumed by the inactive tuple/map clause emitter.
+//!
+//! This is not a reconstruction certificate or an executable product. It owns
+//! actual semantic IR and original instruction outcomes; runtime operation,
+//! debit and publication evidence must still join before activation.
+
+use dreamvm_ir::{
+    CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, FunctionIr, Instruction,
+    InstructionReachability, InstructionSource, InstructionSubsite,
+};
+
+use crate::integer_recursion_initialization::prove_term_control_initialization;
+
+/// Exact primitive family the scoped runtime must consume without redispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermControlOperation {
+    /// Canonical register/literal move, with original alias ordering.
+    Move,
+    /// Map-family predicate under the original source loan.
+    MapTest,
+    /// Tuple family, arity or tagged-tuple predicate.
+    TupleTest,
+    /// One original tuple-field projection.
+    TupleProjection,
+    /// Dynamic-key lookup retaining the original semantic workspace.
+    MapLookup,
+    /// Original associative or exact map update.
+    MapUpdate,
+    /// Original tuple construction through its canonical fitting writer.
+    TupleConstruction,
+    /// Original heap check, which may require ordinary collection fallback.
+    HeapCheck,
+    /// Original Return debit, poll and caller continuation.
+    Return,
+}
+
+/// Source CFG control, with no runtime term or generation capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermControlFlow {
+    /// A zero-cost source instruction chooses its exact successor directly.
+    Direct(u32),
+    /// Scoped operation completion chooses success or its original fail edge.
+    Operation {
+        /// Exact runtime primitive family.
+        operation: TermControlOperation,
+        /// Successful source successor, absent only for Return.
+        success: Option<u32>,
+        /// Conditional failure successor. Absence requires original
+        /// before-instruction deopt, including FuncInfo/function-clause edges.
+        failure: Option<u32>,
+    },
+}
+
+/// One original instruction in source order, not a caller-populated receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermControlSite {
+    /// Exact semantic source consumed by the helper obligation.
+    pub source: InstructionSource,
+    /// Control derived from that instruction and its authoritative actions.
+    pub flow: TermControlFlow,
+}
+
+/// Owned semantic plan for the actual inactive clause-control emitter.
+/// No term words, roots, callable lease or publication receipt are retained.
+pub struct TermControlPlan {
+    execution: CompilerExecutionIr,
+    sites: Vec<TermControlSite>,
+    entry: u32,
+}
+
+impl TermControlPlan {
+    /// Exact semantic IR retained after the compiler context is released.
+    pub fn execution(&self) -> &CompilerExecutionIr {
+        &self.execution
+    }
+    /// Original reachable sites in source order.
+    pub fn sites(&self) -> &[TermControlSite] {
+        &self.sites
+    }
+    /// Entry ordinal in the original reachable-site directory.
+    pub fn entry(&self) -> u32 {
+        self.entry
+    }
+}
+
+/// Typed draft refusal, distinct from resource failures eligible for retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TermControlRejection {
+    /// Original semantic function, outcome or source binding is inconsistent.
+    #[error("term-control source or CFG is inconsistent")]
+    Semantic,
+    /// An actual reachable instruction or active handler is outside this draft.
+    #[error("term-control instruction or handler is unsupported")]
+    Unsupported,
+    /// An operand is not term-initialized on every incoming outcome.
+    #[error("term-control operand lacks initialization proof")]
+    Initialization,
+    /// Bounded control storage cannot be admitted.
+    #[error("term-control storage admission failed")]
+    Storage,
+}
+
+/// Bind actual tuple/map source and produce the plan used by its emitter.
+/// Calls, frames, handlers and backward control edges refuse in this first cut.
+///
+/// # Errors
+/// Returns typed source, unsupported, initialization or storage refusal.
+pub fn prepare_term_control_plan(
+    module: &DreamModule,
+    function: &FunctionIr,
+) -> Result<TermControlPlan, TermControlRejection> {
+    let facts = module
+        .analyze_function(function)
+        .map_err(|_| TermControlRejection::Semantic)?;
+    let execution = facts.compiler_execution_ir();
+    let binding = execution
+        .bind(module)
+        .map_err(|_| TermControlRejection::Semantic)?;
+    let initialization =
+        prove_term_control_initialization(module, function).map_err(|error| match error {
+            crate::IntegerRecursionInitializationRejection::Storage => {
+                TermControlRejection::Storage
+            }
+            crate::IntegerRecursionInitializationRejection::Semantic => {
+                TermControlRejection::Semantic
+            }
+            _ => TermControlRejection::Initialization,
+        })?;
+    let mut sites = Vec::new();
+    sites
+        .try_reserve_exact(execution.instructions().len())
+        .map_err(|_| TermControlRejection::Storage)?;
+    for node in execution.instructions() {
+        let InstructionReachability::Reachable(state) = &node.reachability else {
+            continue;
+        };
+        if state.active_handler.is_some() || state.frame != dreamvm_ir::FrameState::NoFrame {
+            return Err(TermControlRejection::Unsupported);
+        }
+        let initialized = initialization
+            .at(node.source)
+            .ok_or(TermControlRejection::Initialization)?;
+        if node
+            .term_uses()
+            .iter()
+            .any(|register| !initialized.contains(*register))
+        {
+            return Err(TermControlRejection::Initialization);
+        }
+        let instruction = binding
+            .resolve_node(node)
+            .ok_or(TermControlRejection::Semantic)?;
+        let operation = match instruction {
+            Instruction::Label { .. }
+            | Instruction::Line { .. }
+            | Instruction::DebugLine { .. }
+            | Instruction::FuncInfo { .. }
+            | Instruction::Jump { .. } => None,
+            Instruction::Move { .. } => Some(TermControlOperation::Move),
+            Instruction::IsMap { .. } => Some(TermControlOperation::MapTest),
+            Instruction::IsTuple { .. }
+            | Instruction::TestArity { .. }
+            | Instruction::IsTaggedTuple { .. } => Some(TermControlOperation::TupleTest),
+            Instruction::GetTupleElement { .. } => Some(TermControlOperation::TupleProjection),
+            Instruction::GetMapElements { .. } => Some(TermControlOperation::MapLookup),
+            Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. } => {
+                Some(TermControlOperation::MapUpdate)
+            }
+            Instruction::PutTuple { .. } => Some(TermControlOperation::TupleConstruction),
+            Instruction::TestHeap { .. } => Some(TermControlOperation::HeapCheck),
+            Instruction::Return => Some(TermControlOperation::Return),
+            _ => return Err(TermControlRejection::Unsupported),
+        };
+        let mut success = None;
+        let mut failure = None;
+        for action in node.actions() {
+            if action.source.subsite() != InstructionSubsite::Instruction {
+                return Err(TermControlRejection::Semantic);
+            }
+            if action.target.is_some_and(|target| {
+                target.function() != execution.source
+                    || target.subsite() != InstructionSubsite::Instruction
+            }) {
+                return Err(TermControlRejection::Semantic);
+            }
+            let target = action.target.map(|target| target.offset().index());
+            match &action.kind {
+                ControlFlowEdgeKind::FallThrough | ControlFlowEdgeKind::Jump => success = target,
+                ControlFlowEdgeKind::BranchFailure => failure = target,
+                ControlFlowEdgeKind::Return
+                | ControlFlowEdgeKind::ExceptionEscape
+                | ControlFlowEdgeKind::Resume { .. } => {}
+                _ => return Err(TermControlRejection::Unsupported),
+            }
+        }
+        // Original source order is the only directory; no numeric runtime selector is minted.
+        let target_ordinal = |target: usize| -> Result<u32, TermControlRejection> {
+            if target <= node.source.offset.index() {
+                return Err(TermControlRejection::Unsupported);
+            }
+            let ordinal = execution
+                .instructions()
+                .iter()
+                .filter(|node| node.is_reachable())
+                .position(|candidate| candidate.source.offset.index() == target)
+                .ok_or(TermControlRejection::Semantic)?;
+            u32::try_from(ordinal).map_err(|_| TermControlRejection::Storage)
+        };
+        let success = success.map(target_ordinal).transpose()?;
+        let failure = match failure {
+            Some(target)
+                if matches!(
+                    module.instructions.get(target),
+                    Some(Instruction::FuncInfo { .. })
+                ) =>
+            {
+                None
+            }
+            target => target.map(target_ordinal).transpose()?,
+        };
+        let flow = match operation {
+            None => TermControlFlow::Direct(success.ok_or(TermControlRejection::Semantic)?),
+            Some(operation) => {
+                if success.is_none() && operation != TermControlOperation::Return {
+                    return Err(TermControlRejection::Semantic);
+                }
+                TermControlFlow::Operation {
+                    operation,
+                    success,
+                    failure,
+                }
+            }
+        };
+        sites.push(TermControlSite {
+            source: node.source,
+            flow,
+        });
+    }
+    let entry_ip = *module
+        .label_offsets
+        .get(&function.entry)
+        .ok_or(TermControlRejection::Semantic)?;
+    let entry = sites
+        .iter()
+        .position(|site| site.source.offset.index() == entry_ip)
+        .and_then(|entry| u32::try_from(entry).ok())
+        .ok_or(TermControlRejection::Semantic)?;
+    drop(binding);
+    Ok(TermControlPlan {
+        execution,
+        sites,
+        entry,
+    })
+}

@@ -49,6 +49,16 @@ carry no statepoint certificate and do not open this crate's production path.
 
 ## Shared integer term initialization
 
+The inactive term-control compiler consumes a source-bound plan of real
+tuple/map clause instructions and exact success/failure actions. Its plan owns
+the original CompilerExecutionIr, not runtime words or a reconstruction
+certificate. The existing must-initialized engine supplies its operand proof
+through a separate closed tuple/map admission set; integer admission remains
+unchanged. Calls, handlers, frames and backward body edges remain unsupported
+in this first source checkpoint. Function-clause failure retains original
+before-instruction deopt. Runtime operation receipts, paid-phase publication,
+helper layout and a governed product remain required before activation.
+
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact
 semantic CFG outcome transfers, clears new Y frames despite Allocate's

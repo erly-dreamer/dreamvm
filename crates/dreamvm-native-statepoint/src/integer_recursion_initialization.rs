@@ -116,6 +116,30 @@ pub fn prove_integer_recursion_initialization(
     module: &DreamModule,
     function: &FunctionIr,
 ) -> Result<IntegerRecursionInitialization, IntegerRecursionInitializationRejection> {
+    prove_initialization(module, function, false)
+}
+
+/// Prove initialized canonical terms for the closed tuple/map control draft.
+/// This reuses the integer producer's exact CFG engine, not its runtime banks.
+/// It grants neither root exclusion nor generated execution permission.
+///
+/// # Errors
+/// Rejects unsupported instructions, malformed CFG or bounded storage refusal.
+///
+/// # Panics
+/// Panics only if an internal queued worklist node lacks its admitted state.
+pub(crate) fn prove_term_control_initialization(
+    module: &DreamModule,
+    function: &FunctionIr,
+) -> Result<IntegerRecursionInitialization, IntegerRecursionInitializationRejection> {
+    prove_initialization(module, function, true)
+}
+
+fn prove_initialization(
+    module: &DreamModule,
+    function: &FunctionIr,
+    term_control: bool,
+) -> Result<IntegerRecursionInitialization, IntegerRecursionInitializationRejection> {
     let function = module
         .functions
         .iter()
@@ -197,7 +221,20 @@ pub fn prove_integer_recursion_initialization(
                 | Instruction::SelectVal { .. }
                 | Instruction::Jump { .. }
                 | Instruction::TestHeap { .. }
-        ) {
+        ) && !(term_control
+            && matches!(
+                opcode,
+                Instruction::IsMap { .. }
+                    | Instruction::IsTuple { .. }
+                    | Instruction::IsTaggedTuple { .. }
+                    | Instruction::TestArity { .. }
+                    | Instruction::GetTupleElement { .. }
+                    | Instruction::GetMapElements { .. }
+                    | Instruction::PutMapAssoc { .. }
+                    | Instruction::PutMapExact { .. }
+                    | Instruction::PutTuple { .. }
+            ))
+        {
             return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);
         }
         for edge in facts.edges() {

@@ -60,6 +60,11 @@ pub use integer_recursion_initialization::{
 };
 mod integer_recursion_parents;
 mod liveness;
+mod term_control;
+pub use term_control::{
+    TermControlFlow, TermControlOperation, TermControlPlan, TermControlRejection,
+    TermControlSite, prepare_term_control_plan,
+};
 pub use integer_recursion_parents::{
     IntegerRecursionParentRejection, IntegerRecursionParentSchema,
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
