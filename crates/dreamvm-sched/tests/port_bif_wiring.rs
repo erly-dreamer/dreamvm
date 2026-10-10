@@ -871,8 +871,11 @@ fn check_classic_port_original_home(parent_home: usize) {
             .expect("kernel.app on the genuine OTP code path");
     let packed_kernel = dreamvm_sched::pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
         .expect("pack the original kernel application descriptor");
-    dreamvm_sched::BootExecutor::new(&mut schedulers[parent_home])
-        .run(&dreamvm_code_server::BootScript {
+    // Ordinary OTP boot descendants may be born on either physical home.
+    // Retain the original boot driver and service both homes until it exits.
+    let boot = dreamvm_sched::BootExecutor::start_concurrent(
+        &mut schedulers[parent_home],
+        &dreamvm_code_server::BootScript {
             name: "inet-db-original-home-startup".into(),
             version: "1.0".into(),
             instructions: vec![
@@ -892,20 +895,46 @@ fn check_classic_port_original_home(parent_home: usize) {
                     args: vec![],
                 }),
             ],
-        })
-        .unwrap_or_else(|error| match error {
-            dreamvm_sched::BootExecError::ApplyFailed {
-                module,
-                function,
-                arity,
-                reason,
-            } => {
-                let original = dreamvm_etf::owned_to_etf(reason)
-                    .expect("project original inet_db boot exception");
-                panic!("inet_db startup {module}:{function}/{arity} failed: {original:?}");
+        },
+    )
+    .expect("start original inet_db boot driver");
+    // Keep the original BootExecutor retry wait budget, without extending the
+    // port protocol's existing drive bounds below.
+    let boot_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut boot_completed = false;
+    while !boot_completed {
+        assert!(
+            std::time::Instant::now() < boot_deadline,
+            "original inet_db boot driver did not complete while both homes were driven"
+        );
+        for scheduler in &mut schedulers {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, _)
+                    if pid == boot =>
+                {
+                    boot_completed = true;
+                }
+                RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _)
+                    if pid == boot =>
+                {
+                    let original = dreamvm_etf::owned_to_etf(reason)
+                        .expect("project original inet_db boot exception");
+                    panic!("inet_db startup failed: {original:?}");
+                }
+                RunResult::Exception(pid, error) if pid == boot => {
+                    panic!("inet_db startup raised: {:?}", exception_projection(error));
+                }
+                RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                    panic!("inet_db startup must not stop the VM");
+                }
+                _ => {}
             }
-            other => panic!("inet_db startup failed: {other}"),
-        });
+        }
+        if !boot_completed {
+            schedulers[0].park_for_pending_trap(1);
+            schedulers[1].park_for_pending_trap(1);
+        }
+    }
 
     let entry_function = schedulers[parent_home]
         .atom_table()
