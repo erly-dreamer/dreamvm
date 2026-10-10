@@ -215,6 +215,10 @@ name = "cross_sched_system_profile"
 required-features = ["test-observability"]
 
 [[test]]
+name = "purge_live_frame_oracle"
+required-features = ["test-observability"]
+
+[[test]]
 name = "dreamvm_native_get_state_mailbox_oracle"
 required-features = ["test-observability"]
 
