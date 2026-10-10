@@ -892,3 +892,34 @@ root: `inbox-send-cut-source-identity.txt`, `ring-inbox-send-cut.log`,
 `gen_server-inbox-send-cut.log`, `fib-inbox-send-cut.log` and
 `integrated-inbox-send-side-corrected-focused.log`. The identity record joins
 source, build flags, inputs, harness, executables and toolchains.
+
+
+## Bounded parser caller attribution
+
+A 35-second diagnostic samples the unchanged maintained parser input through
+its existing frame-pointer executable. Its source precedes the inbox cut, which
+does not alter the parser boundary. This is caller attribution, not a fresh
+ordinary-default timing or a completed correctness answer. The bounded stop
+captures 6,970 samples without loss; it does not rerun the full timeout.
+
+Binary-match settlement consumes 34.18 percent of sampled CPU time. Within it,
+`try_term_tail_build` consumes 15.62 percent and `ResidentBinaryMatchAnswer`
+planning consumes 13.24 percent. The stateless BIF installation branch consumes
+13.00 percent, mostly integer `band` dispatch at 7.69 percent. That dispatch
+includes heap-number conversion and result construction. These are inclusive
+shares of total samples, not additive independent speedup predictions.
+
+Source review establishes that rematching through the stateless terminal occurs
+only after `NeedsInventory`. The profile does not establish that duplication as
+a principal cost. The next bounded candidates therefore examine ordinary match
+construction and qualified immediate bitwise arithmetic, preserving canonical
+publication, signed arbitrary-precision fallback and complete moving roots.
+
+Raw evidence remains external: `current-frame-pointer-binparse-profile.data`,
+`current-frame-pointer-binparse-profile.log` and
+`current-frame-pointer-binparse-callers.txt` under the existing scratch root.
+The executable identity is the preceding frame-pointer diagnostic identity.
+
+The ordinary affected library and supported native-only scheduler clippy checks
+now pass after ownership-specific lint cleanup. This closes those diagnosed
+stages; it does not claim a green workspace acceptance sweep.
