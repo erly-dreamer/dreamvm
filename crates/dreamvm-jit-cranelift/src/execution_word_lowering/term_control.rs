@@ -53,7 +53,9 @@ mod tests {
     fn actual_term_control_fixture_emits_source_bound_helper_calls_and_branches() {
         let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("map_ops_test"))
             .expect("committed pinned BEAM fixture");
-        let module = lower(&representation, &BifTable::new()).expect("real fixture lowering");
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lower(&representation, &bifs).expect("real fixture lowering");
         let function = module
             .functions
             .iter()
