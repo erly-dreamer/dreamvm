@@ -9,7 +9,10 @@ retains earlier-wheel custody instead of reconstructing it. Cancellation
 consumes the matching entry once without allocation. Receiver refusal while
 the original wheel lives retains the same entry and returns a typed refusal;
 only exact wheel retirement permits otherwise unposted cancellation to retire.
-The local unmoved path creates no cohort.
+The local unmoved path creates no cohort. Validated owner-exit lifecycle commit
+moves the same cohort into its original prepared exit payload before resident
+retirement. Metadata cleanup consumes that custody once; any refused remaining
+controls travel in the typed incident while accepted prefix entries stay empty.
 
 Recovering arrival-notice, exact PID-control and rootless-control reposting
 reuse the installed scheduler queues. Admission failure returns original

@@ -1,7 +1,7 @@
 # dreamvm-sched
 
-Fired receive timeouts remain owned by the original arming wheel until one
-current-home control admission succeeds. The receiving owner compares and
+Fired receive, fiber and mailbox-await deadlines remain owned by the original
+arming wheel until one current-home control admission succeeds. The receiving owner compares and
 clears the exact retained timer Ref before recording the resume IP; duplicate
 or canceled controls cannot produce another timeout. Moving routes retain
 notices and controls at their original inbox heads, and superseded arrival
@@ -12,8 +12,9 @@ original-wheel cancellation cohort. Receive, fiber and mailbox-await cleanup
 consume this same rootless custody rather than reselecting a wheel or allocating
 a cancellation after destructive effects. The original scheduler drops its
 wheel before its control receiver; an alive-wheel closed receiver remains a
-framework refusal with original custody retained. Complete fiber/await expiry
-forwarding remains required before those residents can move.
+framework refusal with original custody retained. Fiber and mailbox-await
+expiry use the same recovered-control route, retain Moving FIFO heads, and
+compare the exact armed reference before nomination or timeout settlement.
 
 
 Resident-body boxing and original BEAM Task admission enter the original

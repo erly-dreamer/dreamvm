@@ -417,7 +417,7 @@ impl TimerWheelRetirementReceipt {
     /// Whether the exact original wheel and all its retained entries retired.
     #[must_use]
     pub fn is_retired(&self) -> bool {
-        self.owner.upgrade().is_none()
+        self.owner.strong_count() == 0
     }
 }
 

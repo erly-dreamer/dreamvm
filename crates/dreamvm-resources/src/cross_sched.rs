@@ -1024,6 +1024,20 @@ pub enum CrossSchedSignal {
         /// Original canonical timer reference, consumed at most once.
         timer_ref: Ref,
     },
+    /// Republish one exact fired fiber wake on the current physical owner.
+    SelectedFiberWake {
+        /// Exact process retaining the armed fiber reference.
+        target: Pid,
+        /// Original canonical fiber deadline reference.
+        timer_ref: Ref,
+    },
+    /// Mark one exact fired mailbox-await deadline on the current owner.
+    SelectedMailboxAwaitTimeout {
+        /// Exact process retaining the mailbox-await generation and deadline.
+        target: Pid,
+        /// Original canonical mailbox-await deadline reference.
+        timer_ref: Ref,
+    },
     /// Final Port demonitor fence, behind earlier DOWN records on this FIFO.
     SelectedPortDemonitorAck(SelectedPortDemonitorAck),
     /// Access one timer on its arming scheduler after the caller's synchronous
@@ -1274,7 +1288,9 @@ impl CrossSchedSignal {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
-            Self::SelectedReceiveTimeout { target, timer_ref } => {
+            Self::SelectedReceiveTimeout { target, timer_ref }
+            | Self::SelectedFiberWake { target, timer_ref }
+            | Self::SelectedMailboxAwaitTimeout { target, timer_ref } => {
                 let _: &Pid = target;
                 let _: &Ref = timer_ref;
             }
@@ -2000,7 +2016,9 @@ impl CrossSchedSignal {
         match self {
             CrossSchedSignal::SelectedTimerAccess { requester, .. } => requester,
             CrossSchedSignal::SelectedTimerInfo { target, .. }
-            | CrossSchedSignal::SelectedReceiveTimeout { target, .. } => target,
+            | CrossSchedSignal::SelectedReceiveTimeout { target, .. }
+            | CrossSchedSignal::SelectedFiberWake { target, .. }
+            | CrossSchedSignal::SelectedMailboxAwaitTimeout { target, .. } => target,
             CrossSchedSignal::Send { target, .. }
             | CrossSchedSignal::Link { target, .. }
             | CrossSchedSignal::Unlink { target, .. }

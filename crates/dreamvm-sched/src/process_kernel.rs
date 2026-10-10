@@ -89879,14 +89879,14 @@ impl ProcessKernel {
         }
     }
 
-    pub(crate) fn settle_selected_receive_timeout(
-        &mut self,
+    fn route_selected_resident_timer_expiry(
+        &self,
         target: &DreamPid,
-        timer_ref: &DreamRef,
-    ) -> bool {
+        control: impl FnOnce() -> dreamvm_resources::cross_sched::CrossSchedSignal,
+    ) -> Option<bool> {
         match self.state.pid_directory_handle().resolve_route(target) {
             Ok(route) => match route.state() {
-                dreamvm_process::ResolvedPidRouteState::Moving { .. } => return false,
+                dreamvm_process::ResolvedPidRouteState::Moving { .. } => return Some(false),
                 dreamvm_process::ResolvedPidRouteState::PendingSpawn { home }
                 | dreamvm_process::ResolvedPidRouteState::Active { home } => {
                     if self
@@ -89894,12 +89894,11 @@ impl ProcessKernel {
                         .cross_sched_home()
                         .is_some_and(|local| local != home)
                     {
-                        return self.state.route_control_to_home_recovering(
-                            home,
-                            dreamvm_resources::cross_sched::CrossSchedSignal::SelectedReceiveTimeout {
-                                target: target.clone(), timer_ref: timer_ref.clone(),
-                            },
-                        ).is_ok();
+                        return Some(
+                            self.state
+                                .route_control_to_home_recovering(home, control())
+                                .is_ok(),
+                        );
                     }
                 }
             },
@@ -89908,8 +89907,24 @@ impl ProcessKernel {
                 dreamvm_process::PidMigrationError::NotLive
                 | dreamvm_process::PidMigrationError::StaleGeneration
                 | dreamvm_process::PidMigrationError::ForeignPid,
-            ) => return true,
-            Err(_) => return false,
+            ) => return Some(true),
+            Err(_) => return Some(false),
+        }
+        None
+    }
+
+    pub(crate) fn settle_selected_receive_timeout(
+        &mut self,
+        target: &DreamPid,
+        timer_ref: &DreamRef,
+    ) -> bool {
+        if let Some(settled) = self.route_selected_resident_timer_expiry(target, || {
+            dreamvm_resources::cross_sched::CrossSchedSignal::SelectedReceiveTimeout {
+                target: target.clone(),
+                timer_ref: timer_ref.clone(),
+            }
+        }) {
+            return settled;
         }
         let present = self.contains_resident(target);
         match self.with_rescheduled_resident_mut(target, |process| {
@@ -89927,7 +89942,19 @@ impl ProcessKernel {
         }
     }
 
-    fn settle_selected_fiber_wake(&mut self, target: &DreamPid, timer_ref: &DreamRef) -> bool {
+    pub(crate) fn settle_selected_fiber_wake(
+        &mut self,
+        target: &DreamPid,
+        timer_ref: &DreamRef,
+    ) -> bool {
+        if let Some(settled) = self.route_selected_resident_timer_expiry(target, || {
+            dreamvm_resources::cross_sched::CrossSchedSignal::SelectedFiberWake {
+                target: target.clone(),
+                timer_ref: timer_ref.clone(),
+            }
+        }) {
+            return settled;
+        }
         let prepared = match self
             .residents
             .prepare_pending_pid(target, PendingResidentKind::Trap)
@@ -89954,11 +89981,19 @@ impl ProcessKernel {
         }
     }
 
-    fn settle_selected_mailbox_await_timeout(
+    pub(crate) fn settle_selected_mailbox_await_timeout(
         &mut self,
         target: &DreamPid,
         timer_ref: &DreamRef,
     ) -> bool {
+        if let Some(settled) = self.route_selected_resident_timer_expiry(target, || {
+            dreamvm_resources::cross_sched::CrossSchedSignal::SelectedMailboxAwaitTimeout {
+                target: target.clone(),
+                timer_ref: timer_ref.clone(),
+            }
+        }) {
+            return settled;
+        }
         let Some(generation) = self
             .with_resident(target, |process| {
                 let (generation, phase) = process.selected_mailbox_await_status()?;
@@ -89966,7 +90001,9 @@ impl ProcessKernel {
                     return None;
                 }
                 let (_, _, timed_out) = process.selected_mailbox_await_scan_snapshot(generation)?;
-                (!timed_out).then_some(generation)
+                let cleanup = process.selected_mailbox_await_cleanup_snapshot(generation)?;
+                (!timed_out && cleanup.timeout_ref.as_ref() == Some(timer_ref))
+                    .then_some(generation)
             })
             .flatten()
         else {
@@ -102045,6 +102082,31 @@ mod tests {
         assert_eq!(kernel.take_receive_timeout_resume_ip(&owner), Some(17));
         assert!(kernel.settle_selected_receive_timeout(&owner, &timer_ref));
         assert_eq!(kernel.take_receive_timeout_resume_ip(&owner), None);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn selected_fiber_wake_compares_original_ref_and_settles_once() {
+        let mut kernel = claimed_kernel();
+        let owner = kernel.spawn_resident(SpawnOpts::default());
+        let timer_ref = kernel
+            .arm_fiber_wake(&owner, dreamvm_timer::now_ms() + 1000)
+            .unwrap();
+        let stale_ref = kernel.state().timers().reserve_selected_ref();
+        assert!(kernel.settle_selected_fiber_wake(&owner, &stale_ref));
+        assert_eq!(
+            kernel
+                .with_resident(&owner, |process| process.fiber_wake_timer().cloned())
+                .flatten(),
+            Some(timer_ref.clone())
+        );
+        assert!(kernel.settle_selected_fiber_wake(&owner, &timer_ref));
+        assert!(
+            kernel
+                .with_resident(&owner, |process| process.fiber_wake_timer().is_none())
+                .unwrap()
+        );
+        assert!(kernel.settle_selected_fiber_wake(&owner, &timer_ref));
     }
 
     #[cfg(feature = "beam")]

@@ -3136,6 +3136,23 @@ impl Scheduler {
                     );
                 }
             }
+            CrossSchedSignal::SelectedFiberWake { target, timer_ref } => {
+                if !self.kernel.settle_selected_fiber_wake(&target, &timer_ref) {
+                    self.io
+                        .sched_inbox_rx
+                        .restore_front(CrossSchedSignal::SelectedFiberWake { target, timer_ref });
+                }
+            }
+            CrossSchedSignal::SelectedMailboxAwaitTimeout { target, timer_ref } => {
+                if !self
+                    .kernel
+                    .settle_selected_mailbox_await_timeout(&target, &timer_ref)
+                {
+                    self.io.sched_inbox_rx.restore_front(
+                        CrossSchedSignal::SelectedMailboxAwaitTimeout { target, timer_ref },
+                    );
+                }
+            }
             CrossSchedSignal::SelectedTimerInfo { .. } => {
                 unreachable!("selected timer info is consumed by the mailbox publication lane")
             }

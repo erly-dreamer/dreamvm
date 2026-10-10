@@ -7082,6 +7082,12 @@ impl Process {
         ]
     }
 
+    pub(crate) fn take_prepared_timer_cancellations_for_close(
+        &mut self,
+    ) -> Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> {
+        self.rare_opt_mut()?.timer_cancellations.take()
+    }
+
     pub(crate) fn has_prepared_timer_cancellation(&self, timer_ref: &DreamRef) -> bool {
         self.rare_opt()
             .and_then(|rare| rare.timer_cancellations.as_ref())

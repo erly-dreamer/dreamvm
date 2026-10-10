@@ -4824,6 +4824,7 @@ fn replace_selected_owner_exit_reason_owners(
 /// Move-only selected owner-exit effects after one successful source fanout.
 #[doc(hidden)]
 pub struct PreparedSelectedOwnerExit {
+    timer_cancellations: Option<Box<[Option<PreparedResidentTimerCancellation>; 3]>>,
     pid: Pid,
     close: ResidentStateClose,
     external_reason: Option<OwnedTerm>,
@@ -6320,6 +6321,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
     exit_traces.clear();
 
     handoff(PreparedSelectedOwnerExit {
+        timer_cancellations: None,
         pid: exact_pid,
         close,
         external_reason: Some(detached.external_reason),
@@ -6386,6 +6388,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
     prepared: &mut PreparedSelectedOwnerExit,
 ) -> std::thread::Result<()> {
     let PreparedSelectedOwnerExit {
+        timer_cancellations,
         pid,
         process_liveness_failures,
         pending_internal_system_code_check_failures,
@@ -6492,6 +6495,11 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
                     );
                 }
             }
+            assert!(
+                timer_cancellations.is_none(),
+                "one selected close withdraws original timer custody once"
+            );
+            *timer_cancellations = process.take_prepared_timer_cancellations_for_close();
             process.transition_to_exiting(lifecycle.status_reason.clone());
         })
         .expect("the selected resident remains seated until lifecycle commit");
@@ -6600,6 +6608,7 @@ pub fn commit_selected_owner_exit(
         return contain_prepared_selected_owner_exit(owner, prepared);
     }
     let PreparedSelectedOwnerExit {
+        timer_cancellations,
         pid,
         mut close,
         external_reason: _,
@@ -6668,6 +6677,7 @@ pub fn commit_selected_owner_exit(
             &pid,
             &monitors_out,
             mailbox_await_cleanup,
+            timer_cancellations,
             suspended_by,
             suspend_releases,
             dist_busy_ports,
@@ -6803,12 +6813,50 @@ fn cleanup_prepared_selected_owner_exit_metadata(
     pid: &Pid,
     monitors_out: &[(DreamRef, OutgoingMonitorTarget)],
     mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>,
+    mut timer_cancellations: Option<Box<[Option<PreparedResidentTimerCancellation>; 3]>>,
     suspended_by: Vec<Pid>,
     suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
     dist_busy_ports: Vec<DreamPort>,
     fiber_apply_cancel: PreparedOwnedBatch<Pid>,
     dist_demonitors: &mut PreparedOwnedBatch<PendingDistDemonitor>,
 ) -> std::thread::Result<()> {
+    let moved_await_cancellation = mailbox_await_cleanup
+        .as_ref()
+        .and_then(|cleanup| cleanup.timeout_ref.as_ref())
+        .is_some_and(|reference| {
+            timer_cancellations.as_ref().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.timer_ref == *reference)
+            })
+        });
+    let mut incident = None;
+    let mut cancellation_refused = false;
+    if let Some(entries) = timer_cancellations.as_mut() {
+        for slot in entries.iter_mut() {
+            let Some(mut entry) = slot.take() else {
+                continue;
+            };
+            match entry.commit() {
+                Ok(true) => owner.state().wake_timer_cancellation_home(entry.home),
+                Ok(false) => {}
+                Err(()) => {
+                    *slot = Some(entry);
+                    cancellation_refused = true;
+                    break;
+                }
+            }
+        }
+    }
+    if cancellation_refused {
+        // Accepted prefix slots stay empty. Retain original remaining custody
+        // as the first incident while every unrelated close effect completes.
+        retain_first_selected_incident(
+            Err::<(), _>(Box::new(timer_cancellations.take()) as Box<dyn std::any::Any + Send>),
+            &mut incident,
+        );
+    }
     owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel);
     owner
         .state()
@@ -6817,11 +6865,12 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|_, target| target != pid);
 
-    let mut incident = None;
     let mut cancelled_mailbox_monitor = None;
     if let Some(cleanup) = mailbox_await_cleanup {
-        if let Some(timer) = cleanup.timeout_ref.as_ref() {
-            owner.state_mut().cancel_receive_timer_ref(timer);
+        if !moved_await_cancellation {
+            if let Some(timer) = cleanup.timeout_ref.as_ref() {
+                owner.state_mut().cancel_receive_timer_ref(timer);
+            }
         }
         if cleanup
             .target
@@ -6961,6 +7010,14 @@ pub fn contain_prepared_selected_owner_exit(
     owner: &mut impl ResidentOwner,
     mut prepared: PreparedSelectedOwnerExit,
 ) -> (ResidentRetirement, std::thread::Result<()>) {
+    if prepared.timer_cancellations.is_none() {
+        prepared.timer_cancellations = owner
+            .with_resident_mut(
+                &prepared.pid,
+                Process::take_prepared_timer_cancellations_for_close,
+            )
+            .flatten();
+    }
     drop(prepared.lifecycle.take());
     drop(prepared.take_startup_close_reason());
     drop(prepared.take_rust_host_callback_reason());
@@ -11864,6 +11921,8 @@ impl ProcessState {
         Ok(())
     }
 
+    /// Repost one already-classified exact PID control through its installed queue.
+    #[doc(hidden)]
     pub fn repost_routed_pid_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
@@ -15105,6 +15164,8 @@ impl ProcessTable {
         Ok(())
     }
 
+    /// Repost one already-classified exact PID control through its installed queue.
+    #[doc(hidden)]
     pub fn repost_routed_pid_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
@@ -18149,6 +18210,76 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_owner_exit_publishes_original_moved_timer_cancellation_once() {
+        let mut owner = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller = owner.identity_domain().mint_pid(29, 0).unwrap();
+        let mut original =
+            dreamvm_timer::TimerWheel::new_in_domain(owner.identity_domain().clone());
+        original.set_arming_home(0);
+        let timer_ref = original.reserve_selected_ref();
+        original.reserve_selected_insertion().unwrap();
+        original
+            .commit_selected_resident_deadline(
+                timer_ref.clone(),
+                60_000,
+                caller.clone(),
+                dreamvm_timer::DeliveryKind::AwaitTimeout,
+            )
+            .unwrap();
+        let (sender, receiver) = dreamvm_resources::cross_sched::Channel::new();
+        let mut batch = PreparedOwnedBatch::try_with_capacity(1).unwrap();
+        batch.push_prepared(CrossSchedSignal::SelectedTimerAccess {
+            requester: caller.clone(),
+            arming_home: 0,
+            timer_ref: timer_ref.clone(),
+            cancel: true,
+            completion: dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false },
+        });
+        let custody = PreparedResidentTimerCancellation {
+            timer_ref: timer_ref.clone(),
+            home: 0,
+            sender,
+            batch: Some(batch),
+            retirement: original.retirement_receipt(),
+        };
+        let mut demonitors = PreparedOwnedBatch::try_with_capacity(0).unwrap();
+        cleanup_prepared_selected_owner_exit_metadata(
+            &mut owner,
+            &caller,
+            &[],
+            None,
+            Some(Box::new([Some(custody), None, None])),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            PreparedOwnedBatch::try_with_capacity(0).unwrap(),
+            &mut demonitors,
+        )
+        .unwrap();
+        let CrossSchedSignal::SelectedTimerAccess {
+            requester,
+            arming_home,
+            timer_ref: received,
+            cancel,
+            completion,
+        } = receiver.take_front().unwrap()
+        else {
+            panic!("owner exit retains the original wheel cancellation control");
+        };
+        assert_eq!(requester, caller);
+        assert_eq!(arming_home, 0);
+        assert_eq!(received, timer_ref);
+        assert!(cancel);
+        assert!(matches!(
+            completion,
+            dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false }
+        ));
+        assert_eq!(original.cancel(&received, 0), Some(60_000));
+        assert!(original.read(&received, 0).is_none());
+        assert!(receiver.take_front().is_none());
+    }
+
+    #[test]
     fn selected_owner_exit_cancels_mailbox_await_timer_and_unpublished_remote_pair() {
         let mut owner = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller = owner
@@ -18222,6 +18353,7 @@ mod selected_tests {
             &caller,
             &[(monitor_ref, OutgoingMonitorTarget::Pid(target))],
             Some(cleanup),
+            None,
             Vec::new(),
             Vec::new(),
             Vec::new(),

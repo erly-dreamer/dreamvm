@@ -215,6 +215,8 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         // requester identity must never redirect the wheel operation.
         CrossSchedSignal::SelectedTimerAccess { .. } => None,
         CrossSchedSignal::SelectedReceiveTimeout { target, .. }
+        | CrossSchedSignal::SelectedFiberWake { target, .. }
+        | CrossSchedSignal::SelectedMailboxAwaitTimeout { target, .. }
         | CrossSchedSignal::SelectedTimerInfo { target, .. }
         | CrossSchedSignal::Send { target, .. }
         | CrossSchedSignal::Link { target, .. }
