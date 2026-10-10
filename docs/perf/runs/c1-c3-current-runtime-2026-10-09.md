@@ -683,3 +683,29 @@ integrated cut removes linear known-hit cold-directory searches and
 measures checked amortized import growth. Heap-growth behavior was absent
 from both frozen executables in this comparison. Raw output remains
 outside Git as `cold-observation-interpreter-macro.log`.
+
+
+## Indexed observations and amortized import measurement
+
+The integrated selected cut uses binary cold-key lookup in the same fixed
+box, checked amortized Fragment capacity, and the ordinary fitting
+NativeRecord tail writer. Focused policy, native execution, field alias,
+capacity and rollback laws pass. The existing three-round Mix sampler
+on CPU 2 records rebuild samples of 72.149, 72.079 and 71.993 seconds,
+and no-op samples of 6.680, 6.696 and 6.665 seconds. Medians are 72.079
+and 6.680 seconds. Both original artifact-set and no-op manifest checks
+pass. Fresh OTP medians are 0.371 and 0.228 seconds.
+
+This does not demonstrate another CPU improvement over the prior selected
+70.571 and 6.707 seconds. These are separate runs, and the rebuild OTP
+control also shifts from 0.357 to 0.371 seconds; do not attribute the small
+change to one source edit. Existing recovery ceilings remain 4.539 and
+1.078 seconds. The source-level removal of repeated searches and exact-size
+growth does not substitute for observed recovery. Native default acceptance
+and every maintained metric's performance acceptance remain open.
+
+The executable SHA-256 is
+`db3aec77962aa842af92f0daad1edf3055a49bc10140e78b7c7ce1e601b6153a`.
+Raw output remains outside Git as `amortized-import-indexed-cold-macro.log`.
+The next binary-matching source-view cut and test-only migration cleanup
+are absent from this frozen executable.
