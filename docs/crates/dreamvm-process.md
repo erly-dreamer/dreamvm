@@ -2493,3 +2493,11 @@ transfer moves that map unchanged. Any retained inert execution words remain
 in the complete process root inventory, and neither the builder nor its map
 authorizes a separate heap rebind. Source refusal returns the same holders;
 no builder is reconstructed or dropped as a migration eligibility shortcut.
+
+Receive removal owns a private fresh cold-state preparation until its ordinary
+commit inserts that storage into the process. Owner transfer carries only the
+original request generation, live-token state, exact VM domain and frozen fiber
+timer. Its source inverse retains the original untouched fresh allocation;
+target restore preadmits equivalent cold storage before heap-receipt consumption.
+This preparation accepts no live rare-state owner and supplies no mailbox or
+heap execution authority.

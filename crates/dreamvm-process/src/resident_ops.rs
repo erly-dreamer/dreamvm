@@ -4015,6 +4015,47 @@ pub struct PreparedResidentInetControlForward {
     removal: PreparedResidentReceiveRemoval,
 }
 
+/// Inert custody of one original inet forwarding removal.
+#[doc(hidden)]
+pub struct PreparedResidentInetControlForwardTransfer {
+    removal: PreparedResidentReceiveRemovalTransfer,
+}
+impl PreparedResidentInetControlForward {
+    /// Retain the exact original fresh receiver storage on its source.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(
+        self,
+    ) -> (
+        PreparedResidentInetControlForwardTransfer,
+        PreparedResidentReceiveRemovalInverse,
+    ) {
+        let (removal, inverse) = self.removal.into_owner_transfer();
+        (
+            PreparedResidentInetControlForwardTransfer { removal },
+            inverse,
+        )
+    }
+}
+impl PreparedResidentInetControlForwardTransfer {
+    /// Preadmit the original forwarding receiver's destination storage.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore(
+        &self,
+    ) -> Result<PreparedResidentReceiveRemovalInverse, std::collections::TryReserveError> {
+        self.removal.prepare_owner_restore()
+    }
+    /// Rejoin the original forwarding transaction after owner installation.
+    #[doc(hidden)]
+    pub fn restore(
+        self,
+        inverse: PreparedResidentReceiveRemovalInverse,
+    ) -> PreparedResidentInetControlForward {
+        PreparedResidentInetControlForward {
+            removal: self.removal.restore(inverse),
+        }
+    }
+}
+
 /// One bounded selected controlling-process mailbox step.
 #[doc(hidden)]
 pub enum ResidentInetControlMailboxPreparation {
@@ -4372,6 +4413,144 @@ impl ResidentSendSources {
 
 /// Allocation-complete selected receive removal authority.
 ///
+/// Fresh cold storage retained only by an uncommitted receive removal.
+/// The private constructor and field prevent live process state from entering
+/// this preparation before the ordinary receive commit consumes it.
+struct PreparedReceiveRareState {
+    original: crate::process::ProcessRareStateBox,
+    domain: dreamvm_term::VmIdentityDomain,
+}
+impl PreparedReceiveRareState {
+    fn try_new(
+        domain: dreamvm_term::VmIdentityDomain,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let original = crate::process::ProcessRareStateBox::try_new(domain.clone())?;
+        Ok(Self { original, domain })
+    }
+}
+
+/// Inert original receive-removal coordinates and fresh cold-storage recipe.
+#[doc(hidden)]
+pub struct PreparedResidentReceiveRemovalTransfer {
+    generation: core::num::NonZeroU64,
+    domain: Option<dreamvm_term::VmIdentityDomain>,
+    live_token: bool,
+}
+/// Original fresh receive storage, retained locally until owner-transfer ACK.
+#[doc(hidden)]
+pub struct PreparedResidentReceiveRemovalInverse {
+    prepared_rare: Option<PreparedReceiveRareState>,
+}
+impl PreparedResidentReceiveRemoval {
+    /// Withdraw original coordinates while retaining original empty storage.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(
+        self,
+    ) -> (
+        PreparedResidentReceiveRemovalTransfer,
+        PreparedResidentReceiveRemovalInverse,
+    ) {
+        let Self {
+            generation,
+            prepared_rare,
+            live_token,
+        } = self;
+        let domain = prepared_rare.as_ref().map(|rare| rare.domain.clone());
+        (
+            PreparedResidentReceiveRemovalTransfer {
+                generation,
+                domain,
+                live_token,
+            },
+            PreparedResidentReceiveRemovalInverse { prepared_rare },
+        )
+    }
+}
+impl PreparedResidentReceiveRemovalTransfer {
+    /// Admit destination cold storage before consuming any heap receipt.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore(
+        &self,
+    ) -> Result<PreparedResidentReceiveRemovalInverse, std::collections::TryReserveError> {
+        Ok(PreparedResidentReceiveRemovalInverse {
+            prepared_rare: self
+                .domain
+                .as_ref()
+                .map(|domain| PreparedReceiveRareState::try_new(domain.clone()))
+                .transpose()?,
+        })
+    }
+    /// Restore with the original source or preadmitted destination storage.
+    #[doc(hidden)]
+    pub fn restore(
+        self,
+        inverse: PreparedResidentReceiveRemovalInverse,
+    ) -> PreparedResidentReceiveRemoval {
+        assert!(
+            match (&self.domain, &inverse.prepared_rare) {
+                (Some(domain), Some(rare)) => domain.same_vm(&rare.domain),
+                (None, None) => true,
+                _ => false,
+            },
+            "receive preparation and preadmitted inverse retain the same VM"
+        );
+        PreparedResidentReceiveRemoval {
+            generation: self.generation,
+            prepared_rare: inverse.prepared_rare,
+            live_token: self.live_token,
+        }
+    }
+}
+/// Inert fiber removal with its exact original wake timer identity.
+#[doc(hidden)]
+pub struct PreparedResidentFiberReceiveRemovalTransfer {
+    removal: PreparedResidentReceiveRemovalTransfer,
+    fiber_wake_timer: Option<DreamRef>,
+}
+impl PreparedResidentFiberReceiveRemoval {
+    /// Preserve the original receive preparation and frozen timer.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(
+        self,
+    ) -> (
+        PreparedResidentFiberReceiveRemovalTransfer,
+        PreparedResidentReceiveRemovalInverse,
+    ) {
+        let Self {
+            removal,
+            fiber_wake_timer,
+        } = self;
+        let (removal, inverse) = removal.into_owner_transfer();
+        (
+            PreparedResidentFiberReceiveRemovalTransfer {
+                removal,
+                fiber_wake_timer,
+            },
+            inverse,
+        )
+    }
+}
+impl PreparedResidentFiberReceiveRemovalTransfer {
+    /// Admit only the original receive preparation's destination storage.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore(
+        &self,
+    ) -> Result<PreparedResidentReceiveRemovalInverse, std::collections::TryReserveError> {
+        self.removal.prepare_owner_restore()
+    }
+    /// Rejoin the exact original frozen receive and timer transaction.
+    #[doc(hidden)]
+    pub fn restore(
+        self,
+        inverse: PreparedResidentReceiveRemovalInverse,
+    ) -> PreparedResidentFiberReceiveRemoval {
+        PreparedResidentFiberReceiveRemoval {
+            removal: self.removal.restore(inverse),
+            fiber_wake_timer: self.fiber_wake_timer,
+        }
+    }
+}
+
 /// This value contains no process word, heap coordinate, or mailbox payload.
 /// The active interpreter candidate remains the sole rootless selector. After
 /// trace publication settles, consuming this proof makes the exact mailbox
@@ -4379,7 +4558,7 @@ impl ResidentSendSources {
 #[doc(hidden)]
 pub struct PreparedResidentReceiveRemoval {
     generation: core::num::NonZeroU64,
-    prepared_rare: Option<crate::process::ProcessRareStateBox>,
+    prepared_rare: Option<PreparedReceiveRareState>,
     live_token: bool,
 }
 
@@ -4420,6 +4599,7 @@ fn commit_prepared_resident_receive_payload_from(
                 prepared_rare
                     .take()
                     .expect("a live receive token preallocates missing rare state")
+                    .original
             });
             rare.seq_trace_counter_generation = metadata.generation_stamp();
             rare.seq_trace_lastcnt = arriving_serial;
@@ -4642,7 +4822,7 @@ impl ProcessTermContext<'_> {
 
                 let prepared_rare = if live_trace.is_some() && rare_is_none {
                     Some(
-                        crate::process::ProcessRareStateBox::try_new(identity_domain.clone())
+                        PreparedReceiveRareState::try_new(identity_domain.clone())
                             .map_err(ResidentInetControlMailboxPreparationFailure::ColdState)?,
                     )
                 } else {
@@ -4756,7 +4936,7 @@ impl ProcessTermContext<'_> {
 
                 let prepared_rare = if live_trace.is_some() && rare_is_none {
                     Some(
-                        crate::process::ProcessRareStateBox::try_new(identity_domain.clone())
+                        PreparedReceiveRareState::try_new(identity_domain.clone())
                             .map_err(ResidentFiberReceivePreparationFailure::ColdState)?,
                     )
                 } else {
@@ -5733,7 +5913,7 @@ impl ProcessTermContext<'_> {
             .with_resident_receive_candidate_words(candidate, |payload, live_trace| {
                 let prepared_rare = if live_trace.is_some() && rare_is_none {
                     Some(
-                        crate::process::ProcessRareStateBox::try_new(identity_domain.clone())
+                        PreparedReceiveRareState::try_new(identity_domain.clone())
                             .map_err(ResidentReceiveRemovalPreparationFailure::ColdState)?,
                     )
                 } else {
@@ -11529,5 +11709,45 @@ impl ResidentSendSourceDetachSessionTransfer {
             detach.validate_owner_restore(scope, lease)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod receive_removal_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn receive_removal_transfer_retains_original_fresh_storage_on_target_refusal() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let rare = PreparedReceiveRareState::try_new(domain.clone()).expect("fresh cold storage");
+        let original = &*rare.original as *const crate::process::ProcessRareState;
+        let generation = core::num::NonZeroU64::new(7).expect("nonzero generation");
+        let timer = domain.mint_ref([31, 0, 0]).expect("valid timer identity");
+        let removal = PreparedResidentFiberReceiveRemoval {
+            removal: PreparedResidentReceiveRemoval {
+                generation,
+                prepared_rare: Some(rare),
+                live_token: true,
+            },
+            fiber_wake_timer: Some(timer.clone()),
+        };
+        let (flight, inverse) = removal.into_owner_transfer();
+        let flight = std::thread::spawn(move || flight)
+            .join()
+            .expect("inert removal crosses thread");
+        crate::process::ProcessRareStateBox::reject_next_allocation_for_test();
+        assert!(flight.prepare_owner_restore().is_err());
+        let restored = flight.restore(inverse);
+        assert_eq!(restored.removal.generation, generation);
+        assert!(restored.removal.live_token);
+        assert_eq!(restored.fiber_wake_timer, Some(timer));
+        let restored = restored
+            .removal
+            .prepared_rare
+            .expect("same fresh preparation");
+        assert_eq!(
+            &*restored.original as *const crate::process::ProcessRareState,
+            original
+        );
     }
 }

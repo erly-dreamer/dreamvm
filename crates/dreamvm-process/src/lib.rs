@@ -362,24 +362,25 @@ pub use resident_ops::{
 
 #[doc(hidden)]
 pub use resident_ops::{
-    PreparedResidentFiberReceiveRemoval, PreparedResidentReceiveRemoval,
-    ResidentFiberReceiveMatchKind, ResidentFiberReceivePreparation,
-    ResidentFiberReceivePreparationFailure, ResidentFiberReceiveSelection,
-    ResidentMailboxAwaitPreparation, ResidentMailboxAwaitPreparationFailure,
-    ResidentMailboxAwaitProjectionFailure, ResidentMailboxAwaitReceiveTracePreparationFailure,
-    ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
-    ResidentSendAuthoredTargetSource, ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress,
-    ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
-    ResidentSendSourceDetachSessionOwnerRestoreStorage,
+    PreparedResidentFiberReceiveRemoval, PreparedResidentFiberReceiveRemovalTransfer,
+    PreparedResidentReceiveRemoval, PreparedResidentReceiveRemovalInverse,
+    PreparedResidentReceiveRemovalTransfer, ResidentFiberReceiveMatchKind,
+    ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure,
+    ResidentFiberReceiveSelection, ResidentMailboxAwaitPreparation,
+    ResidentMailboxAwaitPreparationFailure, ResidentMailboxAwaitProjectionFailure,
+    ResidentMailboxAwaitReceiveTracePreparationFailure, ResidentOwnedSendSourcePreparationFailure,
+    ResidentReceiveRemovalPreparationFailure, ResidentSendAuthoredTargetSource,
+    ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress, ResidentSendSourceDetachRequest,
+    ResidentSendSourceDetachSession, ResidentSendSourceDetachSessionOwnerRestoreStorage,
     ResidentSendSourceDetachSessionOwnerTransferStorage, ResidentSendSourceDetachSessionTransfer,
     ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
 
 #[doc(hidden)]
 pub use resident_ops::{
-    PreparedResidentInetControlForward, ResidentInetControlMailboxPreparation,
-    ResidentInetControlMailboxPreparationFailure, ResidentNativeMailboxDetachRequest,
-    ResidentNativeMailboxDetachSession,
+    PreparedResidentInetControlForward, PreparedResidentInetControlForwardTransfer,
+    ResidentInetControlMailboxPreparation, ResidentInetControlMailboxPreparationFailure,
+    ResidentNativeMailboxDetachRequest, ResidentNativeMailboxDetachSession,
 };
 
 #[doc(hidden)]
