@@ -923,3 +923,36 @@ The executable identity is the preceding frame-pointer diagnostic identity.
 The ordinary affected library and supported native-only scheduler clippy checks
 now pass after ownership-specific lint cleanup. This closes those diagnosed
 stages; it does not claim a green workspace acceptance sweep.
+
+
+## Maintained mutual recursion and tail-chain timing
+
+The same frozen ordinary inbox-cut executable measures two maintained inputs
+that source and committed-BEAM inspection identify as admissible native bodies:
+`rec_mutual:mf(32)` and `jit_tailchain:run(100000000)`. The latter's ordinary
+wrapper reaches the local ping/pong tail cycle. Earlier zero-slot-frame mutual
+functions are not the maintained `mf/mg` body. This is a source qualification,
+not a new per-invocation instrumentation claim.
+
+The existing interleaved harness runs three quiet CPU-2 rounds against pre-arc
+DREAM and pinned OTP. Answers agree at 2,178,309 and 100,000,000 respectively.
+
+| Command | Current median ms | Pre-arc median ms | OTP median ms | Recovery ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Mutual recursion | 200 | 72 | 110 | 1.82 |
+| Tail chain | 310 | 151 | 192 | 1.61 |
+
+Mutual current samples are 161, 200 and 203 ms, pre-arc samples 64, 72 and
+75 ms, and OTP samples 102, 110 and 138 ms. Tail current samples are 294,
+310 and 314 ms, pre-arc samples 150, 151 and 153 ms, and OTP samples 190,
+192 and 193 ms. Neither row meets its slower-reference recovery ceiling.
+The mutual row has visible command-time variation, but every current sample
+exceeds every reference sample. Existing source identity and executable hashes
+remain those of the preceding ordinary inbox-cut timing campaign.
+
+External raw records are `mutual-native-covered.log`,
+`tailchain-native-covered.log`, their per-variant stderr files, exit records
+and the exact replay `native-covered-measure.py`. No new native leaf handoff
+is inferred to help: current cross-module certificates cannot preserve a
+callee Return poll and both source bindings by folding it into a caller poll.
+That larger complete boundary remains required for fused external execution.
