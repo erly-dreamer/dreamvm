@@ -10087,6 +10087,17 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         let (_, descriptor) = owner
             .map_update_hamt_descriptor_with_open_source(parent_word, open_source)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        self.step_qualified_hybrid_schedule(descriptor, parent_role, mode, requester)
+    }
+
+    // Only schedule coordinates survive this original immutable source loan.
+    fn step_qualified_hybrid_schedule(
+        &mut self,
+        descriptor: &HamtDescriptor,
+        parent_role: usize,
+        mode: PreparedMapUpdateHybridScheduleMode,
+        requester: PreparedMapUpdateSemanticTaskTarget,
+    ) -> Result<PreparedHybridScheduleStep, PreparedMapUpdateSemanticPlanRejection> {
         let schedule_index = if let Some(index) =
             self.hybrid_schedule_indices.get(&parent_role).copied()
         {
@@ -10828,9 +10839,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     local_node: identity.0.clone(),
                     local_creation: identity.1,
                 };
-                let SemanticValue::Object(parent) =
-                    source.root_value().map_err(map_map_update_plan_rejection)?
-                else {
+                let (parent_value, hybrid_descriptor) = source
+                    .root_value_with_hybrid_descriptor()
+                    .map_err(map_map_update_plan_rejection)?;
+                let SemanticValue::Object(parent) = parent_value else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
                 let word = match parent {
@@ -10875,9 +10887,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 PreparedMapUpdateHybridScheduleMode::Ordered
                             }
                         };
-                        let descriptor = owner
-                            .project_hamt_descriptor_in_source(reference, Some(&source.source))
-                            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                        let descriptor = hybrid_descriptor
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
                         let pair_count = descriptor
                             .logical_len()
                             .map_err(map_map_update_plan_rejection)?;
@@ -10891,7 +10902,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 PreparedMapUpdateHybridEntrySide::Value,
                             )
                         };
-                        match self.step_hybrid_schedule(owner, roots, parent_role, mode, target)? {
+                        match self.step_qualified_hybrid_schedule(
+                            descriptor,
+                            parent_role,
+                            mode,
+                            target,
+                        )? {
                             PreparedHybridScheduleStep::NeedCapacity => {
                                 return Ok(
                                 PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity,
@@ -49924,6 +49940,56 @@ impl LiveRegionSemanticSource<'_> {
                 SemanticValue::Object(LiveSemanticObject::Store { descriptor, object })
             }
         }
+    }
+
+    // Retain the already qualified hybrid parent only through this preflight.
+    // Detached maps still project through their original semantic store.
+    fn root_value_with_hybrid_descriptor(
+        &self,
+    ) -> Result<
+        (
+            SemanticValue<'_, LiveSemanticObject>,
+            Option<&HamtDescriptor>,
+        ),
+        PersistentMapRejection,
+    > {
+        let DecodedExecutionWord::External(reference) = self
+            .root
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        else {
+            return self.word_value(self.root).map(|value| (value, None));
+        };
+        let (qualified, projected) = self.qualified_descriptor_view(reference)?;
+        if matches!(
+            projected,
+            Err(
+                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                    kind: DescriptorRecordKind::HamtMap,
+                }
+            )
+        ) {
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor_in_source(qualified, Some(&self.source))
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            let value = match &descriptor.semantic {
+                HamtSemanticAuthority::Detached { .. } => {
+                    let (semantic, root) = descriptor.detached_semantic()?;
+                    Self::wrap_store_value(qualified, semantic.root_value_at(root)?)
+                }
+                HamtSemanticAuthority::Hybrid { .. } => SemanticValue::Object(
+                    LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)),
+                ),
+            };
+            return Ok((
+                value,
+                matches!(descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
+                    .then_some(descriptor),
+            ));
+        }
+        self.descriptor_value(qualified, projected)
+            .map(|value| (value, None))
     }
 
     fn word_value(

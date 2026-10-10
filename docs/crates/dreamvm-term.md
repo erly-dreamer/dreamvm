@@ -960,7 +960,10 @@ source validation or a moving candidate; complete fallback remains unchanged.
 Rooted semantic child preflight reuses its qualified immutable published source
 for HAMT descriptor projection. The parent and descriptor are checked under the
 same lexical borrow; ordinary unqualified projection retains complete prefix
-validation. No source authority survives the call.
+validation. The typed hybrid descriptor borrow also serves schedule discovery,
+version checks and child checkpoint projection in that same preflight. Only
+schedule coordinates survive; each resume freshly qualifies the original
+parent again. Detached maps retain their semantic Store projection.
 
 Resident tuple-element projection reuses one immutable published source for
 the tuple coordinate, header and selected child qualification. Every check
