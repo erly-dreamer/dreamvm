@@ -1740,11 +1740,13 @@ rather than a new divergence.
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1752,17 +1754,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`end_per_group`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1770,17 +1775,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`end_per_suite`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1788,17 +1796,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`init_per_group`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1806,17 +1817,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`init_per_suite`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1824,17 +1838,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`jmsingle`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1842,17 +1859,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`named_labels`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1860,17 +1880,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`perfdirectory_not_set`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1878,17 +1901,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`perfdirectory_set`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1896,17 +1922,20 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 - **`symbols`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
 `init_per_suite` skips with "No point in running JIT tests on non-JIT
 emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
 OTP 29.0.5. Measured directly on both engines.
 
-That answer is questionable on its face: the stock `dreamvm` CLI defaults to
-`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
-emulator. Whatever the right answer is, a program that branches on
-`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
-legitimately may) is being told something that does not match the build.
+The recorded `emu` answer comes from the suite's historical run. The stock
+CLI no longer defaults to the retired `unsafe-jit` product. Selected generated
+execution uses the separate `execution-word-jit` backend feature. The current
+scheduler's `EmulatorFlavor` query still returns `emu`
+unconditionally. Reporting must describe the actual runtime configuration
+when the selected provider is active; the recorded skips do not close that
+obligation. Programs may legitimately branch on that answer.
 
 ADDRESS on the reporting, which is the row that can actually be closed. What
 follows it is a separate and smaller question: these cases test BeamAsm's `perf`
@@ -1914,7 +1943,8 @@ integration specifically, its perf map directory, symbol names and label
 annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
 durable boundary rather than a gap once the gate opens. Recorded per case
 rather than suite-level for exactly that reason: the gate and the cases behind
-it are two different decisions, and only the first is settled.
+it are two different decisions, and current selected-runtime reporting still
+needs qualification.
 
 ### `list_bif_SUITE.erl`
 
