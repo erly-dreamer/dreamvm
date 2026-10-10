@@ -115,6 +115,27 @@ for removal. If the representation itself requires the dominant cost, the
 design must be corrected within the sole-authority contract. The current
 structural acceptance does not waive that performance requirement.
 
+One concrete arithmetic mismatch sits above the physical heap. The lower
+numeric projection preserves `RegionSetNumber::Small`, but
+`dreamvm-bif-traits::TermRef::as_number` converts it to an owned `BigInt`.
+The shared selected binary arithmetic body then computes in that vocabulary
+and prepares a generic destination build even for a fitting small result.
+Inline settlement can remove a scheduler round trip while retaining these
+conversions and plans. This cost is introduced by the facade and consumer,
+not required by the tagged word or receiver heap ownership. Its CPU share
+still needs qualification before attributing the wider application gap to it.
+
+The bounded direct-copy candidate instead changes a selected messaging cost:
+same-owner delivery copies the original lexical graph directly into the
+receiver tail, retaining ordered arrival admission and receiver-owned roots.
+It removes immutable Fragment production and receiver Fragment rediscovery;
+it still traverses the source, plans destination records and performs a heap
+copy. Small ring messages contain only three heap words, so eliminating that
+copying stage cannot be assumed to recover the full messaging gap. A fresh
+caller profile must distinguish remaining admission and root work from actual
+graph work. Neither this boundary nor broader native caller coverage is
+accepted on source structure alone.
+
 ## Historical baseline
 
 The following complete baseline compares the release defaults at capture with
