@@ -603,3 +603,36 @@ impl Custody
         )
     }
 }
+
+impl Custody for dreamvm_error::YieldingBifStart {
+    type Flight = dreamvm_error::YieldingBifStartTransfer;
+    type Forward = ();
+    type Inverse = ();
+    fn prepare(
+        &self,
+        _: &mut ProcessTermScope<'_>,
+        _: &SchedulerTermLease,
+    ) -> Result<((), ()), Refusal> {
+        Ok(((), ()))
+    }
+    fn prepare_restore(
+        _: &Self::Flight,
+        _: &mut ProcessTermScope<'_>,
+        _: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+    fn validate_restore(
+        _: &Self::Flight,
+        _: &mut ProcessTermScope<'_>,
+        _: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+    fn withdraw(self, _: ()) -> Self::Flight {
+        self.into_transfer()
+    }
+    fn restore(source: Self::Flight, _: ()) -> Self {
+        source.restore()
+    }
+}

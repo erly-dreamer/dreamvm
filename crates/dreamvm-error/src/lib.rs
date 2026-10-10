@@ -2424,9 +2424,11 @@ impl YieldingMapSnapshotSeed {
 /// root capability. The interpreter first resolves every declared seed into
 /// an unpublished resident slab, then lends the resulting opaque IDs to the
 /// consuming `bind` call. A rejected bind publishes neither slab nor
-/// continuation.
+/// continuation. Recipes are `Send` so the complete stopped resident can move
+/// before binding. They do not require `Sync`, own no heap or projection, and
+/// bind only to freshly minted IDs under the destination's canonical RunLease.
 #[doc(hidden)]
-pub trait YieldingBifSeed: 'static {
+pub trait YieldingBifSeed: Send + 'static {
     /// Exact number of initial roots requested by this recipe.
     fn root_seed_count(&self) -> usize;
 
@@ -2452,6 +2454,29 @@ pub trait YieldingBifSeed: 'static {
     ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure>;
 }
 
+/// Inert custody of an unchanged rootless yielding admission recipe.
+///
+/// This carrier exposes no seed selection, binding, root ID or resume operation.
+/// The complete stopped interpreter restores it only after its original heap
+/// has been installed under the destination scheduler's canonical ownership.
+#[doc(hidden)]
+#[must_use = "yielding admission custody must restore or retire"]
+pub struct YieldingBifStartTransfer {
+    seed: Box<dyn YieldingBifSeed>,
+}
+
+impl YieldingBifStartTransfer {
+    /// Recover the original unpublished recipe after complete owner installation.
+    /// This mints no root ID or continuation context.
+    #[doc(hidden)]
+    pub fn restore(self) -> YieldingBifStart {
+        YieldingBifStart {
+            seed: self.seed,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
 /// Move-only unpublished admission for one selected yielding BIF.
 #[doc(hidden)]
 #[must_use = "a yielding admission must be installed or retired"]
@@ -2461,6 +2486,12 @@ pub struct YieldingBifStart {
 }
 
 impl YieldingBifStart {
+    /// Withdraw the exact rootless seed without creating binding authority.
+    #[doc(hidden)]
+    pub fn into_transfer(self) -> YieldingBifStartTransfer {
+        YieldingBifStartTransfer { seed: self.seed }
+    }
+
     /// Wrap one scalar/host-owned admission recipe.
     pub fn new(seed: impl YieldingBifSeed) -> Self {
         Self {

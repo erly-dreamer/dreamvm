@@ -788,8 +788,6 @@ impl ConfigFdCancellation {
     }
 }
 
-use crate::resident_owner_transfer::Custody as _;
-
 pub(crate) struct ConfigFdCallOwnerFlight {
     init: Arc<super::InitArgs>,
     domain: VmIdentityDomain,
@@ -837,13 +835,26 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCall {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (detach__forward, detach__inverse) = self.detach.prepare(scope, lease)?;
-        let (import__forward, import__inverse) = self.import.prepare(scope, lease)?;
-        let (map_install__forward, map_install__inverse) =
-            self.map_install.prepare(scope, lease)?;
+        let (detach_forward, detach_inverse) = <Option<
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.detach, scope, lease
+        )?;
+        let (import_forward, import_inverse) =
+            <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.import,
+                scope,
+                lease,
+            )?;
+        let (map_install_forward, map_install_inverse) = <Option<(
+            Vec<OwnedTerm>,
+            dreamvm_term::PreparedTermBuildPlan,
+        )> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.map_install, scope, lease
+        )?;
         Ok((
-            (detach__forward, import__forward, map_install__forward),
-            (detach__inverse, import__inverse, map_install__inverse),
+            (detach_forward, import_forward, map_install_forward),
+            (detach_inverse, import_inverse, map_install_inverse),
         ))
     }
     fn prepare_restore(
@@ -851,15 +862,15 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCall {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let detach__storage = <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
-        let import__storage =
+        let detach_storage = <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
+        let import_storage =
             <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.import,
                 scope,
                 lease,
             )?;
-        let map_install__storage = <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.map_install, scope, lease)?;
-        Ok((detach__storage, import__storage, map_install__storage))
+        let map_install_storage = <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.map_install, scope, lease)?;
+        Ok((detach_storage, import_storage, map_install_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -876,7 +887,7 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCall {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (detach__storage, import__storage, map_install__storage) = storage;
+        let (detach_storage, import_storage, map_install_storage) = storage;
         let ConfigFdCall {
             init,
             domain,
@@ -892,24 +903,10 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCall {
             map_install,
             system_limit,
         } = self;
-        ConfigFdCallOwnerFlight {
-            init,
-            domain,
-            set,
-            snapshot,
-            detach: detach.withdraw(detach__storage),
-            sources,
-            import: import.withdraw(import__storage),
-            map,
-            lookup,
-            result,
-            map_ready,
-            map_install: map_install.withdraw(map_install__storage),
-            system_limit,
-        }
+        ConfigFdCallOwnerFlight { init, domain, set, snapshot, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), sources, import: <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::withdraw(import, import_storage), map, lookup, result, map_ready, map_install: <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(map_install, map_install_storage), system_limit }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (detach__storage, import__storage, map_install__storage) = storage;
+        let (detach_storage, import_storage, map_install_storage) = storage;
         let ConfigFdCallOwnerFlight {
             init,
             domain,
@@ -925,7 +922,7 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCall {
             map_install,
             system_limit,
         } = source;
-        ConfigFdCall { init, domain, set, snapshot, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach__storage), sources, import: <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::restore(import, import__storage), map, lookup, result, map_ready, map_install: <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(map_install, map_install__storage), system_limit }
+        ConfigFdCall { init, domain, set, snapshot, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), sources, import: <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::restore(import, import_storage), map, lookup, result, map_ready, map_install: <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(map_install, map_install_storage), system_limit }
     }
 }
 
@@ -944,19 +941,22 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCallOwner {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
-        Ok(((f0__forward,), (f0__inverse,)))
+        let (f0_forward, f0_inverse) =
+            <Box<[ConfigFdCall; 1]> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.0, scope, lease,
+            )?;
+        Ok(((f0_forward,), (f0_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let f0__storage =
+        let f0_storage =
             <Box<[ConfigFdCall; 1]> as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.0, scope, lease,
             )?;
-        Ok((f0__storage,))
+        Ok((f0_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -969,17 +969,20 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCallOwner {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let ConfigFdCallOwner(f0) = self;
-        ConfigFdCallOwnerOwnerFlight(f0.withdraw(f0__storage))
+        ConfigFdCallOwnerOwnerFlight(
+            <Box<[ConfigFdCall; 1]> as crate::resident_owner_transfer::Custody>::withdraw(
+                f0, f0_storage,
+            ),
+        )
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let ConfigFdCallOwnerOwnerFlight(f0) = source;
         ConfigFdCallOwner(
             <Box<[ConfigFdCall; 1]> as crate::resident_owner_transfer::Custody>::restore(
-                f0,
-                f0__storage,
+                f0, f0_storage,
             ),
         )
     }
@@ -1020,12 +1023,21 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCancellation {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (import__forward, import__inverse) = self.import.prepare(scope, lease)?;
-        let (map_install__forward, map_install__inverse) =
-            self.map_install.prepare(scope, lease)?;
+        let (import_forward, import_inverse) =
+            <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.import,
+                scope,
+                lease,
+            )?;
+        let (map_install_forward, map_install_inverse) = <Option<(
+            Vec<OwnedTerm>,
+            dreamvm_term::PreparedTermBuildPlan,
+        )> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.map_install, scope, lease
+        )?;
         Ok((
-            (import__forward, map_install__forward),
-            (import__inverse, map_install__inverse),
+            (import_forward, map_install_forward),
+            (import_inverse, map_install_inverse),
         ))
     }
     fn prepare_restore(
@@ -1033,14 +1045,14 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCancellation {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let import__storage =
+        let import_storage =
             <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.import,
                 scope,
                 lease,
             )?;
-        let map_install__storage = <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.map_install, scope, lease)?;
-        Ok((import__storage, map_install__storage))
+        let map_install_storage = <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.map_install, scope, lease)?;
+        Ok((import_storage, map_install_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -1056,7 +1068,7 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCancellation {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (import__storage, map_install__storage) = storage;
+        let (import_storage, map_install_storage) = storage;
         let ConfigFdCancellation {
             init,
             snapshot,
@@ -1068,20 +1080,10 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCancellation {
             result,
             map_install,
         } = self;
-        ConfigFdCancellationOwnerFlight {
-            init,
-            snapshot,
-            detach,
-            sources,
-            import: import.withdraw(import__storage),
-            map,
-            lookup,
-            result,
-            map_install: map_install.withdraw(map_install__storage),
-        }
+        ConfigFdCancellationOwnerFlight { init, snapshot, detach, sources, import: <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::withdraw(import, import_storage), map, lookup, result, map_install: <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(map_install, map_install_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (import__storage, map_install__storage) = storage;
+        let (import_storage, map_install_storage) = storage;
         let ConfigFdCancellationOwnerFlight {
             init,
             snapshot,
@@ -1093,7 +1095,7 @@ impl crate::resident_owner_transfer::Custody for ConfigFdCancellation {
             result,
             map_install,
         } = source;
-        ConfigFdCancellation { init, snapshot, detach, sources, import: <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::restore(import, import__storage), map, lookup, result, map_install: <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(map_install, map_install__storage) }
+        ConfigFdCancellation { init, snapshot, detach, sources, import: <Option<ConfigFdImport> as crate::resident_owner_transfer::Custody>::restore(import, import_storage), map, lookup, result, map_install: <Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(map_install, map_install_storage) }
     }
 }
 
@@ -1150,25 +1152,21 @@ impl crate::resident_owner_transfer::Custody for ConfigFdImport {
                 ConfigFdImportOwnerInverseStorage::Artifacts {},
             )),
             ConfigFdImport::Map { session, .. } => {
-                let (session__forward, session__inverse) = session.prepare(scope, lease)?;
+                let (session_forward, session_inverse) = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare(session, scope, lease)?;
                 Ok((
                     ConfigFdImportOwnerForwardStorage::Map {
-                        session: session__forward,
+                        session: session_forward,
                     },
                     ConfigFdImportOwnerInverseStorage::Map {
-                        session: session__inverse,
+                        session: session_inverse,
                     },
                 ))
             }
             ConfigFdImport::PreparedMap { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<dreamvm_term::PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ConfigFdImportOwnerForwardStorage::PreparedMap {
-                        plan: plan__forward,
-                    },
-                    ConfigFdImportOwnerInverseStorage::PreparedMap {
-                        plan: plan__inverse,
-                    },
+                    ConfigFdImportOwnerForwardStorage::PreparedMap { plan: plan_forward },
+                    ConfigFdImportOwnerInverseStorage::PreparedMap { plan: plan_inverse },
                 ))
             }
         }
@@ -1183,16 +1181,14 @@ impl crate::resident_owner_transfer::Custody for ConfigFdImport {
                 Ok(ConfigFdImportOwnerInverseStorage::Artifacts {})
             }
             ConfigFdImportOwnerFlight::Map { session, .. } => {
-                let session__storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
+                let session_storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
                 Ok(ConfigFdImportOwnerInverseStorage::Map {
-                    session: session__storage,
+                    session: session_storage,
                 })
             }
             ConfigFdImportOwnerFlight::PreparedMap { plan, .. } => {
-                let plan__storage = <Option<dreamvm_term::PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ConfigFdImportOwnerInverseStorage::PreparedMap {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<dreamvm_term::PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ConfigFdImportOwnerInverseStorage::PreparedMap { plan: plan_storage })
             }
         }
     }
@@ -1215,43 +1211,15 @@ impl crate::resident_owner_transfer::Custody for ConfigFdImport {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ConfigFdImport::Artifacts {
-                    next,
-                    recipe,
-                    session,
-                    values,
-                },
-                ConfigFdImportOwnerForwardStorage::Artifacts {},
-            ) => ConfigFdImportOwnerFlight::Artifacts {
-                next,
-                recipe,
-                session,
-                values,
-            },
-            (
-                ConfigFdImport::Map {
-                    next,
-                    session,
-                    values,
-                },
-                ConfigFdImportOwnerForwardStorage::Map {
-                    session: session__storage,
-                },
-            ) => ConfigFdImportOwnerFlight::Map {
-                next,
-                session: session.withdraw(session__storage),
-                values,
-            },
-            (
-                ConfigFdImport::PreparedMap { plan, values },
-                ConfigFdImportOwnerForwardStorage::PreparedMap {
-                    plan: plan__storage,
-                },
-            ) => ConfigFdImportOwnerFlight::PreparedMap {
-                plan: plan.withdraw(plan__storage),
-                values,
-            },
+            (ConfigFdImport::Artifacts { next, recipe, session, values }, ConfigFdImportOwnerForwardStorage::Artifacts {  }) => {
+                ConfigFdImportOwnerFlight::Artifacts { next, recipe, session, values }
+            }
+            (ConfigFdImport::Map { next, session, values }, ConfigFdImportOwnerForwardStorage::Map { session: session_storage }) => {
+                ConfigFdImportOwnerFlight::Map { next, session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::withdraw(session, session_storage), values }
+            }
+            (ConfigFdImport::PreparedMap { plan, values }, ConfigFdImportOwnerForwardStorage::PreparedMap { plan: plan_storage }) => {
+                ConfigFdImportOwnerFlight::PreparedMap { plan: <Option<dreamvm_term::PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage), values }
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -1260,11 +1228,11 @@ impl crate::resident_owner_transfer::Custody for ConfigFdImport {
             (ConfigFdImportOwnerFlight::Artifacts { next, recipe, session, values }, ConfigFdImportOwnerInverseStorage::Artifacts {  }) => {
                 ConfigFdImport::Artifacts { next, recipe, session, values }
             }
-            (ConfigFdImportOwnerFlight::Map { next, session, values }, ConfigFdImportOwnerInverseStorage::Map { session: session__storage }) => {
-                ConfigFdImport::Map { next, session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(session, session__storage), values }
+            (ConfigFdImportOwnerFlight::Map { next, session, values }, ConfigFdImportOwnerInverseStorage::Map { session: session_storage }) => {
+                ConfigFdImport::Map { next, session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(session, session_storage), values }
             }
-            (ConfigFdImportOwnerFlight::PreparedMap { plan, values }, ConfigFdImportOwnerInverseStorage::PreparedMap { plan: plan__storage }) => {
-                ConfigFdImport::PreparedMap { plan: <Option<dreamvm_term::PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage), values }
+            (ConfigFdImportOwnerFlight::PreparedMap { plan, values }, ConfigFdImportOwnerInverseStorage::PreparedMap { plan: plan_storage }) => {
+                ConfigFdImport::PreparedMap { plan: <Option<dreamvm_term::PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage), values }
             }
             _ => panic!("custody storage must match its unchanged source stage"),
         }

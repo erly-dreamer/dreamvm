@@ -198,6 +198,12 @@ stores `Process` records by value so this crate can test lifecycle semantics
 without depending on the scheduler. It is not a production scheduler shard or
 a second runtime authority.
 
+The standalone facade can also compose beneath an established VM owner using
+an original scheduler term lease. That constructor delegates identity and
+lease qualification to the same `ProcessState` constructor, initializes the
+ordinary empty local queues, and claims no additional runtime or term-domain
+owner. The original owners remain with the caller.
+
 ### Resident-independent state is a separate owner
 
 `ProcessTable` is two owners in one aggregate, and the boundary between them is

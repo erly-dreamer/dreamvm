@@ -441,8 +441,6 @@ impl ElementResultPlan {
     }
 }
 
-use crate::resident_owner_transfer::Custody as _;
-
 pub(crate) struct CounterResultPlanOwnerFlight {
     session: crate::resident_owner_transfer::Flight<SelectedTermBuildSession>,
     field_count: usize,
@@ -462,21 +460,26 @@ impl crate::resident_owner_transfer::Custody for CounterResultPlan {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (session__forward, session__inverse) = self.session.prepare(scope, lease)?;
-        Ok(((session__forward,), (session__inverse,)))
+        let (session_forward, session_inverse) =
+            <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare(
+                &self.session,
+                scope,
+                lease,
+            )?;
+        Ok(((session_forward,), (session_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let session__storage =
+        let session_storage =
             <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.session,
                 scope,
                 lease,
             )?;
-        Ok((session__storage,))
+        Ok((session_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -491,7 +494,7 @@ impl crate::resident_owner_transfer::Custody for CounterResultPlan {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (session__storage,) = storage;
+        let (session_storage,) = storage;
         let CounterResultPlan {
             session,
             field_count,
@@ -500,7 +503,11 @@ impl crate::resident_owner_transfer::Custody for CounterResultPlan {
             magnitude,
         } = self;
         CounterResultPlanOwnerFlight {
-            session: session.withdraw(session__storage),
+            session:
+                <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::withdraw(
+                    session,
+                    session_storage,
+                ),
             field_count,
             key_override,
             next,
@@ -508,7 +515,7 @@ impl crate::resident_owner_transfer::Custody for CounterResultPlan {
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (session__storage,) = storage;
+        let (session_storage,) = storage;
         let CounterResultPlanOwnerFlight {
             session,
             field_count,
@@ -519,7 +526,7 @@ impl crate::resident_owner_transfer::Custody for CounterResultPlan {
         CounterResultPlan {
             session: <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(
                 session,
-                session__storage,
+                session_storage,
             ),
             field_count,
             key_override,
@@ -547,21 +554,26 @@ impl crate::resident_owner_transfer::Custody for ElementResultPlan {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (session__forward, session__inverse) = self.session.prepare(scope, lease)?;
-        Ok(((session__forward,), (session__inverse,)))
+        let (session_forward, session_inverse) =
+            <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare(
+                &self.session,
+                scope,
+                lease,
+            )?;
+        Ok(((session_forward,), (session_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let session__storage =
+        let session_storage =
             <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.session,
                 scope,
                 lease,
             )?;
-        Ok((session__storage,))
+        Ok((session_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -576,7 +588,7 @@ impl crate::resident_owner_transfer::Custody for ElementResultPlan {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (session__storage,) = storage;
+        let (session_storage,) = storage;
         let ElementResultPlan {
             session,
             fields,
@@ -584,14 +596,18 @@ impl crate::resident_owner_transfer::Custody for ElementResultPlan {
             next,
         } = self;
         ElementResultPlanOwnerFlight {
-            session: session.withdraw(session__storage),
+            session:
+                <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::withdraw(
+                    session,
+                    session_storage,
+                ),
             fields,
             key_override,
             next,
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (session__storage,) = storage;
+        let (session_storage,) = storage;
         let ElementResultPlanOwnerFlight {
             session,
             fields,
@@ -601,7 +617,7 @@ impl crate::resident_owner_transfer::Custody for ElementResultPlan {
         ElementResultPlan {
             session: <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(
                 session,
-                session__storage,
+                session_storage,
             ),
             fields,
             key_override,

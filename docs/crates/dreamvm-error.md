@@ -164,3 +164,12 @@ words or roots to native authors. Selected exception and continuation tests
 check role order, complete root visitation, single-use terminals, and resource
 retirement. Real `.beam` differential oracles in runtime crates check the
 BEAM-visible error, stacktrace, mailbox, and yielding behavior.
+
+Unpublished yielding seeds obey the same internal rootless ownership contract
+as continuations: `Send + 'static`, without `Sync`, heap ownership, projection
+or mutable root authority. `YieldingBifStart` retains its ordinary thread-bound
+qualification. Its inert move-only custody carries the exact seed and exposes
+no selection or bind operation. The complete stopped interpreter recovers the
+original start after installation of its unique original heap; binding then
+uses fresh destination root IDs under the canonical RunLease. This changes no
+application authoring API or accepted BEAM continuation behavior.

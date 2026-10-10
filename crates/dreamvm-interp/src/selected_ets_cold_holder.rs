@@ -247,8 +247,6 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
     }
 }
 
-use crate::resident_owner_transfer::Custody as _;
-
 pub(crate) struct CancellationSourcesOwnerFlight {
     owner: super::ExecutionModuleDispatchBorrow,
     registry: std::sync::Arc<super::ResidentEtsRegistry>,
@@ -286,11 +284,20 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (counter__forward, counter__inverse) = self.counter.prepare(scope, lease)?;
-        let (stage__forward, stage__inverse) = self.stage.prepare(scope, lease)?;
+        let (counter_forward, counter_inverse) = <Option<
+            super::ResidentEtsCounterSourceRetirement,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.counter, scope, lease
+        )?;
+        let (stage_forward, stage_inverse) =
+            <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::prepare(
+                &self.stage,
+                scope,
+                lease,
+            )?;
         Ok((
-            (counter__forward, stage__forward),
-            (counter__inverse, stage__inverse),
+            (counter_forward, stage_forward),
+            (counter_inverse, stage_inverse),
         ))
     }
     fn prepare_restore(
@@ -298,14 +305,14 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let counter__storage = <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter, scope, lease)?;
-        let stage__storage =
+        let counter_storage = <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter, scope, lease)?;
+        let stage_storage =
             <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.stage,
                 scope,
                 lease,
             )?;
-        Ok((counter__storage, stage__storage))
+        Ok((counter_storage, stage_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -321,7 +328,7 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (counter__storage, stage__storage) = storage;
+        let (counter_storage, stage_storage) = storage;
         let CancellationSources {
             owner,
             registry,
@@ -340,27 +347,10 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
             pagination,
             stage,
         } = self;
-        CancellationSourcesOwnerFlight {
-            owner,
-            registry,
-            detach,
-            batch,
-            compile,
-            object_compile,
-            program,
-            evaluation,
-            candidate,
-            retired,
-            results,
-            counter: counter.withdraw(counter__storage),
-            table,
-            publication,
-            pagination,
-            stage: stage.withdraw(stage__storage),
-        }
+        CancellationSourcesOwnerFlight { owner, registry, detach, batch, compile, object_compile, program, evaluation, candidate, retired, results, counter: <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(counter, counter_storage), table, publication, pagination, stage: <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::withdraw(stage, stage_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (counter__storage, stage__storage) = storage;
+        let (counter_storage, stage_storage) = storage;
         let CancellationSourcesOwnerFlight {
             owner,
             registry,
@@ -379,7 +369,7 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
             pagination,
             stage,
         } = source;
-        CancellationSources { owner, registry, detach, batch, compile, object_compile, program, evaluation, candidate, retired, results, counter: <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::restore(counter, counter__storage), table, publication, pagination, stage: <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::restore(stage, stage__storage) }
+        CancellationSources { owner, registry, detach, batch, compile, object_compile, program, evaluation, candidate, retired, results, counter: <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::restore(counter, counter_storage), table, publication, pagination, stage: <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::restore(stage, stage_storage) }
     }
 }
 
@@ -398,19 +388,22 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
-        Ok(((f0__forward,), (f0__inverse,)))
+        let (f0_forward, f0_inverse) =
+            <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.0, scope, lease,
+            )?;
+        Ok(((f0_forward,), (f0_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let f0__storage =
+        let f0_storage =
             <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.0, scope, lease,
             )?;
-        Ok((f0__storage,))
+        Ok((f0_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -423,17 +416,20 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let ResidentEtsOwner(f0) = self;
-        ResidentEtsOwnerOwnerFlight(f0.withdraw(f0__storage))
+        ResidentEtsOwnerOwnerFlight(
+            <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::withdraw(
+                f0, f0_storage,
+            ),
+        )
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let ResidentEtsOwnerOwnerFlight(f0) = source;
         ResidentEtsOwner(
             <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::restore(
-                f0,
-                f0__storage,
+                f0, f0_storage,
             ),
         )
     }

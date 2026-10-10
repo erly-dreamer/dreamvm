@@ -14219,6 +14219,41 @@ impl ProcessTable {
         }
     }
 
+    /// Create an empty table under an established VM's scheduler term lease.
+    ///
+    /// The caller retains the original runtime and term-domain owners. The
+    /// provided lease must belong to `identity_domain`; this constructor does
+    /// not claim another term domain or create replacement runtime ownership.
+    #[doc(hidden)]
+    pub fn new_with_runtime_limits_in_term_domain(
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+        process_limit: crate::ProcessLimit,
+        identity_domain: VmIdentityDomain,
+        term_domain_lease: SchedulerTermLease,
+    ) -> Self {
+        let state = ProcessState::new_with_runtime_limits_in_term_domain(
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            process_limit,
+            identity_domain,
+            term_domain_lease,
+        );
+        Self {
+            processes: LocalPidMap::new(),
+            pending_work_limited_processes: HashSet::new(),
+            table_seat_authority: Arc::new(ProcessTableSeatAuthority),
+            pending_fiber_apply_cancels: OwnedBatchQueue::new(),
+            pending_work: PendingWorkIndex::default(),
+            pending_self_gc: false,
+            pending_self_system_task: false,
+            pending_self_signal_drain: false,
+            state,
+        }
+    }
+
     /// Set the maximum process count (from `+P` / `configure_vm_flags`).
     ///
     /// Must be called before the first `try_spawn`; changing it after processes

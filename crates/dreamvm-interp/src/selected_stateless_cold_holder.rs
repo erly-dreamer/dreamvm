@@ -166,7 +166,7 @@ impl core::ops::DerefMut for ResidentStatelessBifOwner {
 /// Preadmitted cleanup backing; no execution seat or resume operation.
 pub struct StatelessRetirement(Vec<StatelessSources>);
 #[derive(Default)]
-struct StatelessSources {
+pub(crate) struct StatelessSources {
     trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,
     owner: Option<ExecutionModuleDispatchBorrow>,
@@ -295,8 +295,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-use crate::resident_owner_transfer::Custody as _;
-
 pub(crate) struct ResidentStatelessBifOwnerOwnerFlight(
     crate::resident_owner_transfer::Flight<Vec<ResidentStatelessBifCohort>>,
 );
@@ -312,16 +310,19 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOwner {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
-        Ok(((f0__forward,), (f0__inverse,)))
+        let (f0_forward, f0_inverse) =
+            <Vec<ResidentStatelessBifCohort> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.0, scope, lease,
+            )?;
+        Ok(((f0_forward,), (f0_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let f0__storage = <Vec<ResidentStatelessBifCohort> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.0, scope, lease)?;
-        Ok((f0__storage,))
+        let f0_storage = <Vec<ResidentStatelessBifCohort> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.0, scope, lease)?;
+        Ok((f0_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -332,17 +333,20 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOwner {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let ResidentStatelessBifOwner(f0) = self;
-        ResidentStatelessBifOwnerOwnerFlight(f0.withdraw(f0__storage))
+        ResidentStatelessBifOwnerOwnerFlight(
+            <Vec<ResidentStatelessBifCohort> as crate::resident_owner_transfer::Custody>::withdraw(
+                f0, f0_storage,
+            ),
+        )
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let ResidentStatelessBifOwnerOwnerFlight(f0) = source;
         ResidentStatelessBifOwner(
             <Vec<ResidentStatelessBifCohort> as crate::resident_owner_transfer::Custody>::restore(
-                f0,
-                f0__storage,
+                f0, f0_storage,
             ),
         )
     }
@@ -363,19 +367,22 @@ impl crate::resident_owner_transfer::Custody for StatelessRetirement {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
-        Ok(((f0__forward,), (f0__inverse,)))
+        let (f0_forward, f0_inverse) =
+            <Vec<StatelessSources> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.0, scope, lease,
+            )?;
+        Ok(((f0_forward,), (f0_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let f0__storage =
+        let f0_storage =
             <Vec<StatelessSources> as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.0, scope, lease,
             )?;
-        Ok((f0__storage,))
+        Ok((f0_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -388,17 +395,20 @@ impl crate::resident_owner_transfer::Custody for StatelessRetirement {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let StatelessRetirement(f0) = self;
-        StatelessRetirementOwnerFlight(f0.withdraw(f0__storage))
+        StatelessRetirementOwnerFlight(
+            <Vec<StatelessSources> as crate::resident_owner_transfer::Custody>::withdraw(
+                f0, f0_storage,
+            ),
+        )
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let StatelessRetirementOwnerFlight(f0) = source;
         StatelessRetirement(
             <Vec<StatelessSources> as crate::resident_owner_transfer::Custody>::restore(
-                f0,
-                f0__storage,
+                f0, f0_storage,
             ),
         )
     }
@@ -425,7 +435,7 @@ pub(crate) struct StatelessSourcesOwnerFlight {
     erl_debugger_breakpoint: Option<ErlDebuggerBreakpointVerdict>,
     once_terminal: crate::resident_owner_transfer::Flight<Option<ResidentStatelessBifOnceTerminal>>,
     future: Option<dreamvm_error::TrapFuture>,
-    yielding: Option<dreamvm_error::YieldingBifStart>,
+    yielding: crate::resident_owner_transfer::Flight<Option<dreamvm_error::YieldingBifStart>>,
 }
 impl crate::resident_owner_transfer::Custody for StatelessSources {
     type Flight = StatelessSourcesOwnerFlight;
@@ -435,6 +445,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             Option<selected_atomic_load::AtomicLoadCancellation>,
         >,
         crate::resident_owner_transfer::Forward<Option<ResidentStatelessBifOnceTerminal>>,
+        crate::resident_owner_transfer::Forward<Option<dreamvm_error::YieldingBifStart>>,
     );
     type Inverse = (
         crate::resident_owner_transfer::Inverse<Option<selected_config_fd::ConfigFdCancellation>>,
@@ -442,6 +453,7 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             Option<selected_atomic_load::AtomicLoadCancellation>,
         >,
         crate::resident_owner_transfer::Inverse<Option<ResidentStatelessBifOnceTerminal>>,
+        crate::resident_owner_transfer::Inverse<Option<dreamvm_error::YieldingBifStart>>,
     );
     fn prepare(
         &self,
@@ -451,21 +463,36 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (config_fd__forward, config_fd__inverse) = self.config_fd.prepare(scope, lease)?;
-        let (code_atomic_load__forward, code_atomic_load__inverse) =
-            self.code_atomic_load.prepare(scope, lease)?;
-        let (once_terminal__forward, once_terminal__inverse) =
-            self.once_terminal.prepare(scope, lease)?;
+        let (config_fd_forward, config_fd_inverse) = <Option<
+            selected_config_fd::ConfigFdCancellation,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.config_fd, scope, lease
+        )?;
+        let (code_atomic_load_forward, code_atomic_load_inverse) = <Option<
+            selected_atomic_load::AtomicLoadCancellation,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.code_atomic_load,
+            scope,
+            lease,
+        )?;
+        let (once_terminal_forward, once_terminal_inverse) = <Option<
+            ResidentStatelessBifOnceTerminal,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.once_terminal, scope, lease
+        )?;
+        let (yielding_forward, yielding_inverse) = <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::prepare(&self.yielding, scope, lease)?;
         Ok((
             (
-                config_fd__forward,
-                code_atomic_load__forward,
-                once_terminal__forward,
+                config_fd_forward,
+                code_atomic_load_forward,
+                once_terminal_forward,
+                yielding_forward,
             ),
             (
-                config_fd__inverse,
-                code_atomic_load__inverse,
-                once_terminal__inverse,
+                config_fd_inverse,
+                code_atomic_load_inverse,
+                once_terminal_inverse,
+                yielding_inverse,
             ),
         ))
     }
@@ -474,13 +501,15 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let config_fd__storage = <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.config_fd, scope, lease)?;
-        let code_atomic_load__storage = <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.code_atomic_load, scope, lease)?;
-        let once_terminal__storage = <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.once_terminal, scope, lease)?;
+        let config_fd_storage = <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.config_fd, scope, lease)?;
+        let code_atomic_load_storage = <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.code_atomic_load, scope, lease)?;
+        let once_terminal_storage = <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.once_terminal, scope, lease)?;
+        let yielding_storage = <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.yielding, scope, lease)?;
         Ok((
-            config_fd__storage,
-            code_atomic_load__storage,
-            once_terminal__storage,
+            config_fd_storage,
+            code_atomic_load_storage,
+            once_terminal_storage,
+            yielding_storage,
         ))
     }
     fn validate_restore(
@@ -491,10 +520,12 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
         <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::validate_restore(&source.config_fd, scope, lease)?;
         <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::validate_restore(&source.code_atomic_load, scope, lease)?;
         <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::validate_restore(&source.once_terminal, scope, lease)?;
+        <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::validate_restore(&source.yielding, scope, lease)?;
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (config_fd__storage, code_atomic_load__storage, once_terminal__storage) = storage;
+        let (config_fd_storage, code_atomic_load_storage, once_terminal_storage, yielding_storage) =
+            storage;
         let StatelessSources {
             trace_session_retirement,
             retirement_incident,
@@ -515,29 +546,11 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             future,
             yielding,
         } = self;
-        StatelessSourcesOwnerFlight {
-            trace_session_retirement,
-            retirement_incident,
-            owner,
-            init_get_argument,
-            config_fd: config_fd.withdraw(config_fd__storage),
-            code_atomic_load: code_atomic_load.withdraw(code_atomic_load__storage),
-            system_info_sequential_tracer,
-            system_logger_next,
-            net_kernel_result,
-            compatibility_build,
-            init_notification,
-            runtime_debugger_notify,
-            make_fun3,
-            binary_match,
-            erl_debugger_breakpoint,
-            once_terminal: once_terminal.withdraw(once_terminal__storage),
-            future,
-            yielding,
-        }
+        StatelessSourcesOwnerFlight { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::withdraw(yielding, yielding_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (config_fd__storage, code_atomic_load__storage, once_terminal__storage) = storage;
+        let (config_fd_storage, code_atomic_load_storage, once_terminal_storage, yielding_storage) =
+            storage;
         let StatelessSourcesOwnerFlight {
             trace_session_retirement,
             retirement_incident,
@@ -558,6 +571,6 @@ impl crate::resident_owner_transfer::Custody for StatelessSources {
             future,
             yielding,
         } = source;
-        StatelessSources { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd__storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load__storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal__storage), future, yielding }
+        StatelessSources { trace_session_retirement, retirement_incident, owner, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCancellation> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCancellation> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification, runtime_debugger_notify, make_fun3, binary_match, erl_debugger_breakpoint, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage), future, yielding: <Option<dreamvm_error::YieldingBifStart> as crate::resident_owner_transfer::Custody>::restore(yielding, yielding_storage) }
     }
 }

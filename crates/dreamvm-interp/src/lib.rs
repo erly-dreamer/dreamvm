@@ -87564,9 +87564,288 @@ mod tests {
 
     // This exercises both halves of the startup registration: preloaded_set
     // counts as loaded and register_preloaded installs the sticky flag.
-}
 
-use crate::resident_owner_transfer::Custody as _;
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollback() {
+        fn resume_original_seed(
+            process: &mut Process,
+            module: &Arc<ActivatedExecutionModule>,
+            bifs: &BifTable,
+        ) {
+            let mut dispatcher = test_dispatcher::<LatencyPolicy>(process, module, bifs, None);
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            let image = dispatcher.cur_module.owner().dispatch_borrow();
+            assert!(matches!(
+                dispatcher.dispatch_instr(&image.instructions[ip], &image, &mut ip, &mut fcalls,),
+                Err(DispatchStop::Error(InterpError::ResidentYieldingBifReady))
+            ));
+            assert!(dispatcher.process.has_resident_yielding_bif());
+            assert!(dispatcher.process.resident_stateless_bif.is_none());
+        }
+        for target_accepts in [false, true] {
+            let atoms = Arc::new(make_atom_table());
+            let bifs = Arc::new(BifTable::new());
+            let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+            let domain = activation
+                .server
+                .lock()
+                .unwrap()
+                .vm_identity_domain()
+                .clone();
+            let portable = lower_test_module(
+                dreamvm_test_fixtures::fixture_bytes("comparison_bif_sites"),
+                &bifs,
+            );
+            let name = portable.module_name().clone();
+            let module = activation.publish(
+                Arc::new(portable),
+                dreamvm_loader::LoadedModuleInfo {
+                    name,
+                    md5: [0; 16],
+                    on_load: None,
+                },
+                None,
+            );
+            let source_lease = &activation.lease;
+            let target_lease = activation._term_owner.acquire_scheduler_lease().unwrap();
+            let pid = domain.mint_pid(1, 0).unwrap();
+            let mut heap =
+                dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(source_lease, 1024).unwrap();
+            let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+            process.ip = module
+                .module()
+                .resolve_function(&erly_symbols::Atom::known("bif_eq"), 2)
+                .unwrap();
+            process.seed_activated_dispatch_module(Arc::clone(&module));
+            for argument in 0..2 {
+                heap.with_term_scope(|mut scope| {
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let value = if argument == 0 {
+                            builder.small(1)?
+                        } else {
+                            builder.float(1.0)?
+                        };
+                        let tuple = builder.tuple(&vec![value; 128])?;
+                        builder.select_result(tuple)
+                    })
+                    .unwrap();
+                    let prepared = scope
+                        .prepare_term_build(
+                            source_lease,
+                            plan,
+                            dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                                0,
+                                Box::new([]),
+                            )
+                            .unwrap(),
+                            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                            |_| {
+                                let mut roots = dreamvm_gc::Rootset::with_capacity(argument);
+                                for root in &mut process.x_regs[..argument] {
+                                    roots.push(root);
+                                }
+                                Ok::<_, core::convert::Infallible>(roots)
+                            },
+                        )
+                        .unwrap_or_else(|_| panic!("canonical comparison argument builds"));
+                    prepared
+                        .build()
+                        .unwrap()
+                        .into_parts()
+                        .0
+                        .publish_into(&mut process.x_regs[argument]);
+                });
+            }
+            let request = {
+                let mut dispatcher =
+                    test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+                let mut ip = dispatcher.process.ip;
+                let mut fcalls = 1;
+                let mut request = None;
+                for _ in 0..16 {
+                    let image = dispatcher.cur_module.owner().dispatch_borrow();
+                    match dispatcher.dispatch_instr(
+                        &image.instructions[ip],
+                        &image,
+                        &mut ip,
+                        &mut fcalls,
+                    ) {
+                        Ok(()) => {}
+                        Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
+                            request: admitted,
+                        })) => {
+                            request = Some(admitted);
+                            break;
+                        }
+                        Err(DispatchStop::Error(error)) => {
+                            panic!("unexpected real comparison stop: {error:?}")
+                        }
+                        Err(DispatchStop::Step(_)) => {
+                            panic!("real comparison must admit its stateless call before returning")
+                        }
+                    }
+                }
+                dispatcher.process.ip = ip;
+                dispatcher.process.fcalls = fcalls;
+                dispatcher.save_dispatch_module();
+                request.expect("real comparison admits its original stateless call")
+            };
+            let target = process.prepare_resident_stateless_bif(&request).unwrap();
+            let invocation = heap.with_term_scope(|mut scope| {
+                process
+                    .invoke_resident_stateless_bif(target, &mut scope, &bifs, None)
+                    .unwrap()
+            });
+            let ResidentStatelessBifInvocation::Yielding(start) = invocation else {
+                panic!("real tuple comparison selects its yielding seed");
+            };
+            process
+                .finish_resident_stateless_bif_yielding(target, start)
+                .unwrap();
+            let identity = process.resident_stateless_bif.as_ref().unwrap().generation;
+            assert!(matches!(
+                process.resident_stateless_bif.as_ref().unwrap().terminal,
+                Some(ResidentStatelessBifTerminal::Yielding(_))
+            ));
+            let original_ip = process.ip;
+            let original_fcalls = process.fcalls;
+            let original_roots = process
+                .resident_stateless_bif
+                .as_ref()
+                .unwrap()
+                .arguments
+                .clone();
+            let original_next = process.next_resident_stateless_bif_generation;
+            let original_x_storage = process.x_regs.as_ptr() as usize;
+            let lifecycle = InterpreterExecutionRootLifecycle::Running {
+                x_extent: 2,
+                y_extent: 0,
+            };
+            let original_counts = process.execution_root_counts(lifecycle, false);
+            let preparation = heap.with_term_scope(|mut scope| {
+                process
+                    .prepare_owner_transfer_storage(&mut scope, source_lease)
+                    .unwrap()
+            });
+            let heap_transfer = heap
+                .prepare_owner_transfer(source_lease, |admission| {
+                    let mut rejection = None;
+                    process.visit_execution_roots_mut(
+                        lifecycle,
+                        |_, word| {
+                            if rejection.is_none() {
+                                rejection = admission.admit(*word).err();
+                            }
+                        },
+                        |_, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        |_, _, _, _, _, _| {},
+                    );
+                    rejection.map_or(Ok(()), Err)
+                })
+                .unwrap_or_else(|_| panic!("complete actual interpreter inventory admits"));
+            let (transfer, rollback) = process.into_prepared_owner_transfer(preparation);
+            let target_module = Arc::clone(&module);
+            let target_bifs = Arc::clone(&bifs);
+            let returned = std::thread::spawn(move || {
+                let (mut heap, receipt) = heap_transfer
+                    .install(&target_lease)
+                    .unwrap_or_else(|_| panic!("original heap installs on target"));
+                if target_accepts {
+                    let mut process = heap.with_term_scope(|mut scope| {
+                        transfer
+                            .restore_owner_transfer(&mut scope, &target_lease, receipt)
+                            .unwrap_or_else(|_| panic!("complete original interpreter restores"))
+                    });
+                    assert_eq!(process.ip, original_ip);
+                    assert_eq!(process.fcalls, original_fcalls);
+                    assert_eq!(
+                        process.resident_stateless_bif.as_ref().unwrap().generation,
+                        identity
+                    );
+                    assert_eq!(
+                        process.resident_stateless_bif.as_ref().unwrap().arguments,
+                        original_roots
+                    );
+                    assert_eq!(
+                        process.next_resident_stateless_bif_generation,
+                        original_next
+                    );
+                    assert_eq!(process.x_regs.as_ptr() as usize, original_x_storage);
+                    assert_eq!(
+                        process.execution_root_counts(lifecycle, false),
+                        original_counts
+                    );
+                    assert!(matches!(
+                        process.resident_stateless_bif.as_ref().unwrap().terminal,
+                        Some(ResidentStatelessBifTerminal::Yielding(_))
+                    ));
+                    resume_original_seed(&mut process, &target_module, &target_bifs);
+                    None
+                } else {
+                    let mut sibling =
+                        dreamvm_gc::ProcessHeap::new_in_term_domain(&target_lease).unwrap();
+                    let (_, transfer, receipt) = sibling.with_term_scope(|mut scope| {
+                        match transfer.restore_owner_transfer(&mut scope, &target_lease, receipt) {
+                            Err(refusal) => refusal,
+                            Ok(_) => {
+                                panic!("foreign same-VM publication must preserve whole flight")
+                            }
+                        }
+                    });
+                    let heap_transfer = receipt
+                        .undo_install(heap, &target_lease)
+                        .unwrap_or_else(|_| panic!("refused target restores exact heap flight"));
+                    Some((transfer, heap_transfer, original_roots, original_counts))
+                }
+            })
+            .join()
+            .unwrap();
+            if let Some((transfer, heap_transfer, original_roots, original_counts)) = returned {
+                let (mut heap, receipt) = heap_transfer
+                    .install(source_lease)
+                    .unwrap_or_else(|_| panic!("original heap reseats on source"));
+                let mut process = heap.with_term_scope(|mut scope| {
+                    transfer
+                        .restore_owner_transfer_to_source(&mut scope, source_lease, receipt, rollback)
+                        .unwrap_or_else(|_| {
+                            panic!("original local inverse restores without new allocation")
+                        })
+                });
+                assert_eq!(process.ip, original_ip);
+                assert_eq!(process.fcalls, original_fcalls);
+                assert_eq!(
+                    process.resident_stateless_bif.as_ref().unwrap().generation,
+                    identity
+                );
+                assert_eq!(
+                    process.resident_stateless_bif.as_ref().unwrap().arguments,
+                    original_roots
+                );
+                assert_eq!(
+                    process.next_resident_stateless_bif_generation,
+                    original_next
+                );
+                assert_eq!(process.x_regs.as_ptr() as usize, original_x_storage);
+                assert_eq!(
+                    process.execution_root_counts(lifecycle, false),
+                    original_counts
+                );
+                assert!(matches!(
+                    process.resident_stateless_bif.as_ref().unwrap().terminal,
+                    Some(ResidentStatelessBifTerminal::Yielding(_))
+                ));
+                resume_original_seed(&mut process, &module, &bifs);
+            } else {
+                drop(rollback);
+            }
+        }
+    }
+}
 
 pub(crate) struct ParkedResidentProcessBifTrapOwnerFlight {
     call: crate::resident_owner_transfer::Flight<ResidentProcessBifCall>,
@@ -87584,21 +87863,24 @@ impl crate::resident_owner_transfer::Custody for ParkedResidentProcessBifTrap {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (call__forward, call__inverse) = self.call.prepare(scope, lease)?;
-        Ok(((call__forward,), (call__inverse,)))
+        let (call_forward, call_inverse) =
+            <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::prepare(
+                &self.call, scope, lease,
+            )?;
+        Ok(((call_forward,), (call_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let call__storage =
+        let call_storage =
             <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.call,
                 scope,
                 lease,
             )?;
-        Ok((call__storage,))
+        Ok((call_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -87613,20 +87895,23 @@ impl crate::resident_owner_transfer::Custody for ParkedResidentProcessBifTrap {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (call__storage,) = storage;
+        let (call_storage,) = storage;
         let ParkedResidentProcessBifTrap { call, stage } = self;
         ParkedResidentProcessBifTrapOwnerFlight {
-            call: call.withdraw(call__storage),
+            call: <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::withdraw(
+                call,
+                call_storage,
+            ),
             stage,
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (call__storage,) = storage;
+        let (call_storage,) = storage;
         let ParkedResidentProcessBifTrapOwnerFlight { call, stage } = source;
         ParkedResidentProcessBifTrap {
             call: <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::restore(
                 call,
-                call__storage,
+                call_storage,
             ),
             stage,
         }
@@ -87909,94 +88194,121 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (resident_persistent_term__forward, resident_persistent_term__inverse) =
-            self.resident_persistent_term.prepare(scope, lease)?;
-        let (resident_lexical_semantic__forward, resident_lexical_semantic__inverse) =
-            self.resident_lexical_semantic.prepare(scope, lease)?;
-        let (resident_ets__forward, resident_ets__inverse) =
-            self.resident_ets.prepare(scope, lease)?;
-        let (resident_port_source__forward, resident_port_source__inverse) =
-            self.resident_port_source.prepare(scope, lease)?;
-        let (parked_port_request__forward, parked_port_request__inverse) =
-            self.parked_port_request.prepare(scope, lease)?;
-        let (completed_return__forward, completed_return__inverse) =
-            self.completed_return.prepare(scope, lease)?;
-        let (parked_resident_ets_folds__forward, parked_resident_ets_folds__inverse) =
-            self.parked_resident_ets_folds.prepare(scope, lease)?;
-        let (yielding_bif__forward, yielding_bif__inverse) =
-            self.yielding_bif.prepare(scope, lease)?;
-        let (resident_get_map_elements__forward, resident_get_map_elements__inverse) =
-            self.resident_get_map_elements.prepare(scope, lease)?;
-        let (resident_map_update__forward, resident_map_update__inverse) =
-            self.resident_map_update.prepare(scope, lease)?;
-        let (resident_nif_init__forward, resident_nif_init__inverse) =
-            self.resident_nif_init.prepare(scope, lease)?;
-        let (
-            resident_code_mutation_retirement__forward,
-            resident_code_mutation_retirement__inverse,
-        ) = self
-            .resident_code_mutation_retirement
-            .prepare(scope, lease)?;
-        let (resident_rustler_call__forward, resident_rustler_call__inverse) =
-            self.resident_rustler_call.prepare(scope, lease)?;
-        let (selected_trace_pattern_compile__forward, selected_trace_pattern_compile__inverse) =
-            self.selected_trace_pattern_compile.prepare(scope, lease)?;
-        let (pending_ets_clear_retirement__forward, pending_ets_clear_retirement__inverse) =
-            self.pending_ets_clear_retirement.prepare(scope, lease)?;
-        let (selected_call_trace__forward, selected_call_trace__inverse) =
-            self.selected_call_trace.prepare(scope, lease)?;
-        let (selected_match_spec_test__forward, selected_match_spec_test__inverse) =
-            self.selected_match_spec_test.prepare(scope, lease)?;
-        let (selected_send__forward, selected_send__inverse) =
-            self.selected_send.prepare(scope, lease)?;
-        let (resident_stateless_bif__forward, resident_stateless_bif__inverse) =
-            self.resident_stateless_bif.prepare(scope, lease)?;
-        let (parked_direct_process_bif_trap__forward, parked_direct_process_bif_trap__inverse) =
-            self.parked_direct_process_bif_trap.prepare(scope, lease)?;
+        let (resident_persistent_term_forward, resident_persistent_term_inverse) = <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.resident_persistent_term, scope, lease)?;
+        let (resident_lexical_semantic_forward, resident_lexical_semantic_inverse) =
+            <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::prepare(
+                &self.resident_lexical_semantic,
+                scope,
+                lease,
+            )?;
+        let (resident_ets_forward, resident_ets_inverse) =
+            <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::prepare(
+                &self.resident_ets,
+                scope,
+                lease,
+            )?;
+        let (resident_port_source_forward, resident_port_source_inverse) =
+            <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.resident_port_source,
+                scope,
+                lease,
+            )?;
+        let (parked_port_request_forward, parked_port_request_inverse) = <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::prepare(&self.parked_port_request, scope, lease)?;
+        let (completed_return_forward, completed_return_inverse) = <Option<
+            ResidentCompletedReturnHolder,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.completed_return,
+            scope,
+            lease,
+        )?;
+        let (parked_resident_ets_folds_forward, parked_resident_ets_folds_inverse) =
+            <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.parked_resident_ets_folds,
+                scope,
+                lease,
+            )?;
+        let (yielding_bif_forward, yielding_bif_inverse) =
+            <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.yielding_bif,
+                scope,
+                lease,
+            )?;
+        let (resident_get_map_elements_forward, resident_get_map_elements_inverse) = <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.resident_get_map_elements, scope, lease)?;
+        let (resident_map_update_forward, resident_map_update_inverse) =
+            <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.resident_map_update,
+                scope,
+                lease,
+            )?;
+        let (resident_nif_init_forward, resident_nif_init_inverse) =
+            <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.resident_nif_init,
+                scope,
+                lease,
+            )?;
+        let (resident_code_mutation_retirement_forward, resident_code_mutation_retirement_inverse) = <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::prepare(&self.resident_code_mutation_retirement, scope, lease)?;
+        let (resident_rustler_call_forward, resident_rustler_call_inverse) = <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.resident_rustler_call, scope, lease)?;
+        let (selected_trace_pattern_compile_forward, selected_trace_pattern_compile_inverse) = <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::prepare(&self.selected_trace_pattern_compile, scope, lease)?;
+        let (pending_ets_clear_retirement_forward, pending_ets_clear_retirement_inverse) = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare(&self.pending_ets_clear_retirement, scope, lease)?;
+        let (selected_call_trace_forward, selected_call_trace_inverse) = <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::prepare(&self.selected_call_trace, scope, lease)?;
+        let (selected_match_spec_test_forward, selected_match_spec_test_inverse) =
+            <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.selected_match_spec_test,
+                scope,
+                lease,
+            )?;
+        let (selected_send_forward, selected_send_inverse) =
+            <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.selected_send,
+                scope,
+                lease,
+            )?;
+        let (resident_stateless_bif_forward, resident_stateless_bif_inverse) = <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::prepare(&self.resident_stateless_bif, scope, lease)?;
+        let (parked_direct_process_bif_trap_forward, parked_direct_process_bif_trap_inverse) = <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::prepare(&self.parked_direct_process_bif_trap, scope, lease)?;
         Ok((
             (
-                resident_persistent_term__forward,
-                resident_lexical_semantic__forward,
-                resident_ets__forward,
-                resident_port_source__forward,
-                parked_port_request__forward,
-                completed_return__forward,
-                parked_resident_ets_folds__forward,
-                yielding_bif__forward,
-                resident_get_map_elements__forward,
-                resident_map_update__forward,
-                resident_nif_init__forward,
-                resident_code_mutation_retirement__forward,
-                resident_rustler_call__forward,
-                selected_trace_pattern_compile__forward,
-                pending_ets_clear_retirement__forward,
-                selected_call_trace__forward,
-                selected_match_spec_test__forward,
-                selected_send__forward,
-                resident_stateless_bif__forward,
-                parked_direct_process_bif_trap__forward,
+                resident_persistent_term_forward,
+                resident_lexical_semantic_forward,
+                resident_ets_forward,
+                resident_port_source_forward,
+                parked_port_request_forward,
+                completed_return_forward,
+                parked_resident_ets_folds_forward,
+                yielding_bif_forward,
+                resident_get_map_elements_forward,
+                resident_map_update_forward,
+                resident_nif_init_forward,
+                resident_code_mutation_retirement_forward,
+                resident_rustler_call_forward,
+                selected_trace_pattern_compile_forward,
+                pending_ets_clear_retirement_forward,
+                selected_call_trace_forward,
+                selected_match_spec_test_forward,
+                selected_send_forward,
+                resident_stateless_bif_forward,
+                parked_direct_process_bif_trap_forward,
             ),
             (
-                resident_persistent_term__inverse,
-                resident_lexical_semantic__inverse,
-                resident_ets__inverse,
-                resident_port_source__inverse,
-                parked_port_request__inverse,
-                completed_return__inverse,
-                parked_resident_ets_folds__inverse,
-                yielding_bif__inverse,
-                resident_get_map_elements__inverse,
-                resident_map_update__inverse,
-                resident_nif_init__inverse,
-                resident_code_mutation_retirement__inverse,
-                resident_rustler_call__inverse,
-                selected_trace_pattern_compile__inverse,
-                pending_ets_clear_retirement__inverse,
-                selected_call_trace__inverse,
-                selected_match_spec_test__inverse,
-                selected_send__inverse,
-                resident_stateless_bif__inverse,
-                parked_direct_process_bif_trap__inverse,
+                resident_persistent_term_inverse,
+                resident_lexical_semantic_inverse,
+                resident_ets_inverse,
+                resident_port_source_inverse,
+                parked_port_request_inverse,
+                completed_return_inverse,
+                parked_resident_ets_folds_inverse,
+                yielding_bif_inverse,
+                resident_get_map_elements_inverse,
+                resident_map_update_inverse,
+                resident_nif_init_inverse,
+                resident_code_mutation_retirement_inverse,
+                resident_rustler_call_inverse,
+                selected_trace_pattern_compile_inverse,
+                pending_ets_clear_retirement_inverse,
+                selected_call_trace_inverse,
+                selected_match_spec_test_inverse,
+                selected_send_inverse,
+                resident_stateless_bif_inverse,
+                parked_direct_process_bif_trap_inverse,
             ),
         ))
     }
@@ -88005,57 +88317,57 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let resident_persistent_term__storage = <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_persistent_term, scope, lease)?;
-        let resident_lexical_semantic__storage = <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_lexical_semantic, scope, lease)?;
-        let resident_ets__storage =
+        let resident_persistent_term_storage = <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_persistent_term, scope, lease)?;
+        let resident_lexical_semantic_storage = <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_lexical_semantic, scope, lease)?;
+        let resident_ets_storage =
             <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.resident_ets,
                 scope,
                 lease,
             )?;
-        let resident_port_source__storage = <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_port_source, scope, lease)?;
-        let parked_port_request__storage = <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.parked_port_request, scope, lease)?;
-        let completed_return__storage = <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.completed_return, scope, lease)?;
-        let parked_resident_ets_folds__storage =
+        let resident_port_source_storage = <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_port_source, scope, lease)?;
+        let parked_port_request_storage = <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.parked_port_request, scope, lease)?;
+        let completed_return_storage = <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.completed_return, scope, lease)?;
+        let parked_resident_ets_folds_storage =
             <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.parked_resident_ets_folds,
                 scope,
                 lease,
             )?;
-        let yielding_bif__storage = <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.yielding_bif, scope, lease)?;
-        let resident_get_map_elements__storage = <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_get_map_elements, scope, lease)?;
-        let resident_map_update__storage = <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_map_update, scope, lease)?;
-        let resident_nif_init__storage = <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_nif_init, scope, lease)?;
-        let resident_code_mutation_retirement__storage = <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_code_mutation_retirement, scope, lease)?;
-        let resident_rustler_call__storage = <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_rustler_call, scope, lease)?;
-        let selected_trace_pattern_compile__storage = <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_trace_pattern_compile, scope, lease)?;
-        let pending_ets_clear_retirement__storage = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.pending_ets_clear_retirement, scope, lease)?;
-        let selected_call_trace__storage = <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_call_trace, scope, lease)?;
-        let selected_match_spec_test__storage = <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_match_spec_test, scope, lease)?;
-        let selected_send__storage = <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_send, scope, lease)?;
-        let resident_stateless_bif__storage = <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_stateless_bif, scope, lease)?;
-        let parked_direct_process_bif_trap__storage = <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.parked_direct_process_bif_trap, scope, lease)?;
+        let yielding_bif_storage = <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.yielding_bif, scope, lease)?;
+        let resident_get_map_elements_storage = <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_get_map_elements, scope, lease)?;
+        let resident_map_update_storage = <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_map_update, scope, lease)?;
+        let resident_nif_init_storage = <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_nif_init, scope, lease)?;
+        let resident_code_mutation_retirement_storage = <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_code_mutation_retirement, scope, lease)?;
+        let resident_rustler_call_storage = <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_rustler_call, scope, lease)?;
+        let selected_trace_pattern_compile_storage = <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_trace_pattern_compile, scope, lease)?;
+        let pending_ets_clear_retirement_storage = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.pending_ets_clear_retirement, scope, lease)?;
+        let selected_call_trace_storage = <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_call_trace, scope, lease)?;
+        let selected_match_spec_test_storage = <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_match_spec_test, scope, lease)?;
+        let selected_send_storage = <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selected_send, scope, lease)?;
+        let resident_stateless_bif_storage = <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.resident_stateless_bif, scope, lease)?;
+        let parked_direct_process_bif_trap_storage = <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.parked_direct_process_bif_trap, scope, lease)?;
         Ok((
-            resident_persistent_term__storage,
-            resident_lexical_semantic__storage,
-            resident_ets__storage,
-            resident_port_source__storage,
-            parked_port_request__storage,
-            completed_return__storage,
-            parked_resident_ets_folds__storage,
-            yielding_bif__storage,
-            resident_get_map_elements__storage,
-            resident_map_update__storage,
-            resident_nif_init__storage,
-            resident_code_mutation_retirement__storage,
-            resident_rustler_call__storage,
-            selected_trace_pattern_compile__storage,
-            pending_ets_clear_retirement__storage,
-            selected_call_trace__storage,
-            selected_match_spec_test__storage,
-            selected_send__storage,
-            resident_stateless_bif__storage,
-            parked_direct_process_bif_trap__storage,
+            resident_persistent_term_storage,
+            resident_lexical_semantic_storage,
+            resident_ets_storage,
+            resident_port_source_storage,
+            parked_port_request_storage,
+            completed_return_storage,
+            parked_resident_ets_folds_storage,
+            yielding_bif_storage,
+            resident_get_map_elements_storage,
+            resident_map_update_storage,
+            resident_nif_init_storage,
+            resident_code_mutation_retirement_storage,
+            resident_rustler_call_storage,
+            selected_trace_pattern_compile_storage,
+            pending_ets_clear_retirement_storage,
+            selected_call_trace_storage,
+            selected_match_spec_test_storage,
+            selected_send_storage,
+            resident_stateless_bif_storage,
+            parked_direct_process_bif_trap_storage,
         ))
     }
     fn validate_restore(
@@ -88103,26 +88415,26 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         let (
-            resident_persistent_term__storage,
-            resident_lexical_semantic__storage,
-            resident_ets__storage,
-            resident_port_source__storage,
-            parked_port_request__storage,
-            completed_return__storage,
-            parked_resident_ets_folds__storage,
-            yielding_bif__storage,
-            resident_get_map_elements__storage,
-            resident_map_update__storage,
-            resident_nif_init__storage,
-            resident_code_mutation_retirement__storage,
-            resident_rustler_call__storage,
-            selected_trace_pattern_compile__storage,
-            pending_ets_clear_retirement__storage,
-            selected_call_trace__storage,
-            selected_match_spec_test__storage,
-            selected_send__storage,
-            resident_stateless_bif__storage,
-            parked_direct_process_bif_trap__storage,
+            resident_persistent_term_storage,
+            resident_lexical_semantic_storage,
+            resident_ets_storage,
+            resident_port_source_storage,
+            parked_port_request_storage,
+            completed_return_storage,
+            parked_resident_ets_folds_storage,
+            yielding_bif_storage,
+            resident_get_map_elements_storage,
+            resident_map_update_storage,
+            resident_nif_init_storage,
+            resident_code_mutation_retirement_storage,
+            resident_rustler_call_storage,
+            selected_trace_pattern_compile_storage,
+            pending_ets_clear_retirement_storage,
+            selected_call_trace_storage,
+            selected_match_spec_test_storage,
+            selected_send_storage,
+            resident_stateless_bif_storage,
+            parked_direct_process_bif_trap_storage,
         ) = storage;
         let ProcessImpl {
             x_regs,
@@ -88221,136 +88533,30 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
             gc_live_hint,
             _policy,
         } = self;
-        ProcessImplOwnerFlight {
-            x_regs,
-            y_stack,
-            nil_word,
-            y_top,
-            stack_words,
-            call_stack,
-            fcalls,
-            ip,
-            pid,
-            exception,
-            catch_stack,
-            module_catch_stack,
-            module,
-            bif_table,
-            module_table,
-            code_load_epoch,
-            pdict,
-            resident_persistent_term: resident_persistent_term
-                .withdraw(resident_persistent_term__storage),
-            next_resident_persistent_term_generation,
-            resident_lexical_semantic: resident_lexical_semantic
-                .withdraw(resident_lexical_semantic__storage),
-            resident_ets: resident_ets.withdraw(resident_ets__storage),
-            resident_port_source: resident_port_source.withdraw(resident_port_source__storage),
-            parked_port_request: parked_port_request.withdraw(parked_port_request__storage),
-            completed_return: completed_return.withdraw(completed_return__storage),
-            ets_super_user,
-            parked_resident_ets_folds: parked_resident_ets_folds
-                .withdraw(parked_resident_ets_folds__storage),
-            next_resident_ets_generation,
-            dispatch_module,
-            pending_load_binary_purge,
-            callable_purge_token,
-            on_load_coordinator,
-            pending_callable_admission,
-            pending_callable_admission_root,
-            pending_dynamic_apply_outer,
-            pending_dynamic_apply_replay,
-            pending_dynamic_apply_ready_result,
-            pending_module_activation_retry,
-            fr_regs,
-            failed_autoload,
-            pending_release_install_check,
-            terminate_on_resume,
-            yielding_bif: yielding_bif.withdraw(yielding_bif__storage),
-            next_yielding_bif_generation,
-            resident_operand,
-            resident_receive_candidate,
-            next_resident_operand_generation,
-            resident_select_val,
-            next_resident_select_val_generation,
-            resident_get_map_elements: resident_get_map_elements
-                .withdraw(resident_get_map_elements__storage),
-            next_get_map_elements_generation,
-            resident_map_update: resident_map_update.withdraw(resident_map_update__storage),
-            next_map_update_generation,
-            resident_nif_init: resident_nif_init.withdraw(resident_nif_init__storage),
-            resident_code_mutation_retirement: resident_code_mutation_retirement
-                .withdraw(resident_code_mutation_retirement__storage),
-            resident_rustler_call: resident_rustler_call.withdraw(resident_rustler_call__storage),
-            next_resident_nif_init_generation,
-            resident_writable_construction,
-            next_writable_construction_generation,
-            resident_put_record,
-            next_resident_put_record_generation,
-            resident_module_info,
-            resident_introspect_source,
-            next_resident_module_info_generation,
-            selected_trace_pattern_compile: selected_trace_pattern_compile
-                .withdraw(selected_trace_pattern_compile__storage),
-            pending_on_load_trace_retirement,
-            pending_ets_clear_retirement: pending_ets_clear_retirement
-                .withdraw(pending_ets_clear_retirement__storage),
-            selected_call_trace: selected_call_trace.withdraw(selected_call_trace__storage),
-            selected_match_spec_test: selected_match_spec_test
-                .withdraw(selected_match_spec_test__storage),
-            next_selected_match_spec_generation,
-            selected_completed_call_trace_entry,
-            selected_send: selected_send.withdraw(selected_send__storage),
-            next_selected_trace_pattern_generation,
-            next_selected_call_trace_generation,
-            next_selected_send_generation,
-            resident_stateless_bif: resident_stateless_bif
-                .withdraw(resident_stateless_bif__storage),
-            parked_direct_process_bif_trap: parked_direct_process_bif_trap
-                .withdraw(parked_direct_process_bif_trap__storage),
-            next_resident_stateless_bif_generation,
-            pending_resident_exception_materialization,
-            next_resident_exception_generation,
-            pending_resident_exception_unwind,
-            next_resident_exception_unwind_generation,
-            caught_exception_pending,
-            yielding_bif_dst,
-            yielding_bif_fail,
-            direct_tail_return_after_yielding,
-            direct_tail_return_pending,
-            resume_via_sentinel_return,
-            hibernate_park,
-            caught_stacktrace,
-            caught_catch_value,
-            caught_class,
-            trace_flags,
-            save_calls_depth,
-            gc_live_hint,
-            _policy,
-        }
+        ProcessImplOwnerFlight { x_regs, y_stack, nil_word, y_top, stack_words, call_stack, fcalls, ip, pid, exception, catch_stack, module_catch_stack, module, bif_table, module_table, code_load_epoch, pdict, resident_persistent_term: <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_persistent_term, resident_persistent_term_storage), next_resident_persistent_term_generation, resident_lexical_semantic: <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::withdraw(resident_lexical_semantic, resident_lexical_semantic_storage), resident_ets: <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::withdraw(resident_ets, resident_ets_storage), resident_port_source: <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_port_source, resident_port_source_storage), parked_port_request: <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::withdraw(parked_port_request, parked_port_request_storage), completed_return: <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::withdraw(completed_return, completed_return_storage), ets_super_user, parked_resident_ets_folds: <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::withdraw(parked_resident_ets_folds, parked_resident_ets_folds_storage), next_resident_ets_generation, dispatch_module, pending_load_binary_purge, callable_purge_token, on_load_coordinator, pending_callable_admission, pending_callable_admission_root, pending_dynamic_apply_outer, pending_dynamic_apply_replay, pending_dynamic_apply_ready_result, pending_module_activation_retry, fr_regs, failed_autoload, pending_release_install_check, terminate_on_resume, yielding_bif: <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::withdraw(yielding_bif, yielding_bif_storage), next_yielding_bif_generation, resident_operand, resident_receive_candidate, next_resident_operand_generation, resident_select_val, next_resident_select_val_generation, resident_get_map_elements: <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_get_map_elements, resident_get_map_elements_storage), next_get_map_elements_generation, resident_map_update: <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_map_update, resident_map_update_storage), next_map_update_generation, resident_nif_init: <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_nif_init, resident_nif_init_storage), resident_code_mutation_retirement: <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::withdraw(resident_code_mutation_retirement, resident_code_mutation_retirement_storage), resident_rustler_call: <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::withdraw(resident_rustler_call, resident_rustler_call_storage), next_resident_nif_init_generation, resident_writable_construction, next_writable_construction_generation, resident_put_record, next_resident_put_record_generation, resident_module_info, resident_introspect_source, next_resident_module_info_generation, selected_trace_pattern_compile: <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_trace_pattern_compile, selected_trace_pattern_compile_storage), pending_on_load_trace_retirement, pending_ets_clear_retirement: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(pending_ets_clear_retirement, pending_ets_clear_retirement_storage), selected_call_trace: <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_call_trace, selected_call_trace_storage), selected_match_spec_test: <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::withdraw(selected_match_spec_test, selected_match_spec_test_storage), next_selected_match_spec_generation, selected_completed_call_trace_entry, selected_send: <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::withdraw(selected_send, selected_send_storage), next_selected_trace_pattern_generation, next_selected_call_trace_generation, next_selected_send_generation, resident_stateless_bif: <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::withdraw(resident_stateless_bif, resident_stateless_bif_storage), parked_direct_process_bif_trap: <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::withdraw(parked_direct_process_bif_trap, parked_direct_process_bif_trap_storage), next_resident_stateless_bif_generation, pending_resident_exception_materialization, next_resident_exception_generation, pending_resident_exception_unwind, next_resident_exception_unwind_generation, caught_exception_pending, yielding_bif_dst, yielding_bif_fail, direct_tail_return_after_yielding, direct_tail_return_pending, resume_via_sentinel_return, hibernate_park, caught_stacktrace, caught_catch_value, caught_class, trace_flags, save_calls_depth, gc_live_hint, _policy }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (
-            resident_persistent_term__storage,
-            resident_lexical_semantic__storage,
-            resident_ets__storage,
-            resident_port_source__storage,
-            parked_port_request__storage,
-            completed_return__storage,
-            parked_resident_ets_folds__storage,
-            yielding_bif__storage,
-            resident_get_map_elements__storage,
-            resident_map_update__storage,
-            resident_nif_init__storage,
-            resident_code_mutation_retirement__storage,
-            resident_rustler_call__storage,
-            selected_trace_pattern_compile__storage,
-            pending_ets_clear_retirement__storage,
-            selected_call_trace__storage,
-            selected_match_spec_test__storage,
-            selected_send__storage,
-            resident_stateless_bif__storage,
-            parked_direct_process_bif_trap__storage,
+            resident_persistent_term_storage,
+            resident_lexical_semantic_storage,
+            resident_ets_storage,
+            resident_port_source_storage,
+            parked_port_request_storage,
+            completed_return_storage,
+            parked_resident_ets_folds_storage,
+            yielding_bif_storage,
+            resident_get_map_elements_storage,
+            resident_map_update_storage,
+            resident_nif_init_storage,
+            resident_code_mutation_retirement_storage,
+            resident_rustler_call_storage,
+            selected_trace_pattern_compile_storage,
+            pending_ets_clear_retirement_storage,
+            selected_call_trace_storage,
+            selected_match_spec_test_storage,
+            selected_send_storage,
+            resident_stateless_bif_storage,
+            parked_direct_process_bif_trap_storage,
         ) = storage;
         let ProcessImplOwnerFlight {
             x_regs,
@@ -88449,7 +88655,7 @@ impl<P: SchedulingPolicy> crate::resident_owner_transfer::Custody for ProcessImp
             gc_live_hint,
             _policy,
         } = source;
-        ProcessImpl { x_regs, y_stack, nil_word, y_top, stack_words, call_stack, fcalls, ip, pid, exception, catch_stack, module_catch_stack, module, bif_table, module_table, code_load_epoch, pdict, resident_persistent_term: <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::restore(resident_persistent_term, resident_persistent_term__storage), next_resident_persistent_term_generation, resident_lexical_semantic: <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::restore(resident_lexical_semantic, resident_lexical_semantic__storage), resident_ets: <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::restore(resident_ets, resident_ets__storage), resident_port_source: <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::restore(resident_port_source, resident_port_source__storage), parked_port_request: <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::restore(parked_port_request, parked_port_request__storage), completed_return: <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::restore(completed_return, completed_return__storage), ets_super_user, parked_resident_ets_folds: <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::restore(parked_resident_ets_folds, parked_resident_ets_folds__storage), next_resident_ets_generation, dispatch_module, pending_load_binary_purge, callable_purge_token, on_load_coordinator, pending_callable_admission, pending_callable_admission_root, pending_dynamic_apply_outer, pending_dynamic_apply_replay, pending_dynamic_apply_ready_result, pending_module_activation_retry, fr_regs, failed_autoload, pending_release_install_check, terminate_on_resume, yielding_bif: <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::restore(yielding_bif, yielding_bif__storage), next_yielding_bif_generation, resident_operand, resident_receive_candidate, next_resident_operand_generation, resident_select_val, next_resident_select_val_generation, resident_get_map_elements: <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::restore(resident_get_map_elements, resident_get_map_elements__storage), next_get_map_elements_generation, resident_map_update: <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::restore(resident_map_update, resident_map_update__storage), next_map_update_generation, resident_nif_init: <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::restore(resident_nif_init, resident_nif_init__storage), resident_code_mutation_retirement: <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::restore(resident_code_mutation_retirement, resident_code_mutation_retirement__storage), resident_rustler_call: <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::restore(resident_rustler_call, resident_rustler_call__storage), next_resident_nif_init_generation, resident_writable_construction, next_writable_construction_generation, resident_put_record, next_resident_put_record_generation, resident_module_info, resident_introspect_source, next_resident_module_info_generation, selected_trace_pattern_compile: <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::restore(selected_trace_pattern_compile, selected_trace_pattern_compile__storage), pending_on_load_trace_retirement, pending_ets_clear_retirement: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(pending_ets_clear_retirement, pending_ets_clear_retirement__storage), selected_call_trace: <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::restore(selected_call_trace, selected_call_trace__storage), selected_match_spec_test: <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::restore(selected_match_spec_test, selected_match_spec_test__storage), next_selected_match_spec_generation, selected_completed_call_trace_entry, selected_send: <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::restore(selected_send, selected_send__storage), next_selected_trace_pattern_generation, next_selected_call_trace_generation, next_selected_send_generation, resident_stateless_bif: <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::restore(resident_stateless_bif, resident_stateless_bif__storage), parked_direct_process_bif_trap: <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::restore(parked_direct_process_bif_trap, parked_direct_process_bif_trap__storage), next_resident_stateless_bif_generation, pending_resident_exception_materialization, next_resident_exception_generation, pending_resident_exception_unwind, next_resident_exception_unwind_generation, caught_exception_pending, yielding_bif_dst, yielding_bif_fail, direct_tail_return_after_yielding, direct_tail_return_pending, resume_via_sentinel_return, hibernate_park, caught_stacktrace, caught_catch_value, caught_class, trace_flags, save_calls_depth, gc_live_hint, _policy }
+        ProcessImpl { x_regs, y_stack, nil_word, y_top, stack_words, call_stack, fcalls, ip, pid, exception, catch_stack, module_catch_stack, module, bif_table, module_table, code_load_epoch, pdict, resident_persistent_term: <Option<ResidentPersistentTermHolder> as crate::resident_owner_transfer::Custody>::restore(resident_persistent_term, resident_persistent_term_storage), next_resident_persistent_term_generation, resident_lexical_semantic: <ResidentLexicalSemanticHolder as crate::resident_owner_transfer::Custody>::restore(resident_lexical_semantic, resident_lexical_semantic_storage), resident_ets: <ResidentEtsOwner as crate::resident_owner_transfer::Custody>::restore(resident_ets, resident_ets_storage), resident_port_source: <Option<ResidentPortSourceHolder> as crate::resident_owner_transfer::Custody>::restore(resident_port_source, resident_port_source_storage), parked_port_request: <Option<ResidentPortSettlementRequest> as crate::resident_owner_transfer::Custody>::restore(parked_port_request, parked_port_request_storage), completed_return: <Option<ResidentCompletedReturnHolder> as crate::resident_owner_transfer::Custody>::restore(completed_return, completed_return_storage), ets_super_user, parked_resident_ets_folds: <Vec<ResidentEtsOwner> as crate::resident_owner_transfer::Custody>::restore(parked_resident_ets_folds, parked_resident_ets_folds_storage), next_resident_ets_generation, dispatch_module, pending_load_binary_purge, callable_purge_token, on_load_coordinator, pending_callable_admission, pending_callable_admission_root, pending_dynamic_apply_outer, pending_dynamic_apply_replay, pending_dynamic_apply_ready_result, pending_module_activation_retry, fr_regs, failed_autoload, pending_release_install_check, terminate_on_resume, yielding_bif: <Option<ResidentYieldingBif> as crate::resident_owner_transfer::Custody>::restore(yielding_bif, yielding_bif_storage), next_yielding_bif_generation, resident_operand, resident_receive_candidate, next_resident_operand_generation, resident_select_val, next_resident_select_val_generation, resident_get_map_elements: <Option<ResidentGetMapElementsHolder> as crate::resident_owner_transfer::Custody>::restore(resident_get_map_elements, resident_get_map_elements_storage), next_get_map_elements_generation, resident_map_update: <Option<ResidentMapUpdateHolder> as crate::resident_owner_transfer::Custody>::restore(resident_map_update, resident_map_update_storage), next_map_update_generation, resident_nif_init: <Option<ResidentNifInitHolder> as crate::resident_owner_transfer::Custody>::restore(resident_nif_init, resident_nif_init_storage), resident_code_mutation_retirement: <Option<ResidentCodeMutationRetirement> as crate::resident_owner_transfer::Custody>::restore(resident_code_mutation_retirement, resident_code_mutation_retirement_storage), resident_rustler_call: <Option<ResidentRustlerCallHolder> as crate::resident_owner_transfer::Custody>::restore(resident_rustler_call, resident_rustler_call_storage), next_resident_nif_init_generation, resident_writable_construction, next_writable_construction_generation, resident_put_record, next_resident_put_record_generation, resident_module_info, resident_introspect_source, next_resident_module_info_generation, selected_trace_pattern_compile: <Option<SelectedTracePatternCompileOwner> as crate::resident_owner_transfer::Custody>::restore(selected_trace_pattern_compile, selected_trace_pattern_compile_storage), pending_on_load_trace_retirement, pending_ets_clear_retirement: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(pending_ets_clear_retirement, pending_ets_clear_retirement_storage), selected_call_trace: <Option<SelectedCallTraceEvaluationOwner> as crate::resident_owner_transfer::Custody>::restore(selected_call_trace, selected_call_trace_storage), selected_match_spec_test: <Option<SelectedMatchSpecOwner> as crate::resident_owner_transfer::Custody>::restore(selected_match_spec_test, selected_match_spec_test_storage), next_selected_match_spec_generation, selected_completed_call_trace_entry, selected_send: <Option<SelectedSendState> as crate::resident_owner_transfer::Custody>::restore(selected_send, selected_send_storage), next_selected_trace_pattern_generation, next_selected_call_trace_generation, next_selected_send_generation, resident_stateless_bif: <Option<ResidentStatelessBifOwner> as crate::resident_owner_transfer::Custody>::restore(resident_stateless_bif, resident_stateless_bif_storage), parked_direct_process_bif_trap: <Option<ParkedResidentProcessBifTrap> as crate::resident_owner_transfer::Custody>::restore(parked_direct_process_bif_trap, parked_direct_process_bif_trap_storage), next_resident_stateless_bif_generation, pending_resident_exception_materialization, next_resident_exception_generation, pending_resident_exception_unwind, next_resident_exception_unwind_generation, caught_exception_pending, yielding_bif_dst, yielding_bif_fail, direct_tail_return_after_yielding, direct_tail_return_pending, resume_via_sentinel_return, hibernate_park, caught_stacktrace, caught_catch_value, caught_class, trace_flags, save_calls_depth, gc_live_hint, _policy }
     }
 }
 
@@ -88480,16 +88686,20 @@ impl crate::resident_owner_transfer::Custody for ResidentCompletedReturnHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (detach__forward, detach__inverse) = self.detach.prepare(scope, lease)?;
-        Ok(((detach__forward,), (detach__inverse,)))
+        let (detach_forward, detach_inverse) = <Option<
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.detach, scope, lease
+        )?;
+        Ok(((detach_forward,), (detach_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let detach__storage = <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
-        Ok((detach__storage,))
+        let detach_storage = <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
+        Ok((detach_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -88500,22 +88710,18 @@ impl crate::resident_owner_transfer::Custody for ResidentCompletedReturnHolder {
         Ok(())
     }
     fn withdraw(mut self, storage: Self::Forward) -> Self::Flight {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let root = self.root;
         let detach = self.detach.take();
         let source = self.source.take();
-        ResidentCompletedReturnHolderOwnerFlight {
-            root,
-            detach: detach.withdraw(detach__storage),
-            source,
-        }
+        ResidentCompletedReturnHolderOwnerFlight { root, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), source }
     }
     fn restore(mut source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let root = source.root;
         let detach = source.detach.take();
         let source = source.source.take();
-        ResidentCompletedReturnHolder { root, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach__storage), source }
+        ResidentCompletedReturnHolder { root, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), source }
     }
 }
 impl Drop for ResidentCompletedReturnHolderOwnerFlight {
@@ -88532,10 +88738,16 @@ pub(crate) struct ResidentEtsClearRetirementOwnerOwnerFlight {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
 }
+pub(crate) struct ResidentEtsClearRetirementOwnerOwnerForwardStorage {
+    storage: crate::resident_owner_transfer::Forward<Vec<ResidentEtsClearRetirementState>>,
+}
+pub(crate) struct ResidentEtsClearRetirementOwnerOwnerInverseStorage {
+    storage: crate::resident_owner_transfer::Inverse<Vec<ResidentEtsClearRetirementState>>,
+}
 impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementOwner {
     type Flight = ResidentEtsClearRetirementOwnerOwnerFlight;
-    type Forward = (crate::resident_owner_transfer::Forward<Vec<ResidentEtsClearRetirementState>>,);
-    type Inverse = (crate::resident_owner_transfer::Inverse<Vec<ResidentEtsClearRetirementState>>,);
+    type Forward = ResidentEtsClearRetirementOwnerOwnerForwardStorage;
+    type Inverse = ResidentEtsClearRetirementOwnerOwnerInverseStorage;
     fn prepare(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -88544,16 +88756,25 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementOwner
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (storage__forward, storage__inverse) = self.storage.prepare(scope, lease)?;
-        Ok(((storage__forward,), (storage__inverse,)))
+        let (storage_forward, storage_inverse) = <Vec<ResidentEtsClearRetirementState> as crate::resident_owner_transfer::Custody>::prepare(&self.storage, scope, lease)?;
+        Ok((
+            ResidentEtsClearRetirementOwnerOwnerForwardStorage {
+                storage: storage_forward,
+            },
+            ResidentEtsClearRetirementOwnerOwnerInverseStorage {
+                storage: storage_inverse,
+            },
+        ))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let storage__storage = <Vec<ResidentEtsClearRetirementState> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.storage, scope, lease)?;
-        Ok((storage__storage,))
+        let storage_storage = <Vec<ResidentEtsClearRetirementState> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.storage, scope, lease)?;
+        Ok(ResidentEtsClearRetirementOwnerOwnerInverseStorage {
+            storage: storage_storage,
+        })
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -88564,7 +88785,9 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementOwner
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (storage__storage,) = storage;
+        let ResidentEtsClearRetirementOwnerOwnerForwardStorage {
+            storage: storage_storage,
+        } = storage;
         let ResidentEtsClearRetirementOwner {
             storage,
             pid,
@@ -88572,16 +88795,12 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementOwner
             generation,
             resume_ip,
         } = self;
-        ResidentEtsClearRetirementOwnerOwnerFlight {
-            storage: storage.withdraw(storage__storage),
-            pid,
-            registry,
-            generation,
-            resume_ip,
-        }
+        ResidentEtsClearRetirementOwnerOwnerFlight { storage: <Vec<ResidentEtsClearRetirementState> as crate::resident_owner_transfer::Custody>::withdraw(storage, storage_storage), pid, registry, generation, resume_ip }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (storage__storage,) = storage;
+        let ResidentEtsClearRetirementOwnerOwnerInverseStorage {
+            storage: storage_storage,
+        } = storage;
         let ResidentEtsClearRetirementOwnerOwnerFlight {
             storage,
             pid,
@@ -88589,7 +88808,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementOwner
             generation,
             resume_ip,
         } = source;
-        ResidentEtsClearRetirementOwner { storage: <Vec<ResidentEtsClearRetirementState> as crate::resident_owner_transfer::Custody>::restore(storage, storage__storage), pid, registry, generation, resume_ip }
+        ResidentEtsClearRetirementOwner { storage: <Vec<ResidentEtsClearRetirementState> as crate::resident_owner_transfer::Custody>::restore(storage, storage_storage), pid, registry, generation, resume_ip }
     }
 }
 
@@ -88609,22 +88828,26 @@ pub(crate) struct ResidentEtsClearRetirementStateOwnerFlight {
     owner_transfer: Option<dreamvm_ets::ResidentEtsOwnerTransfer>,
     transfer_publisher: Option<Arc<dyn dreamvm_ets::ResidentEtsOwnerTransferPublisher>>,
 }
+pub(crate) struct ResidentEtsClearRetirementStateOwnerForwardStorage {
+    cancellation: crate::resident_owner_transfer::Forward<
+        Option<selected_ets_cold_holder::CancellationSources>,
+    >,
+    next: crate::resident_owner_transfer::Forward<Option<ResidentEtsClearRetirementOwner>>,
+    counter_source:
+        crate::resident_owner_transfer::Forward<Option<ResidentEtsCounterSourceRetirement>>,
+}
+pub(crate) struct ResidentEtsClearRetirementStateOwnerInverseStorage {
+    cancellation: crate::resident_owner_transfer::Inverse<
+        Option<selected_ets_cold_holder::CancellationSources>,
+    >,
+    next: crate::resident_owner_transfer::Inverse<Option<ResidentEtsClearRetirementOwner>>,
+    counter_source:
+        crate::resident_owner_transfer::Inverse<Option<ResidentEtsCounterSourceRetirement>>,
+}
 impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState {
     type Flight = ResidentEtsClearRetirementStateOwnerFlight;
-    type Forward = (
-        crate::resident_owner_transfer::Forward<
-            Option<selected_ets_cold_holder::CancellationSources>,
-        >,
-        crate::resident_owner_transfer::Forward<Option<ResidentEtsClearRetirementOwner>>,
-        crate::resident_owner_transfer::Forward<Option<ResidentEtsCounterSourceRetirement>>,
-    );
-    type Inverse = (
-        crate::resident_owner_transfer::Inverse<
-            Option<selected_ets_cold_holder::CancellationSources>,
-        >,
-        crate::resident_owner_transfer::Inverse<Option<ResidentEtsClearRetirementOwner>>,
-        crate::resident_owner_transfer::Inverse<Option<ResidentEtsCounterSourceRetirement>>,
-    );
+    type Forward = ResidentEtsClearRetirementStateOwnerForwardStorage;
+    type Inverse = ResidentEtsClearRetirementStateOwnerInverseStorage;
     fn prepare(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -88633,22 +88856,30 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (cancellation__forward, cancellation__inverse) =
-            self.cancellation.prepare(scope, lease)?;
-        let (next__forward, next__inverse) = self.next.prepare(scope, lease)?;
-        let (counter_source__forward, counter_source__inverse) =
-            self.counter_source.prepare(scope, lease)?;
+        let (cancellation_forward, cancellation_inverse) = <Option<
+            selected_ets_cold_holder::CancellationSources,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.cancellation, scope, lease
+        )?;
+        let (next_forward, next_inverse) = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare(&self.next, scope, lease)?;
+        let (counter_source_forward, counter_source_inverse) = <Option<
+            ResidentEtsCounterSourceRetirement,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.counter_source,
+            scope,
+            lease,
+        )?;
         Ok((
-            (
-                cancellation__forward,
-                next__forward,
-                counter_source__forward,
-            ),
-            (
-                cancellation__inverse,
-                next__inverse,
-                counter_source__inverse,
-            ),
+            ResidentEtsClearRetirementStateOwnerForwardStorage {
+                cancellation: cancellation_forward,
+                next: next_forward,
+                counter_source: counter_source_forward,
+            },
+            ResidentEtsClearRetirementStateOwnerInverseStorage {
+                cancellation: cancellation_inverse,
+                next: next_inverse,
+                counter_source: counter_source_inverse,
+            },
         ))
     }
     fn prepare_restore(
@@ -88656,14 +88887,14 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let cancellation__storage = <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.cancellation, scope, lease)?;
-        let next__storage = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.next, scope, lease)?;
-        let counter_source__storage = <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter_source, scope, lease)?;
-        Ok((
-            cancellation__storage,
-            next__storage,
-            counter_source__storage,
-        ))
+        let cancellation_storage = <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.cancellation, scope, lease)?;
+        let next_storage = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.next, scope, lease)?;
+        let counter_source_storage = <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter_source, scope, lease)?;
+        Ok(ResidentEtsClearRetirementStateOwnerInverseStorage {
+            cancellation: cancellation_storage,
+            next: next_storage,
+            counter_source: counter_source_storage,
+        })
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -88676,7 +88907,11 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (cancellation__storage, next__storage, counter_source__storage) = storage;
+        let ResidentEtsClearRetirementStateOwnerForwardStorage {
+            cancellation: cancellation_storage,
+            next: next_storage,
+            counter_source: counter_source_storage,
+        } = storage;
         let ResidentEtsClearRetirementState {
             cancellation,
             next,
@@ -88690,22 +88925,14 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
             owner_transfer,
             transfer_publisher,
         } = self;
-        ResidentEtsClearRetirementStateOwnerFlight {
-            cancellation: cancellation.withdraw(cancellation__storage),
-            next: next.withdraw(next__storage),
-            pagination,
-            receipt,
-            displaced,
-            point,
-            counter_source: counter_source.withdraw(counter_source__storage),
-            select_step,
-            select_publication,
-            owner_transfer,
-            transfer_publisher,
-        }
+        ResidentEtsClearRetirementStateOwnerFlight { cancellation: <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::withdraw(cancellation, cancellation_storage), next: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(next, next_storage), pagination, receipt, displaced, point, counter_source: <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(counter_source, counter_source_storage), select_step, select_publication, owner_transfer, transfer_publisher }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (cancellation__storage, next__storage, counter_source__storage) = storage;
+        let ResidentEtsClearRetirementStateOwnerInverseStorage {
+            cancellation: cancellation_storage,
+            next: next_storage,
+            counter_source: counter_source_storage,
+        } = storage;
         let ResidentEtsClearRetirementStateOwnerFlight {
             cancellation,
             next,
@@ -88719,7 +88946,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
             owner_transfer,
             transfer_publisher,
         } = source;
-        ResidentEtsClearRetirementState { cancellation: <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::restore(cancellation, cancellation__storage), next: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(next, next__storage), pagination, receipt, displaced, point, counter_source: <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::restore(counter_source, counter_source__storage), select_step, select_publication, owner_transfer, transfer_publisher }
+        ResidentEtsClearRetirementState { cancellation: <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::restore(cancellation, cancellation_storage), next: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(next, next_storage), pagination, receipt, displaced, point, counter_source: <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::restore(counter_source, counter_source_storage), select_step, select_publication, owner_transfer, transfer_publisher }
     }
 }
 
@@ -88771,14 +88998,21 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounter {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (element_plan__forward, element_plan__inverse) =
-            self.element_plan.prepare(scope, lease)?;
-        let (plan__forward, plan__inverse) = self.plan.prepare(scope, lease)?;
-        let (prepared_plan__forward, prepared_plan__inverse) =
-            self.prepared_plan.prepare(scope, lease)?;
+        let (element_plan_forward, element_plan_inverse) = <Option<
+            selected_ets_counter::ElementResultPlan,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.element_plan, scope, lease
+        )?;
+        let (plan_forward, plan_inverse) = <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::prepare(&self.plan, scope, lease)?;
+        let (prepared_plan_forward, prepared_plan_inverse) =
+            <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.prepared_plan,
+                scope,
+                lease,
+            )?;
         Ok((
-            (element_plan__forward, plan__forward, prepared_plan__forward),
-            (element_plan__inverse, plan__inverse, prepared_plan__inverse),
+            (element_plan_forward, plan_forward, prepared_plan_forward),
+            (element_plan_inverse, plan_inverse, prepared_plan_inverse),
         ))
     }
     fn prepare_restore(
@@ -88786,10 +89020,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounter {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let element_plan__storage = <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.element_plan, scope, lease)?;
-        let plan__storage = <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.plan, scope, lease)?;
-        let prepared_plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.prepared_plan, scope, lease)?;
-        Ok((element_plan__storage, plan__storage, prepared_plan__storage))
+        let element_plan_storage = <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.element_plan, scope, lease)?;
+        let plan_storage = <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.plan, scope, lease)?;
+        let prepared_plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.prepared_plan, scope, lease)?;
+        Ok((element_plan_storage, plan_storage, prepared_plan_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -88802,7 +89036,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounter {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (element_plan__storage, plan__storage, prepared_plan__storage) = storage;
+        let (element_plan_storage, plan_storage, prepared_plan_storage) = storage;
         let ResidentEtsCounter {
             element,
             no_resize_element,
@@ -88830,36 +89064,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounter {
             preparation_work,
             operation_copy_work,
         } = self;
-        ResidentEtsCounterOwnerFlight {
-            element,
-            no_resize_element,
-            immediate_element_updates,
-            element_list,
-            element_complete,
-            element_plan: element_plan.withdraw(element_plan__storage),
-            operations_root,
-            operations_cursor,
-            pending_operation,
-            fields,
-            replacement_root,
-            input,
-            recipe,
-            plan: plan.withdraw(plan__storage),
-            next_field,
-            original_integers,
-            keypos,
-            default_checked,
-            phase,
-            missing,
-            prepared_plan: prepared_plan.withdraw(prepared_plan__storage),
-            operation_decode,
-            field_copy_remaining,
-            preparation_work,
-            operation_copy_work,
-        }
+        ResidentEtsCounterOwnerFlight { element, no_resize_element, immediate_element_updates, element_list, element_complete, element_plan: <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::withdraw(element_plan, element_plan_storage), operations_root, operations_cursor, pending_operation, fields, replacement_root, input, recipe, plan: <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage), next_field, original_integers, keypos, default_checked, phase, missing, prepared_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(prepared_plan, prepared_plan_storage), operation_decode, field_copy_remaining, preparation_work, operation_copy_work }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (element_plan__storage, plan__storage, prepared_plan__storage) = storage;
+        let (element_plan_storage, plan_storage, prepared_plan_storage) = storage;
         let ResidentEtsCounterOwnerFlight {
             element,
             no_resize_element,
@@ -88887,7 +89095,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounter {
             preparation_work,
             operation_copy_work,
         } = source;
-        ResidentEtsCounter { element, no_resize_element, immediate_element_updates, element_list, element_complete, element_plan: <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::restore(element_plan, element_plan__storage), operations_root, operations_cursor, pending_operation, fields, replacement_root, input, recipe, plan: <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage), next_field, original_integers, keypos, default_checked, phase, missing, prepared_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(prepared_plan, prepared_plan__storage), operation_decode, field_copy_remaining, preparation_work, operation_copy_work }
+        ResidentEtsCounter { element, no_resize_element, immediate_element_updates, element_list, element_complete, element_plan: <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::restore(element_plan, element_plan_storage), operations_root, operations_cursor, pending_operation, fields, replacement_root, input, recipe, plan: <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage), next_field, original_integers, keypos, default_checked, phase, missing, prepared_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(prepared_plan, prepared_plan_storage), operation_decode, field_copy_remaining, preparation_work, operation_copy_work }
     }
 }
 
@@ -88928,24 +89136,36 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounterSourceRetirem
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (element_plan__forward, element_plan__inverse) =
-            self.element_plan.prepare(scope, lease)?;
-        let (stage__forward, stage__inverse) = self.stage.prepare(scope, lease)?;
-        let (plan__forward, plan__inverse) = self.plan.prepare(scope, lease)?;
-        let (prepared_plan__forward, prepared_plan__inverse) =
-            self.prepared_plan.prepare(scope, lease)?;
+        let (element_plan_forward, element_plan_inverse) = <Option<
+            selected_ets_counter::ElementResultPlan,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.element_plan, scope, lease
+        )?;
+        let (stage_forward, stage_inverse) =
+            <Option<ResidentEtsStage> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.stage,
+                scope,
+                lease,
+            )?;
+        let (plan_forward, plan_inverse) = <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::prepare(&self.plan, scope, lease)?;
+        let (prepared_plan_forward, prepared_plan_inverse) =
+            <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.prepared_plan,
+                scope,
+                lease,
+            )?;
         Ok((
             (
-                element_plan__forward,
-                stage__forward,
-                plan__forward,
-                prepared_plan__forward,
+                element_plan_forward,
+                stage_forward,
+                plan_forward,
+                prepared_plan_forward,
             ),
             (
-                element_plan__inverse,
-                stage__inverse,
-                plan__inverse,
-                prepared_plan__inverse,
+                element_plan_inverse,
+                stage_inverse,
+                plan_inverse,
+                prepared_plan_inverse,
             ),
         ))
     }
@@ -88954,20 +89174,20 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounterSourceRetirem
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let element_plan__storage = <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.element_plan, scope, lease)?;
-        let stage__storage =
+        let element_plan_storage = <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.element_plan, scope, lease)?;
+        let stage_storage =
             <Option<ResidentEtsStage> as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.stage,
                 scope,
                 lease,
             )?;
-        let plan__storage = <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.plan, scope, lease)?;
-        let prepared_plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.prepared_plan, scope, lease)?;
+        let plan_storage = <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.plan, scope, lease)?;
+        let prepared_plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.prepared_plan, scope, lease)?;
         Ok((
-            element_plan__storage,
-            stage__storage,
-            plan__storage,
-            prepared_plan__storage,
+            element_plan_storage,
+            stage_storage,
+            plan_storage,
+            prepared_plan_storage,
         ))
     }
     fn validate_restore(
@@ -88986,8 +89206,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounterSourceRetirem
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (element_plan__storage, stage__storage, plan__storage, prepared_plan__storage) =
-            storage;
+        let (element_plan_storage, stage_storage, plan_storage, prepared_plan_storage) = storage;
         let ResidentEtsCounterSourceRetirement {
             match_compile,
             match_program,
@@ -89002,24 +89221,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounterSourceRetirem
             decoded_values,
             original_integers,
         } = self;
-        ResidentEtsCounterSourceRetirementOwnerFlight {
-            match_compile,
-            match_program,
-            match_candidate,
-            match_retirement,
-            element_plan: element_plan.withdraw(element_plan__storage),
-            stage: stage.withdraw(stage__storage),
-            input,
-            recipe,
-            plan: plan.withdraw(plan__storage),
-            prepared_plan: prepared_plan.withdraw(prepared_plan__storage),
-            decoded_values,
-            original_integers,
-        }
+        ResidentEtsCounterSourceRetirementOwnerFlight { match_compile, match_program, match_candidate, match_retirement, element_plan: <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::withdraw(element_plan, element_plan_storage), stage: <Option<ResidentEtsStage> as crate::resident_owner_transfer::Custody>::withdraw(stage, stage_storage), input, recipe, plan: <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage), prepared_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(prepared_plan, prepared_plan_storage), decoded_values, original_integers }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (element_plan__storage, stage__storage, plan__storage, prepared_plan__storage) =
-            storage;
+        let (element_plan_storage, stage_storage, plan_storage, prepared_plan_storage) = storage;
         let ResidentEtsCounterSourceRetirementOwnerFlight {
             match_compile,
             match_program,
@@ -89034,7 +89239,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsCounterSourceRetirem
             decoded_values,
             original_integers,
         } = source;
-        ResidentEtsCounterSourceRetirement { match_compile, match_program, match_candidate, match_retirement, element_plan: <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::restore(element_plan, element_plan__storage), stage: <Option<ResidentEtsStage> as crate::resident_owner_transfer::Custody>::restore(stage, stage__storage), input, recipe, plan: <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage), prepared_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(prepared_plan, prepared_plan__storage), decoded_values, original_integers }
+        ResidentEtsCounterSourceRetirement { match_compile, match_program, match_candidate, match_retirement, element_plan: <Option<selected_ets_counter::ElementResultPlan> as crate::resident_owner_transfer::Custody>::restore(element_plan, element_plan_storage), stage: <Option<ResidentEtsStage> as crate::resident_owner_transfer::Custody>::restore(stage, stage_storage), input, recipe, plan: <Option<selected_ets_counter::CounterResultPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage), prepared_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(prepared_plan, prepared_plan_storage), decoded_values, original_integers }
     }
 }
 
@@ -89114,24 +89319,43 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (retirement_token__forward, retirement_token__inverse) =
-            self.retirement_token.prepare(scope, lease)?;
-        let (source_detach__forward, source_detach__inverse) =
-            self.source_detach.prepare(scope, lease)?;
-        let (counter__forward, counter__inverse) = self.counter.prepare(scope, lease)?;
-        let (stage__forward, stage__inverse) = self.stage.prepare(scope, lease)?;
+        let (retirement_token_forward, retirement_token_inverse) = <Option<
+            ResidentEtsClearRetirementOwner,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.retirement_token,
+            scope,
+            lease,
+        )?;
+        let (source_detach_forward, source_detach_inverse) = <Option<(
+            ResidentEtsDetachSource,
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        )> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.source_detach, scope, lease
+        )?;
+        let (counter_forward, counter_inverse) =
+            <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.counter,
+                scope,
+                lease,
+            )?;
+        let (stage_forward, stage_inverse) =
+            <ResidentEtsStage as crate::resident_owner_transfer::Custody>::prepare(
+                &self.stage,
+                scope,
+                lease,
+            )?;
         Ok((
             (
-                retirement_token__forward,
-                source_detach__forward,
-                counter__forward,
-                stage__forward,
+                retirement_token_forward,
+                source_detach_forward,
+                counter_forward,
+                stage_forward,
             ),
             (
-                retirement_token__inverse,
-                source_detach__inverse,
-                counter__inverse,
-                stage__inverse,
+                retirement_token_inverse,
+                source_detach_inverse,
+                counter_inverse,
+                stage_inverse,
             ),
         ))
     }
@@ -89140,8 +89364,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let retirement_token__storage = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.retirement_token, scope, lease)?;
-        let source_detach__storage = <Option<(
+        let retirement_token_storage = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.retirement_token, scope, lease)?;
+        let source_detach_storage = <Option<(
             ResidentEtsDetachSource,
             dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         )> as crate::resident_owner_transfer::Custody>::prepare_restore(
@@ -89149,18 +89373,18 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             scope,
             lease,
         )?;
-        let counter__storage = <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter, scope, lease)?;
-        let stage__storage =
+        let counter_storage = <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter, scope, lease)?;
+        let stage_storage =
             <ResidentEtsStage as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.stage,
                 scope,
                 lease,
             )?;
         Ok((
-            retirement_token__storage,
-            source_detach__storage,
-            counter__storage,
-            stage__storage,
+            retirement_token_storage,
+            source_detach_storage,
+            counter_storage,
+            stage_storage,
         ))
     }
     fn validate_restore(
@@ -89190,7 +89414,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (retirement_token__storage, source_detach__storage, counter__storage, stage__storage) =
+        let (retirement_token_storage, source_detach_storage, counter_storage, stage_storage) =
             storage;
         let ResidentEtsHolder {
             retirement_token,
@@ -89230,47 +89454,13 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             tail_call,
             stage,
         } = self;
-        ResidentEtsHolderOwnerFlight {
-            retirement_token: retirement_token.withdraw(retirement_token__storage),
-            generation,
-            resume_ip,
-            owner,
-            operation,
-            destination,
-            registry,
-            ets_super_user_target,
-            lookup_element_index,
-            key_root,
-            candidate_root,
-            default_root,
-            result_root,
-            heir_data_root,
-            fold_fun_root,
-            fold_acc_root,
-            match_compile,
-            match_program,
-            match_object_compile,
-            match_evaluation,
-            match_candidate,
-            match_retirement,
-            match_results,
-            match_binding_next,
-            match_binding_count,
-            match_row_count,
-            match_result_steps,
-            source_detach: source_detach.withdraw(source_detach__storage),
-            insert_batch,
-            counter: counter.withdraw(counter__storage),
-            select_delete_table,
-            select_delete,
-            pagination,
-            pagination_request,
-            tail_call,
-            stage: stage.withdraw(stage__storage),
-        }
+        ResidentEtsHolderOwnerFlight { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
+        ResidentEtsDetachSource,
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    )> as crate::resident_owner_transfer::Custody>::withdraw(source_detach, source_detach_storage), insert_batch, counter: <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::withdraw(counter, counter_storage), select_delete_table, select_delete, pagination, pagination_request, tail_call, stage: <ResidentEtsStage as crate::resident_owner_transfer::Custody>::withdraw(stage, stage_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (retirement_token__storage, source_detach__storage, counter__storage, stage__storage) =
+        let (retirement_token_storage, source_detach_storage, counter_storage, stage_storage) =
             storage;
         let ResidentEtsHolderOwnerFlight {
             retirement_token,
@@ -89310,10 +89500,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             tail_call,
             stage,
         } = source;
-        ResidentEtsHolder { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(retirement_token, retirement_token__storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
+        ResidentEtsHolder { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
         ResidentEtsDetachSource,
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    )> as crate::resident_owner_transfer::Custody>::restore(source_detach, source_detach__storage), insert_batch, counter: <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::restore(counter, counter__storage), select_delete_table, select_delete, pagination, pagination_request, tail_call, stage: <ResidentEtsStage as crate::resident_owner_transfer::Custody>::restore(stage, stage__storage) }
+    )> as crate::resident_owner_transfer::Custody>::restore(source_detach, source_detach_storage), insert_batch, counter: <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::restore(counter, counter_storage), select_delete_table, select_delete, pagination, pagination_request, tail_call, stage: <ResidentEtsStage as crate::resident_owner_transfer::Custody>::restore(stage, stage_storage) }
     }
 }
 
@@ -89360,12 +89550,15 @@ impl crate::resident_owner_transfer::Custody for ResidentGetMapElementsHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (candidate_semantics__forward, candidate_semantics__inverse) =
-            self.candidate_semantics.prepare(scope, lease)?;
-        let (selection__forward, selection__inverse) = self.selection.prepare(scope, lease)?;
+        let (candidate_semantics_forward, candidate_semantics_inverse) = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare(&self.candidate_semantics, scope, lease)?;
+        let (selection_forward, selection_inverse) = <Option<
+            PreparedGetMapElementsSelectionBatch,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.selection, scope, lease
+        )?;
         Ok((
-            (candidate_semantics__forward, selection__forward),
-            (candidate_semantics__inverse, selection__inverse),
+            (candidate_semantics_forward, selection_forward),
+            (candidate_semantics_inverse, selection_inverse),
         ))
     }
     fn prepare_restore(
@@ -89373,9 +89566,9 @@ impl crate::resident_owner_transfer::Custody for ResidentGetMapElementsHolder {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let candidate_semantics__storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.candidate_semantics, scope, lease)?;
-        let selection__storage = <Option<PreparedGetMapElementsSelectionBatch> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selection, scope, lease)?;
-        Ok((candidate_semantics__storage, selection__storage))
+        let candidate_semantics_storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.candidate_semantics, scope, lease)?;
+        let selection_storage = <Option<PreparedGetMapElementsSelectionBatch> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.selection, scope, lease)?;
+        Ok((candidate_semantics_storage, selection_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -89387,7 +89580,7 @@ impl crate::resident_owner_transfer::Custody for ResidentGetMapElementsHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (candidate_semantics__storage, selection__storage) = storage;
+        let (candidate_semantics_storage, selection_storage) = storage;
         let ResidentGetMapElementsHolder {
             generation,
             resume_ip,
@@ -89412,33 +89605,10 @@ impl crate::resident_owner_transfer::Custody for ResidentGetMapElementsHolder {
             result_initialized,
             result_complete,
         } = self;
-        ResidentGetMapElementsHolderOwnerFlight {
-            generation,
-            resume_ip,
-            owner,
-            kind,
-            fail,
-            fail_ip,
-            source,
-            keys,
-            default,
-            resident_coordinates,
-            activated_values,
-            roots,
-            semantic_roots,
-            semantic_root_admission,
-            candidate_semantics: candidate_semantics.withdraw(candidate_semantics__storage),
-            destinations,
-            next_pair,
-            selection: selection.withdraw(selection__storage),
-            missing,
-            result,
-            result_initialized,
-            result_complete,
-        }
+        ResidentGetMapElementsHolderOwnerFlight { generation, resume_ip, owner, kind, fail, fail_ip, source, keys, default, resident_coordinates, activated_values, roots, semantic_roots, semantic_root_admission, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), destinations, next_pair, selection: <Option<PreparedGetMapElementsSelectionBatch> as crate::resident_owner_transfer::Custody>::withdraw(selection, selection_storage), missing, result, result_initialized, result_complete }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (candidate_semantics__storage, selection__storage) = storage;
+        let (candidate_semantics_storage, selection_storage) = storage;
         let ResidentGetMapElementsHolderOwnerFlight {
             generation,
             resume_ip,
@@ -89463,7 +89633,7 @@ impl crate::resident_owner_transfer::Custody for ResidentGetMapElementsHolder {
             result_initialized,
             result_complete,
         } = source;
-        ResidentGetMapElementsHolder { generation, resume_ip, owner, kind, fail, fail_ip, source, keys, default, resident_coordinates, activated_values, roots, semantic_roots, semantic_root_admission, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics__storage), destinations, next_pair, selection: <Option<PreparedGetMapElementsSelectionBatch> as crate::resident_owner_transfer::Custody>::restore(selection, selection__storage), missing, result, result_initialized, result_complete }
+        ResidentGetMapElementsHolder { generation, resume_ip, owner, kind, fail, fail_ip, source, keys, default, resident_coordinates, activated_values, roots, semantic_roots, semantic_root_admission, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), destinations, next_pair, selection: <Option<PreparedGetMapElementsSelectionBatch> as crate::resident_owner_transfer::Custody>::restore(selection, selection_storage), missing, result, result_initialized, result_complete }
     }
 }
 
@@ -89494,16 +89664,20 @@ impl crate::resident_owner_transfer::Custody for ResidentInitNotification {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (detach__forward, detach__inverse) = self.detach.prepare(scope, lease)?;
-        Ok(((detach__forward,), (detach__inverse,)))
+        let (detach_forward, detach_inverse) = <Option<
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.detach, scope, lease
+        )?;
+        Ok(((detach_forward,), (detach_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let detach__storage = <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
-        Ok((detach__storage,))
+        let detach_storage = <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
+        Ok((detach_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -89514,22 +89688,18 @@ impl crate::resident_owner_transfer::Custody for ResidentInitNotification {
         Ok(())
     }
     fn withdraw(mut self, storage: Self::Forward) -> Self::Flight {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let gate = Arc::clone(&self.gate);
         let detach = self.detach.take();
         let source = self.source.take();
-        ResidentInitNotificationOwnerFlight {
-            gate,
-            detach: detach.withdraw(detach__storage),
-            source,
-        }
+        ResidentInitNotificationOwnerFlight { gate, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), source }
     }
     fn restore(mut source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let gate = Arc::clone(&source.gate);
         let detach = source.detach.take();
         let source = source.source.take();
-        ResidentInitNotification { gate, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach__storage), source }
+        ResidentInitNotification { gate, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), source }
     }
 }
 impl Drop for ResidentInitNotificationOwnerFlight {
@@ -89559,16 +89729,16 @@ impl crate::resident_owner_transfer::Custody for ResidentLexicalSemanticHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (semantics__forward, semantics__inverse) = self.semantics.prepare(scope, lease)?;
-        Ok(((semantics__forward,), (semantics__inverse,)))
+        let (semantics_forward, semantics_inverse) = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare(&self.semantics, scope, lease)?;
+        Ok(((semantics_forward,), (semantics_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let semantics__storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantics, scope, lease)?;
-        Ok((semantics__storage,))
+        let semantics_storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantics, scope, lease)?;
+        Ok((semantics_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -89579,29 +89749,24 @@ impl crate::resident_owner_transfer::Custody for ResidentLexicalSemanticHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (semantics__storage,) = storage;
+        let (semantics_storage,) = storage;
         let ResidentLexicalSemanticHolder {
             identity,
             roots,
             semantic_root_admission,
             semantics,
         } = self;
-        ResidentLexicalSemanticHolderOwnerFlight {
-            identity,
-            roots,
-            semantic_root_admission,
-            semantics: semantics.withdraw(semantics__storage),
-        }
+        ResidentLexicalSemanticHolderOwnerFlight { identity, roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(semantics, semantics_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (semantics__storage,) = storage;
+        let (semantics_storage,) = storage;
         let ResidentLexicalSemanticHolderOwnerFlight {
             identity,
             roots,
             semantic_root_admission,
             semantics,
         } = source;
-        ResidentLexicalSemanticHolder { identity, roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics__storage) }
+        ResidentLexicalSemanticHolder { identity, roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics_storage) }
     }
 }
 
@@ -89660,11 +89825,10 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (candidate_semantics__forward, candidate_semantics__inverse) =
-            self.candidate_semantics.prepare(scope, lease)?;
+        let (candidate_semantics_forward, candidate_semantics_inverse) = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare(&self.candidate_semantics, scope, lease)?;
         Ok((
-            (candidate_semantics__forward,),
-            (candidate_semantics__inverse,),
+            (candidate_semantics_forward,),
+            (candidate_semantics_inverse,),
         ))
     }
     fn prepare_restore(
@@ -89672,8 +89836,8 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let candidate_semantics__storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.candidate_semantics, scope, lease)?;
-        Ok((candidate_semantics__storage,))
+        let candidate_semantics_storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.candidate_semantics, scope, lease)?;
+        Ok((candidate_semantics_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -89684,7 +89848,7 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (candidate_semantics__storage,) = storage;
+        let (candidate_semantics_storage,) = storage;
         let ResidentMapUpdateHolder {
             completion,
             generation,
@@ -89725,49 +89889,10 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             current_result_semantic_ordinal,
             stage,
         } = self;
-        ResidentMapUpdateHolderOwnerFlight {
-            completion,
-            generation,
-            resume_ip,
-            next_ip,
-            bif_tail,
-            owner,
-            operation,
-            fail,
-            fail_ip,
-            destination,
-            dst,
-            live,
-            y_extent,
-            source,
-            resolved_source_role,
-            pairs,
-            resident_coordinates,
-            activated_values,
-            resolved_activated_roles,
-            destination_root_ordinal,
-            roots,
-            semantic_roots,
-            semantic_root_prefix,
-            semantic_root_admission,
-            result,
-            result_initialized,
-            pair_order,
-            pair_scratch,
-            selections,
-            semantic_plan,
-            source_kind,
-            candidate_semantics: candidate_semantics.withdraw(candidate_semantics__storage),
-            resident_candidate_root,
-            flat_promotion_hashes,
-            flat_promotion_roles,
-            flat_promotion_order,
-            current_result_semantic_ordinal,
-            stage,
-        }
+        ResidentMapUpdateHolderOwnerFlight { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, stage }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (candidate_semantics__storage,) = storage;
+        let (candidate_semantics_storage,) = storage;
         let ResidentMapUpdateHolderOwnerFlight {
             completion,
             generation,
@@ -89808,7 +89933,7 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             current_result_semantic_ordinal,
             stage,
         } = source;
-        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics__storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, stage }
+        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, stage }
     }
 }
 
@@ -89836,16 +89961,21 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (stage__forward, stage__inverse) = self.stage.prepare(scope, lease)?;
-        Ok(((stage__forward,), (stage__inverse,)))
+        let (stage_forward, stage_inverse) =
+            <Option<ResidentNifInitStage> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.stage,
+                scope,
+                lease,
+            )?;
+        Ok(((stage_forward,), (stage_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let stage__storage = <Option<ResidentNifInitStage> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.stage, scope, lease)?;
-        Ok((stage__storage,))
+        let stage_storage = <Option<ResidentNifInitStage> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.stage, scope, lease)?;
+        Ok((stage_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -89856,7 +89986,7 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (stage__storage,) = storage;
+        let (stage_storage,) = storage;
         let ResidentNifInitHolder {
             generation,
             resume_ip,
@@ -89879,11 +90009,15 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitHolder {
             attempt,
             code_server,
             callback,
-            stage: stage.withdraw(stage__storage),
+            stage:
+                <Option<ResidentNifInitStage> as crate::resident_owner_transfer::Custody>::withdraw(
+                    stage,
+                    stage_storage,
+                ),
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (stage__storage,) = storage;
+        let (stage_storage,) = storage;
         let ResidentNifInitHolderOwnerFlight {
             generation,
             resume_ip,
@@ -89909,7 +90043,7 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitHolder {
             stage:
                 <Option<ResidentNifInitStage> as crate::resident_owner_transfer::Custody>::restore(
                     stage,
-                    stage__storage,
+                    stage_storage,
                 ),
         }
     }
@@ -89936,16 +90070,21 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (stage__forward, stage__inverse) = self.stage.prepare(scope, lease)?;
-        Ok(((stage__forward,), (stage__inverse,)))
+        let (stage_forward, stage_inverse) =
+            <ResidentPersistentTermStage as crate::resident_owner_transfer::Custody>::prepare(
+                &self.stage,
+                scope,
+                lease,
+            )?;
+        Ok(((stage_forward,), (stage_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let stage__storage = <ResidentPersistentTermStage as crate::resident_owner_transfer::Custody>::prepare_restore(&source.stage, scope, lease)?;
-        Ok((stage__storage,))
+        let stage_storage = <ResidentPersistentTermStage as crate::resident_owner_transfer::Custody>::prepare_restore(&source.stage, scope, lease)?;
+        Ok((stage_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -89960,7 +90099,7 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (stage__storage,) = storage;
+        let (stage_storage,) = storage;
         let ResidentPersistentTermHolder {
             generation,
             resume_ip,
@@ -89977,11 +90116,15 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermHolder {
             operation,
             destination,
             sources,
-            stage: stage.withdraw(stage__storage),
+            stage:
+                <ResidentPersistentTermStage as crate::resident_owner_transfer::Custody>::withdraw(
+                    stage,
+                    stage_storage,
+                ),
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (stage__storage,) = storage;
+        let (stage_storage,) = storage;
         let ResidentPersistentTermHolderOwnerFlight {
             generation,
             resume_ip,
@@ -90001,7 +90144,7 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermHolder {
             stage:
                 <ResidentPersistentTermStage as crate::resident_owner_transfer::Custody>::restore(
                     stage,
-                    stage__storage,
+                    stage_storage,
                 ),
         }
     }
@@ -90121,16 +90264,21 @@ impl crate::resident_owner_transfer::Custody for ResidentPortSourceHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (detach__forward, detach__inverse) = self.detach.prepare(scope, lease)?;
-        Ok(((detach__forward,), (detach__inverse,)))
+        let (detach_forward, detach_inverse) =
+            <Option<ResidentPortSourceStage> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.detach,
+                scope,
+                lease,
+            )?;
+        Ok(((detach_forward,), (detach_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let detach__storage = <Option<ResidentPortSourceStage> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
-        Ok((detach__storage,))
+        let detach_storage = <Option<ResidentPortSourceStage> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
+        Ok((detach_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -90141,25 +90289,20 @@ impl crate::resident_owner_transfer::Custody for ResidentPortSourceHolder {
         Ok(())
     }
     fn withdraw(mut self, storage: Self::Forward) -> Self::Flight {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let resume_ip = self.resume_ip;
         let argument = self.argument;
         let detach = self.detach.take();
         let source = self.source.take();
-        ResidentPortSourceHolderOwnerFlight {
-            resume_ip,
-            argument,
-            detach: detach.withdraw(detach__storage),
-            source,
-        }
+        ResidentPortSourceHolderOwnerFlight { resume_ip, argument, detach: <Option<ResidentPortSourceStage> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), source }
     }
     fn restore(mut source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let resume_ip = source.resume_ip;
         let argument = source.argument;
         let detach = source.detach.take();
         let source = source.source.take();
-        ResidentPortSourceHolder { resume_ip, argument, detach: <Option<ResidentPortSourceStage> as crate::resident_owner_transfer::Custody>::restore(detach, detach__storage), source }
+        ResidentPortSourceHolder { resume_ip, argument, detach: <Option<ResidentPortSourceStage> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), source }
     }
 }
 impl Drop for ResidentPortSourceHolderOwnerFlight {
@@ -90199,11 +90342,10 @@ impl crate::resident_owner_transfer::Custody for ResidentProcessBifCall {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (materialized_target__forward, materialized_target__inverse) =
-            self.materialized_target.prepare(scope, lease)?;
+        let (materialized_target_forward, materialized_target_inverse) = <Option<PreparedResidentStatelessBifTarget> as crate::resident_owner_transfer::Custody>::prepare(&self.materialized_target, scope, lease)?;
         Ok((
-            (materialized_target__forward,),
-            (materialized_target__inverse,),
+            (materialized_target_forward,),
+            (materialized_target_inverse,),
         ))
     }
     fn prepare_restore(
@@ -90211,8 +90353,8 @@ impl crate::resident_owner_transfer::Custody for ResidentProcessBifCall {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let materialized_target__storage = <Option<PreparedResidentStatelessBifTarget> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.materialized_target, scope, lease)?;
-        Ok((materialized_target__storage,))
+        let materialized_target_storage = <Option<PreparedResidentStatelessBifTarget> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.materialized_target, scope, lease)?;
+        Ok((materialized_target_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -90223,7 +90365,7 @@ impl crate::resident_owner_transfer::Custody for ResidentProcessBifCall {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (materialized_target__storage,) = storage;
+        let (materialized_target_storage,) = storage;
         let ResidentProcessBifCall {
             bif,
             resume_ip,
@@ -90239,24 +90381,10 @@ impl crate::resident_owner_transfer::Custody for ResidentProcessBifCall {
             materialized_target,
             _thread_bound,
         } = self;
-        ResidentProcessBifCallOwnerFlight {
-            bif,
-            resume_ip,
-            continuation_ip,
-            failure_ip,
-            site,
-            destination,
-            prepared_destination,
-            fail,
-            tail,
-            owner,
-            argument_count,
-            materialized_target: materialized_target.withdraw(materialized_target__storage),
-            _thread_bound: (),
-        }
+        ResidentProcessBifCallOwnerFlight { bif, resume_ip, continuation_ip, failure_ip, site, destination, prepared_destination, fail, tail, owner, argument_count, materialized_target: <Option<PreparedResidentStatelessBifTarget> as crate::resident_owner_transfer::Custody>::withdraw(materialized_target, materialized_target_storage), _thread_bound: () }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (materialized_target__storage,) = storage;
+        let (materialized_target_storage,) = storage;
         let ResidentProcessBifCallOwnerFlight {
             bif,
             resume_ip,
@@ -90272,7 +90400,7 @@ impl crate::resident_owner_transfer::Custody for ResidentProcessBifCall {
             materialized_target,
             _thread_bound,
         } = source;
-        ResidentProcessBifCall { bif, resume_ip, continuation_ip, failure_ip, site, destination, prepared_destination, fail, tail, owner, argument_count, materialized_target: <Option<PreparedResidentStatelessBifTarget> as crate::resident_owner_transfer::Custody>::restore(materialized_target, materialized_target__storage), _thread_bound: core::marker::PhantomData }
+        ResidentProcessBifCall { bif, resume_ip, continuation_ip, failure_ip, site, destination, prepared_destination, fail, tail, owner, argument_count, materialized_target: <Option<PreparedResidentStatelessBifTarget> as crate::resident_owner_transfer::Custody>::restore(materialized_target, materialized_target_storage), _thread_bound: core::marker::PhantomData }
     }
 }
 
@@ -90307,7 +90435,7 @@ pub(crate) struct ResidentStatelessBifCohortOwnerFlight {
     erl_debugger_breakpoint: Option<ErlDebuggerBreakpointVerdict>,
     result: ProcessWord,
     exception: Option<ResidentException>,
-    terminal: Option<ResidentStatelessBifTerminal>,
+    terminal: crate::resident_owner_transfer::Flight<Option<ResidentStatelessBifTerminal>>,
     once_terminal: crate::resident_owner_transfer::Flight<Option<ResidentStatelessBifOnceTerminal>>,
 }
 impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
@@ -90317,6 +90445,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         crate::resident_owner_transfer::Forward<Option<selected_config_fd::ConfigFdCallOwner>>,
         crate::resident_owner_transfer::Forward<Option<selected_atomic_load::AtomicLoadCallOwner>>,
         crate::resident_owner_transfer::Forward<Option<ResidentInitNotification>>,
+        crate::resident_owner_transfer::Forward<Option<ResidentStatelessBifTerminal>>,
         crate::resident_owner_transfer::Forward<Option<ResidentStatelessBifOnceTerminal>>,
     );
     type Inverse = (
@@ -90324,6 +90453,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         crate::resident_owner_transfer::Inverse<Option<selected_config_fd::ConfigFdCallOwner>>,
         crate::resident_owner_transfer::Inverse<Option<selected_atomic_load::AtomicLoadCallOwner>>,
         crate::resident_owner_transfer::Inverse<Option<ResidentInitNotification>>,
+        crate::resident_owner_transfer::Inverse<Option<ResidentStatelessBifTerminal>>,
         crate::resident_owner_transfer::Inverse<Option<ResidentStatelessBifOnceTerminal>>,
     );
     fn prepare(
@@ -90334,28 +90464,52 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (retirement__forward, retirement__inverse) = self.retirement.prepare(scope, lease)?;
-        let (config_fd__forward, config_fd__inverse) = self.config_fd.prepare(scope, lease)?;
-        let (code_atomic_load__forward, code_atomic_load__inverse) =
-            self.code_atomic_load.prepare(scope, lease)?;
-        let (init_notification__forward, init_notification__inverse) =
-            self.init_notification.prepare(scope, lease)?;
-        let (once_terminal__forward, once_terminal__inverse) =
-            self.once_terminal.prepare(scope, lease)?;
+        let (retirement_forward, retirement_inverse) =
+            <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.retirement,
+                scope,
+                lease,
+            )?;
+        let (config_fd_forward, config_fd_inverse) = <Option<
+            selected_config_fd::ConfigFdCallOwner,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.config_fd, scope, lease
+        )?;
+        let (code_atomic_load_forward, code_atomic_load_inverse) = <Option<
+            selected_atomic_load::AtomicLoadCallOwner,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.code_atomic_load,
+            scope,
+            lease,
+        )?;
+        let (init_notification_forward, init_notification_inverse) =
+            <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.init_notification,
+                scope,
+                lease,
+            )?;
+        let (terminal_forward, terminal_inverse) = <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::prepare(&self.terminal, scope, lease)?;
+        let (once_terminal_forward, once_terminal_inverse) = <Option<
+            ResidentStatelessBifOnceTerminal,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.once_terminal, scope, lease
+        )?;
         Ok((
             (
-                retirement__forward,
-                config_fd__forward,
-                code_atomic_load__forward,
-                init_notification__forward,
-                once_terminal__forward,
+                retirement_forward,
+                config_fd_forward,
+                code_atomic_load_forward,
+                init_notification_forward,
+                terminal_forward,
+                once_terminal_forward,
             ),
             (
-                retirement__inverse,
-                config_fd__inverse,
-                code_atomic_load__inverse,
-                init_notification__inverse,
-                once_terminal__inverse,
+                retirement_inverse,
+                config_fd_inverse,
+                code_atomic_load_inverse,
+                init_notification_inverse,
+                terminal_inverse,
+                once_terminal_inverse,
             ),
         ))
     }
@@ -90364,17 +90518,19 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let retirement__storage = <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.retirement, scope, lease)?;
-        let config_fd__storage = <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.config_fd, scope, lease)?;
-        let code_atomic_load__storage = <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.code_atomic_load, scope, lease)?;
-        let init_notification__storage = <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.init_notification, scope, lease)?;
-        let once_terminal__storage = <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.once_terminal, scope, lease)?;
+        let retirement_storage = <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.retirement, scope, lease)?;
+        let config_fd_storage = <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.config_fd, scope, lease)?;
+        let code_atomic_load_storage = <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.code_atomic_load, scope, lease)?;
+        let init_notification_storage = <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.init_notification, scope, lease)?;
+        let terminal_storage = <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.terminal, scope, lease)?;
+        let once_terminal_storage = <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.once_terminal, scope, lease)?;
         Ok((
-            retirement__storage,
-            config_fd__storage,
-            code_atomic_load__storage,
-            init_notification__storage,
-            once_terminal__storage,
+            retirement_storage,
+            config_fd_storage,
+            code_atomic_load_storage,
+            init_notification_storage,
+            terminal_storage,
+            once_terminal_storage,
         ))
     }
     fn validate_restore(
@@ -90390,16 +90546,18 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
         <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::validate_restore(&source.config_fd, scope, lease)?;
         <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::validate_restore(&source.code_atomic_load, scope, lease)?;
         <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::validate_restore(&source.init_notification, scope, lease)?;
+        <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::validate_restore(&source.terminal, scope, lease)?;
         <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::validate_restore(&source.once_terminal, scope, lease)?;
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         let (
-            retirement__storage,
-            config_fd__storage,
-            code_atomic_load__storage,
-            init_notification__storage,
-            once_terminal__storage,
+            retirement_storage,
+            config_fd_storage,
+            code_atomic_load_storage,
+            init_notification_storage,
+            terminal_storage,
+            once_terminal_storage,
         ) = storage;
         let ResidentStatelessBifCohort {
             trace_session_retirement,
@@ -90433,46 +90591,16 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             terminal,
             once_terminal,
         } = self;
-        ResidentStatelessBifCohortOwnerFlight {
-            trace_session_retirement,
-            retirement_incident,
-            retirement: retirement.withdraw(retirement__storage),
-            generation,
-            resume_ip,
-            target,
-            site,
-            destination,
-            fail,
-            tail,
-            owner,
-            arguments,
-            literals_ready,
-            init_get_argument,
-            config_fd: config_fd.withdraw(config_fd__storage),
-            code_atomic_load: code_atomic_load.withdraw(code_atomic_load__storage),
-            system_info_sequential_tracer,
-            system_logger_next,
-            net_kernel_result,
-            compatibility_build,
-            init_notification: init_notification.withdraw(init_notification__storage),
-            runtime_debugger_notify,
-            make_fun3,
-            data_construction,
-            binary_match,
-            erl_debugger_breakpoint,
-            result,
-            exception,
-            terminal,
-            once_terminal: once_terminal.withdraw(once_terminal__storage),
-        }
+        ResidentStatelessBifCohortOwnerFlight { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::withdraw(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::withdraw(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (
-            retirement__storage,
-            config_fd__storage,
-            code_atomic_load__storage,
-            init_notification__storage,
-            once_terminal__storage,
+            retirement_storage,
+            config_fd_storage,
+            code_atomic_load_storage,
+            init_notification_storage,
+            terminal_storage,
+            once_terminal_storage,
         ) = storage;
         let ResidentStatelessBifCohortOwnerFlight {
             trace_session_retirement,
@@ -90506,7 +90634,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             terminal,
             once_terminal,
         } = source;
-        ResidentStatelessBifCohort { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(retirement, retirement__storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd__storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load__storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::restore(init_notification, init_notification__storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal, once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal__storage) }
+        ResidentStatelessBifCohort { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::restore(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::restore(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage) }
     }
 }
 
@@ -90554,25 +90682,34 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (stateless__forward, stateless__inverse) = self.stateless.prepare(scope, lease)?;
-        let (call_holder__forward, call_holder__inverse) =
-            self.call_holder.prepare(scope, lease)?;
-        let (owned_trace_pattern__forward, owned_trace_pattern__inverse) =
-            self.owned_trace_pattern.prepare(scope, lease)?;
-        let (owned_build_recipe__forward, owned_build_recipe__inverse) =
-            self.owned_build_recipe.prepare(scope, lease)?;
+        let (stateless_forward, stateless_inverse) =
+            <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.stateless,
+                scope,
+                lease,
+            )?;
+        let (call_holder_forward, call_holder_inverse) = <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::prepare(&self.call_holder, scope, lease)?;
+        let (owned_trace_pattern_forward, owned_trace_pattern_inverse) = <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::prepare(&self.owned_trace_pattern, scope, lease)?;
+        let (owned_build_recipe_forward, owned_build_recipe_inverse) = <Option<(
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+        )> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.owned_build_recipe,
+            scope,
+            lease,
+        )?;
         Ok((
             (
-                stateless__forward,
-                call_holder__forward,
-                owned_trace_pattern__forward,
-                owned_build_recipe__forward,
+                stateless_forward,
+                call_holder_forward,
+                owned_trace_pattern_forward,
+                owned_build_recipe_forward,
             ),
             (
-                stateless__inverse,
-                call_holder__inverse,
-                owned_trace_pattern__inverse,
-                owned_build_recipe__inverse,
+                stateless_inverse,
+                call_holder_inverse,
+                owned_trace_pattern_inverse,
+                owned_build_recipe_inverse,
             ),
         ))
     }
@@ -90581,15 +90718,15 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let stateless__storage = <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.stateless, scope, lease)?;
-        let call_holder__storage = <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.call_holder, scope, lease)?;
-        let owned_trace_pattern__storage = <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.owned_trace_pattern, scope, lease)?;
-        let owned_build_recipe__storage = <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.owned_build_recipe, scope, lease)?;
+        let stateless_storage = <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.stateless, scope, lease)?;
+        let call_holder_storage = <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.call_holder, scope, lease)?;
+        let owned_trace_pattern_storage = <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.owned_trace_pattern, scope, lease)?;
+        let owned_build_recipe_storage = <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.owned_build_recipe, scope, lease)?;
         Ok((
-            stateless__storage,
-            call_holder__storage,
-            owned_trace_pattern__storage,
-            owned_build_recipe__storage,
+            stateless_storage,
+            call_holder_storage,
+            owned_trace_pattern_storage,
+            owned_build_recipe_storage,
         ))
     }
     fn validate_restore(
@@ -90609,10 +90746,10 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         let (
-            stateless__storage,
-            call_holder__storage,
-            owned_trace_pattern__storage,
-            owned_build_recipe__storage,
+            stateless_storage,
+            call_holder_storage,
+            owned_trace_pattern_storage,
+            owned_build_recipe_storage,
         ) = storage;
         let ResidentTraceRetirement {
             stateless,
@@ -90631,30 +90768,14 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             permission,
             attempt,
         } = self;
-        ResidentTraceRetirementOwnerFlight {
-            stateless: stateless.withdraw(stateless__storage),
-            port_sources,
-            admissions,
-            source,
-            incident,
-            notification,
-            meta_callback,
-            call_routes,
-            call_holder: call_holder.withdraw(call_holder__storage),
-            meta_pattern,
-            meta_tracer,
-            owned_trace_pattern: owned_trace_pattern.withdraw(owned_trace_pattern__storage),
-            owned_build_recipe: owned_build_recipe.withdraw(owned_build_recipe__storage),
-            permission,
-            attempt,
-        }
+        ResidentTraceRetirementOwnerFlight { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(stateless, stateless_storage), port_sources, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::withdraw(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(owned_build_recipe, owned_build_recipe_storage), permission, attempt }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (
-            stateless__storage,
-            call_holder__storage,
-            owned_trace_pattern__storage,
-            owned_build_recipe__storage,
+            stateless_storage,
+            call_holder_storage,
+            owned_trace_pattern_storage,
+            owned_build_recipe_storage,
         ) = storage;
         let ResidentTraceRetirementOwnerFlight {
             stateless,
@@ -90673,7 +90794,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             permission,
             attempt,
         } = source;
-        ResidentTraceRetirement { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(stateless, stateless__storage), port_sources, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::restore(call_holder, call_holder__storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::restore(owned_trace_pattern, owned_trace_pattern__storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(owned_build_recipe, owned_build_recipe__storage), permission, attempt }
+        ResidentTraceRetirement { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(stateless, stateless_storage), port_sources, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::restore(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::restore(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(owned_build_recipe, owned_build_recipe_storage), permission, attempt }
     }
 }
 
@@ -90717,30 +90838,46 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (map_snapshots__forward, map_snapshots__inverse) =
-            self.map_snapshots.prepare(scope, lease)?;
-        let (semantic_pair__forward, semantic_pair__inverse) =
-            self.semantic_pair.prepare(scope, lease)?;
-        let (portable_hash__forward, portable_hash__inverse) =
-            self.portable_hash.prepare(scope, lease)?;
-        let (trace_change__forward, trace_change__inverse) =
-            self.trace_change.prepare(scope, lease)?;
-        let (parked_purpose__forward, parked_purpose__inverse) =
-            self.parked_purpose.prepare(scope, lease)?;
+        let (map_snapshots_forward, map_snapshots_inverse) =
+            <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::prepare(
+                &self.map_snapshots,
+                scope,
+                lease,
+            )?;
+        let (semantic_pair_forward, semantic_pair_inverse) =
+            <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::prepare(
+                &self.semantic_pair,
+                scope,
+                lease,
+            )?;
+        let (portable_hash_forward, portable_hash_inverse) =
+            <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::prepare(
+                &self.portable_hash,
+                scope,
+                lease,
+            )?;
+        let (trace_change_forward, trace_change_inverse) = <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::prepare(&self.trace_change, scope, lease)?;
+        let (parked_purpose_forward, parked_purpose_inverse) = <Option<
+            ResidentYieldingParkedPurpose,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.parked_purpose,
+            scope,
+            lease,
+        )?;
         Ok((
             (
-                map_snapshots__forward,
-                semantic_pair__forward,
-                portable_hash__forward,
-                trace_change__forward,
-                parked_purpose__forward,
+                map_snapshots_forward,
+                semantic_pair_forward,
+                portable_hash_forward,
+                trace_change_forward,
+                parked_purpose_forward,
             ),
             (
-                map_snapshots__inverse,
-                semantic_pair__inverse,
-                portable_hash__inverse,
-                trace_change__inverse,
-                parked_purpose__inverse,
+                map_snapshots_inverse,
+                semantic_pair_inverse,
+                portable_hash_inverse,
+                trace_change_inverse,
+                parked_purpose_inverse,
             ),
         ))
     }
@@ -90749,17 +90886,17 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let map_snapshots__storage = <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::prepare_restore(&source.map_snapshots, scope, lease)?;
-        let semantic_pair__storage = <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantic_pair, scope, lease)?;
-        let portable_hash__storage = <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::prepare_restore(&source.portable_hash, scope, lease)?;
-        let trace_change__storage = <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.trace_change, scope, lease)?;
-        let parked_purpose__storage = <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.parked_purpose, scope, lease)?;
+        let map_snapshots_storage = <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::prepare_restore(&source.map_snapshots, scope, lease)?;
+        let semantic_pair_storage = <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantic_pair, scope, lease)?;
+        let portable_hash_storage = <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::prepare_restore(&source.portable_hash, scope, lease)?;
+        let trace_change_storage = <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.trace_change, scope, lease)?;
+        let parked_purpose_storage = <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.parked_purpose, scope, lease)?;
         Ok((
-            map_snapshots__storage,
-            semantic_pair__storage,
-            portable_hash__storage,
-            trace_change__storage,
-            parked_purpose__storage,
+            map_snapshots_storage,
+            semantic_pair_storage,
+            portable_hash_storage,
+            trace_change_storage,
+            parked_purpose_storage,
         ))
     }
     fn validate_restore(
@@ -90776,11 +90913,11 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         let (
-            map_snapshots__storage,
-            semantic_pair__storage,
-            portable_hash__storage,
-            trace_change__storage,
-            parked_purpose__storage,
+            map_snapshots_storage,
+            semantic_pair_storage,
+            portable_hash_storage,
+            trace_change_storage,
+            parked_purpose_storage,
         ) = storage;
         let ResidentYieldingBif {
             continuation,
@@ -90798,30 +90935,15 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
             parked_purpose,
             _thread_bound,
         } = self;
-        ResidentYieldingBifOwnerFlight {
-            continuation,
-            roots,
-            origin,
-            trace_origin,
-            match_spec_origin,
-            match_spec_diagnostic_origin,
-            map_snapshots: map_snapshots.withdraw(map_snapshots__storage),
-            semantic_pair: semantic_pair.withdraw(semantic_pair__storage),
-            portable_hash: portable_hash.withdraw(portable_hash__storage),
-            trace_change: trace_change.withdraw(trace_change__storage),
-            trace_admission,
-            trace_admission_retry,
-            parked_purpose: parked_purpose.withdraw(parked_purpose__storage),
-            _thread_bound: (),
-        }
+        ResidentYieldingBifOwnerFlight { continuation, roots, origin, trace_origin, match_spec_origin, match_spec_diagnostic_origin, map_snapshots: <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::withdraw(map_snapshots, map_snapshots_storage), semantic_pair: <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::withdraw(semantic_pair, semantic_pair_storage), portable_hash: <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::withdraw(portable_hash, portable_hash_storage), trace_change: <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::withdraw(trace_change, trace_change_storage), trace_admission, trace_admission_retry, parked_purpose: <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::withdraw(parked_purpose, parked_purpose_storage), _thread_bound: () }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (
-            map_snapshots__storage,
-            semantic_pair__storage,
-            portable_hash__storage,
-            trace_change__storage,
-            parked_purpose__storage,
+            map_snapshots_storage,
+            semantic_pair_storage,
+            portable_hash_storage,
+            trace_change_storage,
+            parked_purpose_storage,
         ) = storage;
         let ResidentYieldingBifOwnerFlight {
             continuation,
@@ -90839,7 +90961,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
             parked_purpose,
             _thread_bound,
         } = source;
-        ResidentYieldingBif { continuation, roots, origin, trace_origin, match_spec_origin, match_spec_diagnostic_origin, map_snapshots: <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::restore(map_snapshots, map_snapshots__storage), semantic_pair: <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::restore(semantic_pair, semantic_pair__storage), portable_hash: <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::restore(portable_hash, portable_hash__storage), trace_change: <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::restore(trace_change, trace_change__storage), trace_admission, trace_admission_retry, parked_purpose: <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::restore(parked_purpose, parked_purpose__storage), _thread_bound: core::marker::PhantomData }
+        ResidentYieldingBif { continuation, roots, origin, trace_origin, match_spec_origin, match_spec_diagnostic_origin, map_snapshots: <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::restore(map_snapshots, map_snapshots_storage), semantic_pair: <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::restore(semantic_pair, semantic_pair_storage), portable_hash: <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::restore(portable_hash, portable_hash_storage), trace_change: <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::restore(trace_change, trace_change_storage), trace_admission, trace_admission_retry, parked_purpose: <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::restore(parked_purpose, parked_purpose_storage), _thread_bound: core::marker::PhantomData }
     }
 }
 
@@ -90859,16 +90981,16 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlab
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (slots__forward, slots__inverse) = self.slots.prepare(scope, lease)?;
-        Ok(((slots__forward,), (slots__inverse,)))
+        let (slots_forward, slots_inverse) = <Vec<ResidentYieldingMapSnapshotSlot> as crate::resident_owner_transfer::Custody>::prepare(&self.slots, scope, lease)?;
+        Ok(((slots_forward,), (slots_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let slots__storage = <Vec<ResidentYieldingMapSnapshotSlot> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.slots, scope, lease)?;
-        Ok((slots__storage,))
+        let slots_storage = <Vec<ResidentYieldingMapSnapshotSlot> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.slots, scope, lease)?;
+        Ok((slots_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -90879,23 +91001,20 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlab
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (slots__storage,) = storage;
+        let (slots_storage,) = storage;
         let ResidentYieldingMapSnapshotSlab {
             wrapper_generation,
             slots,
         } = self;
-        ResidentYieldingMapSnapshotSlabOwnerFlight {
-            wrapper_generation,
-            slots: slots.withdraw(slots__storage),
-        }
+        ResidentYieldingMapSnapshotSlabOwnerFlight { wrapper_generation, slots: <Vec<ResidentYieldingMapSnapshotSlot> as crate::resident_owner_transfer::Custody>::withdraw(slots, slots_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (slots__storage,) = storage;
+        let (slots_storage,) = storage;
         let ResidentYieldingMapSnapshotSlabOwnerFlight {
             wrapper_generation,
             slots,
         } = source;
-        ResidentYieldingMapSnapshotSlab { wrapper_generation, slots: <Vec<ResidentYieldingMapSnapshotSlot> as crate::resident_owner_transfer::Custody>::restore(slots, slots__storage) }
+        ResidentYieldingMapSnapshotSlab { wrapper_generation, slots: <Vec<ResidentYieldingMapSnapshotSlot> as crate::resident_owner_transfer::Custody>::restore(slots, slots_storage) }
     }
 }
 
@@ -90928,16 +91047,16 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (semantics__forward, semantics__inverse) = self.semantics.prepare(scope, lease)?;
-        Ok(((semantics__forward,), (semantics__inverse,)))
+        let (semantics_forward, semantics_inverse) = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare(&self.semantics, scope, lease)?;
+        Ok(((semantics_forward,), (semantics_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let semantics__storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantics, scope, lease)?;
-        Ok((semantics__storage,))
+        let semantics_storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantics, scope, lease)?;
+        Ok((semantics_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -90948,7 +91067,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (semantics__storage,) = storage;
+        let (semantics_storage,) = storage;
         let ResidentYieldingMapSnapshotSlot {
             generation,
             map,
@@ -90964,24 +91083,10 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
             ready_has_more,
             postcollection_source_category_ordinal,
         } = self;
-        ResidentYieldingMapSnapshotSlotOwnerFlight {
-            generation,
-            map,
-            direction,
-            role,
-            checkpoint,
-            position,
-            order,
-            semantic_roots,
-            semantic_root_admission,
-            semantics: semantics.withdraw(semantics__storage),
-            ready_entry,
-            ready_has_more,
-            postcollection_source_category_ordinal,
-        }
+        ResidentYieldingMapSnapshotSlotOwnerFlight { generation, map, direction, role, checkpoint, position, order, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(semantics, semantics_storage), ready_entry, ready_has_more, postcollection_source_category_ordinal }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (semantics__storage,) = storage;
+        let (semantics_storage,) = storage;
         let ResidentYieldingMapSnapshotSlotOwnerFlight {
             generation,
             map,
@@ -90997,7 +91102,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingMapSnapshotSlot
             ready_has_more,
             postcollection_source_category_ordinal,
         } = source;
-        ResidentYieldingMapSnapshotSlot { generation, map, direction, role, checkpoint, position, order, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics__storage), ready_entry, ready_has_more, postcollection_source_category_ordinal }
+        ResidentYieldingMapSnapshotSlot { generation, map, direction, role, checkpoint, position, order, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics_storage), ready_entry, ready_has_more, postcollection_source_category_ordinal }
     }
 }
 
@@ -91026,16 +91131,20 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingPortableHash {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (session__forward, session__inverse) = self.session.prepare(scope, lease)?;
-        Ok(((session__forward,), (session__inverse,)))
+        let (session_forward, session_inverse) = <Option<
+            dreamvm_term::RegionSetPortableHashSession,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.session, scope, lease
+        )?;
+        Ok(((session_forward,), (session_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let session__storage = <Option<dreamvm_term::RegionSetPortableHashSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.session, scope, lease)?;
-        Ok((session__storage,))
+        let session_storage = <Option<dreamvm_term::RegionSetPortableHashSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.session, scope, lease)?;
+        Ok((session_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91046,26 +91155,22 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingPortableHash {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (session__storage,) = storage;
+        let (session_storage,) = storage;
         let ResidentYieldingPortableHash {
             identity,
             session,
             semantic_root_admission,
         } = self;
-        ResidentYieldingPortableHashOwnerFlight {
-            identity,
-            session: session.withdraw(session__storage),
-            semantic_root_admission,
-        }
+        ResidentYieldingPortableHashOwnerFlight { identity, session: <Option<dreamvm_term::RegionSetPortableHashSession> as crate::resident_owner_transfer::Custody>::withdraw(session, session_storage), semantic_root_admission }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (session__storage,) = storage;
+        let (session_storage,) = storage;
         let ResidentYieldingPortableHashOwnerFlight {
             identity,
             session,
             semantic_root_admission,
         } = source;
-        ResidentYieldingPortableHash { identity, session: <Option<dreamvm_term::RegionSetPortableHashSession> as crate::resident_owner_transfer::Custody>::restore(session, session__storage), semantic_root_admission }
+        ResidentYieldingPortableHash { identity, session: <Option<dreamvm_term::RegionSetPortableHashSession> as crate::resident_owner_transfer::Custody>::restore(session, session_storage), semantic_root_admission }
     }
 }
 
@@ -91095,16 +91200,16 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingSemanticPair {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (semantics__forward, semantics__inverse) = self.semantics.prepare(scope, lease)?;
-        Ok(((semantics__forward,), (semantics__inverse,)))
+        let (semantics_forward, semantics_inverse) = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare(&self.semantics, scope, lease)?;
+        Ok(((semantics_forward,), (semantics_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let semantics__storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantics, scope, lease)?;
-        Ok((semantics__storage,))
+        let semantics_storage = <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantics, scope, lease)?;
+        Ok((semantics_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91115,7 +91220,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingSemanticPair {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (semantics__storage,) = storage;
+        let (semantics_storage,) = storage;
         let ResidentYieldingSemanticPair {
             identity,
             semantic_roots,
@@ -91124,17 +91229,10 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingSemanticPair {
             postcollection_left_category_ordinal,
             postcollection_right_category_ordinal,
         } = self;
-        ResidentYieldingSemanticPairOwnerFlight {
-            identity,
-            semantic_roots,
-            semantic_root_admission,
-            semantics: semantics.withdraw(semantics__storage),
-            postcollection_left_category_ordinal,
-            postcollection_right_category_ordinal,
-        }
+        ResidentYieldingSemanticPairOwnerFlight { identity, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(semantics, semantics_storage), postcollection_left_category_ordinal, postcollection_right_category_ordinal }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (semantics__storage,) = storage;
+        let (semantics_storage,) = storage;
         let ResidentYieldingSemanticPairOwnerFlight {
             identity,
             semantic_roots,
@@ -91143,7 +91241,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingSemanticPair {
             postcollection_left_category_ordinal,
             postcollection_right_category_ordinal,
         } = source;
-        ResidentYieldingSemanticPair { identity, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics__storage), postcollection_left_category_ordinal, postcollection_right_category_ordinal }
+        ResidentYieldingSemanticPair { identity, semantic_roots, semantic_root_admission, semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(semantics, semantics_storage), postcollection_left_category_ordinal, postcollection_right_category_ordinal }
     }
 }
 
@@ -91165,16 +91263,21 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingTraceChange {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (target__forward, target__inverse) = self.target.prepare(scope, lease)?;
-        Ok(((target__forward,), (target__inverse,)))
+        let (target_forward, target_inverse) =
+            <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare(
+                &self.target,
+                scope,
+                lease,
+            )?;
+        Ok(((target_forward,), (target_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let target__storage = <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(&source.target, scope, lease)?;
-        Ok((target__storage,))
+        let target_storage = <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(&source.target, scope, lease)?;
+        Ok((target_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91189,7 +91292,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingTraceChange {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (target__storage,) = storage;
+        let (target_storage,) = storage;
         let ResidentYieldingTraceChange {
             target,
             returned,
@@ -91197,14 +91300,18 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingTraceChange {
             continuation,
         } = self;
         ResidentYieldingTraceChangeOwnerFlight {
-            target: target.withdraw(target__storage),
+            target:
+                <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::withdraw(
+                    target,
+                    target_storage,
+                ),
             returned,
             unchanged,
             continuation,
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (target__storage,) = storage;
+        let (target_storage,) = storage;
         let ResidentYieldingTraceChangeOwnerFlight {
             target,
             returned,
@@ -91215,7 +91322,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingTraceChange {
             target:
                 <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::restore(
                     target,
-                    target__storage,
+                    target_storage,
                 ),
             returned,
             unchanged,
@@ -91274,21 +91381,28 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceEvaluationHold
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (arguments_source__forward, arguments_source__inverse) =
-            self.arguments_source.prepare(scope, lease)?;
-        let (exact_inputs__forward, exact_inputs__inverse) =
-            self.exact_inputs.prepare(scope, lease)?;
-        let (primitive__forward, primitive__inverse) = self.primitive.prepare(scope, lease)?;
+        let (arguments_source_forward, arguments_source_inverse) =
+            <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.arguments_source,
+                scope,
+                lease,
+            )?;
+        let (exact_inputs_forward, exact_inputs_inverse) = <Option<
+            selected_call_trace::SourceRequest,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.exact_inputs, scope, lease
+        )?;
+        let (primitive_forward, primitive_inverse) = <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::prepare(&self.primitive, scope, lease)?;
         Ok((
             (
-                arguments_source__forward,
-                exact_inputs__forward,
-                primitive__forward,
+                arguments_source_forward,
+                exact_inputs_forward,
+                primitive_forward,
             ),
             (
-                arguments_source__inverse,
-                exact_inputs__inverse,
-                primitive__inverse,
+                arguments_source_inverse,
+                exact_inputs_inverse,
+                primitive_inverse,
             ),
         ))
     }
@@ -91297,13 +91411,13 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceEvaluationHold
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let arguments_source__storage = <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.arguments_source, scope, lease)?;
-        let exact_inputs__storage = <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.exact_inputs, scope, lease)?;
-        let primitive__storage = <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.primitive, scope, lease)?;
+        let arguments_source_storage = <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.arguments_source, scope, lease)?;
+        let exact_inputs_storage = <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.exact_inputs, scope, lease)?;
+        let primitive_storage = <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.primitive, scope, lease)?;
         Ok((
-            arguments_source__storage,
-            exact_inputs__storage,
-            primitive__storage,
+            arguments_source_storage,
+            exact_inputs_storage,
+            primitive_storage,
         ))
     }
     fn validate_restore(
@@ -91317,7 +91431,7 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceEvaluationHold
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (arguments_source__storage, exact_inputs__storage, primitive__storage) = storage;
+        let (arguments_source_storage, exact_inputs_storage, primitive_storage) = storage;
         let SelectedCallTraceEvaluationHolder {
             purpose,
             generation,
@@ -91347,38 +91461,10 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceEvaluationHold
             expression_result,
             primitive,
         } = self;
-        SelectedCallTraceEvaluationHolderOwnerFlight {
-            purpose,
-            generation,
-            resume_ip,
-            provider_generation,
-            tracee,
-            module,
-            function,
-            arity,
-            routes,
-            supports_exception_trace,
-            include_global,
-            tail_call,
-            caller_mfa,
-            process_dump,
-            caller_line,
-            stack_frames,
-            next_route,
-            workspace,
-            pending_emission,
-            meta_callback,
-            meta_probe_accepted,
-            armed_return_trace,
-            arguments_source: arguments_source.withdraw(arguments_source__storage),
-            exact_inputs: exact_inputs.withdraw(exact_inputs__storage),
-            source_cache,
-            expression_result,
-            primitive: primitive.withdraw(primitive__storage),
-        }
+        SelectedCallTraceEvaluationHolderOwnerFlight { purpose, generation, resume_ip, provider_generation, tracee, module, function, arity, routes, supports_exception_trace, include_global, tail_call, caller_mfa, process_dump, caller_line, stack_frames, next_route, workspace, pending_emission, meta_callback, meta_probe_accepted, armed_return_trace, arguments_source: <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::withdraw(arguments_source, arguments_source_storage), exact_inputs: <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::withdraw(exact_inputs, exact_inputs_storage), source_cache, expression_result, primitive: <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::withdraw(primitive, primitive_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (arguments_source__storage, exact_inputs__storage, primitive__storage) = storage;
+        let (arguments_source_storage, exact_inputs_storage, primitive_storage) = storage;
         let SelectedCallTraceEvaluationHolderOwnerFlight {
             purpose,
             generation,
@@ -91408,7 +91494,7 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceEvaluationHold
             expression_result,
             primitive,
         } = source;
-        SelectedCallTraceEvaluationHolder { purpose, generation, resume_ip, provider_generation, tracee, module, function, arity, routes, supports_exception_trace, include_global, tail_call, caller_mfa, process_dump, caller_line, stack_frames, next_route, workspace, pending_emission, meta_callback, meta_probe_accepted, armed_return_trace, arguments_source: <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::restore(arguments_source, arguments_source__storage), exact_inputs: <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::restore(exact_inputs, exact_inputs__storage), source_cache, expression_result, primitive: <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::restore(primitive, primitive__storage) }
+        SelectedCallTraceEvaluationHolder { purpose, generation, resume_ip, provider_generation, tracee, module, function, arity, routes, supports_exception_trace, include_global, tail_call, caller_mfa, process_dump, caller_line, stack_frames, next_route, workspace, pending_emission, meta_callback, meta_probe_accepted, armed_return_trace, arguments_source: <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::restore(arguments_source, arguments_source_storage), exact_inputs: <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::restore(exact_inputs, exact_inputs_storage), source_cache, expression_result, primitive: <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::restore(primitive, primitive_storage) }
     }
 }
 
@@ -91429,16 +91515,16 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceEvaluationOwne
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
-        Ok(((f0__forward,), (f0__inverse,)))
+        let (f0_forward, f0_inverse) = <Vec<SelectedCallTraceEvaluationHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.0, scope, lease)?;
+        Ok(((f0_forward,), (f0_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let f0__storage = <Vec<SelectedCallTraceEvaluationHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.0, scope, lease)?;
-        Ok((f0__storage,))
+        let f0_storage = <Vec<SelectedCallTraceEvaluationHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.0, scope, lease)?;
+        Ok((f0_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91449,14 +91535,14 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceEvaluationOwne
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let SelectedCallTraceEvaluationOwner(f0) = self;
-        SelectedCallTraceEvaluationOwnerOwnerFlight(f0.withdraw(f0__storage))
+        SelectedCallTraceEvaluationOwnerOwnerFlight(<Vec<SelectedCallTraceEvaluationHolder> as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let SelectedCallTraceEvaluationOwnerOwnerFlight(f0) = source;
-        SelectedCallTraceEvaluationOwner(<Vec<SelectedCallTraceEvaluationHolder> as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+        SelectedCallTraceEvaluationOwner(<Vec<SelectedCallTraceEvaluationHolder> as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
     }
 }
 
@@ -91488,11 +91574,21 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTracePrimitive {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (once_plan__forward, once_plan__inverse) = self.once_plan.prepare(scope, lease)?;
-        let (result__forward, result__inverse) = self.result.prepare(scope, lease)?;
+        let (once_plan_forward, once_plan_inverse) =
+            <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.once_plan,
+                scope,
+                lease,
+            )?;
+        let (result_forward, result_inverse) =
+            <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.result,
+                scope,
+                lease,
+            )?;
         Ok((
-            (once_plan__forward, result__forward),
-            (once_plan__inverse, result__inverse),
+            (once_plan_forward, result_forward),
+            (once_plan_inverse, result_inverse),
         ))
     }
     fn prepare_restore(
@@ -91500,9 +91596,9 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTracePrimitive {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let once_plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.once_plan, scope, lease)?;
-        let result__storage = <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.result, scope, lease)?;
-        Ok((once_plan__storage, result__storage))
+        let once_plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.once_plan, scope, lease)?;
+        let result_storage = <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.result, scope, lease)?;
+        Ok((once_plan_storage, result_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91514,7 +91610,7 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTracePrimitive {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (once_plan__storage, result__storage) = storage;
+        let (once_plan_storage, result_storage) = storage;
         let SelectedCallTracePrimitive {
             opcode,
             sources,
@@ -91525,19 +91621,10 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTracePrimitive {
             scalar_result,
             result,
         } = self;
-        SelectedCallTracePrimitiveOwnerFlight {
-            opcode,
-            sources,
-            arguments,
-            next,
-            invoked,
-            once_plan: once_plan.withdraw(once_plan__storage),
-            scalar_result,
-            result: result.withdraw(result__storage),
-        }
+        SelectedCallTracePrimitiveOwnerFlight { opcode, sources, arguments, next, invoked, once_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(once_plan, once_plan_storage), scalar_result, result: <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::withdraw(result, result_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (once_plan__storage, result__storage) = storage;
+        let (once_plan_storage, result_storage) = storage;
         let SelectedCallTracePrimitiveOwnerFlight {
             opcode,
             sources,
@@ -91548,7 +91635,7 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTracePrimitive {
             scalar_result,
             result,
         } = source;
-        SelectedCallTracePrimitive { opcode, sources, arguments, next, invoked, once_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(once_plan, once_plan__storage), scalar_result, result: <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::restore(result, result__storage) }
+        SelectedCallTracePrimitive { opcode, sources, arguments, next, invoked, once_plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(once_plan, once_plan_storage), scalar_result, result: <Option<SelectedCallTraceSource> as crate::resident_owner_transfer::Custody>::restore(result, result_storage) }
     }
 }
 
@@ -91567,16 +91654,19 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceRetirement {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
-        Ok(((f0__forward,), (f0__inverse,)))
+        let (f0_forward, f0_inverse) =
+            <SelectedCallTraceEvaluationOwner as crate::resident_owner_transfer::Custody>::prepare(
+                &self.0, scope, lease,
+            )?;
+        Ok(((f0_forward,), (f0_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let f0__storage = <SelectedCallTraceEvaluationOwner as crate::resident_owner_transfer::Custody>::prepare_restore(&source.0, scope, lease)?;
-        Ok((f0__storage,))
+        let f0_storage = <SelectedCallTraceEvaluationOwner as crate::resident_owner_transfer::Custody>::prepare_restore(&source.0, scope, lease)?;
+        Ok((f0_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91587,17 +91677,20 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceRetirement {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let SelectedCallTraceRetirement(f0) = self;
-        SelectedCallTraceRetirementOwnerFlight(f0.withdraw(f0__storage))
+        SelectedCallTraceRetirementOwnerFlight(
+            <SelectedCallTraceEvaluationOwner as crate::resident_owner_transfer::Custody>::withdraw(
+                f0, f0_storage,
+            ),
+        )
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (f0__storage,) = storage;
+        let (f0_storage,) = storage;
         let SelectedCallTraceRetirementOwnerFlight(f0) = source;
         SelectedCallTraceRetirement(
             <SelectedCallTraceEvaluationOwner as crate::resident_owner_transfer::Custody>::restore(
-                f0,
-                f0__storage,
+                f0, f0_storage,
             ),
         )
     }
@@ -91635,16 +91728,20 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (detach__forward, detach__inverse) = self.detach.prepare(scope, lease)?;
-        Ok(((detach__forward,), (detach__inverse,)))
+        let (detach_forward, detach_inverse) = <Option<
+            dreamvm_process::ResidentSendSourceDetachSession,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.detach, scope, lease
+        )?;
+        Ok(((detach_forward,), (detach_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let detach__storage = <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
-        Ok((detach__storage,))
+        let detach_storage = <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
+        Ok((detach_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91655,7 +91752,7 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let SelectedSendHolder {
             generation,
             resume_ip,
@@ -91666,19 +91763,10 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             badarg_prepared,
             policy,
         } = self;
-        SelectedSendHolderOwnerFlight {
-            generation,
-            resume_ip,
-            site,
-            target,
-            routes,
-            detach: detach.withdraw(detach__storage),
-            badarg_prepared,
-            policy,
-        }
+        SelectedSendHolderOwnerFlight { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), badarg_prepared, policy }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (detach__storage,) = storage;
+        let (detach_storage,) = storage;
         let SelectedSendHolderOwnerFlight {
             generation,
             resume_ip,
@@ -91689,7 +91777,7 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             badarg_prepared,
             policy,
         } = source;
-        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach__storage), badarg_prepared, policy }
+        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), badarg_prepared, policy }
     }
 }
 
@@ -91712,16 +91800,21 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileHold
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (state__forward, state__inverse) = self.state.prepare(scope, lease)?;
-        Ok(((state__forward,), (state__inverse,)))
+        let (state_forward, state_inverse) =
+            <SelectedTracePatternCompileState as crate::resident_owner_transfer::Custody>::prepare(
+                &self.state,
+                scope,
+                lease,
+            )?;
+        Ok(((state_forward,), (state_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let state__storage = <SelectedTracePatternCompileState as crate::resident_owner_transfer::Custody>::prepare_restore(&source.state, scope, lease)?;
-        Ok((state__storage,))
+        let state_storage = <SelectedTracePatternCompileState as crate::resident_owner_transfer::Custody>::prepare_restore(&source.state, scope, lease)?;
+        Ok((state_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91732,7 +91825,7 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileHold
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (state__storage,) = storage;
+        let (state_storage,) = storage;
         let SelectedTracePatternCompileHolder {
             generation,
             resume_ip,
@@ -91740,16 +91833,10 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileHold
             call_cost_paid,
             state,
         } = self;
-        SelectedTracePatternCompileHolderOwnerFlight {
-            generation,
-            resume_ip,
-            plan,
-            call_cost_paid,
-            state: state.withdraw(state__storage),
-        }
+        SelectedTracePatternCompileHolderOwnerFlight { generation, resume_ip, plan, call_cost_paid, state: <SelectedTracePatternCompileState as crate::resident_owner_transfer::Custody>::withdraw(state, state_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (state__storage,) = storage;
+        let (state_storage,) = storage;
         let SelectedTracePatternCompileHolderOwnerFlight {
             generation,
             resume_ip,
@@ -91757,7 +91844,7 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileHold
             call_cost_paid,
             state,
         } = source;
-        SelectedTracePatternCompileHolder { generation, resume_ip, plan, call_cost_paid, state: <SelectedTracePatternCompileState as crate::resident_owner_transfer::Custody>::restore(state, state__storage) }
+        SelectedTracePatternCompileHolder { generation, resume_ip, plan, call_cost_paid, state: <SelectedTracePatternCompileState as crate::resident_owner_transfer::Custody>::restore(state, state_storage) }
     }
 }
 
@@ -91783,11 +91870,11 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileOwne
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (live__forward, live__inverse) = self.live.prepare(scope, lease)?;
-        let (cleanup__forward, cleanup__inverse) = self.cleanup.prepare(scope, lease)?;
+        let (live_forward, live_inverse) = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.live, scope, lease)?;
+        let (cleanup_forward, cleanup_inverse) = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.cleanup, scope, lease)?;
         Ok((
-            (live__forward, cleanup__forward),
-            (live__inverse, cleanup__inverse),
+            (live_forward, cleanup_forward),
+            (live_inverse, cleanup_inverse),
         ))
     }
     fn prepare_restore(
@@ -91795,9 +91882,9 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileOwne
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let live__storage = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.live, scope, lease)?;
-        let cleanup__storage = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.cleanup, scope, lease)?;
-        Ok((live__storage, cleanup__storage))
+        let live_storage = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.live, scope, lease)?;
+        let cleanup_storage = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.cleanup, scope, lease)?;
+        Ok((live_storage, cleanup_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -91809,17 +91896,14 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileOwne
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (live__storage, cleanup__storage) = storage;
+        let (live_storage, cleanup_storage) = storage;
         let SelectedTracePatternCompileOwner { live, cleanup } = self;
-        SelectedTracePatternCompileOwnerOwnerFlight {
-            live: live.withdraw(live__storage),
-            cleanup: cleanup.withdraw(cleanup__storage),
-        }
+        SelectedTracePatternCompileOwnerOwnerFlight { live: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::withdraw(live, live_storage), cleanup: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::withdraw(cleanup, cleanup_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (live__storage, cleanup__storage) = storage;
+        let (live_storage, cleanup_storage) = storage;
         let SelectedTracePatternCompileOwnerOwnerFlight { live, cleanup } = source;
-        SelectedTracePatternCompileOwner { live: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::restore(live, live__storage), cleanup: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::restore(cleanup, cleanup__storage) }
+        SelectedTracePatternCompileOwner { live: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::restore(live, live_storage), cleanup: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::restore(cleanup, cleanup_storage) }
     }
 }
 
@@ -91850,10 +91934,10 @@ impl crate::resident_owner_transfer::Custody for OwnedTracePatternStateRetiremen
     > {
         match self {
             OwnedTracePatternStateRetirement::Holder(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <SelectedTracePatternCompileOwner as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
-                    OwnedTracePatternStateRetirementOwnerForwardStorage::Holder { f0: f0__forward },
-                    OwnedTracePatternStateRetirementOwnerInverseStorage::Holder { f0: f0__inverse },
+                    OwnedTracePatternStateRetirementOwnerForwardStorage::Holder { f0: f0_forward },
+                    OwnedTracePatternStateRetirementOwnerInverseStorage::Holder { f0: f0_inverse },
                 ))
             }
         }
@@ -91865,8 +91949,8 @@ impl crate::resident_owner_transfer::Custody for OwnedTracePatternStateRetiremen
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             OwnedTracePatternStateRetirementOwnerFlight::Holder(f0) => {
-                let f0__storage = <SelectedTracePatternCompileOwner as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(OwnedTracePatternStateRetirementOwnerInverseStorage::Holder { f0: f0__storage })
+                let f0_storage = <SelectedTracePatternCompileOwner as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(OwnedTracePatternStateRetirementOwnerInverseStorage::Holder { f0: f0_storage })
             }
         }
     }
@@ -91884,19 +91968,16 @@ impl crate::resident_owner_transfer::Custody for OwnedTracePatternStateRetiremen
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                OwnedTracePatternStateRetirement::Holder(f0),
-                OwnedTracePatternStateRetirementOwnerForwardStorage::Holder { f0: f0__storage },
-            ) => OwnedTracePatternStateRetirementOwnerFlight::Holder(f0.withdraw(f0__storage)),
-            _ => panic!("custody storage must match its unchanged source stage"),
+            (OwnedTracePatternStateRetirement::Holder(f0), OwnedTracePatternStateRetirementOwnerForwardStorage::Holder { f0: f0_storage }) => {
+                OwnedTracePatternStateRetirementOwnerFlight::Holder(<SelectedTracePatternCompileOwner as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         match (source, storage) {
-            (OwnedTracePatternStateRetirementOwnerFlight::Holder(f0), OwnedTracePatternStateRetirementOwnerInverseStorage::Holder { f0: f0__storage }) => {
-                OwnedTracePatternStateRetirement::Holder(<SelectedTracePatternCompileOwner as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (OwnedTracePatternStateRetirementOwnerFlight::Holder(f0), OwnedTracePatternStateRetirementOwnerInverseStorage::Holder { f0: f0_storage }) => {
+                OwnedTracePatternStateRetirement::Holder(<SelectedTracePatternCompileOwner as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
-            _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
 }
@@ -91994,14 +92075,13 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
     > {
         match self {
             ResidentCodeMutationRetirement::Stateless(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) =
+                    <StatelessRetirement as crate::resident_owner_transfer::Custody>::prepare(
+                        f0, scope, lease,
+                    )?;
                 Ok((
-                    ResidentCodeMutationRetirementOwnerForwardStorage::Stateless {
-                        f0: f0__forward,
-                    },
-                    ResidentCodeMutationRetirementOwnerInverseStorage::Stateless {
-                        f0: f0__inverse,
-                    },
+                    ResidentCodeMutationRetirementOwnerForwardStorage::Stateless { f0: f0_forward },
+                    ResidentCodeMutationRetirementOwnerInverseStorage::Stateless { f0: f0_inverse },
                 ))
             }
             ResidentCodeMutationRetirement::PortSources(_) => Ok((
@@ -92013,13 +92093,16 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
                 ResidentCodeMutationRetirementOwnerInverseStorage::TraceAdmission {},
             )),
             ResidentCodeMutationRetirement::TraceCleanup(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) =
+                    <ResidentTraceRetirement as crate::resident_owner_transfer::Custody>::prepare(
+                        f0, scope, lease,
+                    )?;
                 Ok((
                     ResidentCodeMutationRetirementOwnerForwardStorage::TraceCleanup {
-                        f0: f0__forward,
+                        f0: f0_forward,
                     },
                     ResidentCodeMutationRetirementOwnerInverseStorage::TraceCleanup {
-                        f0: f0__inverse,
+                        f0: f0_inverse,
                     },
                 ))
             }
@@ -92032,13 +92115,13 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
                 ResidentCodeMutationRetirementOwnerInverseStorage::CallTraceRoutes {},
             )),
             ResidentCodeMutationRetirement::CallTraceHolder(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <SelectedCallTraceRetirement as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
                     ResidentCodeMutationRetirementOwnerForwardStorage::CallTraceHolder {
-                        f0: f0__forward,
+                        f0: f0_forward,
                     },
                     ResidentCodeMutationRetirementOwnerInverseStorage::CallTraceHolder {
-                        f0: f0__inverse,
+                        f0: f0_inverse,
                     },
                 ))
             }
@@ -92051,24 +92134,27 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
                 ResidentCodeMutationRetirementOwnerInverseStorage::MetaTracer {},
             )),
             ResidentCodeMutationRetirement::OwnedBuildRecipe(_, f1) => {
-                let (f1__forward, f1__inverse) = f1.prepare(scope, lease)?;
+                let (f1_forward, f1_inverse) =
+                    <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare(
+                        f1, scope, lease,
+                    )?;
                 Ok((
                     ResidentCodeMutationRetirementOwnerForwardStorage::OwnedBuildRecipe {
-                        f1: f1__forward,
+                        f1: f1_forward,
                     },
                     ResidentCodeMutationRetirementOwnerInverseStorage::OwnedBuildRecipe {
-                        f1: f1__inverse,
+                        f1: f1_inverse,
                     },
                 ))
             }
             ResidentCodeMutationRetirement::OwnedTracePatternState(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <OwnedTracePatternStateRetirement as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
                     ResidentCodeMutationRetirementOwnerForwardStorage::OwnedTracePatternState {
-                        f0: f0__forward,
+                        f0: f0_forward,
                     },
                     ResidentCodeMutationRetirementOwnerInverseStorage::OwnedTracePatternState {
-                        f0: f0__inverse,
+                        f0: f0_inverse,
                     },
                 ))
             }
@@ -92097,12 +92183,8 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             ResidentCodeMutationRetirementOwnerFlight::Stateless(f0) => {
-                let f0__storage = <StatelessRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(
-                    ResidentCodeMutationRetirementOwnerInverseStorage::Stateless {
-                        f0: f0__storage,
-                    },
-                )
+                let f0_storage = <StatelessRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentCodeMutationRetirementOwnerInverseStorage::Stateless { f0: f0_storage })
             }
             ResidentCodeMutationRetirementOwnerFlight::PortSources(_) => {
                 Ok(ResidentCodeMutationRetirementOwnerInverseStorage::PortSources {})
@@ -92111,10 +92193,10 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
                 Ok(ResidentCodeMutationRetirementOwnerInverseStorage::TraceAdmission {})
             }
             ResidentCodeMutationRetirementOwnerFlight::TraceCleanup(f0) => {
-                let f0__storage = <ResidentTraceRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                let f0_storage = <ResidentTraceRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
                 Ok(
                     ResidentCodeMutationRetirementOwnerInverseStorage::TraceCleanup {
-                        f0: f0__storage,
+                        f0: f0_storage,
                     },
                 )
             }
@@ -92125,10 +92207,10 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
                 Ok(ResidentCodeMutationRetirementOwnerInverseStorage::CallTraceRoutes {})
             }
             ResidentCodeMutationRetirementOwnerFlight::CallTraceHolder(f0) => {
-                let f0__storage = <SelectedCallTraceRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                let f0_storage = <SelectedCallTraceRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
                 Ok(
                     ResidentCodeMutationRetirementOwnerInverseStorage::CallTraceHolder {
-                        f0: f0__storage,
+                        f0: f0_storage,
                     },
                 )
             }
@@ -92139,18 +92221,18 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
                 Ok(ResidentCodeMutationRetirementOwnerInverseStorage::MetaTracer {})
             }
             ResidentCodeMutationRetirementOwnerFlight::OwnedBuildRecipe(_, f1) => {
-                let f1__storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f1, scope, lease)?;
+                let f1_storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f1, scope, lease)?;
                 Ok(
                     ResidentCodeMutationRetirementOwnerInverseStorage::OwnedBuildRecipe {
-                        f1: f1__storage,
+                        f1: f1_storage,
                     },
                 )
             }
             ResidentCodeMutationRetirementOwnerFlight::OwnedTracePatternState(f0) => {
-                let f0__storage = <OwnedTracePatternStateRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                let f0_storage = <OwnedTracePatternStateRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
                 Ok(
                     ResidentCodeMutationRetirementOwnerInverseStorage::OwnedTracePatternState {
-                        f0: f0__storage,
+                        f0: f0_storage,
                     },
                 )
             }
@@ -92210,86 +92292,58 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ResidentCodeMutationRetirement::Stateless(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::Stateless { f0: f0__storage },
-            ) => ResidentCodeMutationRetirementOwnerFlight::Stateless(f0.withdraw(f0__storage)),
-            (
-                ResidentCodeMutationRetirement::PortSources(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::PortSources {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::PortSources(f0),
-            (
-                ResidentCodeMutationRetirement::TraceAdmission(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::TraceAdmission {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::TraceAdmission(f0),
-            (
-                ResidentCodeMutationRetirement::TraceCleanup(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::TraceCleanup { f0: f0__storage },
-            ) => ResidentCodeMutationRetirementOwnerFlight::TraceCleanup(f0.withdraw(f0__storage)),
-            (
-                ResidentCodeMutationRetirement::MetaCallback(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::MetaCallback {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::MetaCallback(f0),
-            (
-                ResidentCodeMutationRetirement::CallTraceRoutes(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::CallTraceRoutes {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::CallTraceRoutes(f0),
-            (
-                ResidentCodeMutationRetirement::CallTraceHolder(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::CallTraceHolder {
-                    f0: f0__storage,
-                },
-            ) => {
-                ResidentCodeMutationRetirementOwnerFlight::CallTraceHolder(f0.withdraw(f0__storage))
+            (ResidentCodeMutationRetirement::Stateless(f0), ResidentCodeMutationRetirementOwnerForwardStorage::Stateless { f0: f0_storage }) => {
+                ResidentCodeMutationRetirementOwnerFlight::Stateless(<StatelessRetirement as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
             }
-            (
-                ResidentCodeMutationRetirement::MetaPattern(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::MetaPattern {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::MetaPattern(f0),
-            (
-                ResidentCodeMutationRetirement::MetaTracer(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::MetaTracer {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::MetaTracer(f0),
-            (
-                ResidentCodeMutationRetirement::OwnedBuildRecipe(f0, f1),
-                ResidentCodeMutationRetirementOwnerForwardStorage::OwnedBuildRecipe {
-                    f1: f1__storage,
-                },
-            ) => ResidentCodeMutationRetirementOwnerFlight::OwnedBuildRecipe(
-                f0,
-                f1.withdraw(f1__storage),
-            ),
-            (
-                ResidentCodeMutationRetirement::OwnedTracePatternState(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::OwnedTracePatternState {
-                    f0: f0__storage,
-                },
-            ) => ResidentCodeMutationRetirementOwnerFlight::OwnedTracePatternState(
-                f0.withdraw(f0__storage),
-            ),
-            (
-                ResidentCodeMutationRetirement::InitNotification(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::InitNotification {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::InitNotification(f0),
-            (
-                ResidentCodeMutationRetirement::Incident(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::Incident {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::Incident(f0),
-            (
-                ResidentCodeMutationRetirement::Permission(f0),
-                ResidentCodeMutationRetirementOwnerForwardStorage::Permission {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::Permission(f0),
-            (
-                ResidentCodeMutationRetirement::Attempt { attempt, rollback },
-                ResidentCodeMutationRetirementOwnerForwardStorage::Attempt {},
-            ) => ResidentCodeMutationRetirementOwnerFlight::Attempt { attempt, rollback },
+            (ResidentCodeMutationRetirement::PortSources(f0), ResidentCodeMutationRetirementOwnerForwardStorage::PortSources {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::PortSources(f0)
+            }
+            (ResidentCodeMutationRetirement::TraceAdmission(f0), ResidentCodeMutationRetirementOwnerForwardStorage::TraceAdmission {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::TraceAdmission(f0)
+            }
+            (ResidentCodeMutationRetirement::TraceCleanup(f0), ResidentCodeMutationRetirementOwnerForwardStorage::TraceCleanup { f0: f0_storage }) => {
+                ResidentCodeMutationRetirementOwnerFlight::TraceCleanup(<ResidentTraceRetirement as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentCodeMutationRetirement::MetaCallback(f0), ResidentCodeMutationRetirementOwnerForwardStorage::MetaCallback {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::MetaCallback(f0)
+            }
+            (ResidentCodeMutationRetirement::CallTraceRoutes(f0), ResidentCodeMutationRetirementOwnerForwardStorage::CallTraceRoutes {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::CallTraceRoutes(f0)
+            }
+            (ResidentCodeMutationRetirement::CallTraceHolder(f0), ResidentCodeMutationRetirementOwnerForwardStorage::CallTraceHolder { f0: f0_storage }) => {
+                ResidentCodeMutationRetirementOwnerFlight::CallTraceHolder(<SelectedCallTraceRetirement as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentCodeMutationRetirement::MetaPattern(f0), ResidentCodeMutationRetirementOwnerForwardStorage::MetaPattern {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::MetaPattern(f0)
+            }
+            (ResidentCodeMutationRetirement::MetaTracer(f0), ResidentCodeMutationRetirementOwnerForwardStorage::MetaTracer {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::MetaTracer(f0)
+            }
+            (ResidentCodeMutationRetirement::OwnedBuildRecipe(f0, f1), ResidentCodeMutationRetirementOwnerForwardStorage::OwnedBuildRecipe { f1: f1_storage }) => {
+                ResidentCodeMutationRetirementOwnerFlight::OwnedBuildRecipe(f0, <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::withdraw(f1, f1_storage))
+            }
+            (ResidentCodeMutationRetirement::OwnedTracePatternState(f0), ResidentCodeMutationRetirementOwnerForwardStorage::OwnedTracePatternState { f0: f0_storage }) => {
+                ResidentCodeMutationRetirementOwnerFlight::OwnedTracePatternState(<OwnedTracePatternStateRetirement as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentCodeMutationRetirement::InitNotification(f0), ResidentCodeMutationRetirementOwnerForwardStorage::InitNotification {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::InitNotification(f0)
+            }
+            (ResidentCodeMutationRetirement::Incident(f0), ResidentCodeMutationRetirementOwnerForwardStorage::Incident {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::Incident(f0)
+            }
+            (ResidentCodeMutationRetirement::Permission(f0), ResidentCodeMutationRetirementOwnerForwardStorage::Permission {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::Permission(f0)
+            }
+            (ResidentCodeMutationRetirement::Attempt { attempt, rollback }, ResidentCodeMutationRetirementOwnerForwardStorage::Attempt {  }) => {
+                ResidentCodeMutationRetirementOwnerFlight::Attempt { attempt, rollback }
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         match (source, storage) {
-            (ResidentCodeMutationRetirementOwnerFlight::Stateless(f0), ResidentCodeMutationRetirementOwnerInverseStorage::Stateless { f0: f0__storage }) => {
-                ResidentCodeMutationRetirement::Stateless(<StatelessRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentCodeMutationRetirementOwnerFlight::Stateless(f0), ResidentCodeMutationRetirementOwnerInverseStorage::Stateless { f0: f0_storage }) => {
+                ResidentCodeMutationRetirement::Stateless(<StatelessRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentCodeMutationRetirementOwnerFlight::PortSources(f0), ResidentCodeMutationRetirementOwnerInverseStorage::PortSources {  }) => {
                 ResidentCodeMutationRetirement::PortSources(f0)
@@ -92297,8 +92351,8 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             (ResidentCodeMutationRetirementOwnerFlight::TraceAdmission(f0), ResidentCodeMutationRetirementOwnerInverseStorage::TraceAdmission {  }) => {
                 ResidentCodeMutationRetirement::TraceAdmission(f0)
             }
-            (ResidentCodeMutationRetirementOwnerFlight::TraceCleanup(f0), ResidentCodeMutationRetirementOwnerInverseStorage::TraceCleanup { f0: f0__storage }) => {
-                ResidentCodeMutationRetirement::TraceCleanup(<ResidentTraceRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentCodeMutationRetirementOwnerFlight::TraceCleanup(f0), ResidentCodeMutationRetirementOwnerInverseStorage::TraceCleanup { f0: f0_storage }) => {
+                ResidentCodeMutationRetirement::TraceCleanup(<ResidentTraceRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentCodeMutationRetirementOwnerFlight::MetaCallback(f0), ResidentCodeMutationRetirementOwnerInverseStorage::MetaCallback {  }) => {
                 ResidentCodeMutationRetirement::MetaCallback(f0)
@@ -92306,8 +92360,8 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             (ResidentCodeMutationRetirementOwnerFlight::CallTraceRoutes(f0), ResidentCodeMutationRetirementOwnerInverseStorage::CallTraceRoutes {  }) => {
                 ResidentCodeMutationRetirement::CallTraceRoutes(f0)
             }
-            (ResidentCodeMutationRetirementOwnerFlight::CallTraceHolder(f0), ResidentCodeMutationRetirementOwnerInverseStorage::CallTraceHolder { f0: f0__storage }) => {
-                ResidentCodeMutationRetirement::CallTraceHolder(<SelectedCallTraceRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentCodeMutationRetirementOwnerFlight::CallTraceHolder(f0), ResidentCodeMutationRetirementOwnerInverseStorage::CallTraceHolder { f0: f0_storage }) => {
+                ResidentCodeMutationRetirement::CallTraceHolder(<SelectedCallTraceRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentCodeMutationRetirementOwnerFlight::MetaPattern(f0), ResidentCodeMutationRetirementOwnerInverseStorage::MetaPattern {  }) => {
                 ResidentCodeMutationRetirement::MetaPattern(f0)
@@ -92315,11 +92369,11 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
             (ResidentCodeMutationRetirementOwnerFlight::MetaTracer(f0), ResidentCodeMutationRetirementOwnerInverseStorage::MetaTracer {  }) => {
                 ResidentCodeMutationRetirement::MetaTracer(f0)
             }
-            (ResidentCodeMutationRetirementOwnerFlight::OwnedBuildRecipe(f0, f1), ResidentCodeMutationRetirementOwnerInverseStorage::OwnedBuildRecipe { f1: f1__storage }) => {
-                ResidentCodeMutationRetirement::OwnedBuildRecipe(f0, <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::restore(f1, f1__storage))
+            (ResidentCodeMutationRetirementOwnerFlight::OwnedBuildRecipe(f0, f1), ResidentCodeMutationRetirementOwnerInverseStorage::OwnedBuildRecipe { f1: f1_storage }) => {
+                ResidentCodeMutationRetirement::OwnedBuildRecipe(f0, <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::restore(f1, f1_storage))
             }
-            (ResidentCodeMutationRetirementOwnerFlight::OwnedTracePatternState(f0), ResidentCodeMutationRetirementOwnerInverseStorage::OwnedTracePatternState { f0: f0__storage }) => {
-                ResidentCodeMutationRetirement::OwnedTracePatternState(<OwnedTracePatternStateRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentCodeMutationRetirementOwnerFlight::OwnedTracePatternState(f0), ResidentCodeMutationRetirementOwnerInverseStorage::OwnedTracePatternState { f0: f0_storage }) => {
+                ResidentCodeMutationRetirement::OwnedTracePatternState(<OwnedTracePatternStateRetirement as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentCodeMutationRetirementOwnerFlight::InitNotification(f0), ResidentCodeMutationRetirementOwnerInverseStorage::InitNotification {  }) => {
                 ResidentCodeMutationRetirement::InitNotification(f0)
@@ -92843,14 +92897,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 ResidentEtsStageOwnerInverseStorage::AllStart {},
             )),
             ResidentEtsStage::AllBuild { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentEtsStageOwnerForwardStorage::AllBuild {
-                        plan: plan__forward,
-                    },
-                    ResidentEtsStageOwnerInverseStorage::AllBuild {
-                        plan: plan__inverse,
-                    },
+                    ResidentEtsStageOwnerForwardStorage::AllBuild { plan: plan_forward },
+                    ResidentEtsStageOwnerInverseStorage::AllBuild { plan: plan_inverse },
                 ))
             }
             ResidentEtsStage::InfoBuild { .. } => Ok((
@@ -92862,14 +92912,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 ResidentEtsStageOwnerInverseStorage::InfoFixationStart {},
             )),
             ResidentEtsStage::InfoFixation { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentEtsStageOwnerForwardStorage::InfoFixation {
-                        plan: plan__forward,
-                    },
-                    ResidentEtsStageOwnerInverseStorage::InfoFixation {
-                        plan: plan__inverse,
-                    },
+                    ResidentEtsStageOwnerForwardStorage::InfoFixation { plan: plan_forward },
+                    ResidentEtsStageOwnerInverseStorage::InfoFixation { plan: plan_inverse },
                 ))
             }
             ResidentEtsStage::FixationBuild { .. } => Ok((
@@ -92901,14 +92947,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 ResidentEtsStageOwnerInverseStorage::InfoBinaryScan {},
             )),
             ResidentEtsStage::InfoBinaryBuild { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentEtsStageOwnerForwardStorage::InfoBinaryBuild {
-                        plan: plan__forward,
-                    },
-                    ResidentEtsStageOwnerInverseStorage::InfoBinaryBuild {
-                        plan: plan__inverse,
-                    },
+                    ResidentEtsStageOwnerForwardStorage::InfoBinaryBuild { plan: plan_forward },
+                    ResidentEtsStageOwnerInverseStorage::InfoBinaryBuild { plan: plan_inverse },
                 ))
             }
             ResidentEtsStage::NewProjectHeirData { .. } => Ok((
@@ -92924,14 +92966,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 ResidentEtsStageOwnerInverseStorage::NewPrepare {},
             )),
             ResidentEtsStage::NewBuildResult { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentEtsStageOwnerForwardStorage::NewBuildResult {
-                        plan: plan__forward,
-                    },
-                    ResidentEtsStageOwnerInverseStorage::NewBuildResult {
-                        plan: plan__inverse,
-                    },
+                    ResidentEtsStageOwnerForwardStorage::NewBuildResult { plan: plan_forward },
+                    ResidentEtsStageOwnerInverseStorage::NewBuildResult { plan: plan_inverse },
                 ))
             }
             ResidentEtsStage::NewCommit { .. } => Ok((
@@ -92991,13 +93029,13 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 ResidentEtsStageOwnerInverseStorage::PageCompare {},
             )),
             ResidentEtsStage::PageResult { session, .. } => {
-                let (session__forward, session__inverse) = session.prepare(scope, lease)?;
+                let (session_forward, session_inverse) = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare(session, scope, lease)?;
                 Ok((
                     ResidentEtsStageOwnerForwardStorage::PageResult {
-                        session: session__forward,
+                        session: session_forward,
                     },
                     ResidentEtsStageOwnerInverseStorage::PageResult {
-                        session: session__inverse,
+                        session: session_inverse,
                     },
                 ))
             }
@@ -93110,46 +93148,34 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 ResidentEtsStageOwnerInverseStorage::Delete {},
             )),
             ResidentEtsStage::CandidateImport { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentEtsStageOwnerForwardStorage::CandidateImport {
-                        plan: plan__forward,
-                    },
-                    ResidentEtsStageOwnerInverseStorage::CandidateImport {
-                        plan: plan__inverse,
-                    },
+                    ResidentEtsStageOwnerForwardStorage::CandidateImport { plan: plan_forward },
+                    ResidentEtsStageOwnerInverseStorage::CandidateImport { plan: plan_inverse },
                 ))
             }
             ResidentEtsStage::ResultImport { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentEtsStageOwnerForwardStorage::ResultImport {
-                        plan: plan__forward,
-                    },
-                    ResidentEtsStageOwnerInverseStorage::ResultImport {
-                        plan: plan__inverse,
-                    },
+                    ResidentEtsStageOwnerForwardStorage::ResultImport { plan: plan_forward },
+                    ResidentEtsStageOwnerInverseStorage::ResultImport { plan: plan_inverse },
                 ))
             }
             ResidentEtsStage::TakeResultImport { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentEtsStageOwnerForwardStorage::TakeResultImport {
-                        plan: plan__forward,
-                    },
-                    ResidentEtsStageOwnerInverseStorage::TakeResultImport {
-                        plan: plan__inverse,
-                    },
+                    ResidentEtsStageOwnerForwardStorage::TakeResultImport { plan: plan_forward },
+                    ResidentEtsStageOwnerInverseStorage::TakeResultImport { plan: plan_inverse },
                 ))
             }
             ResidentEtsStage::MatchResultPlan { session, .. } => {
-                let (session__forward, session__inverse) = session.prepare(scope, lease)?;
+                let (session_forward, session_inverse) = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare(session, scope, lease)?;
                 Ok((
                     ResidentEtsStageOwnerForwardStorage::MatchResultPlan {
-                        session: session__forward,
+                        session: session_forward,
                     },
                     ResidentEtsStageOwnerInverseStorage::MatchResultPlan {
-                        session: session__inverse,
+                        session: session_inverse,
                     },
                 ))
             }
@@ -93205,10 +93231,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::AllStart {})
             }
             ResidentEtsStageOwnerFlight::AllBuild { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::AllBuild {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::AllBuild { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::InfoBuild { .. } => {
                 Ok(ResidentEtsStageOwnerInverseStorage::InfoBuild {})
@@ -93217,10 +93241,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::InfoFixationStart {})
             }
             ResidentEtsStageOwnerFlight::InfoFixation { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::InfoFixation {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::InfoFixation { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::FixationBuild { .. } => {
                 Ok(ResidentEtsStageOwnerInverseStorage::FixationBuild {})
@@ -93244,10 +93266,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::InfoBinaryScan {})
             }
             ResidentEtsStageOwnerFlight::InfoBinaryBuild { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::InfoBinaryBuild {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::InfoBinaryBuild { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::NewProjectHeirData { .. } => {
                 Ok(ResidentEtsStageOwnerInverseStorage::NewProjectHeirData {})
@@ -93259,10 +93279,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::NewPrepare {})
             }
             ResidentEtsStageOwnerFlight::NewBuildResult { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::NewBuildResult {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::NewBuildResult { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::NewCommit { .. } => {
                 Ok(ResidentEtsStageOwnerInverseStorage::NewCommit {})
@@ -93307,9 +93325,9 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::PageCompare {})
             }
             ResidentEtsStageOwnerFlight::PageResult { session, .. } => {
-                let session__storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
+                let session_storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
                 Ok(ResidentEtsStageOwnerInverseStorage::PageResult {
-                    session: session__storage,
+                    session: session_storage,
                 })
             }
             ResidentEtsStageOwnerFlight::RunNext => {
@@ -93394,27 +93412,21 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::Delete {})
             }
             ResidentEtsStageOwnerFlight::CandidateImport { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::CandidateImport {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::CandidateImport { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::ResultImport { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::ResultImport {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::ResultImport { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::TakeResultImport { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::TakeResultImport {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::TakeResultImport { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::MatchResultPlan { session, .. } => {
-                let session__storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
+                let session_storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
                 Ok(ResidentEtsStageOwnerInverseStorage::MatchResultPlan {
-                    session: session__storage,
+                    session: session_storage,
                 })
             }
             ResidentEtsStageOwnerFlight::InsertNoop => {
@@ -93541,509 +93553,231 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ResidentEtsStage::DeleteObjectValidate { table },
-                ResidentEtsStageOwnerForwardStorage::DeleteObjectValidate {},
-            ) => ResidentEtsStageOwnerFlight::DeleteObjectValidate { table },
-            (
-                ResidentEtsStage::DeleteObjectDetach { table },
-                ResidentEtsStageOwnerForwardStorage::DeleteObjectDetach {},
-            ) => ResidentEtsStageOwnerFlight::DeleteObjectDetach { table },
-            (
-                ResidentEtsStage::ResolveTable,
-                ResidentEtsStageOwnerForwardStorage::ResolveTable {},
-            ) => ResidentEtsStageOwnerFlight::ResolveTable,
-            (
-                ResidentEtsStage::RawStart { table },
-                ResidentEtsStageOwnerForwardStorage::RawStart {},
-            ) => ResidentEtsStageOwnerFlight::RawStart { table },
-            (
-                ResidentEtsStage::RawKeys {
-                    cursor,
-                    ordered,
-                    seen_anchor,
-                    candidate_live,
-                },
-                ResidentEtsStageOwnerForwardStorage::RawKeys {},
-            ) => ResidentEtsStageOwnerFlight::RawKeys {
-                cursor,
-                ordered,
-                seen_anchor,
-                candidate_live,
-            },
-            (
-                ResidentEtsStage::RawLookup {
-                    cursor,
-                    objects,
-                    owned,
-                },
-                ResidentEtsStageOwnerForwardStorage::RawLookup {},
-            ) => ResidentEtsStageOwnerFlight::RawLookup {
-                cursor,
-                objects,
-                owned,
-            },
-            (
-                ResidentEtsStage::SlotLookup {
-                    cursor,
-                    owned,
-                    complete,
-                },
-                ResidentEtsStageOwnerForwardStorage::SlotLookup {},
-            ) => ResidentEtsStageOwnerFlight::SlotLookup {
-                cursor,
-                owned,
-                complete,
-            },
-            (ResidentEtsStage::RawEnd, ResidentEtsStageOwnerForwardStorage::RawEnd {}) => {
+            (ResidentEtsStage::DeleteObjectValidate { table }, ResidentEtsStageOwnerForwardStorage::DeleteObjectValidate {  }) => {
+                ResidentEtsStageOwnerFlight::DeleteObjectValidate { table }
+            }
+            (ResidentEtsStage::DeleteObjectDetach { table }, ResidentEtsStageOwnerForwardStorage::DeleteObjectDetach {  }) => {
+                ResidentEtsStageOwnerFlight::DeleteObjectDetach { table }
+            }
+            (ResidentEtsStage::ResolveTable, ResidentEtsStageOwnerForwardStorage::ResolveTable {  }) => {
+                ResidentEtsStageOwnerFlight::ResolveTable
+            }
+            (ResidentEtsStage::RawStart { table }, ResidentEtsStageOwnerForwardStorage::RawStart {  }) => {
+                ResidentEtsStageOwnerFlight::RawStart { table }
+            }
+            (ResidentEtsStage::RawKeys { cursor, ordered, seen_anchor, candidate_live }, ResidentEtsStageOwnerForwardStorage::RawKeys {  }) => {
+                ResidentEtsStageOwnerFlight::RawKeys { cursor, ordered, seen_anchor, candidate_live }
+            }
+            (ResidentEtsStage::RawLookup { cursor, objects, owned }, ResidentEtsStageOwnerForwardStorage::RawLookup {  }) => {
+                ResidentEtsStageOwnerFlight::RawLookup { cursor, objects, owned }
+            }
+            (ResidentEtsStage::SlotLookup { cursor, owned, complete }, ResidentEtsStageOwnerForwardStorage::SlotLookup {  }) => {
+                ResidentEtsStageOwnerFlight::SlotLookup { cursor, owned, complete }
+            }
+            (ResidentEtsStage::RawEnd, ResidentEtsStageOwnerForwardStorage::RawEnd {  }) => {
                 ResidentEtsStageOwnerFlight::RawEnd
             }
-            (
-                ResidentEtsStage::AllStart { request_identity },
-                ResidentEtsStageOwnerForwardStorage::AllStart {},
-            ) => ResidentEtsStageOwnerFlight::AllStart { request_identity },
-            (
-                ResidentEtsStage::AllBuild {
-                    snapshot,
-                    next,
-                    plan,
-                    replies,
-                },
-                ResidentEtsStageOwnerForwardStorage::AllBuild {
-                    plan: plan__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::AllBuild {
-                snapshot,
-                next,
-                plan: plan.withdraw(plan__storage),
-                replies,
-            },
-            (
-                ResidentEtsStage::InfoBuild { value },
-                ResidentEtsStageOwnerForwardStorage::InfoBuild {},
-            ) => ResidentEtsStageOwnerFlight::InfoBuild { value },
-            (
-                ResidentEtsStage::InfoFixationStart { table, monotonic },
-                ResidentEtsStageOwnerForwardStorage::InfoFixationStart {},
-            ) => ResidentEtsStageOwnerFlight::InfoFixationStart { table, monotonic },
-            (
-                ResidentEtsStage::InfoFixation {
-                    observation,
-                    monotonic,
-                    phase,
-                    plan,
-                },
-                ResidentEtsStageOwnerForwardStorage::InfoFixation {
-                    plan: plan__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::InfoFixation {
-                observation,
-                monotonic,
-                phase,
-                plan: plan.withdraw(plan__storage),
-            },
-            (
-                ResidentEtsStage::FixationBuild {
-                    receipt,
-                    displaced,
-                    ready,
-                },
-                ResidentEtsStageOwnerForwardStorage::FixationBuild {},
-            ) => ResidentEtsStageOwnerFlight::FixationBuild {
-                receipt,
-                displaced,
-                ready,
-            },
-            (
-                ResidentEtsStage::RenameBuild { receipt, value },
-                ResidentEtsStageOwnerForwardStorage::RenameBuild {},
-            ) => ResidentEtsStageOwnerFlight::RenameBuild { receipt, value },
-            (
-                ResidentEtsStage::SetOptions { source, phase },
-                ResidentEtsStageOwnerForwardStorage::SetOptions {},
-            ) => ResidentEtsStageOwnerFlight::SetOptions { source, phase },
-            (
-                ResidentEtsStage::GiveAway {
-                    receipt,
-                    recipient_qualified,
-                },
-                ResidentEtsStageOwnerForwardStorage::GiveAway {},
-            ) => ResidentEtsStageOwnerFlight::GiveAway {
-                receipt,
-                recipient_qualified,
-            },
-            (
-                ResidentEtsStage::SetOptionsBuild { receipt, value },
-                ResidentEtsStageOwnerForwardStorage::SetOptionsBuild {},
-            ) => ResidentEtsStageOwnerFlight::SetOptionsBuild { receipt, value },
-            (
-                ResidentEtsStage::InfoBinaryStart { source },
-                ResidentEtsStageOwnerForwardStorage::InfoBinaryStart {},
-            ) => ResidentEtsStageOwnerFlight::InfoBinaryStart { source },
-            (
-                ResidentEtsStage::InfoBinaryScan {
-                    cursor,
-                    descriptors,
-                    pending,
-                },
-                ResidentEtsStageOwnerForwardStorage::InfoBinaryScan {},
-            ) => ResidentEtsStageOwnerFlight::InfoBinaryScan {
-                cursor,
-                descriptors,
-                pending,
-            },
-            (
-                ResidentEtsStage::InfoBinaryBuild {
-                    descriptors,
-                    next,
-                    plan,
-                },
-                ResidentEtsStageOwnerForwardStorage::InfoBinaryBuild {
-                    plan: plan__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::InfoBinaryBuild {
-                descriptors,
-                next,
-                plan: plan.withdraw(plan__storage),
-            },
-            (
-                ResidentEtsStage::NewProjectHeirData {
-                    option_ordinal,
-                    name,
-                    options,
-                },
-                ResidentEtsStageOwnerForwardStorage::NewProjectHeirData {},
-            ) => ResidentEtsStageOwnerFlight::NewProjectHeirData {
-                option_ordinal,
-                name,
-                options,
-            },
-            (
-                ResidentEtsStage::NewDetachHeirData { name, options },
-                ResidentEtsStageOwnerForwardStorage::NewDetachHeirData {},
-            ) => ResidentEtsStageOwnerFlight::NewDetachHeirData { name, options },
-            (
-                ResidentEtsStage::NewPrepare { name, options },
-                ResidentEtsStageOwnerForwardStorage::NewPrepare {},
-            ) => ResidentEtsStageOwnerFlight::NewPrepare { name, options },
-            (
-                ResidentEtsStage::NewBuildResult { prepared, plan },
-                ResidentEtsStageOwnerForwardStorage::NewBuildResult {
-                    plan: plan__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::NewBuildResult {
-                prepared,
-                plan: plan.withdraw(plan__storage),
-            },
-            (
-                ResidentEtsStage::NewCommit { prepared },
-                ResidentEtsStageOwnerForwardStorage::NewCommit {},
-            ) => ResidentEtsStageOwnerFlight::NewCommit { prepared },
-            (
-                ResidentEtsStage::DeleteTable { receipt },
-                ResidentEtsStageOwnerForwardStorage::DeleteTable {},
-            ) => ResidentEtsStageOwnerFlight::DeleteTable { receipt },
-            (
-                ResidentEtsStage::ClearBuildCount { receipt },
-                ResidentEtsStageOwnerForwardStorage::ClearBuildCount {},
-            ) => ResidentEtsStageOwnerFlight::ClearBuildCount { receipt },
-            (
-                ResidentEtsStage::ClearCommit { receipt },
-                ResidentEtsStageOwnerForwardStorage::ClearCommit {},
-            ) => ResidentEtsStageOwnerFlight::ClearCommit { receipt },
-            (
-                ResidentEtsStage::FoldStart { table },
-                ResidentEtsStageOwnerForwardStorage::FoldStart {},
-            ) => ResidentEtsStageOwnerFlight::FoldStart { table },
-            (
-                ResidentEtsStage::FoldCursor { cursor },
-                ResidentEtsStageOwnerForwardStorage::FoldCursor {},
-            ) => ResidentEtsStageOwnerFlight::FoldCursor { cursor },
-            (
-                ResidentEtsStage::FoldCallback { cursor },
-                ResidentEtsStageOwnerForwardStorage::FoldCallback {},
-            ) => ResidentEtsStageOwnerFlight::FoldCallback { cursor },
-            (
-                ResidentEtsStage::MatchPatternDetach { table },
-                ResidentEtsStageOwnerForwardStorage::MatchPatternDetach {},
-            ) => ResidentEtsStageOwnerFlight::MatchPatternDetach { table },
-            (
-                ResidentEtsStage::MatchPatternCompile { table },
-                ResidentEtsStageOwnerForwardStorage::MatchPatternCompile {},
-            ) => ResidentEtsStageOwnerFlight::MatchPatternCompile { table },
-            (
-                ResidentEtsStage::PageBoundsCompare { table },
-                ResidentEtsStageOwnerForwardStorage::PageBoundsCompare {},
-            ) => ResidentEtsStageOwnerFlight::PageBoundsCompare { table },
-            (
-                ResidentEtsStage::CompiledMatchSpecResult,
-                ResidentEtsStageOwnerForwardStorage::CompiledMatchSpecResult {},
-            ) => ResidentEtsStageOwnerFlight::CompiledMatchSpecResult,
-            (
-                ResidentEtsStage::PageResumeProject { table },
-                ResidentEtsStageOwnerForwardStorage::PageResumeProject {},
-            ) => ResidentEtsStageOwnerFlight::PageResumeProject { table },
-            (
-                ResidentEtsStage::PageRefreshTable,
-                ResidentEtsStageOwnerForwardStorage::PageRefreshTable {},
-            ) => ResidentEtsStageOwnerFlight::PageRefreshTable,
-            (
-                ResidentEtsStage::PageCompare { cursor },
-                ResidentEtsStageOwnerForwardStorage::PageCompare {},
-            ) => ResidentEtsStageOwnerFlight::PageCompare { cursor },
-            (
-                ResidentEtsStage::PageResult {
-                    cursor,
-                    session,
-                    next,
-                },
-                ResidentEtsStageOwnerForwardStorage::PageResult {
-                    session: session__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::PageResult {
-                cursor,
-                session: session.withdraw(session__storage),
-                next,
-            },
-            (ResidentEtsStage::RunNext, ResidentEtsStageOwnerForwardStorage::RunNext {}) => {
+            (ResidentEtsStage::AllStart { request_identity }, ResidentEtsStageOwnerForwardStorage::AllStart {  }) => {
+                ResidentEtsStageOwnerFlight::AllStart { request_identity }
+            }
+            (ResidentEtsStage::AllBuild { snapshot, next, plan, replies }, ResidentEtsStageOwnerForwardStorage::AllBuild { plan: plan_storage }) => {
+                ResidentEtsStageOwnerFlight::AllBuild { snapshot, next, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage), replies }
+            }
+            (ResidentEtsStage::InfoBuild { value }, ResidentEtsStageOwnerForwardStorage::InfoBuild {  }) => {
+                ResidentEtsStageOwnerFlight::InfoBuild { value }
+            }
+            (ResidentEtsStage::InfoFixationStart { table, monotonic }, ResidentEtsStageOwnerForwardStorage::InfoFixationStart {  }) => {
+                ResidentEtsStageOwnerFlight::InfoFixationStart { table, monotonic }
+            }
+            (ResidentEtsStage::InfoFixation { observation, monotonic, phase, plan }, ResidentEtsStageOwnerForwardStorage::InfoFixation { plan: plan_storage }) => {
+                ResidentEtsStageOwnerFlight::InfoFixation { observation, monotonic, phase, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentEtsStage::FixationBuild { receipt, displaced, ready }, ResidentEtsStageOwnerForwardStorage::FixationBuild {  }) => {
+                ResidentEtsStageOwnerFlight::FixationBuild { receipt, displaced, ready }
+            }
+            (ResidentEtsStage::RenameBuild { receipt, value }, ResidentEtsStageOwnerForwardStorage::RenameBuild {  }) => {
+                ResidentEtsStageOwnerFlight::RenameBuild { receipt, value }
+            }
+            (ResidentEtsStage::SetOptions { source, phase }, ResidentEtsStageOwnerForwardStorage::SetOptions {  }) => {
+                ResidentEtsStageOwnerFlight::SetOptions { source, phase }
+            }
+            (ResidentEtsStage::GiveAway { receipt, recipient_qualified }, ResidentEtsStageOwnerForwardStorage::GiveAway {  }) => {
+                ResidentEtsStageOwnerFlight::GiveAway { receipt, recipient_qualified }
+            }
+            (ResidentEtsStage::SetOptionsBuild { receipt, value }, ResidentEtsStageOwnerForwardStorage::SetOptionsBuild {  }) => {
+                ResidentEtsStageOwnerFlight::SetOptionsBuild { receipt, value }
+            }
+            (ResidentEtsStage::InfoBinaryStart { source }, ResidentEtsStageOwnerForwardStorage::InfoBinaryStart {  }) => {
+                ResidentEtsStageOwnerFlight::InfoBinaryStart { source }
+            }
+            (ResidentEtsStage::InfoBinaryScan { cursor, descriptors, pending }, ResidentEtsStageOwnerForwardStorage::InfoBinaryScan {  }) => {
+                ResidentEtsStageOwnerFlight::InfoBinaryScan { cursor, descriptors, pending }
+            }
+            (ResidentEtsStage::InfoBinaryBuild { descriptors, next, plan }, ResidentEtsStageOwnerForwardStorage::InfoBinaryBuild { plan: plan_storage }) => {
+                ResidentEtsStageOwnerFlight::InfoBinaryBuild { descriptors, next, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentEtsStage::NewProjectHeirData { option_ordinal, name, options }, ResidentEtsStageOwnerForwardStorage::NewProjectHeirData {  }) => {
+                ResidentEtsStageOwnerFlight::NewProjectHeirData { option_ordinal, name, options }
+            }
+            (ResidentEtsStage::NewDetachHeirData { name, options }, ResidentEtsStageOwnerForwardStorage::NewDetachHeirData {  }) => {
+                ResidentEtsStageOwnerFlight::NewDetachHeirData { name, options }
+            }
+            (ResidentEtsStage::NewPrepare { name, options }, ResidentEtsStageOwnerForwardStorage::NewPrepare {  }) => {
+                ResidentEtsStageOwnerFlight::NewPrepare { name, options }
+            }
+            (ResidentEtsStage::NewBuildResult { prepared, plan }, ResidentEtsStageOwnerForwardStorage::NewBuildResult { plan: plan_storage }) => {
+                ResidentEtsStageOwnerFlight::NewBuildResult { prepared, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentEtsStage::NewCommit { prepared }, ResidentEtsStageOwnerForwardStorage::NewCommit {  }) => {
+                ResidentEtsStageOwnerFlight::NewCommit { prepared }
+            }
+            (ResidentEtsStage::DeleteTable { receipt }, ResidentEtsStageOwnerForwardStorage::DeleteTable {  }) => {
+                ResidentEtsStageOwnerFlight::DeleteTable { receipt }
+            }
+            (ResidentEtsStage::ClearBuildCount { receipt }, ResidentEtsStageOwnerForwardStorage::ClearBuildCount {  }) => {
+                ResidentEtsStageOwnerFlight::ClearBuildCount { receipt }
+            }
+            (ResidentEtsStage::ClearCommit { receipt }, ResidentEtsStageOwnerForwardStorage::ClearCommit {  }) => {
+                ResidentEtsStageOwnerFlight::ClearCommit { receipt }
+            }
+            (ResidentEtsStage::FoldStart { table }, ResidentEtsStageOwnerForwardStorage::FoldStart {  }) => {
+                ResidentEtsStageOwnerFlight::FoldStart { table }
+            }
+            (ResidentEtsStage::FoldCursor { cursor }, ResidentEtsStageOwnerForwardStorage::FoldCursor {  }) => {
+                ResidentEtsStageOwnerFlight::FoldCursor { cursor }
+            }
+            (ResidentEtsStage::FoldCallback { cursor }, ResidentEtsStageOwnerForwardStorage::FoldCallback {  }) => {
+                ResidentEtsStageOwnerFlight::FoldCallback { cursor }
+            }
+            (ResidentEtsStage::MatchPatternDetach { table }, ResidentEtsStageOwnerForwardStorage::MatchPatternDetach {  }) => {
+                ResidentEtsStageOwnerFlight::MatchPatternDetach { table }
+            }
+            (ResidentEtsStage::MatchPatternCompile { table }, ResidentEtsStageOwnerForwardStorage::MatchPatternCompile {  }) => {
+                ResidentEtsStageOwnerFlight::MatchPatternCompile { table }
+            }
+            (ResidentEtsStage::PageBoundsCompare { table }, ResidentEtsStageOwnerForwardStorage::PageBoundsCompare {  }) => {
+                ResidentEtsStageOwnerFlight::PageBoundsCompare { table }
+            }
+            (ResidentEtsStage::CompiledMatchSpecResult, ResidentEtsStageOwnerForwardStorage::CompiledMatchSpecResult {  }) => {
+                ResidentEtsStageOwnerFlight::CompiledMatchSpecResult
+            }
+            (ResidentEtsStage::PageResumeProject { table }, ResidentEtsStageOwnerForwardStorage::PageResumeProject {  }) => {
+                ResidentEtsStageOwnerFlight::PageResumeProject { table }
+            }
+            (ResidentEtsStage::PageRefreshTable, ResidentEtsStageOwnerForwardStorage::PageRefreshTable {  }) => {
+                ResidentEtsStageOwnerFlight::PageRefreshTable
+            }
+            (ResidentEtsStage::PageCompare { cursor }, ResidentEtsStageOwnerForwardStorage::PageCompare {  }) => {
+                ResidentEtsStageOwnerFlight::PageCompare { cursor }
+            }
+            (ResidentEtsStage::PageResult { cursor, session, next }, ResidentEtsStageOwnerForwardStorage::PageResult { session: session_storage }) => {
+                ResidentEtsStageOwnerFlight::PageResult { cursor, session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::withdraw(session, session_storage), next }
+            }
+            (ResidentEtsStage::RunNext, ResidentEtsStageOwnerForwardStorage::RunNext {  }) => {
                 ResidentEtsStageOwnerFlight::RunNext
             }
-            (
-                ResidentEtsStage::RunCandidateDetach,
-                ResidentEtsStageOwnerForwardStorage::RunCandidateDetach {},
-            ) => ResidentEtsStageOwnerFlight::RunCandidateDetach,
-            (
-                ResidentEtsStage::RunCallback,
-                ResidentEtsStageOwnerForwardStorage::RunCallback {},
-            ) => ResidentEtsStageOwnerFlight::RunCallback,
-            (
-                ResidentEtsStage::RunAttachNext,
-                ResidentEtsStageOwnerForwardStorage::RunAttachNext {},
-            ) => ResidentEtsStageOwnerFlight::RunAttachNext,
-            (
-                ResidentEtsStage::RunAttachBuild,
-                ResidentEtsStageOwnerForwardStorage::RunAttachBuild {},
-            ) => ResidentEtsStageOwnerFlight::RunAttachBuild,
-            (
-                ResidentEtsStage::SelectDeleteDrive,
-                ResidentEtsStageOwnerForwardStorage::SelectDeleteDrive {},
-            ) => ResidentEtsStageOwnerFlight::SelectDeleteDrive,
-            (
-                ResidentEtsStage::SelectDeleteCount,
-                ResidentEtsStageOwnerForwardStorage::SelectDeleteCount {},
-            ) => ResidentEtsStageOwnerFlight::SelectDeleteCount,
-            (
-                ResidentEtsStage::SelectCountResult { cursor },
-                ResidentEtsStageOwnerForwardStorage::SelectCountResult {},
-            ) => ResidentEtsStageOwnerFlight::SelectCountResult { cursor },
-            (ResidentEtsStage::Hash { table }, ResidentEtsStageOwnerForwardStorage::Hash {}) => {
+            (ResidentEtsStage::RunCandidateDetach, ResidentEtsStageOwnerForwardStorage::RunCandidateDetach {  }) => {
+                ResidentEtsStageOwnerFlight::RunCandidateDetach
+            }
+            (ResidentEtsStage::RunCallback, ResidentEtsStageOwnerForwardStorage::RunCallback {  }) => {
+                ResidentEtsStageOwnerFlight::RunCallback
+            }
+            (ResidentEtsStage::RunAttachNext, ResidentEtsStageOwnerForwardStorage::RunAttachNext {  }) => {
+                ResidentEtsStageOwnerFlight::RunAttachNext
+            }
+            (ResidentEtsStage::RunAttachBuild, ResidentEtsStageOwnerForwardStorage::RunAttachBuild {  }) => {
+                ResidentEtsStageOwnerFlight::RunAttachBuild
+            }
+            (ResidentEtsStage::SelectDeleteDrive, ResidentEtsStageOwnerForwardStorage::SelectDeleteDrive {  }) => {
+                ResidentEtsStageOwnerFlight::SelectDeleteDrive
+            }
+            (ResidentEtsStage::SelectDeleteCount, ResidentEtsStageOwnerForwardStorage::SelectDeleteCount {  }) => {
+                ResidentEtsStageOwnerFlight::SelectDeleteCount
+            }
+            (ResidentEtsStage::SelectCountResult { cursor }, ResidentEtsStageOwnerForwardStorage::SelectCountResult {  }) => {
+                ResidentEtsStageOwnerFlight::SelectCountResult { cursor }
+            }
+            (ResidentEtsStage::Hash { table }, ResidentEtsStageOwnerForwardStorage::Hash {  }) => {
                 ResidentEtsStageOwnerFlight::Hash { table }
             }
-            (
-                ResidentEtsStage::HashCandidates {
-                    table,
-                    route,
-                    candidate,
-                    collision_insertion,
-                },
-                ResidentEtsStageOwnerForwardStorage::HashCandidates {},
-            ) => ResidentEtsStageOwnerFlight::HashCandidates {
-                table,
-                route,
-                candidate,
-                collision_insertion,
-            },
-            (
-                ResidentEtsStage::OrderedCandidates { table, step },
-                ResidentEtsStageOwnerForwardStorage::OrderedCandidates {},
-            ) => ResidentEtsStageOwnerFlight::OrderedCandidates { table, step },
-            (
-                ResidentEtsStage::SelectedHash { table, selected },
-                ResidentEtsStageOwnerForwardStorage::SelectedHash {},
-            ) => ResidentEtsStageOwnerFlight::SelectedHash { table, selected },
-            (
-                ResidentEtsStage::SelectedOrdered { table, selected },
-                ResidentEtsStageOwnerForwardStorage::SelectedOrdered {},
-            ) => ResidentEtsStageOwnerFlight::SelectedOrdered { table, selected },
-            (
-                ResidentEtsStage::ProjectInsertKey { table },
-                ResidentEtsStageOwnerForwardStorage::ProjectInsertKey {},
-            ) => ResidentEtsStageOwnerFlight::ProjectInsertKey { table },
-            (
-                ResidentEtsStage::LookupHash { cursor, owned },
-                ResidentEtsStageOwnerForwardStorage::LookupHash {},
-            ) => ResidentEtsStageOwnerFlight::LookupHash { cursor, owned },
-            (
-                ResidentEtsStage::LookupOrdered { cursor, owned },
-                ResidentEtsStageOwnerForwardStorage::LookupOrdered {},
-            ) => ResidentEtsStageOwnerFlight::LookupOrdered { cursor, owned },
-            (
-                ResidentEtsStage::TakeHash {
-                    cursor,
-                    owned,
-                    route,
-                },
-                ResidentEtsStageOwnerForwardStorage::TakeHash {},
-            ) => ResidentEtsStageOwnerFlight::TakeHash {
-                cursor,
-                owned,
-                route,
-            },
-            (
-                ResidentEtsStage::TakeOrdered {
-                    cursor,
-                    owned,
-                    route,
-                },
-                ResidentEtsStageOwnerForwardStorage::TakeOrdered {},
-            ) => ResidentEtsStageOwnerFlight::TakeOrdered {
-                cursor,
-                owned,
-                route,
-            },
-            (
-                ResidentEtsStage::LookupElementHash {
-                    cursor,
-                    owned,
-                    pending,
-                    remaining,
-                    bag,
-                },
-                ResidentEtsStageOwnerForwardStorage::LookupElementHash {},
-            ) => ResidentEtsStageOwnerFlight::LookupElementHash {
-                cursor,
-                owned,
-                pending,
-                remaining,
-                bag,
-            },
-            (
-                ResidentEtsStage::LookupElementOrdered {
-                    cursor,
-                    owned,
-                    pending,
-                    remaining,
-                    bag,
-                },
-                ResidentEtsStageOwnerForwardStorage::LookupElementOrdered {},
-            ) => ResidentEtsStageOwnerFlight::LookupElementOrdered {
-                cursor,
-                owned,
-                pending,
-                remaining,
-                bag,
-            },
-            (
-                ResidentEtsStage::BagObjects {
-                    table,
-                    selected,
-                    cursor,
-                    objects,
-                },
-                ResidentEtsStageOwnerForwardStorage::BagObjects {},
-            ) => ResidentEtsStageOwnerFlight::BagObjects {
-                table,
-                selected,
-                cursor,
-                objects,
-            },
-            (
-                ResidentEtsStage::BagCandidates {
-                    table,
-                    selected,
-                    objects,
-                    candidate,
-                },
-                ResidentEtsStageOwnerForwardStorage::BagCandidates {},
-            ) => ResidentEtsStageOwnerFlight::BagCandidates {
-                table,
-                selected,
-                objects,
-                candidate,
-            },
-            (
-                ResidentEtsStage::Missing { _retained_table },
-                ResidentEtsStageOwnerForwardStorage::Missing {},
-            ) => ResidentEtsStageOwnerFlight::Missing { _retained_table },
-            (
-                ResidentEtsStage::MissingHashInsert {
-                    table,
-                    route,
-                    collision_insertion,
-                },
-                ResidentEtsStageOwnerForwardStorage::MissingHashInsert {},
-            ) => ResidentEtsStageOwnerFlight::MissingHashInsert {
-                table,
-                route,
-                collision_insertion,
-            },
-            (
-                ResidentEtsStage::MissingOrderedInsert { table, step },
-                ResidentEtsStageOwnerForwardStorage::MissingOrderedInsert {},
-            ) => ResidentEtsStageOwnerFlight::MissingOrderedInsert { table, step },
-            (
-                ResidentEtsStage::InsertSources { route, key, object },
-                ResidentEtsStageOwnerForwardStorage::InsertSources {},
-            ) => ResidentEtsStageOwnerFlight::InsertSources { route, key, object },
-            (
-                ResidentEtsStage::Delete { route },
-                ResidentEtsStageOwnerForwardStorage::Delete {},
-            ) => ResidentEtsStageOwnerFlight::Delete { route },
-            (
-                ResidentEtsStage::CandidateImport {
-                    continuation,
-                    owned,
-                    plan,
-                },
-                ResidentEtsStageOwnerForwardStorage::CandidateImport {
-                    plan: plan__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::CandidateImport {
-                continuation,
-                owned,
-                plan: plan.withdraw(plan__storage),
-            },
-            (
-                ResidentEtsStage::ResultImport { owned, plan },
-                ResidentEtsStageOwnerForwardStorage::ResultImport {
-                    plan: plan__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::ResultImport {
-                owned,
-                plan: plan.withdraw(plan__storage),
-            },
-            (
-                ResidentEtsStage::TakeResultImport { owned, plan, route },
-                ResidentEtsStageOwnerForwardStorage::TakeResultImport {
-                    plan: plan__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::TakeResultImport {
-                owned,
-                plan: plan.withdraw(plan__storage),
-                route,
-            },
-            (
-                ResidentEtsStage::MatchResultPlan { session, next },
-                ResidentEtsStageOwnerForwardStorage::MatchResultPlan {
-                    session: session__storage,
-                },
-            ) => ResidentEtsStageOwnerFlight::MatchResultPlan {
-                session: session.withdraw(session__storage),
-                next,
-            },
-            (ResidentEtsStage::InsertNoop, ResidentEtsStageOwnerForwardStorage::InsertNoop {}) => {
+            (ResidentEtsStage::HashCandidates { table, route, candidate, collision_insertion }, ResidentEtsStageOwnerForwardStorage::HashCandidates {  }) => {
+                ResidentEtsStageOwnerFlight::HashCandidates { table, route, candidate, collision_insertion }
+            }
+            (ResidentEtsStage::OrderedCandidates { table, step }, ResidentEtsStageOwnerForwardStorage::OrderedCandidates {  }) => {
+                ResidentEtsStageOwnerFlight::OrderedCandidates { table, step }
+            }
+            (ResidentEtsStage::SelectedHash { table, selected }, ResidentEtsStageOwnerForwardStorage::SelectedHash {  }) => {
+                ResidentEtsStageOwnerFlight::SelectedHash { table, selected }
+            }
+            (ResidentEtsStage::SelectedOrdered { table, selected }, ResidentEtsStageOwnerForwardStorage::SelectedOrdered {  }) => {
+                ResidentEtsStageOwnerFlight::SelectedOrdered { table, selected }
+            }
+            (ResidentEtsStage::ProjectInsertKey { table }, ResidentEtsStageOwnerForwardStorage::ProjectInsertKey {  }) => {
+                ResidentEtsStageOwnerFlight::ProjectInsertKey { table }
+            }
+            (ResidentEtsStage::LookupHash { cursor, owned }, ResidentEtsStageOwnerForwardStorage::LookupHash {  }) => {
+                ResidentEtsStageOwnerFlight::LookupHash { cursor, owned }
+            }
+            (ResidentEtsStage::LookupOrdered { cursor, owned }, ResidentEtsStageOwnerForwardStorage::LookupOrdered {  }) => {
+                ResidentEtsStageOwnerFlight::LookupOrdered { cursor, owned }
+            }
+            (ResidentEtsStage::TakeHash { cursor, owned, route }, ResidentEtsStageOwnerForwardStorage::TakeHash {  }) => {
+                ResidentEtsStageOwnerFlight::TakeHash { cursor, owned, route }
+            }
+            (ResidentEtsStage::TakeOrdered { cursor, owned, route }, ResidentEtsStageOwnerForwardStorage::TakeOrdered {  }) => {
+                ResidentEtsStageOwnerFlight::TakeOrdered { cursor, owned, route }
+            }
+            (ResidentEtsStage::LookupElementHash { cursor, owned, pending, remaining, bag }, ResidentEtsStageOwnerForwardStorage::LookupElementHash {  }) => {
+                ResidentEtsStageOwnerFlight::LookupElementHash { cursor, owned, pending, remaining, bag }
+            }
+            (ResidentEtsStage::LookupElementOrdered { cursor, owned, pending, remaining, bag }, ResidentEtsStageOwnerForwardStorage::LookupElementOrdered {  }) => {
+                ResidentEtsStageOwnerFlight::LookupElementOrdered { cursor, owned, pending, remaining, bag }
+            }
+            (ResidentEtsStage::BagObjects { table, selected, cursor, objects }, ResidentEtsStageOwnerForwardStorage::BagObjects {  }) => {
+                ResidentEtsStageOwnerFlight::BagObjects { table, selected, cursor, objects }
+            }
+            (ResidentEtsStage::BagCandidates { table, selected, objects, candidate }, ResidentEtsStageOwnerForwardStorage::BagCandidates {  }) => {
+                ResidentEtsStageOwnerFlight::BagCandidates { table, selected, objects, candidate }
+            }
+            (ResidentEtsStage::Missing { _retained_table }, ResidentEtsStageOwnerForwardStorage::Missing {  }) => {
+                ResidentEtsStageOwnerFlight::Missing { _retained_table }
+            }
+            (ResidentEtsStage::MissingHashInsert { table, route, collision_insertion }, ResidentEtsStageOwnerForwardStorage::MissingHashInsert {  }) => {
+                ResidentEtsStageOwnerFlight::MissingHashInsert { table, route, collision_insertion }
+            }
+            (ResidentEtsStage::MissingOrderedInsert { table, step }, ResidentEtsStageOwnerForwardStorage::MissingOrderedInsert {  }) => {
+                ResidentEtsStageOwnerFlight::MissingOrderedInsert { table, step }
+            }
+            (ResidentEtsStage::InsertSources { route, key, object }, ResidentEtsStageOwnerForwardStorage::InsertSources {  }) => {
+                ResidentEtsStageOwnerFlight::InsertSources { route, key, object }
+            }
+            (ResidentEtsStage::Delete { route }, ResidentEtsStageOwnerForwardStorage::Delete {  }) => {
+                ResidentEtsStageOwnerFlight::Delete { route }
+            }
+            (ResidentEtsStage::CandidateImport { continuation, owned, plan }, ResidentEtsStageOwnerForwardStorage::CandidateImport { plan: plan_storage }) => {
+                ResidentEtsStageOwnerFlight::CandidateImport { continuation, owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentEtsStage::ResultImport { owned, plan }, ResidentEtsStageOwnerForwardStorage::ResultImport { plan: plan_storage }) => {
+                ResidentEtsStageOwnerFlight::ResultImport { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentEtsStage::TakeResultImport { owned, plan, route }, ResidentEtsStageOwnerForwardStorage::TakeResultImport { plan: plan_storage }) => {
+                ResidentEtsStageOwnerFlight::TakeResultImport { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage), route }
+            }
+            (ResidentEtsStage::MatchResultPlan { session, next }, ResidentEtsStageOwnerForwardStorage::MatchResultPlan { session: session_storage }) => {
+                ResidentEtsStageOwnerFlight::MatchResultPlan { session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::withdraw(session, session_storage), next }
+            }
+            (ResidentEtsStage::InsertNoop, ResidentEtsStageOwnerForwardStorage::InsertNoop {  }) => {
                 ResidentEtsStageOwnerFlight::InsertNoop
             }
-            (ResidentEtsStage::Ready, ResidentEtsStageOwnerForwardStorage::Ready {}) => {
+            (ResidentEtsStage::Ready, ResidentEtsStageOwnerForwardStorage::Ready {  }) => {
                 ResidentEtsStageOwnerFlight::Ready
             }
-            (ResidentEtsStage::Badarg, ResidentEtsStageOwnerForwardStorage::Badarg {}) => {
+            (ResidentEtsStage::Badarg, ResidentEtsStageOwnerForwardStorage::Badarg {  }) => {
                 ResidentEtsStageOwnerFlight::Badarg
             }
-            (
-                ResidentEtsStage::SystemLimit,
-                ResidentEtsStageOwnerForwardStorage::SystemLimit {},
-            ) => ResidentEtsStageOwnerFlight::SystemLimit,
+            (ResidentEtsStage::SystemLimit, ResidentEtsStageOwnerForwardStorage::SystemLimit {  }) => {
+                ResidentEtsStageOwnerFlight::SystemLimit
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -94076,8 +93810,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
             (ResidentEtsStageOwnerFlight::AllStart { request_identity }, ResidentEtsStageOwnerInverseStorage::AllStart {  }) => {
                 ResidentEtsStage::AllStart { request_identity }
             }
-            (ResidentEtsStageOwnerFlight::AllBuild { snapshot, next, plan, replies }, ResidentEtsStageOwnerInverseStorage::AllBuild { plan: plan__storage }) => {
-                ResidentEtsStage::AllBuild { snapshot, next, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage), replies }
+            (ResidentEtsStageOwnerFlight::AllBuild { snapshot, next, plan, replies }, ResidentEtsStageOwnerInverseStorage::AllBuild { plan: plan_storage }) => {
+                ResidentEtsStage::AllBuild { snapshot, next, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage), replies }
             }
             (ResidentEtsStageOwnerFlight::InfoBuild { value }, ResidentEtsStageOwnerInverseStorage::InfoBuild {  }) => {
                 ResidentEtsStage::InfoBuild { value }
@@ -94085,8 +93819,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
             (ResidentEtsStageOwnerFlight::InfoFixationStart { table, monotonic }, ResidentEtsStageOwnerInverseStorage::InfoFixationStart {  }) => {
                 ResidentEtsStage::InfoFixationStart { table, monotonic }
             }
-            (ResidentEtsStageOwnerFlight::InfoFixation { observation, monotonic, phase, plan }, ResidentEtsStageOwnerInverseStorage::InfoFixation { plan: plan__storage }) => {
-                ResidentEtsStage::InfoFixation { observation, monotonic, phase, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            (ResidentEtsStageOwnerFlight::InfoFixation { observation, monotonic, phase, plan }, ResidentEtsStageOwnerInverseStorage::InfoFixation { plan: plan_storage }) => {
+                ResidentEtsStage::InfoFixation { observation, monotonic, phase, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
             }
             (ResidentEtsStageOwnerFlight::FixationBuild { receipt, displaced, ready }, ResidentEtsStageOwnerInverseStorage::FixationBuild {  }) => {
                 ResidentEtsStage::FixationBuild { receipt, displaced, ready }
@@ -94109,8 +93843,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
             (ResidentEtsStageOwnerFlight::InfoBinaryScan { cursor, descriptors, pending }, ResidentEtsStageOwnerInverseStorage::InfoBinaryScan {  }) => {
                 ResidentEtsStage::InfoBinaryScan { cursor, descriptors, pending }
             }
-            (ResidentEtsStageOwnerFlight::InfoBinaryBuild { descriptors, next, plan }, ResidentEtsStageOwnerInverseStorage::InfoBinaryBuild { plan: plan__storage }) => {
-                ResidentEtsStage::InfoBinaryBuild { descriptors, next, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            (ResidentEtsStageOwnerFlight::InfoBinaryBuild { descriptors, next, plan }, ResidentEtsStageOwnerInverseStorage::InfoBinaryBuild { plan: plan_storage }) => {
+                ResidentEtsStage::InfoBinaryBuild { descriptors, next, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
             }
             (ResidentEtsStageOwnerFlight::NewProjectHeirData { option_ordinal, name, options }, ResidentEtsStageOwnerInverseStorage::NewProjectHeirData {  }) => {
                 ResidentEtsStage::NewProjectHeirData { option_ordinal, name, options }
@@ -94121,8 +93855,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
             (ResidentEtsStageOwnerFlight::NewPrepare { name, options }, ResidentEtsStageOwnerInverseStorage::NewPrepare {  }) => {
                 ResidentEtsStage::NewPrepare { name, options }
             }
-            (ResidentEtsStageOwnerFlight::NewBuildResult { prepared, plan }, ResidentEtsStageOwnerInverseStorage::NewBuildResult { plan: plan__storage }) => {
-                ResidentEtsStage::NewBuildResult { prepared, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            (ResidentEtsStageOwnerFlight::NewBuildResult { prepared, plan }, ResidentEtsStageOwnerInverseStorage::NewBuildResult { plan: plan_storage }) => {
+                ResidentEtsStage::NewBuildResult { prepared, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
             }
             (ResidentEtsStageOwnerFlight::NewCommit { prepared }, ResidentEtsStageOwnerInverseStorage::NewCommit {  }) => {
                 ResidentEtsStage::NewCommit { prepared }
@@ -94166,8 +93900,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
             (ResidentEtsStageOwnerFlight::PageCompare { cursor }, ResidentEtsStageOwnerInverseStorage::PageCompare {  }) => {
                 ResidentEtsStage::PageCompare { cursor }
             }
-            (ResidentEtsStageOwnerFlight::PageResult { cursor, session, next }, ResidentEtsStageOwnerInverseStorage::PageResult { session: session__storage }) => {
-                ResidentEtsStage::PageResult { cursor, session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(session, session__storage), next }
+            (ResidentEtsStageOwnerFlight::PageResult { cursor, session, next }, ResidentEtsStageOwnerInverseStorage::PageResult { session: session_storage }) => {
+                ResidentEtsStage::PageResult { cursor, session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(session, session_storage), next }
             }
             (ResidentEtsStageOwnerFlight::RunNext, ResidentEtsStageOwnerInverseStorage::RunNext {  }) => {
                 ResidentEtsStage::RunNext
@@ -94250,17 +93984,17 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
             (ResidentEtsStageOwnerFlight::Delete { route }, ResidentEtsStageOwnerInverseStorage::Delete {  }) => {
                 ResidentEtsStage::Delete { route }
             }
-            (ResidentEtsStageOwnerFlight::CandidateImport { continuation, owned, plan }, ResidentEtsStageOwnerInverseStorage::CandidateImport { plan: plan__storage }) => {
-                ResidentEtsStage::CandidateImport { continuation, owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            (ResidentEtsStageOwnerFlight::CandidateImport { continuation, owned, plan }, ResidentEtsStageOwnerInverseStorage::CandidateImport { plan: plan_storage }) => {
+                ResidentEtsStage::CandidateImport { continuation, owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
             }
-            (ResidentEtsStageOwnerFlight::ResultImport { owned, plan }, ResidentEtsStageOwnerInverseStorage::ResultImport { plan: plan__storage }) => {
-                ResidentEtsStage::ResultImport { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            (ResidentEtsStageOwnerFlight::ResultImport { owned, plan }, ResidentEtsStageOwnerInverseStorage::ResultImport { plan: plan_storage }) => {
+                ResidentEtsStage::ResultImport { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
             }
-            (ResidentEtsStageOwnerFlight::TakeResultImport { owned, plan, route }, ResidentEtsStageOwnerInverseStorage::TakeResultImport { plan: plan__storage }) => {
-                ResidentEtsStage::TakeResultImport { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage), route }
+            (ResidentEtsStageOwnerFlight::TakeResultImport { owned, plan, route }, ResidentEtsStageOwnerInverseStorage::TakeResultImport { plan: plan_storage }) => {
+                ResidentEtsStage::TakeResultImport { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage), route }
             }
-            (ResidentEtsStageOwnerFlight::MatchResultPlan { session, next }, ResidentEtsStageOwnerInverseStorage::MatchResultPlan { session: session__storage }) => {
-                ResidentEtsStage::MatchResultPlan { session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(session, session__storage), next }
+            (ResidentEtsStageOwnerFlight::MatchResultPlan { session, next }, ResidentEtsStageOwnerInverseStorage::MatchResultPlan { session: session_storage }) => {
+                ResidentEtsStage::MatchResultPlan { session: <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::restore(session, session_storage), next }
             }
             (ResidentEtsStageOwnerFlight::InsertNoop, ResidentEtsStageOwnerInverseStorage::InsertNoop {  }) => {
                 ResidentEtsStage::InsertNoop
@@ -94335,10 +94069,10 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitStage {
                 ResidentNifInitStageOwnerInverseStorage::AwaitingDetach {},
             )),
             ResidentNifInitStage::Detaching(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
-                    ResidentNifInitStageOwnerForwardStorage::Detaching { f0: f0__forward },
-                    ResidentNifInitStageOwnerInverseStorage::Detaching { f0: f0__inverse },
+                    ResidentNifInitStageOwnerForwardStorage::Detaching { f0: f0_forward },
+                    ResidentNifInitStageOwnerInverseStorage::Detaching { f0: f0_inverse },
                 ))
             }
             ResidentNifInitStage::BuildingDocument(_) => Ok((
@@ -94365,8 +94099,8 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitStage {
                 Ok(ResidentNifInitStageOwnerInverseStorage::AwaitingDetach {})
             }
             ResidentNifInitStageOwnerFlight::Detaching(f0) => {
-                let f0__storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(ResidentNifInitStageOwnerInverseStorage::Detaching { f0: f0__storage })
+                let f0_storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentNifInitStageOwnerInverseStorage::Detaching { f0: f0_storage })
             }
             ResidentNifInitStageOwnerFlight::BuildingDocument(_) => {
                 Ok(ResidentNifInitStageOwnerInverseStorage::BuildingDocument {})
@@ -94397,34 +94131,21 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitStage {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ResidentNifInitStage::AwaitingDetach,
-                ResidentNifInitStageOwnerForwardStorage::AwaitingDetach {},
-            ) => ResidentNifInitStageOwnerFlight::AwaitingDetach,
-            (
-                ResidentNifInitStage::Detaching(f0),
-                ResidentNifInitStageOwnerForwardStorage::Detaching { f0: f0__storage },
-            ) => ResidentNifInitStageOwnerFlight::Detaching(f0.withdraw(f0__storage)),
-            (
-                ResidentNifInitStage::BuildingDocument(f0),
-                ResidentNifInitStageOwnerForwardStorage::BuildingDocument {},
-            ) => ResidentNifInitStageOwnerFlight::BuildingDocument(f0),
-            (
-                ResidentNifInitStage::CallbackReady { source, document },
-                ResidentNifInitStageOwnerForwardStorage::CallbackReady {},
-            ) => ResidentNifInitStageOwnerFlight::CallbackReady { source, document },
-            (
-                ResidentNifInitStage::CallbackComplete {
-                    source,
-                    transaction,
-                    effects,
-                },
-                ResidentNifInitStageOwnerForwardStorage::CallbackComplete {},
-            ) => ResidentNifInitStageOwnerFlight::CallbackComplete {
-                source,
-                transaction,
-                effects,
-            },
+            (ResidentNifInitStage::AwaitingDetach, ResidentNifInitStageOwnerForwardStorage::AwaitingDetach {  }) => {
+                ResidentNifInitStageOwnerFlight::AwaitingDetach
+            }
+            (ResidentNifInitStage::Detaching(f0), ResidentNifInitStageOwnerForwardStorage::Detaching { f0: f0_storage }) => {
+                ResidentNifInitStageOwnerFlight::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentNifInitStage::BuildingDocument(f0), ResidentNifInitStageOwnerForwardStorage::BuildingDocument {  }) => {
+                ResidentNifInitStageOwnerFlight::BuildingDocument(f0)
+            }
+            (ResidentNifInitStage::CallbackReady { source, document }, ResidentNifInitStageOwnerForwardStorage::CallbackReady {  }) => {
+                ResidentNifInitStageOwnerFlight::CallbackReady { source, document }
+            }
+            (ResidentNifInitStage::CallbackComplete { source, transaction, effects }, ResidentNifInitStageOwnerForwardStorage::CallbackComplete {  }) => {
+                ResidentNifInitStageOwnerFlight::CallbackComplete { source, transaction, effects }
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -94433,8 +94154,8 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitStage {
             (ResidentNifInitStageOwnerFlight::AwaitingDetach, ResidentNifInitStageOwnerInverseStorage::AwaitingDetach {  }) => {
                 ResidentNifInitStage::AwaitingDetach
             }
-            (ResidentNifInitStageOwnerFlight::Detaching(f0), ResidentNifInitStageOwnerInverseStorage::Detaching { f0: f0__storage }) => {
-                ResidentNifInitStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentNifInitStageOwnerFlight::Detaching(f0), ResidentNifInitStageOwnerInverseStorage::Detaching { f0: f0_storage }) => {
+                ResidentNifInitStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentNifInitStageOwnerFlight::BuildingDocument(f0), ResidentNifInitStageOwnerInverseStorage::BuildingDocument {  }) => {
                 ResidentNifInitStage::BuildingDocument(f0)
@@ -94529,10 +94250,10 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
                 ResidentPersistentTermStageOwnerInverseStorage::AwaitingDetach {},
             )),
             ResidentPersistentTermStage::Detaching(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
-                    ResidentPersistentTermStageOwnerForwardStorage::Detaching { f0: f0__forward },
-                    ResidentPersistentTermStageOwnerInverseStorage::Detaching { f0: f0__inverse },
+                    ResidentPersistentTermStageOwnerForwardStorage::Detaching { f0: f0_forward },
+                    ResidentPersistentTermStageOwnerInverseStorage::Detaching { f0: f0_inverse },
                 ))
             }
             ResidentPersistentTermStage::SourcesReady => Ok((
@@ -94556,14 +94277,10 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
                 ResidentPersistentTermStageOwnerInverseStorage::OwnedResult {},
             )),
             ResidentPersistentTermStage::Import { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentPersistentTermStageOwnerForwardStorage::Import {
-                        plan: plan__forward,
-                    },
-                    ResidentPersistentTermStageOwnerInverseStorage::Import {
-                        plan: plan__inverse,
-                    },
+                    ResidentPersistentTermStageOwnerForwardStorage::Import { plan: plan_forward },
+                    ResidentPersistentTermStageOwnerInverseStorage::Import { plan: plan_inverse },
                 ))
             }
             ResidentPersistentTermStage::Ready => Ok((
@@ -94586,8 +94303,8 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
                 Ok(ResidentPersistentTermStageOwnerInverseStorage::AwaitingDetach {})
             }
             ResidentPersistentTermStageOwnerFlight::Detaching(f0) => {
-                let f0__storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(ResidentPersistentTermStageOwnerInverseStorage::Detaching { f0: f0__storage })
+                let f0_storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentPersistentTermStageOwnerInverseStorage::Detaching { f0: f0_storage })
             }
             ResidentPersistentTermStageOwnerFlight::SourcesReady => {
                 Ok(ResidentPersistentTermStageOwnerInverseStorage::SourcesReady {})
@@ -94605,10 +94322,8 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
                 Ok(ResidentPersistentTermStageOwnerInverseStorage::OwnedResult {})
             }
             ResidentPersistentTermStageOwnerFlight::Import { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentPersistentTermStageOwnerInverseStorage::Import {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentPersistentTermStageOwnerInverseStorage::Import { plan: plan_storage })
             }
             ResidentPersistentTermStageOwnerFlight::Ready => {
                 Ok(ResidentPersistentTermStageOwnerInverseStorage::Ready {})
@@ -94644,57 +94359,36 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ResidentPersistentTermStage::AwaitingDetach,
-                ResidentPersistentTermStageOwnerForwardStorage::AwaitingDetach {},
-            ) => ResidentPersistentTermStageOwnerFlight::AwaitingDetach,
-            (
-                ResidentPersistentTermStage::Detaching(f0),
-                ResidentPersistentTermStageOwnerForwardStorage::Detaching { f0: f0__storage },
-            ) => ResidentPersistentTermStageOwnerFlight::Detaching(f0.withdraw(f0__storage)),
-            (
-                ResidentPersistentTermStage::SourcesReady,
-                ResidentPersistentTermStageOwnerForwardStorage::SourcesReady {},
-            ) => ResidentPersistentTermStageOwnerFlight::SourcesReady,
-            (
-                ResidentPersistentTermStage::Snapshot { cursor, pairs },
-                ResidentPersistentTermStageOwnerForwardStorage::Snapshot {},
-            ) => ResidentPersistentTermStageOwnerFlight::Snapshot { cursor, pairs },
-            (
-                ResidentPersistentTermStage::Info { cursor },
-                ResidentPersistentTermStageOwnerForwardStorage::Info {},
-            ) => ResidentPersistentTermStageOwnerFlight::Info { cursor },
-            (
-                ResidentPersistentTermStage::InfoReady {
-                    count,
-                    memory_bytes,
-                },
-                ResidentPersistentTermStageOwnerForwardStorage::InfoReady {},
-            ) => ResidentPersistentTermStageOwnerFlight::InfoReady {
-                count,
-                memory_bytes,
-            },
-            (
-                ResidentPersistentTermStage::OwnedResult(f0),
-                ResidentPersistentTermStageOwnerForwardStorage::OwnedResult {},
-            ) => ResidentPersistentTermStageOwnerFlight::OwnedResult(f0),
-            (
-                ResidentPersistentTermStage::Import { owned, plan },
-                ResidentPersistentTermStageOwnerForwardStorage::Import {
-                    plan: plan__storage,
-                },
-            ) => ResidentPersistentTermStageOwnerFlight::Import {
-                owned,
-                plan: plan.withdraw(plan__storage),
-            },
-            (
-                ResidentPersistentTermStage::Ready,
-                ResidentPersistentTermStageOwnerForwardStorage::Ready {},
-            ) => ResidentPersistentTermStageOwnerFlight::Ready,
-            (
-                ResidentPersistentTermStage::Badarg,
-                ResidentPersistentTermStageOwnerForwardStorage::Badarg {},
-            ) => ResidentPersistentTermStageOwnerFlight::Badarg,
+            (ResidentPersistentTermStage::AwaitingDetach, ResidentPersistentTermStageOwnerForwardStorage::AwaitingDetach {  }) => {
+                ResidentPersistentTermStageOwnerFlight::AwaitingDetach
+            }
+            (ResidentPersistentTermStage::Detaching(f0), ResidentPersistentTermStageOwnerForwardStorage::Detaching { f0: f0_storage }) => {
+                ResidentPersistentTermStageOwnerFlight::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentPersistentTermStage::SourcesReady, ResidentPersistentTermStageOwnerForwardStorage::SourcesReady {  }) => {
+                ResidentPersistentTermStageOwnerFlight::SourcesReady
+            }
+            (ResidentPersistentTermStage::Snapshot { cursor, pairs }, ResidentPersistentTermStageOwnerForwardStorage::Snapshot {  }) => {
+                ResidentPersistentTermStageOwnerFlight::Snapshot { cursor, pairs }
+            }
+            (ResidentPersistentTermStage::Info { cursor }, ResidentPersistentTermStageOwnerForwardStorage::Info {  }) => {
+                ResidentPersistentTermStageOwnerFlight::Info { cursor }
+            }
+            (ResidentPersistentTermStage::InfoReady { count, memory_bytes }, ResidentPersistentTermStageOwnerForwardStorage::InfoReady {  }) => {
+                ResidentPersistentTermStageOwnerFlight::InfoReady { count, memory_bytes }
+            }
+            (ResidentPersistentTermStage::OwnedResult(f0), ResidentPersistentTermStageOwnerForwardStorage::OwnedResult {  }) => {
+                ResidentPersistentTermStageOwnerFlight::OwnedResult(f0)
+            }
+            (ResidentPersistentTermStage::Import { owned, plan }, ResidentPersistentTermStageOwnerForwardStorage::Import { plan: plan_storage }) => {
+                ResidentPersistentTermStageOwnerFlight::Import { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentPersistentTermStage::Ready, ResidentPersistentTermStageOwnerForwardStorage::Ready {  }) => {
+                ResidentPersistentTermStageOwnerFlight::Ready
+            }
+            (ResidentPersistentTermStage::Badarg, ResidentPersistentTermStageOwnerForwardStorage::Badarg {  }) => {
+                ResidentPersistentTermStageOwnerFlight::Badarg
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -94703,8 +94397,8 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
             (ResidentPersistentTermStageOwnerFlight::AwaitingDetach, ResidentPersistentTermStageOwnerInverseStorage::AwaitingDetach {  }) => {
                 ResidentPersistentTermStage::AwaitingDetach
             }
-            (ResidentPersistentTermStageOwnerFlight::Detaching(f0), ResidentPersistentTermStageOwnerInverseStorage::Detaching { f0: f0__storage }) => {
-                ResidentPersistentTermStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentPersistentTermStageOwnerFlight::Detaching(f0), ResidentPersistentTermStageOwnerInverseStorage::Detaching { f0: f0_storage }) => {
+                ResidentPersistentTermStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentPersistentTermStageOwnerFlight::SourcesReady, ResidentPersistentTermStageOwnerInverseStorage::SourcesReady {  }) => {
                 ResidentPersistentTermStage::SourcesReady
@@ -94721,8 +94415,8 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
             (ResidentPersistentTermStageOwnerFlight::OwnedResult(f0), ResidentPersistentTermStageOwnerInverseStorage::OwnedResult {  }) => {
                 ResidentPersistentTermStage::OwnedResult(f0)
             }
-            (ResidentPersistentTermStageOwnerFlight::Import { owned, plan }, ResidentPersistentTermStageOwnerInverseStorage::Import { plan: plan__storage }) => {
-                ResidentPersistentTermStage::Import { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            (ResidentPersistentTermStageOwnerFlight::Import { owned, plan }, ResidentPersistentTermStageOwnerInverseStorage::Import { plan: plan_storage }) => {
+                ResidentPersistentTermStage::Import { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
             }
             (ResidentPersistentTermStageOwnerFlight::Ready, ResidentPersistentTermStageOwnerInverseStorage::Ready {  }) => {
                 ResidentPersistentTermStage::Ready
@@ -94771,10 +94465,10 @@ impl crate::resident_owner_transfer::Custody for ResidentPortSourceStage {
     > {
         match self {
             ResidentPortSourceStage::Detaching(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
-                    ResidentPortSourceStageOwnerForwardStorage::Detaching { f0: f0__forward },
-                    ResidentPortSourceStageOwnerInverseStorage::Detaching { f0: f0__inverse },
+                    ResidentPortSourceStageOwnerForwardStorage::Detaching { f0: f0_forward },
+                    ResidentPortSourceStageOwnerInverseStorage::Detaching { f0: f0_inverse },
                 ))
             }
             ResidentPortSourceStage::PreparedOpenResult(_) => Ok((
@@ -94790,8 +94484,8 @@ impl crate::resident_owner_transfer::Custody for ResidentPortSourceStage {
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             ResidentPortSourceStageOwnerFlight::Detaching(f0) => {
-                let f0__storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(ResidentPortSourceStageOwnerInverseStorage::Detaching { f0: f0__storage })
+                let f0_storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentPortSourceStageOwnerInverseStorage::Detaching { f0: f0_storage })
             }
             ResidentPortSourceStageOwnerFlight::PreparedOpenResult(_) => {
                 Ok(ResidentPortSourceStageOwnerInverseStorage::PreparedOpenResult {})
@@ -94813,21 +94507,19 @@ impl crate::resident_owner_transfer::Custody for ResidentPortSourceStage {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ResidentPortSourceStage::Detaching(f0),
-                ResidentPortSourceStageOwnerForwardStorage::Detaching { f0: f0__storage },
-            ) => ResidentPortSourceStageOwnerFlight::Detaching(f0.withdraw(f0__storage)),
-            (
-                ResidentPortSourceStage::PreparedOpenResult(f0),
-                ResidentPortSourceStageOwnerForwardStorage::PreparedOpenResult {},
-            ) => ResidentPortSourceStageOwnerFlight::PreparedOpenResult(f0),
+            (ResidentPortSourceStage::Detaching(f0), ResidentPortSourceStageOwnerForwardStorage::Detaching { f0: f0_storage }) => {
+                ResidentPortSourceStageOwnerFlight::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentPortSourceStage::PreparedOpenResult(f0), ResidentPortSourceStageOwnerForwardStorage::PreparedOpenResult {  }) => {
+                ResidentPortSourceStageOwnerFlight::PreparedOpenResult(f0)
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         match (source, storage) {
-            (ResidentPortSourceStageOwnerFlight::Detaching(f0), ResidentPortSourceStageOwnerInverseStorage::Detaching { f0: f0__storage }) => {
-                ResidentPortSourceStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentPortSourceStageOwnerFlight::Detaching(f0), ResidentPortSourceStageOwnerInverseStorage::Detaching { f0: f0_storage }) => {
+                ResidentPortSourceStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentPortSourceStageOwnerFlight::PreparedOpenResult(f0), ResidentPortSourceStageOwnerInverseStorage::PreparedOpenResult {  }) => {
                 ResidentPortSourceStage::PreparedOpenResult(f0)
@@ -94870,13 +94562,16 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOnceTermina
     > {
         match self {
             ResidentStatelessBifOnceTerminal::RootlessBuild(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) =
+                    <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare(
+                        f0, scope, lease,
+                    )?;
                 Ok((
                     ResidentStatelessBifOnceTerminalOwnerForwardStorage::RootlessBuild {
-                        f0: f0__forward,
+                        f0: f0_forward,
                     },
                     ResidentStatelessBifOnceTerminalOwnerInverseStorage::RootlessBuild {
-                        f0: f0__inverse,
+                        f0: f0_inverse,
                     },
                 ))
             }
@@ -94897,10 +94592,10 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOnceTermina
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             ResidentStatelessBifOnceTerminalOwnerFlight::RootlessBuild(f0) => {
-                let f0__storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                let f0_storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
                 Ok(
                     ResidentStatelessBifOnceTerminalOwnerInverseStorage::RootlessBuild {
-                        f0: f0__storage,
+                        f0: f0_storage,
                     },
                 )
             }
@@ -94931,11 +94626,13 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOnceTermina
             (
                 ResidentStatelessBifOnceTerminal::RootlessBuild(f0),
                 ResidentStatelessBifOnceTerminalOwnerForwardStorage::RootlessBuild {
-                    f0: f0__storage,
+                    f0: f0_storage,
                 },
-            ) => {
-                ResidentStatelessBifOnceTerminalOwnerFlight::RootlessBuild(f0.withdraw(f0__storage))
-            }
+            ) => ResidentStatelessBifOnceTerminalOwnerFlight::RootlessBuild(
+                <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::withdraw(
+                    f0, f0_storage,
+                ),
+            ),
             (
                 ResidentStatelessBifOnceTerminal::Exception(f0),
                 ResidentStatelessBifOnceTerminalOwnerForwardStorage::Exception {},
@@ -94952,12 +94649,11 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOnceTermina
             (
                 ResidentStatelessBifOnceTerminalOwnerFlight::RootlessBuild(f0),
                 ResidentStatelessBifOnceTerminalOwnerInverseStorage::RootlessBuild {
-                    f0: f0__storage,
+                    f0: f0_storage,
                 },
             ) => ResidentStatelessBifOnceTerminal::RootlessBuild(
                 <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::restore(
-                    f0,
-                    f0__storage,
+                    f0, f0_storage,
                 ),
             ),
             (
@@ -94968,6 +94664,168 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOnceTermina
                 ResidentStatelessBifOnceTerminalOwnerFlight::MapSizeBadmap,
                 ResidentStatelessBifOnceTerminalOwnerInverseStorage::MapSizeBadmap {},
             ) => ResidentStatelessBifOnceTerminal::MapSizeBadmap,
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+}
+
+pub(crate) enum ResidentStatelessBifTerminalOwnerFlight {
+    Return,
+    GuardFailed,
+    Exception,
+    Trap(dreamvm_error::TrapFuture),
+    Yielding(crate::resident_owner_transfer::Flight<dreamvm_error::YieldingBifStart>),
+    MailboxAwait,
+}
+pub(crate) enum ResidentStatelessBifTerminalOwnerForwardStorage {
+    Return {},
+    GuardFailed {},
+    Exception {},
+    Trap {},
+    Yielding {
+        f0: crate::resident_owner_transfer::Forward<dreamvm_error::YieldingBifStart>,
+    },
+    MailboxAwait {},
+}
+pub(crate) enum ResidentStatelessBifTerminalOwnerInverseStorage {
+    Return {},
+    GuardFailed {},
+    Exception {},
+    Trap {},
+    Yielding {
+        f0: crate::resident_owner_transfer::Inverse<dreamvm_error::YieldingBifStart>,
+    },
+    MailboxAwait {},
+}
+impl crate::resident_owner_transfer::Custody for ResidentStatelessBifTerminal {
+    type Flight = ResidentStatelessBifTerminalOwnerFlight;
+    type Forward = ResidentStatelessBifTerminalOwnerForwardStorage;
+    type Inverse = ResidentStatelessBifTerminalOwnerInverseStorage;
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        match self {
+            ResidentStatelessBifTerminal::Return => Ok((
+                ResidentStatelessBifTerminalOwnerForwardStorage::Return {},
+                ResidentStatelessBifTerminalOwnerInverseStorage::Return {},
+            )),
+            ResidentStatelessBifTerminal::GuardFailed => Ok((
+                ResidentStatelessBifTerminalOwnerForwardStorage::GuardFailed {},
+                ResidentStatelessBifTerminalOwnerInverseStorage::GuardFailed {},
+            )),
+            ResidentStatelessBifTerminal::Exception => Ok((
+                ResidentStatelessBifTerminalOwnerForwardStorage::Exception {},
+                ResidentStatelessBifTerminalOwnerInverseStorage::Exception {},
+            )),
+            ResidentStatelessBifTerminal::Trap(_) => Ok((
+                ResidentStatelessBifTerminalOwnerForwardStorage::Trap {},
+                ResidentStatelessBifTerminalOwnerInverseStorage::Trap {},
+            )),
+            ResidentStatelessBifTerminal::Yielding(f0) => {
+                let (f0_forward, f0_inverse) = <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
+                Ok((
+                    ResidentStatelessBifTerminalOwnerForwardStorage::Yielding { f0: f0_forward },
+                    ResidentStatelessBifTerminalOwnerInverseStorage::Yielding { f0: f0_inverse },
+                ))
+            }
+            ResidentStatelessBifTerminal::MailboxAwait => Ok((
+                ResidentStatelessBifTerminalOwnerForwardStorage::MailboxAwait {},
+                ResidentStatelessBifTerminalOwnerInverseStorage::MailboxAwait {},
+            )),
+        }
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            ResidentStatelessBifTerminalOwnerFlight::Return => {
+                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::Return {})
+            }
+            ResidentStatelessBifTerminalOwnerFlight::GuardFailed => {
+                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::GuardFailed {})
+            }
+            ResidentStatelessBifTerminalOwnerFlight::Exception => {
+                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::Exception {})
+            }
+            ResidentStatelessBifTerminalOwnerFlight::Trap(_) => {
+                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::Trap {})
+            }
+            ResidentStatelessBifTerminalOwnerFlight::Yielding(f0) => {
+                let f0_storage = <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::Yielding { f0: f0_storage })
+            }
+            ResidentStatelessBifTerminalOwnerFlight::MailboxAwait => {
+                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::MailboxAwait {})
+            }
+        }
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            ResidentStatelessBifTerminalOwnerFlight::Return => Ok(()),
+            ResidentStatelessBifTerminalOwnerFlight::GuardFailed => Ok(()),
+            ResidentStatelessBifTerminalOwnerFlight::Exception => Ok(()),
+            ResidentStatelessBifTerminalOwnerFlight::Trap(_) => Ok(()),
+            ResidentStatelessBifTerminalOwnerFlight::Yielding(f0) => {
+                <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::validate_restore(f0, scope, lease)?;
+                Ok(())
+            }
+            ResidentStatelessBifTerminalOwnerFlight::MailboxAwait => Ok(()),
+        }
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        match (self, storage) {
+            (ResidentStatelessBifTerminal::Return, ResidentStatelessBifTerminalOwnerForwardStorage::Return {  }) => {
+                ResidentStatelessBifTerminalOwnerFlight::Return
+            }
+            (ResidentStatelessBifTerminal::GuardFailed, ResidentStatelessBifTerminalOwnerForwardStorage::GuardFailed {  }) => {
+                ResidentStatelessBifTerminalOwnerFlight::GuardFailed
+            }
+            (ResidentStatelessBifTerminal::Exception, ResidentStatelessBifTerminalOwnerForwardStorage::Exception {  }) => {
+                ResidentStatelessBifTerminalOwnerFlight::Exception
+            }
+            (ResidentStatelessBifTerminal::Trap(f0), ResidentStatelessBifTerminalOwnerForwardStorage::Trap {  }) => {
+                ResidentStatelessBifTerminalOwnerFlight::Trap(f0)
+            }
+            (ResidentStatelessBifTerminal::Yielding(f0), ResidentStatelessBifTerminalOwnerForwardStorage::Yielding { f0: f0_storage }) => {
+                ResidentStatelessBifTerminalOwnerFlight::Yielding(<dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentStatelessBifTerminal::MailboxAwait, ResidentStatelessBifTerminalOwnerForwardStorage::MailboxAwait {  }) => {
+                ResidentStatelessBifTerminalOwnerFlight::MailboxAwait
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        match (source, storage) {
+            (ResidentStatelessBifTerminalOwnerFlight::Return, ResidentStatelessBifTerminalOwnerInverseStorage::Return {  }) => {
+                ResidentStatelessBifTerminal::Return
+            }
+            (ResidentStatelessBifTerminalOwnerFlight::GuardFailed, ResidentStatelessBifTerminalOwnerInverseStorage::GuardFailed {  }) => {
+                ResidentStatelessBifTerminal::GuardFailed
+            }
+            (ResidentStatelessBifTerminalOwnerFlight::Exception, ResidentStatelessBifTerminalOwnerInverseStorage::Exception {  }) => {
+                ResidentStatelessBifTerminal::Exception
+            }
+            (ResidentStatelessBifTerminalOwnerFlight::Trap(f0), ResidentStatelessBifTerminalOwnerInverseStorage::Trap {  }) => {
+                ResidentStatelessBifTerminal::Trap(f0)
+            }
+            (ResidentStatelessBifTerminalOwnerFlight::Yielding(f0), ResidentStatelessBifTerminalOwnerInverseStorage::Yielding { f0: f0_storage }) => {
+                ResidentStatelessBifTerminal::Yielding(<dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
+            }
+            (ResidentStatelessBifTerminalOwnerFlight::MailboxAwait, ResidentStatelessBifTerminalOwnerInverseStorage::MailboxAwait {  }) => {
+                ResidentStatelessBifTerminal::MailboxAwait
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -95015,13 +94873,13 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingParkedPurpose {
     > {
         match self {
             ResidentYieldingParkedPurpose::DisplayString { target, .. } => {
-                let (target__forward, target__inverse) = target.prepare(scope, lease)?;
+                let (target_forward, target_inverse) = <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare(target, scope, lease)?;
                 Ok((
                     ResidentYieldingParkedPurposeOwnerForwardStorage::DisplayString {
-                        target: target__forward,
+                        target: target_forward,
                     },
                     ResidentYieldingParkedPurposeOwnerInverseStorage::DisplayString {
-                        target: target__inverse,
+                        target: target_inverse,
                     },
                 ))
             }
@@ -95050,10 +94908,10 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingParkedPurpose {
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             ResidentYieldingParkedPurposeOwnerFlight::DisplayString { target, .. } => {
-                let target__storage = <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(target, scope, lease)?;
+                let target_storage = <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(target, scope, lease)?;
                 Ok(
                     ResidentYieldingParkedPurposeOwnerInverseStorage::DisplayString {
-                        target: target__storage,
+                        target: target_storage,
                     },
                 )
             }
@@ -95089,41 +94947,28 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingParkedPurpose {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ResidentYieldingParkedPurpose::DisplayString {
-                    prepared_true,
-                    target,
-                },
-                ResidentYieldingParkedPurposeOwnerForwardStorage::DisplayString {
-                    target: target__storage,
-                },
-            ) => ResidentYieldingParkedPurposeOwnerFlight::DisplayString {
-                prepared_true,
-                target: target.withdraw(target__storage),
-            },
-            (
-                ResidentYieldingParkedPurpose::RegexWaiting,
-                ResidentYieldingParkedPurposeOwnerForwardStorage::RegexWaiting {},
-            ) => ResidentYieldingParkedPurposeOwnerFlight::RegexWaiting,
-            (
-                ResidentYieldingParkedPurpose::RegexReady,
-                ResidentYieldingParkedPurposeOwnerForwardStorage::RegexReady {},
-            ) => ResidentYieldingParkedPurposeOwnerFlight::RegexReady,
-            (
-                ResidentYieldingParkedPurpose::TraceAdmissionWaiting,
-                ResidentYieldingParkedPurposeOwnerForwardStorage::TraceAdmissionWaiting {},
-            ) => ResidentYieldingParkedPurposeOwnerFlight::TraceAdmissionWaiting,
-            (
-                ResidentYieldingParkedPurpose::TraceAdmissionReady,
-                ResidentYieldingParkedPurposeOwnerForwardStorage::TraceAdmissionReady {},
-            ) => ResidentYieldingParkedPurposeOwnerFlight::TraceAdmissionReady,
+            (ResidentYieldingParkedPurpose::DisplayString { prepared_true, target }, ResidentYieldingParkedPurposeOwnerForwardStorage::DisplayString { target: target_storage }) => {
+                ResidentYieldingParkedPurposeOwnerFlight::DisplayString { prepared_true, target: <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::withdraw(target, target_storage) }
+            }
+            (ResidentYieldingParkedPurpose::RegexWaiting, ResidentYieldingParkedPurposeOwnerForwardStorage::RegexWaiting {  }) => {
+                ResidentYieldingParkedPurposeOwnerFlight::RegexWaiting
+            }
+            (ResidentYieldingParkedPurpose::RegexReady, ResidentYieldingParkedPurposeOwnerForwardStorage::RegexReady {  }) => {
+                ResidentYieldingParkedPurposeOwnerFlight::RegexReady
+            }
+            (ResidentYieldingParkedPurpose::TraceAdmissionWaiting, ResidentYieldingParkedPurposeOwnerForwardStorage::TraceAdmissionWaiting {  }) => {
+                ResidentYieldingParkedPurposeOwnerFlight::TraceAdmissionWaiting
+            }
+            (ResidentYieldingParkedPurpose::TraceAdmissionReady, ResidentYieldingParkedPurposeOwnerForwardStorage::TraceAdmissionReady {  }) => {
+                ResidentYieldingParkedPurposeOwnerFlight::TraceAdmissionReady
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         match (source, storage) {
-            (ResidentYieldingParkedPurposeOwnerFlight::DisplayString { prepared_true, target }, ResidentYieldingParkedPurposeOwnerInverseStorage::DisplayString { target: target__storage }) => {
-                ResidentYieldingParkedPurpose::DisplayString { prepared_true, target: <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::restore(target, target__storage) }
+            (ResidentYieldingParkedPurposeOwnerFlight::DisplayString { prepared_true, target }, ResidentYieldingParkedPurposeOwnerInverseStorage::DisplayString { target: target_storage }) => {
+                ResidentYieldingParkedPurpose::DisplayString { prepared_true, target: <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::restore(target, target_storage) }
             }
             (ResidentYieldingParkedPurposeOwnerFlight::RegexWaiting, ResidentYieldingParkedPurposeOwnerInverseStorage::RegexWaiting {  }) => {
                 ResidentYieldingParkedPurpose::RegexWaiting
@@ -95192,10 +95037,10 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceSource {
                 SelectedCallTraceSourceOwnerInverseStorage::AwaitingDetach {},
             )),
             SelectedCallTraceSource::Detaching(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
-                    SelectedCallTraceSourceOwnerForwardStorage::Detaching { f0: f0__forward },
-                    SelectedCallTraceSourceOwnerInverseStorage::Detaching { f0: f0__inverse },
+                    SelectedCallTraceSourceOwnerForwardStorage::Detaching { f0: f0_forward },
+                    SelectedCallTraceSourceOwnerInverseStorage::Detaching { f0: f0_inverse },
                 ))
             }
             SelectedCallTraceSource::Ready(_) => Ok((
@@ -95217,8 +95062,8 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceSource {
                 Ok(SelectedCallTraceSourceOwnerInverseStorage::AwaitingDetach {})
             }
             SelectedCallTraceSourceOwnerFlight::Detaching(f0) => {
-                let f0__storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(SelectedCallTraceSourceOwnerInverseStorage::Detaching { f0: f0__storage })
+                let f0_storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(SelectedCallTraceSourceOwnerInverseStorage::Detaching { f0: f0_storage })
             }
             SelectedCallTraceSourceOwnerFlight::Ready(_) => {
                 Ok(SelectedCallTraceSourceOwnerInverseStorage::Ready {})
@@ -95242,22 +95087,18 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceSource {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                SelectedCallTraceSource::Building(f0),
-                SelectedCallTraceSourceOwnerForwardStorage::Building {},
-            ) => SelectedCallTraceSourceOwnerFlight::Building(f0),
-            (
-                SelectedCallTraceSource::AwaitingDetach(f0),
-                SelectedCallTraceSourceOwnerForwardStorage::AwaitingDetach {},
-            ) => SelectedCallTraceSourceOwnerFlight::AwaitingDetach(f0),
-            (
-                SelectedCallTraceSource::Detaching(f0),
-                SelectedCallTraceSourceOwnerForwardStorage::Detaching { f0: f0__storage },
-            ) => SelectedCallTraceSourceOwnerFlight::Detaching(f0.withdraw(f0__storage)),
-            (
-                SelectedCallTraceSource::Ready(f0),
-                SelectedCallTraceSourceOwnerForwardStorage::Ready {},
-            ) => SelectedCallTraceSourceOwnerFlight::Ready(f0),
+            (SelectedCallTraceSource::Building(f0), SelectedCallTraceSourceOwnerForwardStorage::Building {  }) => {
+                SelectedCallTraceSourceOwnerFlight::Building(f0)
+            }
+            (SelectedCallTraceSource::AwaitingDetach(f0), SelectedCallTraceSourceOwnerForwardStorage::AwaitingDetach {  }) => {
+                SelectedCallTraceSourceOwnerFlight::AwaitingDetach(f0)
+            }
+            (SelectedCallTraceSource::Detaching(f0), SelectedCallTraceSourceOwnerForwardStorage::Detaching { f0: f0_storage }) => {
+                SelectedCallTraceSourceOwnerFlight::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (SelectedCallTraceSource::Ready(f0), SelectedCallTraceSourceOwnerForwardStorage::Ready {  }) => {
+                SelectedCallTraceSourceOwnerFlight::Ready(f0)
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -95269,8 +95110,8 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceSource {
             (SelectedCallTraceSourceOwnerFlight::AwaitingDetach(f0), SelectedCallTraceSourceOwnerInverseStorage::AwaitingDetach {  }) => {
                 SelectedCallTraceSource::AwaitingDetach(f0)
             }
-            (SelectedCallTraceSourceOwnerFlight::Detaching(f0), SelectedCallTraceSourceOwnerInverseStorage::Detaching { f0: f0__storage }) => {
-                SelectedCallTraceSource::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (SelectedCallTraceSourceOwnerFlight::Detaching(f0), SelectedCallTraceSourceOwnerInverseStorage::Detaching { f0: f0_storage }) => {
+                SelectedCallTraceSource::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (SelectedCallTraceSourceOwnerFlight::Ready(f0), SelectedCallTraceSourceOwnerInverseStorage::Ready {  }) => {
                 SelectedCallTraceSource::Ready(f0)
@@ -95314,10 +95155,13 @@ impl crate::resident_owner_transfer::Custody for SelectedSendState {
                 SelectedSendStateOwnerInverseStorage::Options {},
             )),
             SelectedSendState::Ready(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) =
+                    <SelectedSendHolder as crate::resident_owner_transfer::Custody>::prepare(
+                        f0, scope, lease,
+                    )?;
                 Ok((
-                    SelectedSendStateOwnerForwardStorage::Ready { f0: f0__forward },
-                    SelectedSendStateOwnerInverseStorage::Ready { f0: f0__inverse },
+                    SelectedSendStateOwnerForwardStorage::Ready { f0: f0_forward },
+                    SelectedSendStateOwnerInverseStorage::Ready { f0: f0_inverse },
                 ))
             }
         }
@@ -95332,8 +95176,8 @@ impl crate::resident_owner_transfer::Custody for SelectedSendState {
                 Ok(SelectedSendStateOwnerInverseStorage::Options {})
             }
             SelectedSendStateOwnerFlight::Ready(f0) => {
-                let f0__storage = <SelectedSendHolder as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(SelectedSendStateOwnerInverseStorage::Ready { f0: f0__storage })
+                let f0_storage = <SelectedSendHolder as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(SelectedSendStateOwnerInverseStorage::Ready { f0: f0_storage })
             }
         }
     }
@@ -95359,8 +95203,12 @@ impl crate::resident_owner_transfer::Custody for SelectedSendState {
             }
             (
                 SelectedSendState::Ready(f0),
-                SelectedSendStateOwnerForwardStorage::Ready { f0: f0__storage },
-            ) => SelectedSendStateOwnerFlight::Ready(f0.withdraw(f0__storage)),
+                SelectedSendStateOwnerForwardStorage::Ready { f0: f0_storage },
+            ) => SelectedSendStateOwnerFlight::Ready(
+                <SelectedSendHolder as crate::resident_owner_transfer::Custody>::withdraw(
+                    f0, f0_storage,
+                ),
+            ),
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -95372,11 +95220,10 @@ impl crate::resident_owner_transfer::Custody for SelectedSendState {
             ) => SelectedSendState::Options(f0),
             (
                 SelectedSendStateOwnerFlight::Ready(f0),
-                SelectedSendStateOwnerInverseStorage::Ready { f0: f0__storage },
+                SelectedSendStateOwnerInverseStorage::Ready { f0: f0_storage },
             ) => SelectedSendState::Ready(
                 <SelectedSendHolder as crate::resident_owner_transfer::Custody>::restore(
-                    f0,
-                    f0__storage,
+                    f0, f0_storage,
                 ),
             ),
             _ => panic!("custody storage must match its unchanged source stage"),
@@ -95450,13 +95297,13 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileStat
                 SelectedTracePatternCompileStateOwnerInverseStorage::AwaitingDetach {},
             )),
             SelectedTracePatternCompileState::Detaching(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
                     SelectedTracePatternCompileStateOwnerForwardStorage::Detaching {
-                        f0: f0__forward,
+                        f0: f0_forward,
                     },
                     SelectedTracePatternCompileStateOwnerInverseStorage::Detaching {
-                        f0: f0__inverse,
+                        f0: f0_inverse,
                     },
                 ))
             }
@@ -95495,10 +95342,10 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileStat
                 Ok(SelectedTracePatternCompileStateOwnerInverseStorage::AwaitingDetach {})
             }
             SelectedTracePatternCompileStateOwnerFlight::Detaching(f0) => {
-                let f0__storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                let f0_storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
                 Ok(
                     SelectedTracePatternCompileStateOwnerInverseStorage::Detaching {
-                        f0: f0__storage,
+                        f0: f0_storage,
                     },
                 )
             }
@@ -95540,46 +95387,30 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileStat
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                SelectedTracePatternCompileState::Admission,
-                SelectedTracePatternCompileStateOwnerForwardStorage::Admission {},
-            ) => SelectedTracePatternCompileStateOwnerFlight::Admission,
-            (
-                SelectedTracePatternCompileState::AwaitingDetach,
-                SelectedTracePatternCompileStateOwnerForwardStorage::AwaitingDetach {},
-            ) => SelectedTracePatternCompileStateOwnerFlight::AwaitingDetach,
-            (
-                SelectedTracePatternCompileState::Detaching(f0),
-                SelectedTracePatternCompileStateOwnerForwardStorage::Detaching { f0: f0__storage },
-            ) => SelectedTracePatternCompileStateOwnerFlight::Detaching(f0.withdraw(f0__storage)),
-            (
-                SelectedTracePatternCompileState::CancelledDetach(f0),
-                SelectedTracePatternCompileStateOwnerForwardStorage::CancelledDetach {},
-            ) => SelectedTracePatternCompileStateOwnerFlight::CancelledDetach(f0),
-            (
-                SelectedTracePatternCompileState::Compiling(f0),
-                SelectedTracePatternCompileStateOwnerForwardStorage::Compiling {},
-            ) => SelectedTracePatternCompileStateOwnerFlight::Compiling(f0),
-            (
-                SelectedTracePatternCompileState::Ready(f0),
-                SelectedTracePatternCompileStateOwnerForwardStorage::Ready {},
-            ) => SelectedTracePatternCompileStateOwnerFlight::Ready(f0),
-            (
-                SelectedTracePatternCompileState::Flags {
-                    cursor,
-                    options,
-                    ready,
-                },
-                SelectedTracePatternCompileStateOwnerForwardStorage::Flags {},
-            ) => SelectedTracePatternCompileStateOwnerFlight::Flags {
-                cursor,
-                options,
-                ready,
-            },
-            (
-                SelectedTracePatternCompileState::Publication(f0),
-                SelectedTracePatternCompileStateOwnerForwardStorage::Publication {},
-            ) => SelectedTracePatternCompileStateOwnerFlight::Publication(f0),
+            (SelectedTracePatternCompileState::Admission, SelectedTracePatternCompileStateOwnerForwardStorage::Admission {  }) => {
+                SelectedTracePatternCompileStateOwnerFlight::Admission
+            }
+            (SelectedTracePatternCompileState::AwaitingDetach, SelectedTracePatternCompileStateOwnerForwardStorage::AwaitingDetach {  }) => {
+                SelectedTracePatternCompileStateOwnerFlight::AwaitingDetach
+            }
+            (SelectedTracePatternCompileState::Detaching(f0), SelectedTracePatternCompileStateOwnerForwardStorage::Detaching { f0: f0_storage }) => {
+                SelectedTracePatternCompileStateOwnerFlight::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (SelectedTracePatternCompileState::CancelledDetach(f0), SelectedTracePatternCompileStateOwnerForwardStorage::CancelledDetach {  }) => {
+                SelectedTracePatternCompileStateOwnerFlight::CancelledDetach(f0)
+            }
+            (SelectedTracePatternCompileState::Compiling(f0), SelectedTracePatternCompileStateOwnerForwardStorage::Compiling {  }) => {
+                SelectedTracePatternCompileStateOwnerFlight::Compiling(f0)
+            }
+            (SelectedTracePatternCompileState::Ready(f0), SelectedTracePatternCompileStateOwnerForwardStorage::Ready {  }) => {
+                SelectedTracePatternCompileStateOwnerFlight::Ready(f0)
+            }
+            (SelectedTracePatternCompileState::Flags { cursor, options, ready }, SelectedTracePatternCompileStateOwnerForwardStorage::Flags {  }) => {
+                SelectedTracePatternCompileStateOwnerFlight::Flags { cursor, options, ready }
+            }
+            (SelectedTracePatternCompileState::Publication(f0), SelectedTracePatternCompileStateOwnerForwardStorage::Publication {  }) => {
+                SelectedTracePatternCompileStateOwnerFlight::Publication(f0)
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -95591,8 +95422,8 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileStat
             (SelectedTracePatternCompileStateOwnerFlight::AwaitingDetach, SelectedTracePatternCompileStateOwnerInverseStorage::AwaitingDetach {  }) => {
                 SelectedTracePatternCompileState::AwaitingDetach
             }
-            (SelectedTracePatternCompileStateOwnerFlight::Detaching(f0), SelectedTracePatternCompileStateOwnerInverseStorage::Detaching { f0: f0__storage }) => {
-                SelectedTracePatternCompileState::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (SelectedTracePatternCompileStateOwnerFlight::Detaching(f0), SelectedTracePatternCompileStateOwnerInverseStorage::Detaching { f0: f0_storage }) => {
+                SelectedTracePatternCompileState::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (SelectedTracePatternCompileStateOwnerFlight::CancelledDetach(f0), SelectedTracePatternCompileStateOwnerInverseStorage::CancelledDetach {  }) => {
                 SelectedTracePatternCompileState::CancelledDetach(f0)

@@ -926,8 +926,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-use crate::resident_owner_transfer::Custody as _;
-
 pub(crate) struct ResidentRustlerCallHolderOwnerFlight {
     generation: core::num::NonZeroU64,
     bif: dreamvm_process::ProcessBifIndex,
@@ -950,21 +948,26 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (stage__forward, stage__inverse) = self.stage.prepare(scope, lease)?;
-        Ok(((stage__forward,), (stage__inverse,)))
+        let (stage_forward, stage_inverse) =
+            <ResidentRustlerCallStage as crate::resident_owner_transfer::Custody>::prepare(
+                &self.stage,
+                scope,
+                lease,
+            )?;
+        Ok(((stage_forward,), (stage_inverse,)))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let stage__storage =
+        let stage_storage =
             <ResidentRustlerCallStage as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.stage,
                 scope,
                 lease,
             )?;
-        Ok((stage__storage,))
+        Ok((stage_storage,))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -979,7 +982,7 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (stage__storage,) = storage;
+        let (stage_storage,) = storage;
         let ResidentRustlerCallHolder {
             generation,
             bif,
@@ -998,11 +1001,14 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
             selected,
             capability,
             argument_sources,
-            stage: stage.withdraw(stage__storage),
+            stage: <ResidentRustlerCallStage as crate::resident_owner_transfer::Custody>::withdraw(
+                stage,
+                stage_storage,
+            ),
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (stage__storage,) = storage;
+        let (stage_storage,) = storage;
         let ResidentRustlerCallHolderOwnerFlight {
             generation,
             bif,
@@ -1023,7 +1029,7 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
             argument_sources,
             stage: <ResidentRustlerCallStage as crate::resident_owner_transfer::Custody>::restore(
                 stage,
-                stage__storage,
+                stage_storage,
             ),
         }
     }
@@ -1129,10 +1135,10 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
                 ResidentRustlerCallStageOwnerInverseStorage::AwaitingDetach {},
             )),
             ResidentRustlerCallStage::Detaching(f0) => {
-                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                let (f0_forward, f0_inverse) = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
                 Ok((
-                    ResidentRustlerCallStageOwnerForwardStorage::Detaching { f0: f0__forward },
-                    ResidentRustlerCallStageOwnerInverseStorage::Detaching { f0: f0__inverse },
+                    ResidentRustlerCallStageOwnerForwardStorage::Detaching { f0: f0_forward },
+                    ResidentRustlerCallStageOwnerInverseStorage::Detaching { f0: f0_inverse },
                 ))
             }
             ResidentRustlerCallStage::Detached(_) => Ok((
@@ -1172,14 +1178,10 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
                 ResidentRustlerCallStageOwnerInverseStorage::CallbackComplete {},
             )),
             ResidentRustlerCallStage::Terminal { plan, .. } => {
-                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                let (plan_forward, plan_inverse) = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(plan, scope, lease)?;
                 Ok((
-                    ResidentRustlerCallStageOwnerForwardStorage::Terminal {
-                        plan: plan__forward,
-                    },
-                    ResidentRustlerCallStageOwnerInverseStorage::Terminal {
-                        plan: plan__inverse,
-                    },
+                    ResidentRustlerCallStageOwnerForwardStorage::Terminal { plan: plan_forward },
+                    ResidentRustlerCallStageOwnerInverseStorage::Terminal { plan: plan_inverse },
                 ))
             }
         }
@@ -1194,8 +1196,8 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
                 Ok(ResidentRustlerCallStageOwnerInverseStorage::AwaitingDetach {})
             }
             ResidentRustlerCallStageOwnerFlight::Detaching(f0) => {
-                let f0__storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(ResidentRustlerCallStageOwnerInverseStorage::Detaching { f0: f0__storage })
+                let f0_storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentRustlerCallStageOwnerInverseStorage::Detaching { f0: f0_storage })
             }
             ResidentRustlerCallStageOwnerFlight::Detached(_) => {
                 Ok(ResidentRustlerCallStageOwnerInverseStorage::Detached {})
@@ -1225,10 +1227,8 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
                 Ok(ResidentRustlerCallStageOwnerInverseStorage::CallbackComplete {})
             }
             ResidentRustlerCallStageOwnerFlight::Terminal { plan, .. } => {
-                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(ResidentRustlerCallStageOwnerInverseStorage::Terminal {
-                    plan: plan__storage,
-                })
+                let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentRustlerCallStageOwnerInverseStorage::Terminal { plan: plan_storage })
             }
         }
     }
@@ -1260,88 +1260,42 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         match (self, storage) {
-            (
-                ResidentRustlerCallStage::AwaitingDetach,
-                ResidentRustlerCallStageOwnerForwardStorage::AwaitingDetach {},
-            ) => ResidentRustlerCallStageOwnerFlight::AwaitingDetach,
-            (
-                ResidentRustlerCallStage::Detaching(f0),
-                ResidentRustlerCallStageOwnerForwardStorage::Detaching { f0: f0__storage },
-            ) => ResidentRustlerCallStageOwnerFlight::Detaching(f0.withdraw(f0__storage)),
-            (
-                ResidentRustlerCallStage::Detached(f0),
-                ResidentRustlerCallStageOwnerForwardStorage::Detached {},
-            ) => ResidentRustlerCallStageOwnerFlight::Detached(f0),
-            (
-                ResidentRustlerCallStage::Documents {
-                    sources,
-                    session,
-                    arguments,
-                },
-                ResidentRustlerCallStageOwnerForwardStorage::Documents {},
-            ) => ResidentRustlerCallStageOwnerFlight::Documents {
-                sources,
-                session,
-                arguments,
-            },
-            (
-                ResidentRustlerCallStage::CallbackReady { arguments },
-                ResidentRustlerCallStageOwnerForwardStorage::CallbackReady {},
-            ) => ResidentRustlerCallStageOwnerFlight::CallbackReady { arguments },
-            (
-                ResidentRustlerCallStage::DirtySeatWaiting {
-                    arguments,
-                    receiver,
-                },
-                ResidentRustlerCallStageOwnerForwardStorage::DirtySeatWaiting {},
-            ) => ResidentRustlerCallStageOwnerFlight::DirtySeatWaiting {
-                arguments,
-                receiver,
-            },
-            (
-                ResidentRustlerCallStage::DirtySeatReady { arguments, work },
-                ResidentRustlerCallStageOwnerForwardStorage::DirtySeatReady {},
-            ) => ResidentRustlerCallStageOwnerFlight::DirtySeatReady { arguments, work },
-            (
-                ResidentRustlerCallStage::DirtySeatDeferred { arguments, work },
-                ResidentRustlerCallStageOwnerForwardStorage::DirtySeatDeferred {},
-            ) => ResidentRustlerCallStageOwnerFlight::DirtySeatDeferred { arguments, work },
-            (
-                ResidentRustlerCallStage::CallbackRunning,
-                ResidentRustlerCallStageOwnerForwardStorage::CallbackRunning {},
-            ) => ResidentRustlerCallStageOwnerFlight::CallbackRunning,
-            (
-                ResidentRustlerCallStage::DirtyWaiting { receiver },
-                ResidentRustlerCallStageOwnerForwardStorage::DirtyWaiting {},
-            ) => ResidentRustlerCallStageOwnerFlight::DirtyWaiting { receiver },
-            (
-                ResidentRustlerCallStage::CallbackComplete {
-                    arguments,
-                    outcome,
-                    effects,
-                },
-                ResidentRustlerCallStageOwnerForwardStorage::CallbackComplete {},
-            ) => ResidentRustlerCallStageOwnerFlight::CallbackComplete {
-                arguments,
-                outcome,
-                effects,
-            },
-            (
-                ResidentRustlerCallStage::Terminal {
-                    raises,
-                    reason_code,
-                    owned,
-                    plan,
-                },
-                ResidentRustlerCallStageOwnerForwardStorage::Terminal {
-                    plan: plan__storage,
-                },
-            ) => ResidentRustlerCallStageOwnerFlight::Terminal {
-                raises,
-                reason_code,
-                owned,
-                plan: plan.withdraw(plan__storage),
-            },
+            (ResidentRustlerCallStage::AwaitingDetach, ResidentRustlerCallStageOwnerForwardStorage::AwaitingDetach {  }) => {
+                ResidentRustlerCallStageOwnerFlight::AwaitingDetach
+            }
+            (ResidentRustlerCallStage::Detaching(f0), ResidentRustlerCallStageOwnerForwardStorage::Detaching { f0: f0_storage }) => {
+                ResidentRustlerCallStageOwnerFlight::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentRustlerCallStage::Detached(f0), ResidentRustlerCallStageOwnerForwardStorage::Detached {  }) => {
+                ResidentRustlerCallStageOwnerFlight::Detached(f0)
+            }
+            (ResidentRustlerCallStage::Documents { sources, session, arguments }, ResidentRustlerCallStageOwnerForwardStorage::Documents {  }) => {
+                ResidentRustlerCallStageOwnerFlight::Documents { sources, session, arguments }
+            }
+            (ResidentRustlerCallStage::CallbackReady { arguments }, ResidentRustlerCallStageOwnerForwardStorage::CallbackReady {  }) => {
+                ResidentRustlerCallStageOwnerFlight::CallbackReady { arguments }
+            }
+            (ResidentRustlerCallStage::DirtySeatWaiting { arguments, receiver }, ResidentRustlerCallStageOwnerForwardStorage::DirtySeatWaiting {  }) => {
+                ResidentRustlerCallStageOwnerFlight::DirtySeatWaiting { arguments, receiver }
+            }
+            (ResidentRustlerCallStage::DirtySeatReady { arguments, work }, ResidentRustlerCallStageOwnerForwardStorage::DirtySeatReady {  }) => {
+                ResidentRustlerCallStageOwnerFlight::DirtySeatReady { arguments, work }
+            }
+            (ResidentRustlerCallStage::DirtySeatDeferred { arguments, work }, ResidentRustlerCallStageOwnerForwardStorage::DirtySeatDeferred {  }) => {
+                ResidentRustlerCallStageOwnerFlight::DirtySeatDeferred { arguments, work }
+            }
+            (ResidentRustlerCallStage::CallbackRunning, ResidentRustlerCallStageOwnerForwardStorage::CallbackRunning {  }) => {
+                ResidentRustlerCallStageOwnerFlight::CallbackRunning
+            }
+            (ResidentRustlerCallStage::DirtyWaiting { receiver }, ResidentRustlerCallStageOwnerForwardStorage::DirtyWaiting {  }) => {
+                ResidentRustlerCallStageOwnerFlight::DirtyWaiting { receiver }
+            }
+            (ResidentRustlerCallStage::CallbackComplete { arguments, outcome, effects }, ResidentRustlerCallStageOwnerForwardStorage::CallbackComplete {  }) => {
+                ResidentRustlerCallStageOwnerFlight::CallbackComplete { arguments, outcome, effects }
+            }
+            (ResidentRustlerCallStage::Terminal { raises, reason_code, owned, plan }, ResidentRustlerCallStageOwnerForwardStorage::Terminal { plan: plan_storage }) => {
+                ResidentRustlerCallStageOwnerFlight::Terminal { raises, reason_code, owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
     }
@@ -1350,8 +1304,8 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
             (ResidentRustlerCallStageOwnerFlight::AwaitingDetach, ResidentRustlerCallStageOwnerInverseStorage::AwaitingDetach {  }) => {
                 ResidentRustlerCallStage::AwaitingDetach
             }
-            (ResidentRustlerCallStageOwnerFlight::Detaching(f0), ResidentRustlerCallStageOwnerInverseStorage::Detaching { f0: f0__storage }) => {
-                ResidentRustlerCallStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            (ResidentRustlerCallStageOwnerFlight::Detaching(f0), ResidentRustlerCallStageOwnerInverseStorage::Detaching { f0: f0_storage }) => {
+                ResidentRustlerCallStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (ResidentRustlerCallStageOwnerFlight::Detached(f0), ResidentRustlerCallStageOwnerInverseStorage::Detached {  }) => {
                 ResidentRustlerCallStage::Detached(f0)
@@ -1380,8 +1334,8 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
             (ResidentRustlerCallStageOwnerFlight::CallbackComplete { arguments, outcome, effects }, ResidentRustlerCallStageOwnerInverseStorage::CallbackComplete {  }) => {
                 ResidentRustlerCallStage::CallbackComplete { arguments, outcome, effects }
             }
-            (ResidentRustlerCallStageOwnerFlight::Terminal { raises, reason_code, owned, plan }, ResidentRustlerCallStageOwnerInverseStorage::Terminal { plan: plan__storage }) => {
-                ResidentRustlerCallStage::Terminal { raises, reason_code, owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            (ResidentRustlerCallStageOwnerFlight::Terminal { raises, reason_code, owned, plan }, ResidentRustlerCallStageOwnerInverseStorage::Terminal { plan: plan_storage }) => {
+                ResidentRustlerCallStage::Terminal { raises, reason_code, owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
             }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
