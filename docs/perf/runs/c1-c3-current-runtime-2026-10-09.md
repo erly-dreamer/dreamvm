@@ -2373,3 +2373,18 @@ whereas this lexical cut admits only GetMapElements opcodes. The function
 share alone does not establish coverage of compiler hot operations. Recheck
 the actual producer family before another fitting-operation switch. External
 records use `lexical-get-map-elements-` and row-specific command names.
+
+The unchanged calendar driver completes on this frozen normal release in
+39.838 seconds, with its full output. The original optimized-test differential
+also passes in 54.179 seconds under its unchanged 60-second deadline. This
+clears that reproduced failure, without isolating the responsible cut or
+accepting the wider compiler performance gap. External records are
+`lexical-get-map-elements-calendar-law.log` and the corresponding frozen
+driver stdout, stderr and exit files.
+
+Pinned compiler source distinguishes the next producer families: dynamic
+map updates in `beam_types` become associative/exact opcodes through
+`beam_ssa_codegen`. Explicit `map_get` and folded `maps:get/2` retain BIF
+lookup completion. Typed `maps:put/3` can become a map-update opcode;
+untyped calls retain the BIF path. This establishes real opcode-update
+callers, not their dynamic share of the earlier inclusive profile.

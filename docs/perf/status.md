@@ -39,8 +39,10 @@ Mix gain. Its original fitting and escape laws pass, but the measured shared
 map-settlement function also serves map-query BIFs outside that cut. The next
 operation choice must establish its actual compiler producer family before
 assuming that removing another opcode handoff covers the profile. The unchanged
-calendar fixture still times out during actual OTP compiler execution, before
-its first calendar result. Further structural work must address compiler
+calendar differential now passes in 54.179 seconds under its original
+60-second deadline. Its frozen normal-release driver also completes in
+39.838 seconds; neither observation isolates the lookup change from earlier
+intervening cuts. Further structural work must address compiler
 execution and useful generated coverage rather than infer success from
 removing smaller leaves. The debug-only quadratic mailbox correction makes
 the original long-sort fixture pass without changing release algorithms.
