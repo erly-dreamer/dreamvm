@@ -1477,6 +1477,13 @@ struct ProductionBuildRequest {
     prepared: PreparedIntegerTextArtifactBuild,
 }
 
+#[cfg_attr(
+    test,
+    allow(
+        clippy::large_enum_variant,
+        reason = "only tests add a smaller variant; production moves its prepared request inline"
+    )
+)]
 enum WorkerBuild {
     Production(ProductionBuildRequest),
     #[cfg(test)]
