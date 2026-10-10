@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.249 s | 0.139 s | 1.79 |
-| Mutual recursion | 0.200 s | 0.110 s | 1.82 |
-| Tail chain | 0.310 s | 0.192 s | 1.61 |
-| Ring | 2.149 s | 0.166 s | 12.95 |
-| Gen_server | 1.477 s | 0.207 s | 7.14 |
+| Fib 35 | 0.250 s | 0.138 s | 1.81 |
+| Mutual recursion | 0.159 s | 0.100 s | 1.59 |
+| Tail chain | 0.286 s | 0.190 s | 1.51 |
+| Ring | 2.078 s | 0.166 s | 12.52 |
+| Gen_server | 1.465 s | 0.207 s | 7.08 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -27,15 +27,19 @@ These rows come from separate frozen, same-host campaigns, rather than one
 measurement of the current checkout. The
 [current runtime evidence](runs/c1-c3-current-runtime-2026-10-09.md) records
 source identities, matched inputs, references, variation and attribution limits.
-No measured recovery row meets its ceiling. Binary parsing still reaches its
-unchanged 120-second correctness limit without an answer; this establishes a
-timeout, not a differing computed result.
+No measured recovery row meets its ceiling. The last maintained full binary-parser run reaches its unchanged 120-second
+correctness limit without an answer. That row remains unqualified after the
+latest arithmetic cut; its completed one-pass diagnostic does not accept it.
 
 Same-source selected native execution reduces fib command time by 98.37 percent
 against the interpreter. Ring and gen_server show no meaningful native gain.
 The combined fitting inbox import and send-side consumer nomination cut reduces
 ring and gen_server command time by 15.96 and 3.53 percent against its adjacent
-preceding build. Fib shows no meaningful change.
+preceding build. Fib shows no meaningful change. A subsequent export and arithmetic cut
+establishes no additional message gain, but reduces tail-chain instructions by
+21.04 percent and mutual instructions by 4.39 percent. Tail-chain cycles remain
+1.65 times OTP despite near instruction parity. A completed one-pass parser
+diagnostic improves by 7.79 percent and remains far above its references.
 Passive observation cleanup reduces the earlier selected Mix rebuild and no-op
 times by 29.09 and 10.73 percent, but selected execution still adds 6.86 and
 8.72 percent against its same-source interpreter control. Subsequent indexed

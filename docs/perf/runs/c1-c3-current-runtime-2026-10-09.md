@@ -989,3 +989,76 @@ External reports are `native-covered-current-counters.log` and
 records executable, input and harness hashes and the exact row settings.
 The small-band differential checks and small-field extraction/real-BEAM
 bitfield checks pass. Their performance effects are not measured yet.
+
+
+## Nonmoving export and arithmetic candidate
+
+The next ordinary release combines direct nonmoving send-source export,
+guaranteed-small binary extraction, small `band` operands, existing immediate
+BIF result terminals and operation-local native constant bounds. Required
+moving inventory, source refresh, allocation charges, original statepoint
+debits, interrupt polls and overflow deopt remain. No cross-module native fusion
+or guard-based range analysis is introduced.
+
+The frozen executable SHA-256 is
+`610ea6c613d21fb39a59de97bf37588764c0a1545fdfc48b73f4be2363af5bf5`.
+The unchanged interleaved harness runs three quiet CPU-2 rounds with release
+defaults, no frame pointers or PGO. All computed answers match their controls.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms | Recovery ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ring | 2,078 | 2,100 | 166 | 111 | 12.52 |
+| Gen_server | 1,465 | 1,446 | 207 | 97 | 7.08 |
+| Fib 35 | 250 | 253 | 101 | 138 | 1.81 |
+| Mutual recursion | 159 | not sampled | 65 | 100 | 1.59 |
+| Tail chain | 286 | not sampled | 152 | 190 | 1.51 |
+
+Current/preceding samples are ring 2,067/2,078/2,272 versus
+2,100/2,100/2,103 ms; gen_server 1,453/1,465/1,485 versus
+1,437/1,446/1,464 ms; fib 234/250/254 versus 250/253/255 ms.
+These do not establish a meaningful additional message or fib gain.
+Current mutual samples are 157/159/165 ms and tail samples 286/286/287 ms.
+Their command-time controls lack an adjacent preceding variant, so instruction
+counters carry the native-cut comparison rather than earlier wall medians.
+
+### Native arithmetic counters
+
+The existing boot-subtracted counter rows use mutual input 40, tail input
+100,000,000 and three repetitions on CPU 2.
+
+| Row | Current instructions | Preceding instructions | OTP instructions | Current cycles | Preceding cycles | OTP cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mutual recursion | 29.000 B | 30.330 B | 12.010 B | 7.895 B | 7.995 B | 2.626 B |
+| Tail chain | 3.003 B | 3.803 B | 2.942 B | 0.858 B | 0.971 B | 0.520 B |
+
+Tail instructions decrease by 21.04 percent and observed cycles by about
+11.64 percent. Mutual instructions decrease by 4.39 percent; its cycle shift is
+small. Native fuel already stays in SSA and publishes only at exits, so a
+hypothesized per-step budget memory dependency is rejected by source.
+Mandatory epoch loads remain. Tail instructions are close to OTP, but cycles
+remain 1.65 times OTP. Actual machine-code attribution is needed before claiming
+register spills or selecting another hot-code change.
+
+### Completed parser pass
+
+A diagnostic completes the same parser bytecode with 1 MiB and one pass,
+rather than repeating the maintained full input's known timeout. Every control
+returns `{1048576,33816576,4096,4097,1044480}`. Current samples are
+1,747/1,752/1,911 ms, preceding samples 1,897/1,900/1,907 ms, pre-arc
+213/215/217 ms and OTP 87/89/90 ms. The current median is 7.79 percent lower
+than the preceding build. This measures the combined arithmetic cut, not one
+edit, and remains 8.15 times the slower reference. The maintained 200-pass row
+is unqualified after this change; the smaller diagnostic does not accept it.
+
+Focused source-detach GC/refusal/trace and native yield/deopt/overflow checks
+pass, as do immediate-result brand/latch/fallback laws. The immediate-result
+checkpoint initially fails compilation on a private constructor and test borrow;
+the correction uses exported canonical bounds and distinct lexical call scopes.
+JIT lint cleanup is separate from the frozen executable; integrated acceptance
+remains pending.
+
+External raw records include `message-native-arithmetic-source-identity.txt`,
+`*-message-native-arithmetic.log`, `message-native-arithmetic-counters.log`,
+`parser-one-pass-message-native-arithmetic.log` and their exact replay files.
+Affected correctness records are `send-detach-native-bounds-focused.log` and
+`immediate-return-corrected-focused.log`. No row here meets its recovery bar.
