@@ -50,22 +50,24 @@ recursive frames, the `memory/1` wrapper frame, and the current caller stack.
 The tail remains an inventoried root; the memory record is source-free scalar
 data captured by the eventual producer.
 
-Ordinary `PutList` first requests same-slot fitting construction using only
-original operand coordinates, stopped IP and its nonwrapping admission nonce.
-The saved dispatch owner and X/Y registers retain every source. A fitting
-nonmoving Cons publishes its reserved destination and opcode cost once; module
-image operands or capacity misses promote into the same canonical stateless
-holder before literal import or complete-root growth. Promotion consumes the
-original nonce, rather than reserving a second operation.
+Ordinary `PutList` first attempts fitting construction through the dispatcher's
+current heap lender. Its original dispatch owner and X/Y registers retain every
+source. Register qualification precedes destination reservation and scalar
+literal preparation; destination domain admission precedes atom resolution.
+Resolved atoms preserve canonical identity, generation and reserved fields.
+Successful nonmoving publication advances the destination, nonce and IP once,
+retaining the instruction debit already paid by dispatch. Preparation refusal
+restores the original unpaid budget. No collection or yield occurs in this loan.
 
-Ordinary `PutTuple` uses the same source-free handoff with exact stopped
-opcode, destination and arity coordinates. Register inputs are resolved before
-destination reservation and scalar literal preparation. The existing term-tail
-transaction publishes fitting tuples without a cold holder. Image operands,
-foreign module qualification or a capacity miss promote into the same canonical
-holder using the original nonce. The declined tuple candidate contains only
-nonowning root coordinates and a scalar recipe; its retirement precedes that
-promotion while the original opcode lender remains alive.
+Ordinary `PutTuple` uses the same lender and shared settlement preparation with
+exact opcode, destination and arity coordinates. Its ordered register checks,
+scalar preparation and atom resolution follow the same publication contract.
+Module image operands, foreign module qualification or capacity misses retain
+the original source-free request for stopped settlement and complete-root
+fallback. The stopped wrapper charges only successful fitting publication;
+promotion into the canonical stateless holder consumes the original nonce,
+rather than reserving a second operation. No source loan crosses literal import,
+collection or yield.
 
 Canonical data-construction fallback selects its argument roots as the logical
 prefix `0..root_count`, without allocating a duplicate ordinal array. The same
@@ -2966,21 +2968,6 @@ publication retain their original error/debit and destination ordering. A
 capacity miss enters the existing stateless moving path, which requalifies the
 original request instead of retaining a source loan across collection or yield.
 
-Fitting PutList construction retains the original opcode owner and source
-registers through one lexical heap loan. Register validation precedes
-destination reservation and literal preparation; destination domain admission
-precedes atom resolution. Successful publication alone advances the nonce, IP
-and reduction debit. A capacity miss promotes the unchanged original request
-into existing complete-root construction.
-
-Fitting PutTuple construction retains its original opcode and registers through
-one lexical source loan. Sequential register qualification precedes destination
-reservation and scalar preparation. Domain admission precedes atom resolution;
-resolved atoms must preserve canonical identity, generation and reserved fields,
-as in portable plan sealing. All original fields remain unchanged until final
-publication. Capacity miss, nonce, IP, debit and complete-root fallback retain
-their existing contracts.
-
 Ordinary inline Bif and GcBif sites can invoke their original stateless body
 inside the current process term lender after exact request qualification.
 Small and nil terminals use the same generation and immediate result sink;
@@ -3024,11 +3011,3 @@ original current lexical lender before consulting the backend readiness probe
 or creating a scheduler request. Non-Small inputs retain ordinary bytecode
 without binding or caller-control admission. This applies the existing product
 input restriction, not a cached eligibility or alternate execution authority.
-
-Ordinary fitting cons and tuple construction can consume the dispatcher's
-existing current heap lender directly. Purpose-specific callbacks forward to
-the same canonical GC writers and shared interpreter settlement preparation.
-No collection or yield occurs in this borrow. Fit publishes the destination,
-nonce, instruction coordinate and debit once; misses retain the original request
-for complete-root fallback. Source qualification, literal resolution and final
-writer accounting remain unchanged.

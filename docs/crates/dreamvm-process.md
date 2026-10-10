@@ -2593,10 +2593,9 @@ ordinary local delivery. Receiver-root installation and batch acceptance occur
 under that one receiver borrow. The old callback signature delegates to the
 same implementation, so no alternate arrival policy or ingress is introduced.
 
-Ordinary fitting cons and tuple construction can consume the dispatcher's
-existing current heap lender directly. Purpose-specific callbacks forward to
-the same canonical GC writers and shared interpreter settlement preparation.
-No collection or yield occurs in this borrow. Fit publishes the destination,
-nonce, instruction coordinate and debit once; misses retain the original request
-for complete-root fallback. Source qualification, literal resolution and final
-writer accounting remain unchanged.
+The existing ProcessTermContext forwards fitting cons and tuple preparation
+through purpose-specific callbacks on its original current heap backend. The
+callbacks borrow canonical writer loans only for their invocation, with
+stack-local error adaptation and no independently retained construction
+capability. Misses preserve original inputs; this lender performs no collection
+or yield. Interpreter publication and debit remain the caller's responsibility.

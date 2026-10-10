@@ -855,10 +855,8 @@ the copied payload and live label in the receiver's canonical inventoried
 arrival custody before either loan ends; no collection occurs inside this
 boundary and no source storage is attached to the receiver.
 
-Ordinary fitting cons and tuple construction can consume the dispatcher's
-existing current heap lender directly. Purpose-specific callbacks forward to
-the same canonical GC writers and shared interpreter settlement preparation.
-No collection or yield occurs in this borrow. Fit publishes the destination,
-nonce, instruction coordinate and debit once; misses retain the original request
-for complete-root fallback. Source qualification, literal resolution and final
-writer accounting remain unchanged.
+The existing ProcessTermScope cons and tuple writers also serve ordinary inline
+dispatch through ProcessTermContext. Their canonical nonmoving preparation,
+final publication checks and construction accounting are unchanged. A fitting
+miss publishes no result and leaves moving construction to the original
+complete-root consumer. No collection occurs within the writer loan.
