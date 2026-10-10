@@ -358,3 +358,15 @@ payload with checked arithmetic. This includes vector capacity, exact boxed IR
 and semantic slices, nested action transfers, sparse root vectors and current
 root descriptors. The service separately accounts its inline owner; this
 observation grants no native admission or execution authority.
+
+## External caller reconstruction
+
+The owned integer packet uses canonical before-instruction encoding V2. It
+binds the allocated-frame role separately from Y extent, including the saved
+continuation word of an allocated zero-slot frame. Ordered external-call
+obligations bind the actual owned semantic action, import MFA, debit and normal
+successor. Returning successors require a complete emitted bank, actual X0,
+clobbered X1 and no additional paid debit. The initial emitter admits only
+zero-cost successor instructions. The local parked-parent component covers
+local CallReturn records; external calls reconstruct into ordinary interpreter
+frames. No obligation resolves a callee or admits a generation.

@@ -6127,6 +6127,18 @@ terminal, pin, build, trap and mailbox-await settlement paths. No completion
 is parked as unenumerated roots. A legitimate canonical preparation refusal
 continues through the original request retry and callback replay policy.
 
+## External native caller custody
+
+The actual execution capsule preadmits a Task control slot and a frame retirement
+hook before generated stores. Task stores inert shared cells containing one
+move-only continuation; no term banks enter those cells. Normal Return rejoins
+the original opaque invocation and consumes its same continuation under a fresh
+RunLease. Frame retirement drops the binding on unwind, rather than retaining
+it until a later Task scan. Active callee control remains separate from parked
+caller custody. Both move with the complete stopped Task owner. Directory
+growth is fallible and proportional to admitted nested frames; no readiness,
+callee-generation or root authority is cached there.
+
 Inline stateless ReturnBuild settlement consumes the canonical nonmoving tail
 attempt under the original dispatcher lender. A prepared miss enters the same
 complete-root kernel fallback after tail preparation, without another callback

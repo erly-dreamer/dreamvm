@@ -12472,8 +12472,8 @@ pub(crate) fn lower_execution_word_integer_body(
         return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
     }
     let Some(members) = recursion_scc(module, head, bif_table) else {
-        // A call-free leaf uses the same qualified scalar body, complete
-        // publication packet and original Return poll as recursive members.
+        // A scalar leaf or external caller uses the same qualified body.
+        // External calls publish before ordinary interpreter dispatch.
         let facts = module
             .analyze_function(head)
             .map_err(|_| RecursiveCallPublicationError::Semantic)?;
@@ -12491,13 +12491,10 @@ pub(crate) fn lower_execution_word_integer_body(
                 .get(node.source.offset.index())
                 .ok_or(RecursiveCallPublicationError::Semantic)?;
             match instruction {
-                Instruction::Call { .. }
-                | Instruction::CallOnly { .. }
-                | Instruction::CallExt { .. }
-                | Instruction::CallExtOnly { .. } => {
+                Instruction::Call { .. } | Instruction::CallOnly { .. } => {
                     return Err(RecursiveCallPublicationError::NotRecursion);
                 }
-                Instruction::Return => returns = true,
+                Instruction::Return | Instruction::CallExtOnly { .. } => returns = true,
                 _ => {}
             }
         }

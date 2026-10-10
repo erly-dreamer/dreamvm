@@ -6,9 +6,10 @@ use dreamvm_interp::{
     NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
 use dreamvm_sched::{
-    SelectedNativeContinuation, SelectedNativeExecutor, SelectedNativeOutcome,
-    SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeServiceBackendFactory,
-    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
+    PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
+    SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult,
+    SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction,
+    SelectedNativeServiceFactory,
 };
 use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 
@@ -165,7 +166,8 @@ impl SelectedNativeExecutor for Executor {
             Box::new(Continuation {
                 request,
                 binding,
-                scratch,
+                scratch: Some(scratch),
+                external: None,
             }),
         )
     }
@@ -173,9 +175,13 @@ impl SelectedNativeExecutor for Executor {
 struct Continuation {
     request: NativeLocalCallEntryRequest,
     binding: CodeBindingLease,
-    scratch: Scratch,
+    scratch: Option<Scratch>,
+    external: Option<PreparedNativeExternalCaller>,
 }
 impl SelectedNativeContinuation for Continuation {
+    fn invocation(&self) -> &NativeLocalCallEntryRequest {
+        &self.request
+    }
     fn resume<'store>(
         self: Box<Self>,
         lease: SelectedNativeRunLease<'store>,
@@ -187,19 +193,58 @@ fn run<'store>(
     mut lease: SelectedNativeRunLease<'store>,
     mut continuation: Box<Continuation>,
 ) -> SelectedNativeRunResult<'store> {
+    if continuation.scratch.is_none() {
+        continuation.scratch = Scratch::new(&continuation.binding);
+        if continuation.scratch.is_none() {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        }
+    }
+    let external_calls = continuation
+        .binding
+        .binding
+        .artifact
+        .as_ref()
+        .and_then(|artifact| artifact.statepoints.as_ref())
+        .is_some_and(|packet| {
+            packet
+                .sites()
+                .iter()
+                .any(|site| packet.external_call(site.source()).is_some())
+        });
+    if external_calls && continuation.external.is_none() {
+        let Ok(prepared) = lease.prepare_external_caller(&continuation.request) else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        };
+        continuation.external = Some(prepared);
+    }
     let result = {
         let Continuation {
             request,
             binding,
             scratch,
+            ..
         } = continuation.as_mut();
         lease.with_native_local_call_entry(request, |mut loan| {
-            execute(binding, request, scratch, &mut loan)
+            execute(
+                binding,
+                request,
+                scratch.as_mut().expect("preadmitted scratch"),
+                &mut loan,
+            )
         })
     };
     let outcome = match result {
-        Ok(Ok(true)) => SelectedNativeOutcome::Yield(continuation),
-        Ok(Ok(false)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
+        Ok(Ok(NativeExit::Yield)) => SelectedNativeOutcome::Yield(continuation),
+        Ok(Ok(NativeExit::External)) => {
+            // Canonical stacks now own every value. Park only inert control.
+            drop(continuation.scratch.take());
+            let prepared = continuation
+                .external
+                .take()
+                .expect("preadmitted external control");
+            SelectedNativeOutcome::ParkExternal(prepared.park(continuation))
+        }
+        Ok(Ok(NativeExit::Bytecode)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure,
     };
     SelectedNativeRunResult::new(lease, outcome)
@@ -263,14 +308,20 @@ fn decode(bits: u64) -> Result<NativeIntegerSlot, ()> {
         | DecodedExecutionWord::External(_) => Err(()),
     }
 }
+#[derive(Clone, Copy)]
+enum NativeExit {
+    Bytecode,
+    Yield,
+    External,
+}
 fn execute(
     binding: &CodeBindingLease,
     request: &NativeLocalCallEntryRequest,
     scratch: &mut Scratch,
     loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
-) -> Result<bool, ()> {
+) -> Result<NativeExit, ()> {
     if !binding.matches_activation(loan.callable()) {
-        return Ok(false);
+        return Ok(NativeExit::Bytecode);
     }
     let artifact = binding.binding.artifact.as_ref().ok_or(())?;
     let packet = artifact.statepoints.as_ref().ok_or(())?;
@@ -279,7 +330,7 @@ fn execute(
         module.label_offsets.get(&function.entry) == Some(&request.entry_ip())
             && function.arity == request.arity()
     }) else {
-        return Ok(false);
+        return Ok(NativeExit::Bytecode);
     };
     let identity = dreamvm_native_code::NativeFunctionIdentity::new(
         head.entry.0,
@@ -291,11 +342,11 @@ fn execute(
         .ok_or(())?
         .integer_entry_bytes(identity)
     else {
-        return Ok(false);
+        return Ok(NativeExit::Bytecode);
     };
     let initial = match loan.frame() {
         Ok(frame) => frame,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(NativeExit::Bytecode),
     };
     if initial.resume == 0
         && (initial.source.offset.index() != request.entry_ip()
@@ -306,11 +357,11 @@ fn execute(
                 .take(request.arity() as usize)
                 .any(|slot| !matches!(slot, NativeIntegerSlot::Small(_))))
     {
-        return Ok(false);
+        return Ok(NativeExit::Bytecode);
     }
     let capacity = scratch.parents.len() / 2;
     if initial.parent_count > capacity || loan.prepare_parent_capacity(capacity).is_err() {
-        return Ok(false);
+        return Ok(NativeExit::Bytecode);
     }
     scratch.x = [encode(initial.x[0])?, encode(initial.x[1])?];
     scratch.y = [encode(initial.y[0])?];
@@ -388,7 +439,7 @@ fn execute(
             && scratch.metadata == original_metadata
             && unchanged_parents
         {
-            Ok(false)
+            Ok(NativeExit::Bytecode)
         } else {
             Err(())
         };
@@ -419,7 +470,7 @@ fn execute(
         }
         loan.publish_return(decode(scratch.x[0])?, reductions)
             .map_err(|_| ())?;
-        return Ok(false);
+        return Ok(NativeExit::Bytecode);
     }
     if !matches!(status, 1..=3) {
         return Err(());
@@ -460,7 +511,17 @@ fn execute(
     .map_err(|_| ())?;
     // Interrupt deopts to ordinary bytecode, which processes changed code/trace
     // policy. Only an unchanged-epoch reduction yield retains native control.
-    Ok(status == 1)
+    if status == 3
+        && let Some(action) = packet.external_call(site.source())
+    {
+        loan.park_external_caller(action).map_err(|_| ())?;
+        return Ok(NativeExit::External);
+    }
+    Ok(if status == 1 {
+        NativeExit::Yield
+    } else {
+        NativeExit::Bytecode
+    })
 }
 
 #[cfg(test)]

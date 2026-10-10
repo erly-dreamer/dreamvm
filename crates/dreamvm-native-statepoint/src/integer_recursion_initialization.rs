@@ -184,6 +184,8 @@ pub fn prove_integer_recursion_initialization(
                 | Instruction::InitYregs { .. }
                 | Instruction::Call { .. }
                 | Instruction::CallOnly { .. }
+                | Instruction::CallExt { .. }
+                | Instruction::CallExtOnly { .. }
                 | Instruction::Return
                 | Instruction::IsInteger { .. }
                 | Instruction::IsEqExact { .. }

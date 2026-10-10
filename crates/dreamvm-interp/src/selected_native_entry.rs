@@ -94,6 +94,7 @@ pub struct NativeLocalCallEntryRequest {
     entry_ip: usize,
     arity: u32,
     kind: NativeLocalCallKind,
+    return_resume: bool,
 }
 impl std::fmt::Debug for NativeLocalCallEntryRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,6 +105,14 @@ impl std::fmt::Debug for NativeLocalCallEntryRequest {
     }
 }
 impl NativeLocalCallEntryRequest {
+    /// Whether an actual restored caller frame requests reentry.
+    pub fn is_return_resume(&self) -> bool {
+        self.return_resume
+    }
+    /// Compare two original invocation requests without exposing their nonce.
+    pub fn same_invocation(&self, other: &Self) -> bool {
+        self.generation == other.generation && Arc::ptr_eq(&self.owner.0, &other.owner.0)
+    }
     /// Borrow the actual admitted callable generation, never a rebuilt owner.
     pub fn callable(&self) -> &CallableGenerationLease {
         match &self.owner.0.kind {
@@ -128,10 +137,33 @@ impl NativeLocalCallEntryRequest {
 pub(super) struct NativeLocalCallControl {
     next: Option<core::num::NonZeroU64>,
     active: Option<NativeLocalCallState>,
+    pending_external: Option<Box<NativeExternalCallerAttachment>>,
+    external_spare: Option<Box<NativeExternalCallerAttachment>>,
 }
-struct NativeLocalCallState {
+/// Inert control retirement owned by one actual ordinary return frame.
+#[doc(hidden)]
+pub trait NativeExternalCallerRetirement: Send + Sync {
+    /// Consume retirement after that frame completes its normal Return.
+    fn returned(self: Box<Self>);
+}
+pub(super) struct NativeExternalCallerAttachment {
+    pub(super) state: Option<NativeLocalCallState>,
+    pub(super) successor: Option<InstructionSource>,
+    retirement: Option<Box<dyn NativeExternalCallerRetirement>>,
+}
+impl std::fmt::Debug for NativeExternalCallerAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeExternalCallerAttachment")
+            .field("successor", &self.successor)
+            .finish_non_exhaustive()
+    }
+}
+pub(super) struct NativeLocalCallState {
     owner: ExecutionModuleDispatchBorrow,
     generation: core::num::NonZeroU64,
+    entry_ip: usize,
+    arity: u32,
+    kind: NativeLocalCallKind,
     base_y: usize,
     base_words: usize,
     base_calls: usize,
@@ -142,6 +174,7 @@ struct NativeLocalCallState {
     source: InstructionSource,
     observed: u64,
     paid: Option<u32>,
+    returned_x_clobber: bool,
 }
 /// Scoped lender of the original interpreter and its current term owner.
 #[doc(hidden)]
@@ -183,18 +216,110 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             published: false,
         }))
     }
+    pub(super) fn restore_native_external_caller(
+        &mut self,
+        mut attachment: Box<NativeExternalCallerAttachment>,
+        owner: &ExecutionModuleOwner,
+    ) -> Option<NativeLocalCallEntryRequest> {
+        let mut state = attachment.state.take()?;
+        let successor = attachment.successor?;
+        if !state.owner.same_owner(owner)
+            || successor.offset.index() != self.ip
+            || self.native_local_call.active.is_some()
+        {
+            return None;
+        }
+        state.source = successor;
+        state.resume = successor.offset.index() as u64 + 1;
+        state.paid = None;
+        state.returned_x_clobber = true;
+        let request = NativeLocalCallEntryRequest {
+            owner: state.owner.shared_dispatch_borrow(),
+            generation: state.generation,
+            entry_ip: state.entry_ip,
+            arity: state.arity,
+            kind: state.kind,
+            return_resume: true,
+        };
+        self.native_local_call.active = Some(state);
+        if let Some(retirement) = attachment.retirement.take() {
+            retirement.returned();
+        }
+        Some(request)
+    }
+    pub(super) fn retire_uncommitted_native_external_caller(
+        &mut self,
+        owner: &ExecutionModuleOwner,
+        terminal: bool,
+    ) {
+        let retain = !terminal
+            && self
+                .native_local_call
+                .pending_external
+                .as_ref()
+                .and_then(|attachment| attachment.state.as_ref())
+                .is_some_and(|state| {
+                    state.source.offset.index() == self.ip && state.owner.same_owner(owner)
+                });
+        if !retain {
+            drop(self.native_local_call.pending_external.take());
+        }
+    }
+    pub(super) fn commit_native_external_caller(
+        &mut self,
+        owner: &ExecutionModuleOwner,
+        ip: usize,
+        tail: bool,
+    ) -> Option<Box<NativeExternalCallerAttachment>> {
+        let matches = self
+            .native_local_call
+            .pending_external
+            .as_ref()
+            .and_then(|attachment| attachment.state.as_ref())
+            .is_some_and(|state| {
+                state.source.offset.index() == ip && state.owner.same_owner(owner)
+            });
+        if !matches {
+            return None;
+        }
+        let attachment = self.native_local_call.pending_external.take();
+        if tail {
+            drop(attachment);
+            None
+        } else {
+            attachment
+        }
+    }
     pub(super) fn native_instruction_already_paid(
         &self,
         ip: usize,
         owner: &ExecutionModuleOwner,
     ) -> bool {
-        self.native_local_call.active.as_ref().is_some_and(|state| {
-            state.source.offset.index() == ip
-                && state.paid.is_some()
-                && state.owner.same_owner(owner)
-        })
+        self.native_local_call
+            .active
+            .as_ref()
+            .or_else(|| {
+                self.native_local_call
+                    .pending_external
+                    .as_ref()
+                    .and_then(|attachment| attachment.state.as_ref())
+            })
+            .is_some_and(|state| {
+                state.source.offset.index() == ip
+                    && state.paid.is_some()
+                    && state.owner.same_owner(owner)
+            })
     }
     pub(super) fn consume_native_instruction_debit(&mut self, ip: usize) {
+        if let Some(state) = self
+            .native_local_call
+            .pending_external
+            .as_mut()
+            .and_then(|attachment| attachment.state.as_mut())
+            && state.source.offset.index() == ip
+        {
+            state.paid = None;
+        }
         if self
             .native_local_call
             .active
@@ -294,6 +419,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         self.process.native_local_call.active = Some(NativeLocalCallState {
             owner: owner.shared_dispatch_borrow(),
             generation,
+            entry_ip: target_ip,
+            arity,
+            kind,
             base_y: self.process.y_top,
             base_words: self.process.stack_words,
             base_calls: self.process.call_stack.len(),
@@ -304,6 +432,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             source,
             observed,
             paid: None,
+            returned_x_clobber: false,
         });
         Err(InterpError::NativeLocalCallEntryRequested(
             NativeLocalCallEntryRequest {
@@ -312,11 +441,90 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 entry_ip: target_ip,
                 arity,
                 kind,
+                return_resume: false,
             },
         ))
     }
 }
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
+    /// Preadmit inert attachment storage before any generated publication.
+    pub fn prepare_external_caller_storage(
+        &mut self,
+        retirement: Box<dyn NativeExternalCallerRetirement>,
+    ) {
+        if self.process.native_local_call.external_spare.is_none() {
+            self.process.native_local_call.external_spare =
+                Some(Box::new(NativeExternalCallerAttachment {
+                    state: None,
+                    successor: None,
+                    retirement: Some(retirement),
+                }));
+        } else {
+            self.process
+                .native_local_call
+                .external_spare
+                .as_mut()
+                .expect("present spare")
+                .retirement = Some(retirement);
+        }
+    }
+    /// Park control after exact ordinary before-instruction publication.
+    ///
+    /// # Errors
+    /// Refuses absent storage, stale publication or a foreign external action.
+    pub fn park_external_caller(
+        &mut self,
+        action: &ExecutionAction,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        use dreamvm_ir::{CallTarget, ControlFlowEdgeKind};
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let (target, tail) = match &action.kind {
+            ControlFlowEdgeKind::CallReturn {
+                target: CallTarget::External { target },
+            } => (target, false),
+            ControlFlowEdgeKind::TailTransfer {
+                target: CallTarget::External { target },
+            } => (target, true),
+            _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        let module = self.request.owner.module();
+        let (dest, actual_tail) = match module.instructions.get(state.source.offset.index()) {
+            Some(Instruction::CallExt { dest, .. }) => (dest, false),
+            Some(Instruction::CallExtOnly { dest, .. }) => (dest, true),
+            _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        if !self.published
+            || action.source.source() != state.source
+            || tail != actual_tail
+            || target.arity != dest.arity
+            || module.atom(dest.module) != Some(&target.module)
+            || module.atom(dest.function) != Some(&target.function)
+            || action.source.subsite() != dreamvm_ir::InstructionSubsite::Instruction
+            || (!tail
+                && action.target.is_none_or(|successor| {
+                    successor.offset().index() != self.process.ip + 1
+                        || successor.source().function != state.source.function
+                }))
+            || self.process.native_local_call.pending_external.is_some()
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let mut attachment = self
+            .process
+            .native_local_call
+            .external_spare
+            .take()
+            .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
+        attachment.state = self.process.native_local_call.active.take();
+        attachment.successor = action.target.map(|target| target.source());
+        self.process.native_local_call.pending_external = Some(attachment);
+        Ok(())
+    }
     /// Borrow the exact original callable owner during this loan.
     pub fn callable(&self) -> &CallableGenerationLease {
         self.request.callable()
@@ -371,12 +579,13 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .active
             .as_ref()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        let (frame_words, parent_count, source, resume, observed) = (
+        let (frame_words, parent_count, source, resume, observed, returned_x_clobber) = (
             state.frame_words,
             state.parents,
             state.source,
             state.resume,
             state.observed,
+            state.returned_x_clobber,
         );
         let x0 = self
             .process
@@ -388,7 +597,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
         let x = [
             self.read(x0)?,
-            if resume == 0 && self.request.arity < 2 {
+            if returned_x_clobber || (resume == 0 && self.request.arity < 2) {
                 NativeIntegerSlot::Nil
             } else {
                 self.read(x1)?
@@ -620,6 +829,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 return_trace: None,
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         }
         if frame.frame_words != 0 {
@@ -629,8 +839,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             *word = self.process.nil_word;
         }
         self.process.y_top = top;
-        self.process.stack_words =
-            base_words + parents.len() * 2 + usize::from(frame.frame_words) * 2;
+        self.process.stack_words = base_words
+            + parents.len() * 2
+            + usize::from(frame.frame_words)
+            + usize::from(site.frame_open());
         self.process.ip = frame.source.offset.index();
         self.process.fcalls = frame.reductions;
         let state = self
@@ -644,6 +856,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         state.source = frame.source;
         state.resume = frame.resume;
         state.paid = debit.paid_reductions();
+        state.returned_x_clobber = false;
         self.published = true;
         Ok(())
     }

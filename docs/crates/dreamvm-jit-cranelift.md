@@ -1955,3 +1955,20 @@ handler, arithmetic, uncharged-cycle, Return debit and interrupt restrictions
 remain. The original source-only service selects its canonical eligible head;
 this adds neither an alternate selector nor an imported native call edge.
 Performance of per-call leaf handoff remains unqualified.
+
+## Generated external scalar callers
+
+An admitted acyclic scalar caller can publish Deopt before an ordinary external
+call and retain inert control across its actual normal return. The compiler
+emits the existing call debit and epoch/fuel poll, complete bank publication
+and a real successor interrupt publication/reload. External operations remain
+bytecode dispatch; no imported machine call, fused callee or new exit code is
+introduced. The first real consumer is `jit_callext_native_a:hot/1`.
+
+Before invocation the original lease preadmits Task custody and frame retirement
+storage. After publication the backend drops its scratch banks. One shared
+move-only control cell retains the original binding and request; the actual
+interpreter frame retires it on unwind. Normal Return consumes that retirement
+and requests reentry with actual X0 and restored live Y. Tail dispatch retires
+caller control. Preparation/refusal retains ordinary bytecode semantics. This
+source candidate has no accepted execution or performance qualification yet.

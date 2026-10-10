@@ -188,9 +188,9 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use selected_native_entry::{
-    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryProbe,
-    NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest, NativeLocalCallKind,
-    NativeLocalCallLoan,
+    NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
+    NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
+    NativeLocalCallKind, NativeLocalCallLoan,
 };
 
 mod selected_atomic_load;
@@ -3439,6 +3439,8 @@ pub struct ReturnFrame {
     resident_ets_fold: Option<ResidentEtsFoldSentinel>,
     /// Original live X words remain in the canonical Y inventory until resume.
     debugger_saved_x: Option<DebuggerSavedX>,
+    /// Inert selected caller control; all values remain in the ordinary stacks.
+    native_caller: Option<Box<selected_native_entry::NativeExternalCallerAttachment>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -46140,6 +46142,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return_trace: None,
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         } else if let Some(frame) = self
             .call_stack
@@ -46246,6 +46249,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return_trace: None,
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         } else if let Some(frame) = self
             .call_stack
@@ -57415,6 +57419,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         }
         self.process.ip = entry_ip;
@@ -57553,6 +57558,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                     resident_ets_fold: None,
                     debugger_saved_x: None,
+                    native_caller: None,
                 });
             }
             self.process.ip = ip;
@@ -57681,6 +57687,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                     resident_ets_fold: None,
                     debugger_saved_x: None,
+                    native_caller: None,
                 });
             }
             self.process.ip = ip;
@@ -58020,6 +58027,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.ip = *ip;
         self.process.fcalls = *fcalls;
         let r = f(self);
+        self.process.retire_uncommitted_native_external_caller(
+            self.cur_module.owner(),
+            matches!(
+                &r,
+                Err(
+                    InterpError::ResidentExceptionMaterializationRequested { .. }
+                        | InterpError::ResidentExceptionUnwindRequested { .. }
+                )
+            ),
+        );
         *ip = self.process.ip;
         *fcalls = self.process.fcalls;
         r
@@ -61660,6 +61677,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // share it.
                 let _return_mark = frame.return_trace;
 
+                let native_caller = frame.native_caller.take();
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
                     drop(self.cur_module.replace(caller_module));
@@ -61675,6 +61693,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (`erts_trace_return_to`, `erl_trace.c:1038`). The reported MFA
                 // is the CALLER (the function being returned TO), resolved at the
                 // restored return IP in the now-active caller module.
+                if let Some(attachment) = native_caller
+                    && let Some(request) = self
+                        .process
+                        .restore_native_external_caller(attachment, self.cur_module.owner())
+                {
+                    return Err(InterpError::NativeLocalCallEntryRequested(request));
+                }
             }
             None => return self.return_terminal(),
         };
@@ -63053,6 +63078,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: mark,
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         }
         self.process.selected_completed_call_trace_entry = Some(SelectedCompletedCallTraceEntry {
@@ -63124,6 +63150,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             resident_ets_fold: None,
             debugger_saved_x: None,
+            native_caller: None,
         });
         self.process.ip = target_ip;
         if let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip) {
@@ -67871,6 +67898,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                     resident_ets_fold: None,
                     debugger_saved_x: None,
+                    native_caller: None,
                 });
             }
             self.process.ip = entry_ip;
@@ -69326,6 +69354,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: None,
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         }
         self.process.ip = entry_ip;
@@ -69439,6 +69468,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         }
         self.process.ip = entry_ip;
@@ -71989,6 +72019,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return_trace: None,
                         resident_ets_fold: Some(sentinel),
                         debugger_saved_x: None,
+                        native_caller: None,
                     });
                     match self.selected_call_fun_exception(Register::X(2), 2) {
                         Ok(Some(request)) => return Some(Err(request)),
@@ -73390,6 +73421,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             caller_stack_words,
             return_trace: None,
             resident_ets_fold: None,
+            native_caller: None,
             debugger_saved_x: Some(DebuggerSavedX {
                 start,
                 live,
@@ -73900,6 +73932,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
             self.process.ip = entry_ip;
             self.process.x_regs[0] = target_module;
@@ -75750,6 +75783,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // op_call_ext (covers BIF + user-module + intercept
                 // paths symmetrically).
                 // Push cross-module return frame.
+                let native_caller = self.process.commit_native_external_caller(
+                    self.cur_module.owner(),
+                    self.process.ip,
+                    false,
+                );
                 let caller = self.cur_module.replace(target_owner);
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
@@ -75760,6 +75798,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                     resident_ets_fold: None,
                     debugger_saved_x: None,
+                    native_caller,
                 });
                 self.process.ip = entry_ip;
                 // The original caller boundary and exact callee owner are
@@ -75898,6 +75937,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                     resident_ets_fold: None,
                     debugger_saved_x: None,
+                    native_caller: None,
                 });
                 self.process.ip = entry_ip;
                 true
@@ -76102,6 +76142,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // is pushed. The existing stack may already end in a trace
                 // sentinel, so the shared helper searches past that transparent
                 // frame while still stopping at an apply-fun owner boundary.
+                drop(self.process.commit_native_external_caller(
+                    self.cur_module.owner(),
+                    self.process.ip,
+                    true,
+                ));
                 self.enter_tail_module(target_owner);
                 self.push_tail_trace_return_frame(return_trace_mark);
                 self.process.ip = entry_ip;
@@ -79804,6 +79849,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                         resident_ets_fold: None,
                         debugger_saved_x: None,
+                        native_caller: None,
                     });
                 }
                 self.process.ip = entry_ip;
@@ -79948,6 +79994,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 resident_ets_fold: None,
                 debugger_saved_x: None,
+                native_caller: None,
             });
         }
         self.process.ip = entry_ip;
@@ -80054,6 +80101,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             resident_ets_fold: None,
             debugger_saved_x: None,
+            native_caller: None,
         });
     }
 
@@ -80153,6 +80201,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                             resident_ets_fold: None,
                             debugger_saved_x: None,
+                            native_caller: None,
                         });
                         self.process.ip = entry_ip;
                         Ok(DispatchStep::Continue)
@@ -85379,6 +85428,7 @@ mod tests {
             return_trace: None,
             resident_ets_fold: None,
             debugger_saved_x: None,
+            native_caller: None,
         });
 
         let error = dispatch_pdict_with_retirement(&mut process, &caller, &bifs)

@@ -3003,3 +3003,18 @@ CallExtLast retains its existing Deallocate and CallExtOnly lowering. Original
 interpreter ancestor roots and return effects remain canonical; only the
 callee's internal selected frames enter its native parent bank. BIF, autoload,
 undef and registry-free resolution preserve their existing paths.
+
+## External generated caller attachment
+
+Before-instruction external publication parks only original native scalar
+control and its exact source/debit. Ordinary successful user-module dispatch
+moves the pending attachment onto its actual normal ReturnFrame, or retires it
+for a tail transition. Paid instruction consumption preserves pending control
+while consuming its original debit once. Autoload can retain the same pending
+source; a changed source/owner or exception materialization retires it.
+
+The normal Return consumer restores its original owner/Y/stack state before
+issuing reentry. No pre-call X bank is retained. X0 comes from the actual callee,
+X1 is clobbered, and all ancestor terms remain in the ordinary root inventory.
+Frame drop retires the backend control immediately during unwind. These
+attachments move with the existing complete stopped interpreter owner.

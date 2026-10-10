@@ -2934,6 +2934,122 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
+    fn real_scheduler_generated_external_caller_resumes_after_normal_return() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        for (caller_name, function_name, args, expected, overflow) in [(
+            "jit_callext_native_a",
+            "hot",
+            vec![erly_etf::Term::Integer(7)],
+            Some(erly_etf::Term::SmallInteger(17)),
+            false,
+        )] {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let plan = production_plan(&bifs);
+            let callee = lowered_fixture_module("jit_callext_b", &bifs);
+            let caller = lowered_fixture_module(caller_name, &bifs);
+            let source = match caller.metadata.source_identity {
+                BeamSourceIdentity::RawBeam(source) => source,
+                _ => panic!("real fixture source"),
+            };
+            let (construction, provider) =
+                execution_word_invocation::build_selected((*plan).clone());
+            let service = provider.upgrade().expect("original service owner");
+            let waiter =
+                pending(service.request_module(&callee, &bifs, declaration(plan.limits())));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+            let caller_waiter =
+                pending(service.request_module(&caller, &bifs, declaration(plan.limits())));
+            assert_eq!(await_terminal(&caller_waiter), NativeTextTerminal::Owned);
+            drop(caller_waiter);
+            drop(service);
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut scheduler = Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .expect("qualified real scheduler");
+            scheduler
+                .activate_portable_module(callee)
+                .expect("original callee publication");
+            let activated = scheduler
+                .activate_portable_module(caller)
+                .expect("original caller publication");
+            let function = scheduler
+                .atom_table()
+                .intern(function_name)
+                .expect("entry atom");
+            let entry = scheduler
+                .prepare_selected_direct_entry(function, &args)
+                .expect("original direct entry");
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(activated, entry)
+                .expect("ordinary entry");
+            execution_word_invocation::observation::begin(source, 256);
+            let mut finished = false;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, reason, value) if owner == pid => {
+                        if let Some(expected) = &expected {
+                            assert!(matches!(reason, SchedulerExitReason::Normal));
+                            assert_eq!(
+                                dreamvm_etf::owned_to_etf(value).expect("original result"),
+                                *expected
+                            );
+                            let counts = execution_word_invocation::observation::snapshot();
+                            assert!(counts.calls > 0, "actual leaf invocation: {counts:?}");
+                            assert!(
+                                counts.resumes >= 3,
+                                "actual generated caller return resumes: {counts:?}"
+                            );
+                            assert!(
+                                counts.exits[3] >= 4,
+                                "normal and final tail external handoffs: {counts:?}"
+                            );
+                            assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
+                            if overflow {
+                                assert!(counts.exits[3] > 0, "actual overflow deopt: {counts:?}");
+                            }
+                        } else {
+                            let SchedulerExitReason::Abnormal(reason) = reason else {
+                                panic!("noninteger guard must fail");
+                            };
+                            let reason =
+                                dreamvm_etf::owned_to_etf(reason).expect("original exception");
+                            let erly_etf::Term::Tuple(ref fields) = reason else {
+                                panic!("function_clause reason shape");
+                            };
+                            assert_eq!(
+                                fields.first(),
+                                Some(&erly_etf::Term::Atom(erly_symbols::Atom::known(
+                                    "function_clause"
+                                )))
+                            );
+                        }
+                        finished = true;
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("external leaf raised {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                finished,
+                "external leaf exceeded original scheduler step bound"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
     // This real BEAM law uses host direct entry into a private function.
     // It qualifies native overflow deopt, not exported OTP entry behavior.
     fn real_scheduler_tailchain_overflow() {

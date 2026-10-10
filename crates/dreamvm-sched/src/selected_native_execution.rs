@@ -1,6 +1,6 @@
 //! Native execution borrows the scheduler's original withdrawn resident.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_native_code::{NativeCodeServiceFactory, NativeCodeServiceOwner, VmNativeTextPlan};
 
@@ -101,6 +101,38 @@ impl<'store> SelectedNativeRunLease<'store> {
         self.lease
     }
 
+    /// Preadmit one inert caller attachment and Task control slot before invocation.
+    ///
+    /// # Errors
+    /// Refuses unavailable storage or an original interpreter loan mismatch.
+    pub fn prepare_external_caller(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+    ) -> Result<PreparedNativeExternalCaller, SelectedNativeLoanRefusal> {
+        self.lease
+            .with_active_beam(|scope| {
+                let (task, mut heap, _store, _resident) = scope.into_parts();
+                task.parked_native_callers
+                    .retain(NativeExternalCallerControl::is_live);
+                task.parked_native_callers.try_reserve(1).map_err(|_| {
+                    SelectedNativeLoanRefusal::Entry(
+                        dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
+                    )
+                })?;
+                let control = NativeExternalCallerControl(Arc::new(Mutex::new(None)));
+                let retirement = Box::new(ExternalCallerRetirement {
+                    control: control.clone(),
+                    returned: false,
+                });
+                task.interp
+                    .with_native_local_call_entry(request, &mut heap, |mut loan| {
+                        loan.prepare_external_caller_storage(retirement);
+                    })
+                    .map_err(SelectedNativeLoanRefusal::Entry)?;
+                Ok(PreparedNativeExternalCaller(control))
+            })
+            .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
+    }
     /// Prepare a binding using this VM's original code server and BIF table.
     ///
     /// The code-server guard ends before an execution-state loan or native
@@ -168,9 +200,70 @@ pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
     ) -> SelectedNativeRunResult<'store>;
 }
 
+/// Preadmitted custody for one generated caller, with no retained term banks.
+#[doc(hidden)]
+pub struct PreparedNativeExternalCaller(NativeExternalCallerControl);
+impl PreparedNativeExternalCaller {
+    /// Install the original move-only control without another allocation.
+    pub fn park(
+        self,
+        continuation: Box<dyn SelectedNativeContinuation>,
+    ) -> NativeExternalCallerControl {
+        *self
+            .0
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(continuation);
+        self.0
+    }
+}
+/// Shared retirement of one original control, never an execution capability.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct NativeExternalCallerControl(Arc<Mutex<Option<Box<dyn SelectedNativeContinuation>>>>);
+impl NativeExternalCallerControl {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+    pub(crate) fn matches(&self, request: &dreamvm_interp::NativeLocalCallEntryRequest) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|control| control.invocation().same_invocation(request))
+    }
+    pub(crate) fn take(&self) -> Option<Box<dyn SelectedNativeContinuation>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+struct ExternalCallerRetirement {
+    control: NativeExternalCallerControl,
+    returned: bool,
+}
+impl dreamvm_interp::NativeExternalCallerRetirement for ExternalCallerRetirement {
+    fn returned(mut self: Box<Self>) {
+        self.returned = true;
+    }
+}
+impl Drop for ExternalCallerRetirement {
+    fn drop(&mut self) {
+        if !self.returned {
+            drop(self.control.take());
+        }
+    }
+}
+
 /// Suspended native control; all term words remain in interpreter roots.
 #[doc(hidden)]
 pub trait SelectedNativeContinuation: Send + Sync {
+    /// Borrow its original invocation solely for an exact restored-frame join.
+    fn invocation(&self) -> &dreamvm_interp::NativeLocalCallEntryRequest;
     /// Resume using a fresh lease of the same resident.
     fn resume<'store>(
         self: Box<Self>,
@@ -190,6 +283,8 @@ pub struct SelectedNativeRunResult<'store> {
 pub enum SelectedNativeOutcome {
     /// Resume ordinary bytecode at the original installed continuation.
     ContinueBytecode,
+    /// Execute original external dispatch with inert caller control on its frame.
+    ParkExternal(NativeExternalCallerControl),
     /// Yield after publishing the complete current and parent roots.
     Yield(Box<dyn SelectedNativeContinuation>),
     /// Generated execution violates its independently checked packet contract.

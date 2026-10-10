@@ -4362,6 +4362,8 @@ pub struct Task<P: SchedulingPolicy> {
 
     /// Term-free native control; published words live in ordinary interp roots.
     pub(crate) pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
+    pub(crate) parked_native_callers:
+        Vec<crate::selected_native_execution::NativeExternalCallerControl>,
 }
 
 const _: [(); core::mem::size_of::<usize>()] =
@@ -4425,6 +4427,7 @@ impl<P: SchedulingPolicy> Task<P> {
 
             lexical_semantic_workspace: None,
             pending_native_execution: None,
+            parked_native_callers: Vec::new(),
         }
     }
 
@@ -4456,8 +4459,11 @@ impl<P: SchedulingPolicy> Task<P> {
 
             lexical_semantic_workspace,
             pending_native_execution,
+            parked_native_callers,
         } = self;
         let _: &Option<Box<dyn crate::SelectedNativeContinuation>> = pending_native_execution;
+        let _: &Vec<crate::selected_native_execution::NativeExternalCallerControl> =
+            parked_native_callers;
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
@@ -6006,6 +6012,7 @@ pub(crate) struct TaskOwnerMetadata {
     pending_fiber_receive: Option<PendingResidentFiberReceiveFlight>,
     pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
     pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
+    parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
 }
 
 #[cfg(test)]
@@ -6132,6 +6139,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_fiber_receive,
             pending_mailbox_await_trace,
             pending_native_execution,
+            parked_native_callers,
         } = self;
         let (interp, inverse_interp) = interp.into_prepared_owner_transfer(storage.interp);
         let (workspace, inverse_workspace) = match (lexical_semantic_workspace, storage.workspace) {
@@ -6176,6 +6184,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_fiber_receive,
             pending_mailbox_await_trace,
             pending_native_execution,
+            parked_native_callers,
         };
         (
             TaskOwnerTransfer {
@@ -6221,6 +6230,7 @@ impl TaskOwnerMetadata {
             pending_fiber_receive,
             pending_mailbox_await_trace,
             pending_native_execution,
+            parked_native_callers,
         } = self;
         let pending_resident_materialization =
             pending_resident_materialization.into_prepared_owner_restore(materialization);
@@ -6249,6 +6259,7 @@ impl TaskOwnerMetadata {
             pending_fiber_receive,
             pending_mailbox_await_trace,
             pending_native_execution,
+            parked_native_callers,
         }
     }
 }

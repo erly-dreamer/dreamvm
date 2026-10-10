@@ -78,6 +78,7 @@ pub struct IntegerRecursionBeforeInstructionSite {
     source: InstructionSource,
     roots: Vec<StatepointValueLocation>,
     frame_words: u16,
+    frame_open: bool,
     debit: IntegerRecursionInstructionDebit,
 }
 impl IntegerRecursionBeforeInstructionSite {
@@ -92,6 +93,11 @@ impl IntegerRecursionBeforeInstructionSite {
     /// Exact original Y frame extent, including any uninitialized NonValue slot.
     pub const fn frame_words(&self) -> u16 {
         self.frame_words
+    }
+    /// Whether the original frame owns a saved continuation word.
+    /// A zero-slot allocated frame is distinct from no frame.
+    pub const fn frame_open(&self) -> bool {
+        self.frame_open
     }
     /// Checked static debit phase to join beside the real runtime exit.
     pub const fn debit(&self) -> IntegerRecursionInstructionDebit {
@@ -164,7 +170,9 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
         };
         let frame_words = match state.frame {
             FrameState::NoFrame => 0,
-            FrameState::Open { slots: 1 } => 1,
+            FrameState::Open {
+                slots: slots @ 0..=1,
+            } => slots,
             _ => return Err(Error::Semantic),
         };
         if state.active_handler.is_some() {
@@ -219,6 +227,7 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
             source: emission.source,
             roots,
             frame_words,
+            frame_open: matches!(state.frame, FrameState::Open { .. }),
             debit: IntegerRecursionInstructionDebit {
                 source: emission.source,
                 paid_reductions: emission.paid_reductions,
@@ -417,6 +426,20 @@ impl OwnedIntegerRecursionStatepoints {
     pub fn sites(&self) -> &[IntegerRecursionBeforeInstructionSite] {
         &self.sites
     }
+    /// Exact external dispatch obligation at a certified publication source.
+    /// The returned action grants neither callee resolution nor frame admission.
+    pub fn external_call(&self, source: InstructionSource) -> Option<&dreamvm_ir::ExecutionAction> {
+        self.sites.iter().find(|site| site.source == source)?;
+        let node = self
+            .execution
+            .iter()
+            .find(|ir| ir.source == source.function)?
+            .instruction(source.offset)?;
+        checked_external_call(node)
+            .ok()
+            .flatten()
+            .map(|(_, action)| action)
+    }
     /// Sorted parent return coordinates and canonical call-return ordinals.
     pub fn parent_directory(&self) -> &[(u64, usize)] {
         &self.parent_directory
@@ -513,7 +536,7 @@ impl OwnedIntegerRecursionStatepoints {
         let mut encoding = CanonicalIntegerEncoding(Sha256::new());
         encoding
             .0
-            .update(b"DREAM.integer-recursion.before-instruction.v1\0");
+            .update(b"DREAM.integer-recursion.before-instruction.v2\0");
         // Physical bank widths, word bytes, metadata width and parent roles.
         for value in [2, 1, 8, 4, 2, 0, 1, u64::from(maximum_records)] {
             encoding.word(value);
@@ -526,6 +549,7 @@ impl OwnedIntegerRecursionStatepoints {
         for site in sites {
             encoding.source(site.source)?;
             encoding.word(u64::from(site.frame_words));
+            encoding.word(u64::from(site.frame_open));
             encoding.word(u64::from(site.debit.paid_reductions.is_some()));
             encoding.word(u64::from(site.debit.paid_reductions.unwrap_or(0)));
             // Resume selector and phase: zero denotes fresh entry, nonzero
@@ -563,6 +587,55 @@ impl OwnedIntegerRecursionStatepoints {
                 encoding.word(1);
             }
         }
+        // Ordered external-call obligations are part of the owned source packet.
+        // They never name a resolved callee or grant a callable-generation lease.
+        let external_count = execution
+            .iter()
+            .flat_map(|ir| ir.instructions())
+            .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
+            .try_fold(0usize, |count, node| {
+                checked_external_call(node).map(|action| count + usize::from(action.is_some()))
+            })?;
+        encoding.length(external_count)?;
+        for node in execution.iter().flat_map(|ir| ir.instructions()) {
+            if !matches!(node.reachability, InstructionReachability::Reachable(_)) {
+                continue;
+            }
+            let Some((ordinal, action)) = checked_external_call(node)? else {
+                continue;
+            };
+            let site = sites
+                .iter()
+                .find(|site| site.source == node.source)
+                .ok_or(IntegerRecursionBeforeInstructionRejection::Publication)?;
+            encoding.source(site.source)?;
+            encoding.length(ordinal)?;
+            encoding.action(action)?;
+            encoding.word(u64::from(site.debit.paid_reductions.is_some()));
+            encoding.word(u64::from(site.debit.paid_reductions.unwrap_or(0)));
+            if let Some(target) = action.target {
+                // Returning calls may only resume an independently emitted,
+                // complete source bank. X1 is clobbered by ordinary BEAM calls.
+                let successor = sites
+                    .iter()
+                    .find(|site| site.source == target.source())
+                    .ok_or(IntegerRecursionBeforeInstructionRejection::Publication)?;
+                if successor.debit.paid_reductions.is_some()
+                    || successor.frame_words != site.frame_words
+                    || successor.frame_open != site.frame_open
+                    || successor
+                        .roots
+                        .iter()
+                        .any(|root| root.value == StatepointValue::TermRegister(Register::X(1)))
+                    || !successor
+                        .roots
+                        .iter()
+                        .any(|root| root.value == StatepointValue::TermRegister(Register::X(0)))
+                {
+                    return Err(IntegerRecursionBeforeInstructionRejection::Publication);
+                }
+            }
+        }
         encoding.length(parent_directory.len())?;
         for (coordinate, ordinal) in parent_directory {
             encoding.word(*coordinate);
@@ -570,6 +643,43 @@ impl OwnedIntegerRecursionStatepoints {
         }
         Ok(encoding.0.finalize().into())
     }
+}
+
+fn checked_external_call(
+    node: &dreamvm_ir::ExecutionInstruction,
+) -> Result<Option<(usize, &dreamvm_ir::ExecutionAction)>, IntegerRecursionBeforeInstructionRejection>
+{
+    use dreamvm_ir::{CallTarget, ControlFlowEdgeKind, FrameTransfer, XRegisterClobber};
+    let mut result = None;
+    for (ordinal, action) in node.actions().iter().enumerate() {
+        let (target, tail) = match &action.kind {
+            ControlFlowEdgeKind::CallReturn {
+                target: CallTarget::External { target },
+            } => (target, false),
+            ControlFlowEdgeKind::TailTransfer {
+                target: CallTarget::External { target },
+            } => (target, true),
+            _ => continue,
+        };
+        if result.is_some()
+            || !(1..=2).contains(&target.arity)
+            || action.source.source() != node.source
+            || action.source.subsite() != dreamvm_ir::InstructionSubsite::Instruction
+            || (!tail
+                && (!matches!(action.transfer.frame, FrameTransfer::Preserve)
+                    || action.transfer.x_clobber != XRegisterClobber::From(0)
+                    || action.transfer.term_definitions() != [Register::X(0)]
+                    || action.target.is_none_or(|successor| {
+                        successor.source().function != node.source.function
+                            || successor.offset().index() != node.source.offset.index() + 1
+                    })))
+            || (tail && action.target.is_some())
+        {
+            return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+        }
+        result = Some((ordinal, action));
+    }
+    Ok(result)
 }
 
 struct CanonicalIntegerEncoding(sha2::Sha256);

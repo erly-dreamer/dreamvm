@@ -60735,7 +60735,21 @@ impl ProcessKernel {
             lease.restore_origin()?;
             return Err(ResidentSeatError::AdmissionMismatch);
         }
-        let continuation = if request.is_none() {
+        let returned = request
+            .as_ref()
+            .is_some_and(dreamvm_interp::NativeLocalCallEntryRequest::is_return_resume);
+        let continuation = if returned {
+            lease
+                .with_active_beam(|scope| {
+                    let (task, _heap, _store, _resident) = scope.into_parts();
+                    let request = request.as_ref().expect("actual returned request");
+                    task.parked_native_callers
+                        .iter()
+                        .position(|control| control.matches(request))
+                        .and_then(|index| task.parked_native_callers.remove(index).take())
+                })
+                .expect("native return retains its BEAM resident")
+        } else if request.is_none() {
             Some(
                 lease
                     .with_active_beam(|scope| {
@@ -60751,6 +60765,17 @@ impl ProcessKernel {
         };
         let capsule = crate::SelectedNativeRunLease::new(lease, environment);
         let result = match (request, continuation) {
+            (Some(request), Some(continuation)) if returned => {
+                drop(request);
+                continuation.resume(capsule)
+            }
+            (Some(request), None) if returned => {
+                drop(request);
+                crate::SelectedNativeRunResult::new(
+                    capsule,
+                    crate::SelectedNativeOutcome::ContinueBytecode,
+                )
+            }
             (Some(request), None) => executor.enter(capsule, request),
             (None, Some(continuation)) => continuation.resume(capsule),
             _ => unreachable!("one native entry or resume owns this lease"),
@@ -60766,6 +60791,14 @@ impl ProcessKernel {
                         // The caller settles this yield through ordinary schedule-out.
                         // Its control remains in Task until the next real slot.
                         NativeStepOutcome::Yield
+                    }
+                    crate::SelectedNativeOutcome::ParkExternal(control) => {
+                        assert!(
+                            task.parked_native_callers.len()
+                                < task.parked_native_callers.capacity()
+                        );
+                        task.parked_native_callers.push(control);
+                        NativeStepOutcome::ContinueBytecode
                     }
                     crate::SelectedNativeOutcome::ContinueBytecode => {
                         NativeStepOutcome::ContinueBytecode

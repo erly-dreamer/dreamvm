@@ -657,7 +657,9 @@ pub(crate) fn lower_integer_body(
             }
             let y_words = match state.frame {
                 FrameState::NoFrame => 0,
-                FrameState::Open { slots: 1 } => 1,
+                FrameState::Open {
+                    slots: slots @ 0..=1,
+                } => slots,
                 _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
             };
             if state.active_handler.is_some() {
@@ -672,7 +674,12 @@ pub(crate) fn lower_integer_body(
                 },
             );
             for action in node.actions() {
-                if matches!(action.kind, ControlFlowEdgeKind::CallReturn { .. }) {
+                if matches!(
+                    action.kind,
+                    ControlFlowEdgeKind::CallReturn {
+                        target: dreamvm_ir::CallTarget::Local { .. }
+                    }
+                ) {
                     parent_actions.insert(node.source.offset.index(), action.clone());
                 }
             }
@@ -684,6 +691,22 @@ pub(crate) fn lower_integer_body(
         executions.push(execution);
     }
     let mut publication_sources = BTreeSet::new();
+    let mut external_successors = BTreeSet::new();
+    for (instruction, &ip) in instructions.iter().zip(source_ips) {
+        if sites.contains_key(&ip) && matches!(instruction, Instruction::CallExt { .. }) {
+            let successor = ip
+                .checked_add(1)
+                .ok_or(RecursiveCallPublicationError::Offset)?;
+            let next = source_ips
+                .iter()
+                .position(|source| *source == successor)
+                .ok_or(RecursiveCallPublicationError::Semantic)?;
+            if StandardCost::cost(&instructions[next]) != 0 {
+                return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+            }
+            external_successors.insert(successor);
+        }
+    }
     let mut local_by_ip = BTreeMap::new();
     let mut label_ips = BTreeMap::new();
     for (local, (instruction, &ip)) in instructions.iter().zip(source_ips).enumerate() {
@@ -699,6 +722,8 @@ pub(crate) fn lower_integer_body(
             instruction,
             Instruction::Call { .. }
                 | Instruction::CallOnly { .. }
+                | Instruction::CallExt { .. }
+                | Instruction::CallExtOnly { .. }
                 | Instruction::Return
                 | Instruction::GcBif2 { .. }
                 | Instruction::Bif2 { .. }
@@ -710,6 +735,7 @@ pub(crate) fn lower_integer_body(
             publication_sources.insert(ip);
         }
     }
+    publication_sources.extend(external_successors.iter().copied());
     // Internal backward branches can form an uncharged loop. The initial
     // integer product admits recursion only through the charged call/return
     // boundaries; a broader body requires independent bounded-step accounting.
@@ -928,6 +954,11 @@ pub(crate) fn lower_integer_body(
             .checked_add(1)
             .ok_or(RecursiveCallPublicationError::Offset)?;
         let next = blocks.get(&next_ip).copied();
+        if external_successors.contains(&ip) {
+            // A real interrupt publication also certifies the successor bank
+            // that ordinary cross-module Return restores for native reentry.
+            poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
+        }
         match instruction {
             Instruction::Label { .. }
             | Instruction::Line { .. }
@@ -1058,6 +1089,33 @@ pub(crate) fn lower_integer_body(
                 builder.switch_to_block(accepted);
                 builder.def_var(register_variable(&variables, *dst)?, value);
                 jump_next(&mut builder, next)?;
+            }
+            Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
+                let cost = StandardCost::cost(instruction);
+                let debit = charge(&mut builder, &variables, instruction)
+                    .ok_or(RecursiveCallPublicationError::Semantic)?;
+                let after = *after_debit
+                    .get(&ip)
+                    .ok_or(RecursiveCallPublicationError::Semantic)?;
+                debits
+                    .try_reserve(1)
+                    .map_err(|_| RecursiveCallPublicationError::Storage)?;
+                debits.push(IntegerBodyDebit {
+                    source: site.source,
+                    amount: cost,
+                    instruction: debit,
+                    after_debit: after,
+                });
+                builder.ins().jump(after, &[]);
+                builder.switch_to_block(after);
+                poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
+                let handoff = exit_block(
+                    &mut builder,
+                    site,
+                    IntegerBodyExit::Deopt,
+                    &mut pending_exits,
+                )?;
+                builder.ins().jump(handoff, &[]);
             }
             Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => {
                 let cost = StandardCost::cost(instruction);
@@ -1389,9 +1447,10 @@ fn validate_instruction(
             *stack_need <= 1
         }
         Instruction::Deallocate { n } => *n <= 1,
-        Instruction::Call { arity, .. } | Instruction::CallOnly { arity, .. } => {
-            (1..=2).contains(arity)
-        }
+        Instruction::Call { arity, .. }
+        | Instruction::CallOnly { arity, .. }
+        | Instruction::CallExt { arity, .. }
+        | Instruction::CallExtOnly { arity, .. } => (1..=2).contains(arity),
         Instruction::IsInteger { src, .. } => valid_operand(src),
         Instruction::IsEqExact { a, b, .. }
         | Instruction::IsGe { a, b, .. }

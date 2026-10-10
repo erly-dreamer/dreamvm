@@ -349,4 +349,69 @@ mod tests {
         drop(module);
         assert!(!emitted.statepoints.execution().is_empty());
     }
+
+    #[test]
+    fn real_external_caller_emits_owned_v2_dispatch_obligations() {
+        let bif_table = BifTable::new();
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "jit_callext_native_a",
+        ))
+        .expect("committed BEAM fixture parses");
+        let module = dreamvm_ir::lower(&repr, &bif_table).expect("real fixture lowers");
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "hot")
+            })
+            .expect("real scalar leaf entry");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+                .expect("actual dense BIF catalog"),
+        };
+        let prepared =
+            PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
+                .expect("actual integer provider prepares");
+        assert_eq!(
+            prepared
+                .statepoints()
+                .sites()
+                .iter()
+                .filter(|site| prepared
+                    .statepoints()
+                    .external_call(site.source())
+                    .is_some())
+                .count(),
+            4
+        );
+        let key = prepared.key().clone();
+        let fingerprint = *prepared.statepoints().fingerprint();
+        let emitted = prepared
+            .emit(1024 * 1024)
+            .expect("actual closed object emits");
+        assert_eq!(*emitted.statepoints.fingerprint(), fingerprint);
+        assert_eq!(
+            key.execution_word_integer_fingerprints()
+                .expect("selected commitments")
+                .0,
+            Fingerprint::new(fingerprint)
+        );
+        assert_eq!(emitted.artifact.manifest.definitions().len(), 2);
+        assert!(!emitted.artifact.object.is_empty());
+        emitted
+            .artifact
+            .manifest
+            .validate_object(&emitted.artifact.object)
+            .expect("selected manifest independently validates");
+        drop(module);
+        assert!(!emitted.statepoints.execution().is_empty());
+    }
 }

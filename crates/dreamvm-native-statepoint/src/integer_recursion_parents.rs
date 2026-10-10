@@ -128,11 +128,14 @@ pub fn verify_integer_recursion_parent_schema<'execution>(
             return Err(IntegerRecursionParentRejection::Semantic);
         }
         for node in ir.instructions() {
-            for action in node
-                .actions()
-                .iter()
-                .filter(|action| matches!(action.kind, ControlFlowEdgeKind::CallReturn { .. }))
-            {
+            for action in node.actions().iter().filter(|action| {
+                matches!(
+                    action.kind,
+                    ControlFlowEdgeKind::CallReturn {
+                        target: CallTarget::Local { .. }
+                    }
+                )
+            }) {
                 let InstructionReachability::Reachable(state) = &node.reachability else {
                     return Err(IntegerRecursionParentRejection::Semantic);
                 };
