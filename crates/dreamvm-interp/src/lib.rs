@@ -56711,71 +56711,93 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     request,
                 })) => {
                     self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
-                    if !semantic_continuation {
-                        if let Some(ctx) = self.proc_ctx.as_deref()
-                            && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
-                                semantic.workspace.is_clear()
-                                    && !semantic.workspace.has_instruction_barrier()
-                            })
-                            && let Some(context) = ctx.term_context
-                        {
-                            let invocation = self
-                                .process
-                                .invoke_resident_stateless_bif_in_context(
-                                    &request,
-                                    context,
-                                    self.bif_table,
-                                )
-                                .map_err(InterpError::StatelessBifDispatchFailed)?;
-                            if let Some((target, invocation)) = invocation {
-                                match invocation {
-                                    ResidentStatelessBifInvocation::Synchronous {
-                                        terminal:
-                                            ResidentStatelessBifStagedTerminal::ReturnSmall(value),
-                                        retained_pins,
-                                    } if retained_pins.is_empty() => {
-                                        let word = context.small_word(value).map_err(|_| {
-                                            InterpError::StatelessBifDispatchFailed(
-                                                ResidentStatelessBifFailure::TerminalInstall,
-                                            )
-                                        })?;
-                                        self.process
-                                            .finish_resident_stateless_bif_return_immediate(
-                                                target, word,
-                                            )
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        fcalls = self.process.fcalls;
-                                        continue;
-                                    }
-                                    ResidentStatelessBifInvocation::Synchronous {
-                                        terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
-                                        retained_pins,
-                                    } if retained_pins.is_empty() => {
-                                        self.process
-                                            .finish_resident_stateless_bif_return_immediate(
-                                                target,
-                                                self.process.nil_word,
-                                            )
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        fcalls = self.process.fcalls;
-                                        continue;
-                                    }
-                                    invocation => {
-                                        return Err(InterpError::StatelessBifSettlementReady {
-                                            request,
-                                            invocation,
-                                        });
+                    enum InlineSettlement {
+                        Replay,
+                        Pending(ResidentStatelessBifInvocation),
+                        Declined,
+                    }
+                    let inline = (|| -> Result<InlineSettlement, InterpError> {
+                        if !semantic_continuation {
+                            if let Some(ctx) = self.proc_ctx.as_deref()
+                                && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
+                                    semantic.workspace.is_clear()
+                                        && !semantic.workspace.has_instruction_barrier()
+                                })
+                                && let Some(context) = ctx.term_context
+                            {
+                                let invocation = self
+                                    .process
+                                    .invoke_resident_stateless_bif_in_context(
+                                        &request,
+                                        context,
+                                        self.bif_table,
+                                    )
+                                    .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                if let Some((target, invocation)) = invocation {
+                                    match invocation {
+                                        ResidentStatelessBifInvocation::Synchronous {
+                                            terminal:
+                                                ResidentStatelessBifStagedTerminal::ReturnSmall(value),
+                                            retained_pins,
+                                        } if retained_pins.is_empty() => {
+                                            let word = context.small_word(value).map_err(|_| {
+                                                InterpError::StatelessBifDispatchFailed(
+                                                    ResidentStatelessBifFailure::TerminalInstall,
+                                                )
+                                            })?;
+                                            self.process
+                                                .finish_resident_stateless_bif_return_immediate(
+                                                    target, word,
+                                                )
+                                                .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                            return Ok(InlineSettlement::Replay);
+                                        }
+                                        ResidentStatelessBifInvocation::Synchronous {
+                                            terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
+                                            retained_pins,
+                                        } if retained_pins.is_empty() => {
+                                            self.process
+                                                .finish_resident_stateless_bif_return_immediate(
+                                                    target,
+                                                    self.process.nil_word,
+                                                )
+                                                .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                            return Ok(InlineSettlement::Replay);
+                                        }
+                                        invocation => {
+                                            return Ok(InlineSettlement::Pending(invocation));
+                                        }
                                     }
                                 }
                             }
                         }
+                        Ok(InlineSettlement::Declined)
+                    })();
+                    match inline {
+                        Ok(InlineSettlement::Replay) => {
+                            // Replay keeps the sole execution owner in this borrower.
+                            fcalls = self.process.fcalls;
+                            continue;
+                        }
+                        Ok(InlineSettlement::Pending(invocation)) => {
+                            self.save_dispatch_module();
+                            return Err(InterpError::StatelessBifSettlementReady {
+                                request,
+                                invocation,
+                            });
+                        }
+                        Err(error) => {
+                            self.save_dispatch_module();
+                            return Err(error);
+                        }
+                        Ok(InlineSettlement::Declined) => {}
                     }
                     // The holder is prepublication: no callback, retained BIF
                     // cost, destination, semantic effect, or IP advance has
                     // committed. Restore the lexical opcode cost so same-IP
                     // replay bears it exactly once after terminal settlement.
                     self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
                     return Err(InterpError::StatelessBifDispatchRequested { request });
                 }
 
@@ -87928,7 +87950,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn real_arithmetic_context_invocation_preserves_immediate_and_build_outcomes() {
+    fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() {
         let atoms = Arc::new(make_atom_table());
         let bifs = BifTable::new();
         let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
@@ -87938,17 +87960,6 @@ mod tests {
             .unwrap()
             .vm_identity_domain()
             .clone();
-        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);
-        let name = portable.module_name().clone();
-        let module = activation.publish(
-            Arc::new(portable),
-            dreamvm_loader::LoadedModuleInfo {
-                name,
-                md5: [0; 16],
-                on_load: None,
-            },
-            None,
-        );
         for (left, right, immediate) in [
             (7, 5, true),
             (
@@ -87957,6 +87968,24 @@ mod tests {
                 false,
             ),
         ] {
+            let portable = lower_test_module(
+                dreamvm_test_fixtures::fixture_bytes(if immediate {
+                    "jit_slot_callee"
+                } else {
+                    "arith"
+                }),
+                &bifs,
+            );
+            let name = portable.module_name().clone();
+            let module = activation.publish(
+                Arc::new(portable),
+                dreamvm_loader::LoadedModuleInfo {
+                    name,
+                    md5: [0; 16],
+                    on_load: None,
+                },
+                None,
+            );
             let pid = domain.mint_pid(if immediate { 1 } else { 2 }, 0).unwrap();
             let mut heap =
                 dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128)
@@ -87964,7 +87993,10 @@ mod tests {
             let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
             process.ip = module
                 .module()
-                .resolve_function(&erly_symbols::Atom::known("add"), 2)
+                .resolve_function(
+                    &erly_symbols::Atom::known(if immediate { "mix" } else { "add" }),
+                    2,
+                )
                 .unwrap();
             process.seed_activated_dispatch_module(Arc::clone(&module));
             heap.with_term_scope(|scope| {
@@ -88008,9 +88040,9 @@ mod tests {
                         retained_pins,
                     } = invocation
                     else {
-                        panic!("fitting original add returns an immediate");
+                        panic!("original band returns an immediate");
                     };
-                    assert_eq!(value, 12);
+                    assert_eq!(value, 7);
                     assert!(retained_pins.is_empty());
                     let word = context.small_word(value).unwrap();
                     process
@@ -88047,6 +88079,39 @@ mod tests {
                     );
                 }
             });
+            if immediate {
+                // The real multi-BIF body replays its immediate band terminal
+                // under the same owner before handing the next build out.
+                let mut replay = heap.with_term_scope(|scope| {
+                    Process::new_in_term_scope(domain.mint_pid(3, 0).unwrap(), scope)
+                });
+                replay.ip = module
+                    .module()
+                    .resolve_function(&erly_symbols::Atom::known("mix"), 2)
+                    .unwrap();
+                replay.seed_activated_dispatch_module(Arc::clone(&module));
+                heap.with_term_scope(|mut scope| {
+                    replay.x_regs[0] = scope.small(left).unwrap();
+                    replay.x_regs[1] = scope.small(right).unwrap();
+                    let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                    let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+                    let providers = ProcessBifTable::new();
+                    let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+                    ctx.term_context = Some(&terms);
+                    let result = run(&mut replay, &module, &bifs, Some(&mut ctx));
+                    assert!(matches!(
+                        result,
+                        Err(InterpError::StatelessBifSettlementReady {
+                            invocation: ResidentStatelessBifInvocation::Synchronous {
+                                terminal: ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
+                                ..
+                            },
+                            ..
+                        })
+                    ));
+                    assert!(replay.dispatch_module.is_some());
+                });
+            }
         }
     }
 
