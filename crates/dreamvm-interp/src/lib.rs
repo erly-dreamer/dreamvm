@@ -190,7 +190,7 @@ mod selected_native_entry;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlResult,
 };
 
 mod selected_atomic_load;
@@ -56658,7 +56658,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         clippy::result_large_err,
         reason = "original admission preserves bytecode coordinates and move-only request custody"
     )]
-    pub fn admit_selected_map_update(
+    fn admit_selected_map_update(
         &mut self,
         operation: ResidentMapUpdateOperation,
         fail: Label,
@@ -56934,7 +56934,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         clippy::result_large_err,
         reason = "original admission preserves bytecode coordinates and move-only request custody"
     )]
-    pub fn selected_get_map_elements(
+    fn selected_get_map_elements(
         &mut self,
         fail: Label,
         source: &Operand,
@@ -57068,7 +57068,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.kind != ResidentMapQueryKind::GetMapElements
             || holder.fail != fail
             || holder.fail_ip != fail_ip
-            || !holder.owner.same_dispatch_owner(&owner)
+            || !holder.owner.same_dispatch_owner(owner)
             || holder.destinations.len() != pairs.len()
             || holder.keys.len() != pairs.len()
             || holder.next_pair >= pairs.len()

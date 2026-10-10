@@ -3,6 +3,10 @@ use super::*;
 
 /// Result of one original scoped term operation, without a second term bank.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "forward the original move-only request without allocating during an escape"
+)]
 pub enum NativeTermControlResult {
     /// The original process owns the next instruction coordinate.
     Completed { next_ip: usize },
