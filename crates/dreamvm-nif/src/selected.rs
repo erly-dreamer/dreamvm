@@ -1338,6 +1338,102 @@ pub struct SelectedEncodeRecipe {
     plan: PreparedTermBuildPlan,
 }
 
+/// Inert custody of one exact destination-neutral selected encoding.
+/// Owned roles and the original plan move intact; this grants no term scope.
+#[doc(hidden)]
+pub struct SelectedEncodeRecipeTransfer {
+    owned_roles: Vec<OwnedTerm>,
+    plan: dreamvm_term::PreparedTermBuildPlanTransfer,
+}
+impl SelectedEncodeRecipe {
+    /// Move original recipe custody without constructing another owned term.
+    #[doc(hidden)]
+    pub fn into_transfer(self) -> SelectedEncodeRecipeTransfer {
+        let Self { owned_roles, plan } = self;
+        SelectedEncodeRecipeTransfer {
+            owned_roles,
+            plan: plan.into_transfer(),
+        }
+    }
+}
+impl SelectedEncodeRecipeTransfer {
+    /// Rejoin the original recipe for its canonical destination build consumer.
+    #[doc(hidden)]
+    pub fn restore(self) -> SelectedEncodeRecipe {
+        let Self { owned_roles, plan } = self;
+        SelectedEncodeRecipe {
+            owned_roles,
+            plan: plan.restore(),
+        }
+    }
+}
+/// Preadmitted empty conversion storage for an original recipe cohort.
+#[doc(hidden)]
+pub struct SelectedEncodeRecipeCohortForward(Vec<SelectedEncodeRecipeTransfer>);
+/// Inert exact recipe cohort, preserving its order and original cold capacity.
+#[doc(hidden)]
+pub struct SelectedEncodeRecipeCohortTransfer(Vec<SelectedEncodeRecipeTransfer>);
+/// Original empty recipe vector retained locally for allocation-free rollback.
+#[doc(hidden)]
+pub struct SelectedEncodeRecipeCohortInverse(Vec<SelectedEncodeRecipe>);
+impl SelectedEncodeRecipeCohortForward {
+    /// Admit conversion storage while every original recipe remains in place.
+    ///
+    /// # Errors
+    /// Returns capacity refusal without consuming any recipe or owned role.
+    #[doc(hidden)]
+    pub fn prepare(
+        original: &Vec<SelectedEncodeRecipe>,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(original.capacity())?;
+        Ok(Self(values))
+    }
+    /// Move original recipes and retain the same empty source allocation.
+    #[doc(hidden)]
+    pub fn withdraw(
+        self,
+        mut original: Vec<SelectedEncodeRecipe>,
+    ) -> (
+        SelectedEncodeRecipeCohortTransfer,
+        SelectedEncodeRecipeCohortInverse,
+    ) {
+        let Self(mut values) = self;
+        assert!(values.is_empty() && values.capacity() >= original.len());
+        for recipe in original.drain(..) {
+            values.push(recipe.into_transfer());
+        }
+        (
+            SelectedEncodeRecipeCohortTransfer(values),
+            SelectedEncodeRecipeCohortInverse(original),
+        )
+    }
+}
+impl SelectedEncodeRecipeCohortTransfer {
+    /// Admit empty destination storage before complete owner installation.
+    ///
+    /// # Errors
+    /// Returns capacity refusal with the complete flight unchanged.
+    #[doc(hidden)]
+    pub fn prepare_restore(
+        &self,
+    ) -> Result<SelectedEncodeRecipeCohortInverse, std::collections::TryReserveError> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(self.0.capacity())?;
+        Ok(SelectedEncodeRecipeCohortInverse(values))
+    }
+    /// Restore exact original recipe order into preadmitted or original storage.
+    #[doc(hidden)]
+    pub fn restore(self, storage: SelectedEncodeRecipeCohortInverse) -> Vec<SelectedEncodeRecipe> {
+        let SelectedEncodeRecipeCohortInverse(mut values) = storage;
+        assert!(values.is_empty() && values.capacity() >= self.0.len());
+        for recipe in self.0 {
+            values.push(recipe.restore());
+        }
+        values
+    }
+}
+
 /// One Send-safe typed source for a selected off-thread encoding.
 ///
 /// [`PreparedTermBuildPlan`] is deliberately scheduler-thread-bound. Public

@@ -1642,6 +1642,7 @@ pub(crate) enum ResidentBodyOwnerPreparationRefusal<InventoryError> {
 #[cfg(feature = "beam")]
 pub(crate) enum ResidentBodyOwnerRestoreError {
     Allocation,
+    Seat(ResidentSeatError),
     Heap(dreamvm_gc::ProcessHeapOwnerTransferFailure<core::convert::Infallible>),
     Task(dreamvm_interp::ProcessImplOwnerRestoreRejection),
     Holder(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection),
@@ -1757,6 +1758,8 @@ impl ResidentBodyOwnerTransfer {
     pub(crate) fn restore_owner_transfer(
         self,
         lease: &dreamvm_term::SchedulerTermLease,
+        target: &mut PreparedMigrationResidentSeat<'_>,
+        origin: &ResidentMigrationPendingOrigin,
     ) -> Result<
         ResidentBodyOwner,
         (
@@ -1764,6 +1767,15 @@ impl ResidentBodyOwnerTransfer {
             ResidentBodyOwnerRefusedCustody,
         ),
     > {
+        let replacements = match self.prepare_pending_rebindings(target, origin) {
+            Ok(replacements) => replacements,
+            Err(error) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Seat(error),
+                    ResidentBodyOwnerRefusedCustody::Transfer(self),
+                ));
+            }
+        };
         let mut body = match ResidentBodyOwner::try_empty() {
             Ok(body) => body,
             Err(_) => {
@@ -1822,10 +1834,31 @@ impl ResidentBodyOwnerTransfer {
                 ));
             }
         };
+        let mut task = task;
+        let mut metadata = metadata.into_original(terminal_storage);
+        let mut replacements = replacements.into_iter();
+        let mut apply = |ticket: &mut PreparedPendingResident| {
+            let (original, replacement) = replacements
+                .next()
+                .expect("every original pending reservation was preadmitted");
+            assert_eq!(ticket.address, original.address);
+            assert!(ticket.kind == original.kind && ticket.insert == original.insert);
+            if let Some(replacement) = replacement {
+                *ticket = replacement;
+            }
+        };
+        task.apply_pending_reservations(&mut apply);
+        crate::process_kernel::apply_body_terminal_pending_reservations(
+            &mut metadata.pending_owner_exit,
+            &mut metadata.deferred_owner_exit,
+            &mut apply,
+        );
+        assert!(
+            replacements.next().is_none(),
+            "pending reservation shape survives whole restore"
+        );
         body.restore_transfer_contents(
-            metadata
-                .into_original(terminal_storage)
-                .into_contents(BeamTaskOwner::refill(outer_task, task), heap),
+            metadata.into_contents(BeamTaskOwner::refill(outer_task, task), heap),
         );
         Ok(body)
     }
@@ -2933,27 +2966,59 @@ impl ResidentStore {
         body: &ResidentBody,
         membership: ResidentMigrationMembership,
     ) -> Result<PreparedMigrationResidentSeat<'_>, ResidentSeatError> {
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &body.execution else {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        };
+        self.prepare_beam_migration_seat(
+            activation,
+            &body.process,
+            task.pid == body.process.pid,
+            membership,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_migration_flight_seat(
+        &mut self,
+        activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
+        flight: &ResidentBodyOwnerTransfer,
+        membership: ResidentMigrationMembership,
+    ) -> Result<PreparedMigrationResidentSeat<'_>, ResidentSeatError> {
+        self.prepare_beam_migration_seat(
+            activation,
+            &flight.metadata.process,
+            flight
+                .task
+                .matches_resident_pid(&flight.metadata.process.pid),
+            membership,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    fn prepare_beam_migration_seat(
+        &mut self,
+        activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
+        process: &Process,
+        original_task_matches: bool,
+        membership: ResidentMigrationMembership,
+    ) -> Result<PreparedMigrationResidentSeat<'_>, ResidentSeatError> {
         self.require_home()?;
         if !activation.matches_destination_seat(
             &self.directory,
-            &body.process.pid,
+            &process.pid,
             activation.generation(),
             activation.epoch(),
             self.home,
-        ) || !body.execution.attachments_match(
-            &self.identity_domain,
-            activation.pid(),
-            activation.generation(),
-        ) || body.process.scheduler_binding().is_some()
-            || !matches!(
-                body.execution,
-                ResidentExecution::Active(ActiveExecution::Beam(_))
-            )
+        ) || !original_task_matches
+            || process.scheduler_binding().is_some()
         {
             return Err(ResidentSeatError::AdmissionMismatch);
         }
         let enqueue = if membership.queued {
-            Some(self.prevalidate_enqueue(body.execution.priority(&body.process), false)?)
+            Some(self.prevalidate_enqueue(
+                ResidentExecution::priority_value(process.flags.priority),
+                false,
+            )?)
         } else {
             None
         };
@@ -2972,8 +3037,8 @@ impl ResidentStore {
             &pid,
             activation.generation(),
             Some(activation.epoch()),
-            &body.process.pid,
-            !body.process.pending_work_limits().is_empty(),
+            &process.pid,
+            !process.pending_work_limits().is_empty(),
         )?;
         Ok(PreparedMigrationResidentSeat {
             seat,
@@ -13455,5 +13520,61 @@ mod tests {
         ] {
             assert!(fixture.store.take_pending(kind).is_empty());
         }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl ResidentBodyOwnerTransfer {
+    fn prepare_pending_rebindings(
+        &self,
+        target: &mut PreparedMigrationResidentSeat<'_>,
+        origin: &ResidentMigrationPendingOrigin,
+    ) -> Result<Vec<(PreparedPendingResident, Option<PreparedPendingResident>)>, ResidentSeatError>
+    {
+        let mut replacements = Vec::new();
+        let mut visit =
+            |original: PreparedPendingResident,
+             provenance: crate::process_kernel::PendingReservationProvenance<'_>| {
+                replacements
+                    .try_reserve(1)
+                    .map_err(|_| ResidentSeatError::Allocation)?;
+                let replacement = match provenance {
+                    crate::process_kernel::PendingReservationProvenance::Active => {
+                        Some(target.prepare_pending_rebind(origin, original)?)
+                    }
+                    crate::process_kernel::PendingReservationProvenance::Closing(
+                        closing,
+                        owner_exit,
+                    ) => {
+                        if original.address != origin.address
+                            || closing.address != origin.address
+                            || !owner_exit.matches_resident_close(
+                                &origin.directory,
+                                &origin.pid,
+                                origin.address.directory,
+                            )
+                            || !Arc::ptr_eq(&origin.directory, &target.seat.store.directory)
+                            || origin.pid != target.pid
+                        {
+                            return Err(ResidentSeatError::AdmissionMismatch);
+                        }
+                        // This cancellation-only cohort retains its original close
+                        // reservation and cannot nominate an Active target seat.
+                        None
+                    }
+                };
+                replacements.push((original, replacement));
+                Ok(())
+            };
+        self.task.visit_pending_reservations(&mut |ticket| {
+            visit(
+                ticket,
+                crate::process_kernel::PendingReservationProvenance::Active,
+            )
+        })?;
+        self.metadata
+            .terminals
+            .visit_pending_reservations(&mut visit)?;
+        Ok(replacements)
     }
 }

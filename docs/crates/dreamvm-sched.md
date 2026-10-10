@@ -5921,3 +5921,21 @@ seat and all error inverse buffers stay on the source worker until ACK; target
 preflight admits every corresponding holder before consuming the heap
 receipt. Source restoration allocates nothing and resumes the original GC
 phase without replaying dispatch.
+
+Whole BEAM owner restoration preadmits retained pending reservations against
+its actual prepared destination seat before installing the heap or consuming
+its install receipt. The original flight keeps every source ticket unchanged
+until complete restoration succeeds. One ordered scalar-holder traversal
+then installs the prepared replacements before body publication. Refusal
+returns the original flight and leaves source rollback tickets unchanged.
+Cancellation-only materialization retained by a terminal close separately
+qualifies the original close reservation and matching owner-exit claim; it
+retains that reservation and does not acquire Active destination permission.
+
+Retained native encoding recipes, emulator reports and complete post-slot
+effects travel with their original owner-transfer purpose. Fiber evaluation
+recipe cohorts preadmit conversion storage while the source is intact and
+retain original empty vectors in source-local inverse storage. Target restore
+admits every recipe inverse before consuming the heap receipt; source rollback
+uses the original vectors without allocation. All original materialization
+ordinals, phases, owned roles and pending effects survive this conversion.

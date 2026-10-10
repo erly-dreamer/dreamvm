@@ -680,7 +680,7 @@ pub(crate) struct PendingPostDispatchGcFlight {
     generation: dreamvm_process::DirectoryGeneration,
     result: Option<Result<(), dreamvm_interp::InterpErrorTransfer>>,
     owned_return_value: Option<OwnedTerm>,
-    post_effect: PostBeamSlotEffect,
+    post_effect: PostBeamSlotEffectFlight,
     on_load_returned: bool,
     selected_native_fiber_wait: bool,
     state: Option<PendingPostDispatchGcState>,
@@ -738,7 +738,7 @@ impl GcRetrySeatForward {
                 generation,
                 result,
                 owned_return_value,
-                post_effect,
+                post_effect: post_effect.into_owner_transfer(),
                 on_load_returned,
                 selected_native_fiber_wait,
                 state,
@@ -823,7 +823,7 @@ impl GcRetrySeatFlight {
                 generation,
                 result,
                 owned_return_value,
-                post_effect,
+                post_effect: post_effect.restore(),
                 on_load_returned,
                 selected_native_fiber_wait,
                 state,
@@ -1204,6 +1204,174 @@ impl PendingActiveBeamCompletion {
     }
 }
 
+// Exact stopped post-slot source custody; no effect is published in flight.
+pub(crate) struct PendingEmulatorErrorReportFlight {
+    system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
+    recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
+}
+impl PendingEmulatorErrorReport {
+    pub(crate) fn into_owner_transfer(self) -> PendingEmulatorErrorReportFlight {
+        let Self {
+            system_logger,
+            recipe,
+        } = self;
+        let recipe = recipe.into_transfer();
+        PendingEmulatorErrorReportFlight {
+            system_logger,
+            recipe,
+        }
+    }
+}
+impl PendingEmulatorErrorReportFlight {
+    pub(crate) fn restore(self) -> PendingEmulatorErrorReport {
+        let Self {
+            system_logger,
+            recipe,
+        } = self;
+        let recipe = recipe.restore();
+        PendingEmulatorErrorReport {
+            system_logger,
+            recipe,
+        }
+    }
+}
+pub(crate) struct PendingActiveBeamCompletionFlight {
+    pid: DreamPid,
+    outcome: PendingActiveBeamOutcome,
+    post_effect: PostBeamSlotEffectFlight,
+}
+impl PendingActiveBeamCompletion {
+    pub(crate) fn into_owner_transfer(self) -> PendingActiveBeamCompletionFlight {
+        let Self {
+            pid,
+            outcome,
+            post_effect,
+        } = self;
+        let post_effect = post_effect.into_owner_transfer();
+        PendingActiveBeamCompletionFlight {
+            pid,
+            outcome,
+            post_effect,
+        }
+    }
+}
+impl PendingActiveBeamCompletionFlight {
+    pub(crate) fn restore(self) -> PendingActiveBeamCompletion {
+        let Self {
+            pid,
+            outcome,
+            post_effect,
+        } = self;
+        let post_effect = post_effect.restore();
+        PendingActiveBeamCompletion {
+            pid,
+            outcome,
+            post_effect,
+        }
+    }
+}
+pub(crate) enum PostBeamSlotEffectFlight {
+    None,
+    ApplyResult {
+        pid: DreamPid,
+        result: OwnedTerm,
+    },
+    ApplyException {
+        pid: DreamPid,
+        class: ExceptionClass,
+        reason: OwnedTerm,
+        stacktrace: OwnedTerm,
+        caught_reason: OwnedTerm,
+        log_if_undelivered: bool,
+        emulator_report: Option<PendingEmulatorErrorReportFlight>,
+    },
+    Autoload {
+        pid: DreamPid,
+        module: AtomIndex,
+    },
+    FiberEvalStart {
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberEval,
+    },
+    FiberResolverStart {
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberResolver,
+    },
+}
+impl PostBeamSlotEffect {
+    pub(crate) fn into_owner_transfer(self) -> PostBeamSlotEffectFlight {
+        match self {
+            Self::None => PostBeamSlotEffectFlight::None,
+            Self::ApplyResult { pid, result } => {
+                PostBeamSlotEffectFlight::ApplyResult { pid, result }
+            }
+            Self::ApplyException {
+                pid,
+                class,
+                reason,
+                stacktrace,
+                caught_reason,
+                log_if_undelivered,
+                emulator_report,
+            } => {
+                let emulator_report =
+                    emulator_report.map(PendingEmulatorErrorReport::into_owner_transfer);
+                PostBeamSlotEffectFlight::ApplyException {
+                    pid,
+                    class,
+                    reason,
+                    stacktrace,
+                    caught_reason,
+                    log_if_undelivered,
+                    emulator_report,
+                }
+            }
+            Self::Autoload { pid, module } => PostBeamSlotEffectFlight::Autoload { pid, module },
+            Self::FiberEvalStart { fiber, request } => {
+                PostBeamSlotEffectFlight::FiberEvalStart { fiber, request }
+            }
+            Self::FiberResolverStart { fiber, request } => {
+                PostBeamSlotEffectFlight::FiberResolverStart { fiber, request }
+            }
+        }
+    }
+}
+impl PostBeamSlotEffectFlight {
+    pub(crate) fn restore(self) -> PostBeamSlotEffect {
+        match self {
+            Self::None => PostBeamSlotEffect::None,
+            Self::ApplyResult { pid, result } => PostBeamSlotEffect::ApplyResult { pid, result },
+            Self::ApplyException {
+                pid,
+                class,
+                reason,
+                stacktrace,
+                caught_reason,
+                log_if_undelivered,
+                emulator_report,
+            } => {
+                let emulator_report =
+                    emulator_report.map(PendingEmulatorErrorReportFlight::restore);
+                PostBeamSlotEffect::ApplyException {
+                    pid,
+                    class,
+                    reason,
+                    stacktrace,
+                    caught_reason,
+                    log_if_undelivered,
+                    emulator_report,
+                }
+            }
+            Self::Autoload { pid, module } => PostBeamSlotEffect::Autoload { pid, module },
+            Self::FiberEvalStart { fiber, request } => {
+                PostBeamSlotEffect::FiberEvalStart { fiber, request }
+            }
+            Self::FiberResolverStart { fiber, request } => {
+                PostBeamSlotEffect::FiberResolverStart { fiber, request }
+            }
+        }
+    }
+}
 impl BeamSlotDriver<'_> {
     fn retain_schedule_out(
         &mut self,

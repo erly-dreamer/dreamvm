@@ -174,3 +174,35 @@ impl PendingResidentPortHomeFlight {
         }
     }
 }
+
+impl PendingResidentPortHomeFlight {
+    pub(crate) fn visit_pending_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            crate::resident_store::PreparedPendingResident,
+        ) -> Result<(), crate::resident_store::ResidentSeatError>,
+    ) -> Result<(), crate::resident_store::ResidentSeatError> {
+        if let Some(value) = self
+            .bang
+            .as_ref()
+            .and_then(|bang| bang.containment.as_ref())
+        {
+            value.visit_pending_reservations(visitor)?;
+        }
+        Ok(())
+    }
+}
+impl PendingResidentPortHome {
+    pub(crate) fn apply_pending_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
+    ) {
+        if let Some(value) = self
+            .bang
+            .as_mut()
+            .and_then(|bang| bang.containment.as_mut())
+        {
+            value.apply_pending_reservations(visitor);
+        }
+    }
+}

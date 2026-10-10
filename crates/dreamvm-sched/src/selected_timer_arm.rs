@@ -108,7 +108,7 @@ impl Drop for PendingResidentFiberTimerArm {
 }
 #[cfg(feature = "beam")]
 pub(crate) enum PendingNativeResidentSendSourceFlight {
-    Encode(dreamvm_nif::SelectedEncodeRecipe),
+    Encode(dreamvm_nif::SelectedEncodeRecipeTransfer),
     Build {
         owned: Vec<dreamvm_term::OwnedTerm>,
         plan: dreamvm_term::PreparedTermBuildPlanTransfer,
@@ -119,7 +119,9 @@ pub(crate) enum PendingNativeResidentSendSourceFlight {
 impl PendingNativeResidentSendSource {
     pub(crate) fn into_owner_transfer(self) -> PendingNativeResidentSendSourceFlight {
         match self {
-            Self::Encode(value) => PendingNativeResidentSendSourceFlight::Encode(value),
+            Self::Encode(value) => {
+                PendingNativeResidentSendSourceFlight::Encode(value.into_transfer())
+            }
             Self::Build { owned, plan } => {
                 let plan = plan.into_transfer();
                 PendingNativeResidentSendSourceFlight::Build { owned, plan }
@@ -132,7 +134,7 @@ impl PendingNativeResidentSendSource {
 impl PendingNativeResidentSendSourceFlight {
     pub(crate) fn restore(self) -> PendingNativeResidentSendSource {
         match self {
-            Self::Encode(value) => PendingNativeResidentSendSource::Encode(value),
+            Self::Encode(value) => PendingNativeResidentSendSource::Encode(value.restore()),
             Self::Build { owned, plan } => {
                 let plan = plan.restore();
                 PendingNativeResidentSendSource::Build { owned, plan }

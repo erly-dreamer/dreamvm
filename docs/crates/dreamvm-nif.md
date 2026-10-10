@@ -109,3 +109,10 @@ and one final preflight for the accepted C1 candidate.
 Selected callback documents materialize their canonical Port scalar through
 the existing destination builder, preserving the original identity and VM
 qualification supplied by the owning callback admission.
+
+The scheduler's complete owner-transfer consumer moves destination-neutral
+selected encoding recipes through opaque inert custody. The original owned
+roles and prepared build plan remain intact; custody supplies no process scope
+or destination authority. Recipe cohorts preadmit forward and inverse vectors
+before withdrawal or heap receipt consumption. Source rollback restores the
+same original empty vector allocation and exact recipe order without allocation.

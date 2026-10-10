@@ -12513,7 +12513,7 @@ struct PreparedTerminalCleanupFlight {
     ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
     ets_fixation_exit: Vec<PreparedEtsFixationExit>,
     trace_callback_retirement: Option<crate::task::ResidentMaterializationSeatFlight>,
-    active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
+    active_completion: Option<crate::run_loop::PendingActiveBeamCompletionFlight>,
     active_reason_replacement: Option<OwnedTerm>,
     active_reason_retirement: Option<OwnedTerm>,
     active_status_replacement: Option<ExitStatusReason>,
@@ -12670,6 +12670,8 @@ impl PreparedResidentTerminalCleanup {
             (None, None) => None,
             _ => panic!("original materialization and admitted forward must match"),
         };
+        let active_completion = active_completion
+            .map(crate::run_loop::PendingActiveBeamCompletion::into_owner_transfer);
         PreparedTerminalCleanupFlight {
             classic_exit,
             trace_lifecycle,
@@ -12761,6 +12763,8 @@ impl PreparedTerminalCleanupFlight {
             (None, None) => None,
             _ => panic!("original materialization and admitted inverse must match"),
         };
+        let active_completion =
+            active_completion.map(crate::run_loop::PendingActiveBeamCompletionFlight::restore);
         PreparedResidentTerminalCleanup {
             classic_exit,
             trace_lifecycle,
@@ -95816,6 +95820,198 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() {
+        for target_accepts in [false, true] {
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+            scheduler.kernel.claim_resident_home().unwrap();
+            let environment = scheduler.arc_environment();
+            let target_lease = environment.acquire_scheduler_term_lease().unwrap();
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "fairness_spawn_burst",
+            ))
+            .unwrap();
+            let portable = dreamvm_ir::lower(&beam, environment.bifs.bif_table.as_ref()).unwrap();
+            let module = scheduler
+                .activate_portable_module(Arc::new(portable))
+                .unwrap();
+            let entry = scheduler
+                .prepare_selected_direct_entry(scheduler.atom_table().intern("child").unwrap(), &[])
+                .unwrap();
+            let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+            let kernel = &mut scheduler.kernel;
+            let directory = kernel.state.pid_directory_handle();
+            let route = directory.resolve_route(&pid).unwrap();
+            let retry = kernel
+                .residents
+                .prepare_pending_pid(&pid, crate::resident_store::PendingResidentKind::OwnerExit)
+                .unwrap();
+            let original_address = retry.address();
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let original_ip = lease
+                .with_active_beam(|scope| {
+                    let (task, _, _, resident) = scope.into_parts();
+                    let terminal = prepare_active_resident_terminal(
+                        &resident,
+                        &kernel.host_attachments,
+                        &kernel.fibers,
+                    )
+                    .unwrap();
+                    let ip = task.interp.ip;
+                    task.pending_resident_materialization.set(Some(
+                        crate::task::PendingResidentMaterialization::PortHome(
+                            crate::port_home_operation::PendingResidentPortHome {
+                                port: kernel.state.identity_domain().mint_port(1).unwrap(),
+                                home: 0,
+                                request: None,
+                                bang: Some(crate::port_home_operation::PortHomeBangCaller {
+                                    request: None,
+                                    containment: Some(PreparedRunningProcessBifContainment {
+                                        retry,
+                                        terminal,
+                                    }),
+                                    sources: [None, None],
+                                    resume_ip: ip,
+                                }),
+                                phase: crate::port_home_operation::PortHomePhase::Withdrawn,
+                                demonitor_ack: None,
+                            },
+                        ),
+                    ));
+                    ip
+                })
+                .unwrap();
+            lease.finish_parked();
+            let storage = kernel
+                .residents
+                .prepare_migration_body_owner_storage(&route, kernel.state.term_domain_lease())
+                .unwrap_or_else(|_| panic!("source preadmission"));
+            let fence = route
+                .open_arrival_ingress()
+                .unwrap()
+                .prepare_owner_transfer(None)
+                .unwrap();
+            let (source, body) = kernel.residents.withdraw_migration(&route).unwrap();
+            let origin = kernel
+                .residents
+                .prepare_migration_pending_origin(&source)
+                .unwrap();
+            let membership = source.membership();
+            let (flight, inverse) = kernel
+                .residents
+                .prepare_migration_body_owner_transfer(
+                    &source,
+                    body,
+                    storage,
+                    kernel.state.term_domain_lease(),
+                    |parts, admission| {
+                        admit_beam_owner_transfer_inventory(
+                            &kernel.state,
+                            &kernel.host_attachments,
+                            &kernel.fibers,
+                            parts,
+                            admission,
+                        )
+                    },
+                )
+                .unwrap_or_else(|_| panic!("canonical whole inventory"));
+            let migration = directory
+                .begin_owner_migration(route, 1, fence)
+                .unwrap_or_else(|_| panic!("exact original ingress fence"));
+            let domain = kernel.state.identity_domain().clone();
+            let target_pid = pid.clone();
+            let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+            let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let mut target =
+                    ResidentStore::new(domain, directory, if target_accepts { 1 } else { 2 });
+                target.claim_current_thread().unwrap();
+                let mut migration = migration;
+                let activation = migration.prepare_activation().unwrap();
+                let mut seat =
+                    match target.prepare_migration_flight_seat(&activation, &flight, membership) {
+                        Ok(seat) => seat,
+                        Err(error) => {
+                            assert!(matches!(error, ResidentSeatError::AdmissionMismatch));
+                            drop(activation);
+                            result_tx
+                                .send(Err((flight, migration)))
+                                .unwrap_or_else(|_| panic!("source retains refusal"));
+                            return;
+                        }
+                    };
+                let body = flight
+                    .restore_owner_transfer(&target_lease, &mut seat, &origin)
+                    .unwrap_or_else(|_| panic!("all target holders admitted"));
+                let ack = seat
+                    .publish(body, activation)
+                    .unwrap_or_else(|_| panic!("actual target body installation"));
+                migration.finish_arrival_transfer(None).unwrap();
+                let address = target.observe(&target_pid).unwrap().unwrap();
+                let mut lease = target.lease_pid(&target_pid).unwrap().unwrap();
+                lease
+                    .with_active_beam(|scope| {
+                        let (task, _, _, _) = scope.into_parts();
+                        assert_eq!(task.pid, target_pid);
+                        assert_eq!(task.interp.ip, original_ip);
+                        let mut tickets = Vec::new();
+                        task.apply_pending_reservations(&mut |ticket| {
+                            tickets.push(ticket.address())
+                        });
+                        assert_eq!(tickets, vec![address]);
+                        assert_ne!(address, original_address);
+                    })
+                    .unwrap();
+                lease.finish_parked();
+                result_tx
+                    .send(Ok((ack, migration)))
+                    .unwrap_or_else(|_| panic!("original source receives ACK"));
+                finish_rx.recv().unwrap();
+            });
+            match result_rx.recv().unwrap() {
+                Ok((ack, _migration)) => {
+                    assert!(target_accepts);
+                    kernel
+                        .residents
+                        .commit_migration(source, ack)
+                        .unwrap_or_else(|_| panic!("exact source ACK"));
+                    drop(inverse);
+                    finish_tx.send(()).unwrap();
+                }
+                Err((flight, mut migration)) => {
+                    assert!(!target_accepts);
+                    let restoration = migration.prepare_source_restoration().unwrap();
+                    let body = flight
+                        .restore_owner_transfer_to_source(kernel.state.term_domain_lease(), inverse)
+                        .unwrap_or_else(|_| panic!("original source inverse needs no allocation"));
+                    kernel
+                        .residents
+                        .restore_migration(source, body, &restoration)
+                        .unwrap_or_else(|_| panic!("original source slot"));
+                    restoration.publish();
+                    migration.finish_arrival_transfer(None).unwrap();
+                    let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                    lease
+                        .with_active_beam(|scope| {
+                            let (task, _, _, _) = scope.into_parts();
+                            assert_eq!(task.interp.ip, original_ip);
+                            let mut tickets = Vec::new();
+                            task.apply_pending_reservations(&mut |ticket| {
+                                tickets.push(ticket.address())
+                            });
+                            assert_eq!(tickets, vec![original_address]);
+                        })
+                        .unwrap();
+                    lease.finish_parked();
+                }
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn selected_pending_work_overflow_retries_inventory_then_closes_with_exact_reason() {
         use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
 
@@ -103868,5 +104064,166 @@ impl PendingSelectedRevokedSpawnFlight {
             unused_intent,
             containment,
         }
+    }
+}
+
+// Draft only. Original cleanup and Closing authority remain unchanged.
+#[cfg(feature = "beam")]
+impl PreparedRunningProcessBifContainment {
+    pub(crate) fn visit_pending_reservations(
+        &self,
+        visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
+    ) -> Result<(), ResidentSeatError> {
+        visitor(self.retry)
+    }
+
+    pub(crate) fn apply_pending_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut PreparedPendingResident),
+    ) {
+        visitor(&mut self.retry);
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedSelectedSendAdmission {
+    pub(crate) fn visit_pending_reservations(
+        &self,
+        visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
+    ) -> Result<(), ResidentSeatError> {
+        for containment in &self.containment {
+            containment.visit_pending_reservations(visitor)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_pending_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut PreparedPendingResident),
+    ) {
+        for containment in &mut self.containment {
+            containment.apply_pending_reservations(visitor);
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedRevokedSpawnFlight {
+    pub(crate) fn visit_pending_reservations(
+        &self,
+        visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
+    ) -> Result<(), ResidentSeatError> {
+        if let Some(value) = &self.containment {
+            value.visit_pending_reservations(visitor)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingSelectedRevokedSpawn {
+    pub(crate) fn apply_pending_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut PreparedPendingResident),
+    ) {
+        if let Some(value) = &mut self.containment {
+            value.apply_pending_reservations(visitor);
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) enum PendingReservationProvenance<'a> {
+    Active,
+    Closing(
+        &'a PreparedClosingResident,
+        &'a dreamvm_process::PreparedSelectedOwnerExit,
+    ),
+}
+#[cfg(feature = "beam")]
+impl PreparedTerminalOwnerFlight {
+    fn visit_pending_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            PreparedPendingResident,
+            PendingReservationProvenance<'_>,
+        ) -> Result<(), ResidentSeatError>,
+    ) -> Result<(), ResidentSeatError> {
+        for value in &self.values {
+            if let Some(seat) = &value.trace_callback_retirement {
+                seat.visit_pending_reservations(&mut |ticket| {
+                    let provenance = match &value.close_state {
+                        Some(close) => PendingReservationProvenance::Closing(
+                            &close.closing,
+                            value
+                                .owner_exit
+                                .as_ref()
+                                .ok_or(ResidentSeatError::AdmissionMismatch)?,
+                        ),
+                        None => PendingReservationProvenance::Active,
+                    };
+                    visitor(ticket, provenance)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "beam")]
+impl ResidentBodyTerminalsFlight {
+    pub(crate) fn visit_pending_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            PreparedPendingResident,
+            PendingReservationProvenance<'_>,
+        ) -> Result<(), ResidentSeatError>,
+    ) -> Result<(), ResidentSeatError> {
+        if let Some(pending) = &self.pending {
+            match pending {
+                PendingTerminalFlight::Admission(_) => {}
+                PendingTerminalFlight::Prepare { prepared, .. }
+                | PendingTerminalFlight::DeferredOverride { prepared, .. }
+                | PendingTerminalFlight::LivePanic { prepared, .. }
+                | PendingTerminalFlight::PreparedContainment { prepared, .. } => {
+                    prepared.visit_pending_reservations(visitor)?
+                }
+            }
+        }
+        if let Some(deferred) = &self.deferred {
+            deferred.visit_pending_reservations(visitor)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "beam")]
+fn apply_terminal_owner_pending_reservations(
+    owner: &mut PreparedResidentTerminalCleanupOwner,
+    visitor: &mut impl FnMut(&mut PreparedPendingResident),
+) {
+    for value in &mut owner.storage {
+        if let Some(seat) = &mut value.trace_callback_retirement {
+            seat.apply_pending_reservations(visitor);
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) fn apply_body_terminal_pending_reservations(
+    pending: &mut Option<PendingSelectedResidentTerminal>,
+    deferred: &mut Option<PreparedSelectedResidentTerminal>,
+    visitor: &mut impl FnMut(&mut PreparedPendingResident),
+) {
+    if let Some(pending) = pending {
+        match pending {
+            PendingSelectedResidentTerminal::Admission(_) => {}
+            PendingSelectedResidentTerminal::Prepare { prepared, .. }
+            | PendingSelectedResidentTerminal::LivePanic { prepared, .. } => {
+                apply_terminal_owner_pending_reservations(&mut prepared.cleanup, visitor)
+            }
+            PendingSelectedResidentTerminal::DeferredOverride { prepared, .. }
+            | PendingSelectedResidentTerminal::PreparedContainment { prepared, .. } => {
+                apply_terminal_owner_pending_reservations(&mut prepared.prepared.cleanup, visitor)
+            }
+        }
+    }
+    if let Some(deferred) = deferred {
+        apply_terminal_owner_pending_reservations(&mut deferred.prepared.cleanup, visitor);
     }
 }

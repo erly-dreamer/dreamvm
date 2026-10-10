@@ -280,3 +280,35 @@ impl PendingResidentPrimitivePortConnectFlight {
         }
     }
 }
+
+impl PendingResidentPrimitivePortConnectFlight {
+    pub(crate) fn visit_pending_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            crate::resident_store::PreparedPendingResident,
+        ) -> Result<(), crate::resident_store::ResidentSeatError>,
+    ) -> Result<(), crate::resident_store::ResidentSeatError> {
+        if let PrimitiveConnectCallFlight::Bang {
+            containment: Some(value),
+            ..
+        } = &self.call
+        {
+            value.visit_pending_reservations(visitor)?;
+        }
+        Ok(())
+    }
+}
+impl PendingResidentPrimitivePortConnect {
+    pub(crate) fn apply_pending_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
+    ) {
+        if let PrimitiveConnectCall::Bang {
+            containment: Some(value),
+            ..
+        } = &mut self.call
+        {
+            value.apply_pending_reservations(visitor);
+        }
+    }
+}
