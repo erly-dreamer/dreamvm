@@ -139,9 +139,12 @@ fn parse_role(value: &str) -> Result<NativeFunctionRole, InspectNativeCodeError>
         "fused-body" => Ok(NativeFunctionRole::FusedBody),
         "fused-entry" => Ok(NativeFunctionRole::FusedEntry),
         "fused-tail" => Ok(NativeFunctionRole::FusedTail),
+        "execution-word-integer-entry" => Ok(NativeFunctionRole::ExecutionWordIntegerEntry),
+        "execution-word-integer-body" => Ok(NativeFunctionRole::ExecutionWordIntegerBody),
         _ => Err(InspectNativeCodeError::Usage(format!(
             "invalid native role `{value}`; expected entry, tail-body, \
-tail-entry, fused-call, fused-body, fused-entry, or fused-tail"
+tail-entry, fused-call, fused-body, fused-entry, fused-tail, \
+execution-word-integer-entry, or execution-word-integer-body"
         ))),
     }
 }
@@ -1023,6 +1026,8 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::FusedBody => "fused-body",
         NativeFunctionRole::FusedEntry => "fused-entry",
         NativeFunctionRole::FusedTail => "fused-tail",
+        NativeFunctionRole::ExecutionWordIntegerEntry => "execution-word-integer-entry",
+        NativeFunctionRole::ExecutionWordIntegerBody => "execution-word-integer-body",
     }
 }
 

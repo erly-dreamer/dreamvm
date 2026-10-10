@@ -6673,7 +6673,7 @@ impl ResidentStore {
             #[cfg(test)]
             Membership::Migrating { .. } => {
                 return Err(ResidentSeatError::StaleDirectory);
-            },
+            }
             Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
@@ -7112,7 +7112,7 @@ impl ResidentStore {
             #[cfg(test)]
             Membership::Migrating { .. } => {
                 return Err(ResidentSeatError::StaleDirectory);
-            },
+            }
             Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }
@@ -10831,7 +10831,7 @@ impl<'store> PeerWithdrawal<'store> {
             #[cfg(test)]
             Membership::Migrating { .. } => {
                 return Err(ResidentSeatError::StaleDirectory);
-            },
+            }
             Membership::Leased { .. }
             | Membership::Closing { .. }
             | Membership::Vacant { .. }

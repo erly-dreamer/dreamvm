@@ -932,6 +932,8 @@ const fn function_role(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::FusedBody => "fused_body",
         NativeFunctionRole::FusedEntry => "fused_entry",
         NativeFunctionRole::FusedTail => "fused_tail",
+        NativeFunctionRole::ExecutionWordIntegerEntry => "execution_word_integer_entry",
+        NativeFunctionRole::ExecutionWordIntegerBody => "execution_word_integer_body",
     }
 }
 

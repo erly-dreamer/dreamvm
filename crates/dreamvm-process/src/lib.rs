@@ -443,10 +443,9 @@ pub use table::{
 #[doc(hidden)]
 pub use table::{
     DeferredTimeOffsetDelivery, PendingDistGroupLeader, PendingOwnedDistSend,
-    PreparedDistNameMonitorBindFailure, PreparedDistRelationshipNoproc,
-    PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
-    PreparedDirectPidDeliveryRoute, PreparedResidentCallTraceFailure,
-    PreparedResidentDeliveryRoute,
+    PreparedDirectPidDeliveryRoute, PreparedDistNameMonitorBindFailure,
+    PreparedDistRelationshipNoproc, PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
+    PreparedResidentCallTraceFailure, PreparedResidentDeliveryRoute,
     PreparedResidentExitTraceFailure, PreparedResidentLinkDeliveryCommit, PreparedResidentPortExit,
     PreparedResidentPortExitCommit, PreparedResidentPortExitDelivery,
     PreparedResidentPostleaseReconcile, PreparedResidentSendTraceFailure,

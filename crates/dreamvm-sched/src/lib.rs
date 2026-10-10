@@ -133,9 +133,9 @@ mod resident_store;
 #[cfg(feature = "beam")]
 mod compiled_native_child;
 #[cfg(feature = "beam")]
-mod selected_native_spawn;
-#[cfg(feature = "beam")]
 mod selected_native_execution;
+#[cfg(feature = "beam")]
+mod selected_native_spawn;
 #[cfg(feature = "beam")]
 #[doc(hidden)]
 pub use selected_native_execution::{
