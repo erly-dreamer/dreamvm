@@ -1,14 +1,15 @@
-//! Lower validated BEAM regions into pointer-free native objects for inspection.
+//! Lower validated BEAM regions into pointer-free native objects.
 //!
 //! [`emit_static_module_artifact`] produces a closed object and manifest;
 //! [`project_static_module_aot`] reports admission and object shape. Lowering
 //! preserves canonical interpreter semantics and reduction costs, while
 //! unsupported regions return typed admission errors.
 //!
-//! This crate provides no generated execution entry, scheduler hook, runtime
-//! helper address table, or callable native binding. The historical
-//! `LegacyOwningAbi12` tag remains recognizable for artifact inspection and
-//! typed stale-product rejection. No replacement executable product is selected.
+//! The VM-local service builds the selected execution-word integer artifact
+//! and retains its reconstruction packet. Exact code-server generation bindings
+//! share that artifact without retaining idle callable activations. Runtime
+//! invocation is not enabled. The historical `LegacyOwningAbi12` tag remains
+//! recognizable for artifact inspection and typed stale-product rejection.
 //!
 //! Portable compound operands remain module-image coordinates. Object bytes
 //! contain material and helper identities rather than process-owned addresses.
@@ -32,9 +33,8 @@ mod execution_word_lowering;
 mod legacy_layout;
 #[allow(dead_code)]
 mod native_code_service;
-// ADR 0044 P1 and its first owner-local accounting precursor remain an
-// inactive ownership seam. No runtime route can reach it until the later
-// artifact seal, VM-local store, and binding packets exist.
+// The selected service owns sealed text and its original reconstruction packet.
+// Scheduled invocation still requires the runtime execution loan.
 #[allow(dead_code)]
 mod safe_artifact_loader;
 // Preserve the existing crate-private planning path while the shared schema
