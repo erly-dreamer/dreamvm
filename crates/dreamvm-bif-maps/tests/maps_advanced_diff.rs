@@ -28,6 +28,7 @@ use erly_etf::Term;
 /// has no notation form and is checked separately in the test body.
 const OTP_EXPECTED: &[(&str, &str)] = &[
     ("merge_compound_large", "true"),
+    ("from_list_reverse_duplicates", "true"),
     ("g2_even_odd", "[{0, [2, 4, 6]}, {1, [1, 3, 5, 7]}]"),
     // g2_order_preserved handled separately (map literal, no notation form).
     ("g3_squares", "[{0, [4, 16]}, {1, [1, 9, 25]}]"),

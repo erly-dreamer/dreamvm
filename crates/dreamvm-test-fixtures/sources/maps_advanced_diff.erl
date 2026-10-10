@@ -25,6 +25,20 @@ run() ->
     Mb = #{2 => 200, 3 => 300, 4 => 400},
     [
         {iterator_contract, iterator_contract()},
+        %% Duplicate keys cross merge runs, including distinct numeric keys.
+        {from_list_reverse_duplicates,
+         begin
+             Descending = lists:reverse(lists:seq(1, 48)),
+             Pairs = [{I, {first, I}} || I <- Descending] ++
+                 [{1.0, first_float}] ++
+                 [{I, {last, I}} || I <- Descending] ++
+                 [{1.0, last_float}],
+             Constructed = maps:from_list(Pairs),
+             maps:size(Constructed) =:= 49 andalso
+                 maps:get(1.0, Constructed) =:= last_float andalso
+                 lists:all(fun(I) -> maps:get(I, Constructed) =:= {last, I} end,
+                           lists:seq(1, 48))
+         end},
         %% Representation-order merge must keep Map2 precedence for compound keys.
         {merge_compound_large,
          begin
