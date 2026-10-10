@@ -208,6 +208,7 @@ impl PendingResidentPortHomeFlight {
 }
 
 impl PendingResidentPortHomeFlight {
+    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -225,6 +226,7 @@ impl PendingResidentPortHomeFlight {
     }
 }
 impl PendingResidentPortHome {
+    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),

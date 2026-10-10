@@ -104380,6 +104380,7 @@ impl PendingSelectedRevokedSpawnFlight {
 // Draft only. Original cleanup and Closing authority remain unchanged.
 #[cfg(feature = "beam")]
 impl PreparedRunningProcessBifContainment {
+    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -104390,6 +104391,7 @@ impl PreparedRunningProcessBifContainment {
 
 #[cfg(feature = "beam")]
 impl PreparedSelectedSendAdmission {
+    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -104402,6 +104404,7 @@ impl PreparedSelectedSendAdmission {
 
 #[cfg(feature = "beam")]
 impl PendingSelectedRevokedSpawnFlight {
+    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
@@ -104414,6 +104417,7 @@ impl PendingSelectedRevokedSpawnFlight {
 }
 #[cfg(feature = "beam")]
 impl PendingSelectedRevokedSpawn {
+    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -104466,6 +104470,7 @@ impl PreparedTerminalOwnerFlight {
 #[cfg(feature = "beam")]
 #[cfg(test)]
 impl ResidentBodyTerminalsFlight {
+    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -104603,6 +104608,7 @@ impl PreparedRunningProcessBifContainmentFlight {
             },
         }
     }
+    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,
@@ -104814,6 +104820,7 @@ impl PreparedSelectedSendAdmissionFlight {
             native_prepublication_complete: self.native_prepublication_complete,
         }
     }
+    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(PreparedPendingResident) -> Result<(), ResidentSeatError>,

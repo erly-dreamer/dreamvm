@@ -8236,6 +8236,7 @@ impl Drop for PendingResidentFiberMultiCallRequestFlight {
 
 // Original scalar Store reservations remain distinct from heap/root custody.
 impl ResidentMaterializationSeatFlight {
+    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -8273,6 +8274,7 @@ impl ResidentMaterializationSeatFlight {
     }
 }
 impl ResidentMaterializationSeat {
+    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
