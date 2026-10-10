@@ -111,7 +111,7 @@ impl<'store> SelectedNativeRunLease<'store> {
     ) -> Result<PreparedNativeExternalCaller, SelectedNativeLoanRefusal> {
         self.lease
             .with_active_beam(|scope| {
-                let (task, mut heap, _store, _resident) = scope.into_parts();
+                let (task, _heap, _store, _resident) = scope.into_parts();
                 task.parked_native_callers
                     .retain(NativeExternalCallerControl::is_live);
                 task.parked_native_callers.try_reserve(1).map_err(|_| {
@@ -143,10 +143,7 @@ impl<'store> SelectedNativeRunLease<'store> {
                     .try_into()
                     .map_err(|_| allocation_refusal())?;
                 task.interp
-                    .with_native_local_call_entry(request, &mut heap, |mut loan| {
-                        loan.prepare_external_caller_storage(retirement)
-                    })
-                    .map_err(SelectedNativeLoanRefusal::Entry)?
+                    .prepare_external_caller_storage(request, retirement)
                     .map_err(SelectedNativeLoanRefusal::Entry)?;
                 Ok(PreparedNativeExternalCaller(control))
             })

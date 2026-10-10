@@ -234,6 +234,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         callback: impl FnOnce(NativeLocalCallLoan<'_, '_, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.validate_native_local_call_entry(request)?;
+        Ok(callback(NativeLocalCallLoan {
+            process: self,
+            scope,
+            request,
+            published: false,
+        }))
+    }
+    fn validate_native_local_call_entry(
+        &self,
+        request: &NativeLocalCallEntryRequest,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
         let state = self
             .native_local_call
             .active
@@ -250,12 +262,31 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        Ok(callback(NativeLocalCallLoan {
-            process: self,
-            scope,
-            request,
-            published: false,
-        }))
+        Ok(())
+    }
+    /// Preadmit rootless caller storage without opening an executable loan.
+    ///
+    /// # Errors
+    /// Refuses a stale original request or unavailable singleton storage before
+    /// changing the attachment. The original execution admission remains live.
+    #[doc(hidden)]
+    pub fn prepare_external_caller_storage(
+        &mut self,
+        request: &NativeLocalCallEntryRequest,
+        retirement: Box<dyn NativeExternalCallerRetirement>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        self.validate_native_local_call_entry(request)?;
+        if self.native_local_call.external_spare.is_none() {
+            self.native_local_call.external_spare =
+                Some(NativeExternalCallerAttachmentBox::try_new(retirement)?);
+        } else {
+            self.native_local_call
+                .external_spare
+                .as_mut()
+                .expect("present spare")
+                .retirement = Some(retirement);
+        }
+        Ok(())
     }
     pub(super) fn restore_native_external_caller(
         &mut self,
@@ -488,27 +519,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
     }
 }
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
-    /// Preadmit inert attachment storage before any generated publication.
-    ///
-    /// # Errors
-    /// Refuses unavailable exact singleton storage before changing the attachment.
-    pub fn prepare_external_caller_storage(
-        &mut self,
-        retirement: Box<dyn NativeExternalCallerRetirement>,
-    ) -> Result<(), NativeLocalCallEntryRefusal> {
-        if self.process.native_local_call.external_spare.is_none() {
-            self.process.native_local_call.external_spare =
-                Some(NativeExternalCallerAttachmentBox::try_new(retirement)?);
-        } else {
-            self.process
-                .native_local_call
-                .external_spare
-                .as_mut()
-                .expect("present spare")
-                .retirement = Some(retirement);
-        }
-        Ok(())
-    }
     /// Park control after exact ordinary before-instruction publication.
     ///
     /// # Errors
