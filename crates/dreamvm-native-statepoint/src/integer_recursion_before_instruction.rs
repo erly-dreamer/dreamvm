@@ -340,6 +340,64 @@ impl IntegerRecursionStatepointOwnership {
 }
 
 impl OwnedIntegerRecursionStatepoints {
+    /// Requested heap payload retained by this packet, including spare vector capacity.
+    /// Inline owner storage is accounted separately by its containing owner.
+    /// Returns `None` if a checked byte sum cannot be represented.
+    pub fn retained_heap_bytes(&self) -> Option<u64> {
+        fn payload<T>(count: usize) -> Option<u64> {
+            u64::try_from(count.checked_mul(core::mem::size_of::<T>())?).ok()
+        }
+        fn slice<T>(values: &[T]) -> Option<u64> {
+            payload::<T>(values.len())
+        }
+        fn action(values: &[dreamvm_ir::ExecutionAction]) -> Option<u64> {
+            let mut bytes = slice(values)?;
+            for value in values {
+                bytes = bytes.checked_add(slice(value.transfer.term_definitions())?)?;
+                bytes = bytes.checked_add(slice(value.transfer.float_definitions())?)?;
+            }
+            Some(bytes)
+        }
+        let mut bytes = payload::<CompilerExecutionIr>(self.execution.capacity())?
+            .checked_add(payload::<IntegerRecursionBeforeInstructionSite>(
+                self.sites.capacity(),
+            )?)?
+            .checked_add(payload::<(u64, usize)>(self.parent_directory.capacity())?)?;
+        for site in &self.sites {
+            bytes =
+                bytes.checked_add(payload::<StatepointValueLocation>(site.roots.capacity())?)?;
+        }
+        for execution in &self.execution {
+            bytes = bytes
+                .checked_add(slice(execution.instructions())?)?
+                .checked_add(slice(execution.unresolved_outcomes())?)?;
+            for instruction in execution.instructions() {
+                bytes = bytes
+                    .checked_add(slice(instruction.term_uses())?)?
+                    .checked_add(slice(instruction.term_definitions())?)?
+                    .checked_add(slice(instruction.float_uses())?)?
+                    .checked_add(slice(instruction.float_definitions())?)?
+                    .checked_add(slice(instruction.effects())?)?
+                    .checked_add(slice(instruction.statepoints())?)?
+                    .checked_add(action(instruction.actions())?)?
+                    .checked_add(slice(instruction.internal_subsites())?)?;
+                for point in instruction.statepoints() {
+                    match &point.roots {
+                        dreamvm_ir::StatepointRoots::BackendDataflow
+                        | dreamvm_ir::StatepointRoots::LiveXPrefix(_) => {}
+                        dreamvm_ir::StatepointRoots::Exact(roots) => {
+                            bytes = bytes.checked_add(payload::<Register>(roots.capacity())?)?;
+                        }
+                    }
+                }
+                for subsite in instruction.internal_subsites() {
+                    bytes = bytes.checked_add(action(subsite.actions())?)?;
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     /// Exact retained semantic members in compiler order.
     pub fn execution(&self) -> &[CompilerExecutionIr] {
         &self.execution

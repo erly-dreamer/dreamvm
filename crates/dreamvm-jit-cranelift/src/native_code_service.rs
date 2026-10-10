@@ -23,6 +23,9 @@ use dreamvm_native_code::{
     VmNativeTextReservationError, VmNativeTextRetainedActual,
 };
 
+use crate::compiler::integer_text_provider::PreparedIntegerTextArtifactBuild;
+use dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints;
+
 use crate::safe_artifact_loader::{
     ArtifactAccountingScope, TextArtifact, budget_actuals, load_static_module_artifact_for_store,
     text_artifact_digest,
@@ -377,7 +380,10 @@ enum EntryState {
 }
 
 enum StoredArtifact {
-    Production(Arc<TextArtifact>),
+    Production {
+        artifact: Arc<TextArtifact>,
+        statepoints: OwnedIntegerRecursionStatepoints,
+    },
     #[cfg(test)]
     Test(TestArtifact),
 }
@@ -385,7 +391,14 @@ enum StoredArtifact {
 impl fmt::Debug for StoredArtifact {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Production(_) => formatter.write_str("StoredArtifact::Production(..)"),
+            Self::Production {
+                artifact,
+                statepoints,
+            } => formatter
+                .debug_struct("StoredArtifact::Production")
+                .field("artifact", &text_artifact_digest(artifact))
+                .field("statepoint_members", &statepoints.execution().len())
+                .finish(),
             #[cfg(test)]
             Self::Test(_) => formatter.write_str("StoredArtifact::Test(..)"),
         }
@@ -1145,8 +1158,7 @@ impl Drop for FinalInsertGuard {
 
 struct ProductionBuildRequest {
     source: RawBeamSha256,
-    module: Arc<DreamModule>,
-    bif_table: Arc<BifTable>,
+    prepared: PreparedIntegerTextArtifactBuild,
 }
 
 enum WorkerBuild {
@@ -1218,12 +1230,12 @@ impl NativeCodeService {
         }
     }
 
-    /// Submit one compact, validated-IR handle to the unreachable proof path.
+    /// Prepare the one canonical eligible integer entry before source admission.
     ///
-    /// This function is private and has no production caller. It copies only
-    /// the existing raw-source digest and `Arc` handles. The persistent key,
-    /// prepared graph, object, maps, and P2 seal are all produced by the
-    /// bounded worker. Every pending result means the caller must continue in
+    /// This private boundary selects the lowest eligible source entry and seals
+    /// its exact prepared Context and packet once. The worker consumes that
+    /// build to produce the object, maps and P2 seal. Every pending result means
+    /// the caller must continue in
     /// the interpreter; polling is test evidence, not scheduler blocking.
     #[allow(dead_code)]
     fn request_module(
@@ -1236,14 +1248,15 @@ impl NativeCodeService {
             BeamSourceIdentity::RawBeam(source) => source,
             BeamSourceIdentity::Synthetic => return self.inner.reject_invalid_source(),
         };
+        let prepared = match canonical_integer_build(&module, &bif_table, self.inner.plan.runtime())
+        {
+            Some(prepared) => prepared,
+            None => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
+        };
         self.submit(
             source,
             declaration,
-            WorkerBuild::Production(ProductionBuildRequest {
-                source,
-                module,
-                bif_table,
-            }),
+            WorkerBuild::Production(ProductionBuildRequest { source, prepared }),
         )
     }
 
@@ -1355,7 +1368,7 @@ fn execute_build(mut command: BuildCommand, inner: &Weak<ServiceInner>) {
     }
     let build = catch_unwind(AssertUnwindSafe(|| {
         build_product(
-            &command.build,
+            command.build,
             command.declaration,
             inner,
             command.permit.source,
@@ -1388,8 +1401,29 @@ fn execute_build(mut command: BuildCommand, inner: &Weak<ServiceInner>) {
     let _ = guard.insert();
 }
 
+fn canonical_integer_build(
+    module: &DreamModule,
+    bif_table: &BifTable,
+    runtime: &dreamvm_native_code::RuntimeIdentity,
+) -> Option<PreparedIntegerTextArtifactBuild> {
+    let mut after = None;
+    loop {
+        let head = module
+            .functions
+            .iter()
+            .filter(|function| after.is_none_or(|entry| function.entry.0 > entry))
+            .min_by_key(|function| function.entry.0)?;
+        after = Some(head.entry.0);
+        if let Ok(prepared) =
+            PreparedIntegerTextArtifactBuild::prepare(module, head, bif_table, runtime.clone())
+        {
+            return Some(prepared);
+        }
+    }
+}
+
 fn build_product(
-    build: &WorkerBuild,
+    build: WorkerBuild,
     declaration: VmNativeTextPrebuildDeclaration,
     inner: &Weak<ServiceInner>,
     _source: RawBeamSha256,
@@ -1397,11 +1431,7 @@ fn build_product(
     match build {
         WorkerBuild::Production(request) => {
             let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
-            let key = crate::compiler::static_artifact_key(
-                request.module.metadata.source_identity,
-                inner.plan.runtime().clone(),
-            )
-            .map_err(|_| NativeTextTerminal::InvalidSourceIdentity)?;
+            let key = request.prepared.key().clone();
             if key.beam() != request.source {
                 return Err(NativeTextTerminal::InvalidSourceIdentity);
             }
@@ -1409,26 +1439,48 @@ fn build_product(
                 usize::try_from(declaration.object_bytes().get()).map_err(|_| {
                     NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
                 })?;
-            let artifact = crate::compiler::emit_static_module_artifact_for_store(
-                &request.module,
-                &key,
-                &request.bif_table,
-                max_object_bytes,
-            )
-            .map_err(|_| NativeTextTerminal::BackendRejected)?
-            .ok_or(NativeTextTerminal::NoDefinitions)?;
+            let emitted = request
+                .prepared
+                .emit(max_object_bytes)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            let statepoints = emitted.statepoints;
+            let artifact = emitted.artifact;
             let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
                 .map_err(|_| NativeTextTerminal::BackendRejected)?;
             if text_artifact_digest(&artifact) != key.digest() {
                 return Err(NativeTextTerminal::BackendRejected);
             }
             let actuals = budget_actuals(&artifact);
-            let actual = build_actual(actuals)?;
+            let mut actual = build_actual(actuals)?;
+            let packet_bytes = statepoints
+                .retained_heap_bytes()
+                .and_then(|bytes| {
+                    bytes.checked_add(size_of::<OwnedIntegerRecursionStatepoints>() as u64)
+                })
+                .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
+            let metadata = actual
+                .retained
+                .metadata_bytes()
+                .checked_add(packet_bytes)
+                .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
+            actual.retained = VmNativeTextRetainedActual::new(
+                actual.retained.text_mapped_bytes(),
+                actual.retained.material_mapped_bytes(),
+                metadata,
+            )
+            .map_err(|_| NativeTextTerminal::ActualExceedsDeclaration)?;
+            actual.transient_build_bytes = actual
+                .transient_build_bytes
+                .checked_add(packet_bytes)
+                .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
             Ok((
                 BuildProduct::new(
                     request.source,
                     key.digest(),
-                    StoredArtifact::Production(artifact),
+                    StoredArtifact::Production {
+                        artifact,
+                        statepoints,
+                    },
                     actual,
                     inner.product_accounting.clone(),
                 ),
@@ -1911,13 +1963,11 @@ mod tests {
         let plan = production_plan(&bif_table);
         let limits = plan.limits();
         let service = NativeCodeService::new_with_limits(Arc::clone(&plan), plan.limits());
-        let module = lowered_fixture_module("arith", &bif_table);
-        let expected_key = crate::compiler::static_artifact_key(
-            module.metadata.source_identity,
-            plan.runtime().clone(),
-        )
-        .expect("real raw fixture admits the exact key")
-        .digest();
+        let module = lowered_fixture_module("fib", &bif_table);
+        let expected_key = canonical_integer_build(&module, &bif_table, plan.runtime())
+            .expect("real raw fixture admits selected canonical entry")
+            .key()
+            .digest();
 
         let waiter = pending(service.request_module(
             Arc::clone(&module),
@@ -2133,13 +2183,20 @@ mod tests {
         let plan = production_plan(&bif_table);
         let limits = plan.limits();
         let service = NativeCodeService::new_with_limits(plan, limits);
-        let waiter = pending(service.request_module(
+        let request = service.request_module(
             empty_module(BeamSourceIdentity::RawBeam(source(15))),
             bif_table,
             declaration(limits),
+        );
+        assert!(matches!(
+            request,
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
         ));
+        assert_eq!(
+            service.snapshot().reservation,
+            VmNativeTextReservation::empty()
+        );
 
-        assert_terminal_conserved(&service, waiter, NativeTextTerminal::NoDefinitions, 0);
         assert_eq!(
             service.snapshot().artifact_accounting,
             TextArtifactAccountingObservation::default()

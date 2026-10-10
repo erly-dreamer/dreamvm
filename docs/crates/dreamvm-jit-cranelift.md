@@ -1741,3 +1741,13 @@ cannot consume these selected definitions.
 The producer returns the object and its original owned packet together. Safe
 loaded artifact retention and packet storage charging remain the next consumer
 boundary; this producer grants no runtime entry or generation authority.
+
+
+The private production worker now consumes the exact selected prepared build
+once and retains its original owned statepoint packet beside the safely loaded
+text artifact. The existing loader remains the only map owner. Actual packet
+payload and inline owner storage join P3 retained metadata before final store
+admission and release together with the artifact. Source-only dedup is limited
+to the deterministic lowest eligible integer entry per source, selected before
+admission; no eligible region produces a typed interpreter bypass. This is
+partial region coverage and does not claim whole-module native execution.

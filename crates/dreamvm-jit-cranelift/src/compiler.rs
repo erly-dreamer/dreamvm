@@ -19985,4 +19985,4 @@ mod tests {
 }
 
 #[path = "integer_text_provider.rs"]
-mod integer_text_provider;
+pub(crate) mod integer_text_provider;

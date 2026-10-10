@@ -351,3 +351,10 @@ identity. The compiler product must additionally bind the actual object,
 selected entry adapter and physical context geometry. Code binding and exact
 RunLease admission remain separate runtime authority joins. The existing whole
 operation schema certificate remains transient and its meaning is unchanged.
+
+
+The owned integer reconstruction packet reports its requested retained heap
+payload with checked arithmetic. This includes vector capacity, exact boxed IR
+and semantic slices, nested action transfers, sparse root vectors and current
+root descriptors. The service separately accounts its inline owner; this
+observation grants no native admission or execution authority.
