@@ -87814,7 +87814,7 @@ mod tests {
         let root = sender
             .try_rooted_tuple_build(&domain.lease, base, |loan| {
                 loan.begin(1)?;
-                let value = loan.inputs().small(7)?;
+                let value = loan.inputs().small(7).expect("the fixture scalar fits");
                 loan.push(value)?;
                 Ok::<_, RegionSetTermBuildRejection>(())
             })
