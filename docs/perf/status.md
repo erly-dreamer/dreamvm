@@ -131,6 +131,28 @@ for removal. If the representation itself requires the dominant cost, the
 design must be corrected within the sole-authority contract. The current
 structural acceptance does not waive that performance requirement.
 
+The current ordinary send path already owns a complete lexical scope: the
+sender heap and distinct stopped receiver remain borrowed through Inbox
+preadmission, staging, guarded installation and arrival publication. Its
+direct-copy adapter nevertheless turns the qualified traversal into generic
+values, nodes, per-node field buffers and placements before preparing the
+canonical tail stage. Removing Fragment production therefore does not remove
+all intermediate graph reconstruction. The fitting Owned import likewise
+avoids complete receiver inventory; only its capacity miss admits moving roots.
+Attributing every small send to a whole-receiver scan would be incorrect.
+
+The architectural direction is to make that complete operation, or a complete
+generated execution region, the hot boundary. Preserve its original source
+loan and scalar facts, and prepare transfer or moving-root machinery when an
+actual growth, suspension or movement boundary requires it. For direct copy,
+preparing the canonical tail stage from the qualified traversal can remove
+intermediate materialization while preserving alias mapping, descriptor
+custody and every check before writes. Source establishes the repeated work;
+current measurements do not establish its share of the messaging gap. This
+direction needs attribution before another implementation cut. If mandatory
+receiver graph copying dominates after those costs are separated, its selected
+ownership design must be reconsidered through the existing attachment boundary.
+
 One concrete arithmetic mismatch sits above the physical heap. The lower
 numeric projection preserves `RegionSetNumber::Small`, but
 `dreamvm-bif-traits::TermRef::as_number` converts it to an owned `BigInt`.
@@ -174,8 +196,9 @@ standalone helpers. Work for one field therefore grows with unrelated live
 descriptors. The reviewed correction reuses the original lexical view and
 checked selected descriptor, while retaining standalone refusal order and
 the original identity lifecycle consumers. This is an implementation cost,
-not required by receiver-owned graph copying. Affected runtime checks and
-workload measurement remain pending; no performance gain is claimed.
+not required by receiver-owned graph copying. Existing affected identity,
+relocation, resource and publication laws pass. Workload measurement remains
+pending; no performance gain is claimed.
 
 The maintained mutual-recursion and tail-chain fixtures already execute
 complete fused native regions. Retained resume performs no compilation.
