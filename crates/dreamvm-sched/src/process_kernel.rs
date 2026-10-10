@@ -3917,6 +3917,10 @@ fn prepare_send_postpublication_containment(
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Lend disjoint original scheduler owners without constructing another custody carrier"
+)]
 pub(crate) fn try_dispatcher_owner_local_send(
     context: &mut ResidentCallbackContext<'_, '_>,
     source: &mut dreamvm_gc::ProcessTermScope<'_>,
