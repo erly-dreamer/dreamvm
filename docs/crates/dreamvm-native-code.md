@@ -544,3 +544,13 @@ artifact entry, build permit, generation identity or execution authority. They
 apply the existing metadata and total retained-byte ceilings and preserve typed
 limit and arithmetic refusal. The backend separately bounds binding slots and
 retains each actual control reservation through its final owner.
+
+### Direct runtime plan construction
+
+A directly assembled VM retains its actual bundle profile, archive digests and
+compiled backend features as `PartialRuntimeIdentity`. The same plan input
+joins capabilities and helper/BIF fingerprints only after the original VM
+table is finalized. Generated applications separately retain their expected
+identity and still refuse any exact mismatch. Live construction grants no
+artifact, binding, executable address or peak-memory qualification; it selects
+the existing checked admission envelope.

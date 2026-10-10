@@ -1816,3 +1816,11 @@ is conservative admission, not a measured memory or performance claim. The
 selected semantic graph must become acyclic after deleting actual call/return
 poll nodes. Native activation and acceptance still require the ADR 0053 safety,
 BEAM and performance evidence.
+
+The runtime composition factory is available in both direct backend builds.
+With `execution-word-jit` it constructs the paired executor; without it the
+same factory wraps the existing lifecycle-only service. Facades do not forward
+this feature. Runtime identity obtains its activation feature fact from the
+compiled backend, and the corpus diagnostic records it independently of the
+historical `unsafe-jit` inspection feature. Neither feature observation nor an
+empty initial reservation certifies runtime P3 storage or qualification.

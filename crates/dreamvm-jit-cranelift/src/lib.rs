@@ -53,11 +53,14 @@ mod static_catalog;
 #[allow(dead_code)]
 mod text_artifact_observation;
 
-#[doc(hidden)]
-pub use native_code_service::native_code_service_factory;
 #[cfg(feature = "execution-word-jit")]
 #[doc(hidden)]
 pub use native_code_service::selected_native_code_service_factory;
+#[doc(hidden)]
+pub use native_code_service::{
+    execution_word_jit_is_compiled, native_code_service_factory,
+    runtime_native_code_service_factory,
+};
 
 /// Pointer-free access to the real text-artifact budget diagnostic.
 ///
@@ -111,6 +114,7 @@ pub mod native_text_corpus_diagnostic {
                         target_triple: option_env!("DREAMVM_NATIVE_TEXT_TARGET_TRIPLE"),
                         relevant_features: NativeTextCorpusFeatureBasis {
                             unsafe_jit: cfg!(feature = "unsafe-jit"),
+                            execution_word_jit: execution_word_jit_is_compiled(),
                             unsafe_arena: false,
                             term_heap_kernel_migration: true,
                             native_text_corpus: cfg!(feature = "native-text-corpus"),

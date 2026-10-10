@@ -922,6 +922,7 @@ fn validate_path_free_text(field: &str, value: &str) -> Result<(), String> {
 fn feature_basis_json(features: NativeTextCorpusFeatureBasis) -> Value {
     json!({
         "unsafe_jit": features.unsafe_jit,
+        "execution_word_jit": features.execution_word_jit,
         "unsafe_arena": features.unsafe_arena,
         "term_heap_kernel_migration": features.term_heap_kernel_migration,
         "native_text_corpus": features.native_text_corpus,
@@ -3423,6 +3424,7 @@ mod tests {
             target_triple: "x86_64-unknown-linux-gnu".to_owned(),
             relevant_features: NativeTextCorpusFeatureBasis {
                 unsafe_jit: false,
+                execution_word_jit: false,
                 unsafe_arena: false,
                 term_heap_kernel_migration: false,
                 native_text_corpus: true,

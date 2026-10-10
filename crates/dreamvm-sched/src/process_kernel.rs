@@ -96004,6 +96004,14 @@ mod tests {
             bifs.extend_process_bif_resolver();
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
             scheduler.kernel.claim_resident_home().unwrap();
+            // The real worker transfer uses scheduler-set routes, whereas this
+            // standalone constructor leaves sibling routing disabled.
+            let routes = scheduler
+                .kernel
+                .state
+                .pid_directory_handle()
+                .enable_inbox_routes();
+            scheduler.kernel.state.install_inbox_directory(routes);
             let environment = scheduler.arc_environment();
             let target_lease = environment.acquire_scheduler_term_lease().unwrap();
             let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(

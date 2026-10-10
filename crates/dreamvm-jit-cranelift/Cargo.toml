@@ -14,7 +14,7 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-interp = { path = "../dreamvm-interp" }
-dreamvm-sched = { path = "../dreamvm-sched", optional = true }
+dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-native-statepoint = { path = "../dreamvm-native-statepoint" }
 dreamvm-etf = { path = "../dreamvm-etf" }
@@ -62,7 +62,7 @@ default = []
 
 # ADR 0053: private generated invocation under the actual resident lease.
 # Qualification is pending; this direct crate feature remains off by default.
-execution-word-jit = ["dep:dreamvm-sched"]
+execution-word-jit = []
 
 # Retained feature forwarding for object inspection consumers. The interpreter
 # feature supplies no generated execution entry; safe lowering is the default.

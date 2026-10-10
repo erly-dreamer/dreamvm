@@ -1793,7 +1793,24 @@ fn initialize_runtime_support() {
 /// bundle is installed only into VMs created by this invocation; no
 /// process-global bundle registry is used.
 pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
-    run_with_bundle_inner(bundle, None)
+    let input = dreamvm_jit_cranelift::execution_word_jit_is_compiled().then(|| {
+        let provenance = bundle.provenance();
+        dreamvm_native_code::VmNativeTextPlanInput::from_runtime(
+            dreamvm_native_code::PartialRuntimeIdentity::new(
+                dreamvm_interp::pinned_otp_version(),
+                provenance.profile().as_str(),
+                provenance
+                    .runtime_archives()
+                    .iter()
+                    .map(|(name, digest)| {
+                        (name.clone(), dreamvm_native_code::Fingerprint::new(*digest))
+                    })
+                    .collect(),
+                native_text_runtime_features(),
+            ),
+        )
+    });
+    run_with_bundle_inner(bundle, input)
 }
 
 /// Run a generated executable with its exact retained runtime expectation.
@@ -1836,6 +1853,10 @@ fn native_text_runtime_features() -> std::collections::BTreeSet<String> {
         ("embedded-otp", cfg!(feature = "embedded-otp")),
         ("test-observability", cfg!(feature = "test-observability")),
         ("unsafe-jit", cfg!(feature = "unsafe-jit")),
+        (
+            "execution-word-jit",
+            dreamvm_jit_cranelift::execution_word_jit_is_compiled(),
+        ),
     ]
     .into_iter()
     .filter(|(_, enabled)| *enabled)
@@ -2578,7 +2599,7 @@ fn cmd_run(
     if let Some(input) = native_text_plan_input {
         vm.configure_native_code_service(
             input,
-            dreamvm_jit_cranelift::native_code_service_factory(),
+            dreamvm_jit_cranelift::runtime_native_code_service_factory(),
         );
     }
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&vm_config.logging.level) {

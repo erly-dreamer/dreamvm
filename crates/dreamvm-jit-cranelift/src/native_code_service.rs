@@ -46,6 +46,30 @@ pub fn native_code_service_factory() -> NativeCodeServiceFactory {
     NativeCodeServiceFactory::new(CraneliftNativeCodeServiceFactory)
 }
 
+/// Construct the runtime service policy for the directly compiled backend.
+///
+/// Generated execution is paired only when this crate's default-off
+/// `execution-word-jit` feature is compiled. Otherwise the existing owner
+/// supplies lifecycle and preparation without an execution provider.
+#[doc(hidden)]
+pub fn runtime_native_code_service_factory() -> dreamvm_sched::SelectedNativeServiceFactory {
+    #[cfg(feature = "execution-word-jit")]
+    {
+        selected_native_code_service_factory()
+    }
+    #[cfg(not(feature = "execution-word-jit"))]
+    {
+        native_code_service_factory().into()
+    }
+}
+
+/// Report the actual direct backend feature for runtime identity composition.
+/// This observation grants no artifact, generation, or invocation capability.
+#[doc(hidden)]
+pub const fn execution_word_jit_is_compiled() -> bool {
+    cfg!(feature = "execution-word-jit")
+}
+
 struct CraneliftNativeCodeServiceFactory;
 
 impl NativeCodeServiceBackendFactory for CraneliftNativeCodeServiceFactory {

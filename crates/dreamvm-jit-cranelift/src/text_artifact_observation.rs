@@ -54,6 +54,7 @@ pub struct NativeTextCorpusRustcIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeTextCorpusFeatureBasis {
     pub unsafe_jit: bool,
+    pub execution_word_jit: bool,
     pub unsafe_arena: bool,
     pub term_heap_kernel_migration: bool,
     pub native_text_corpus: bool,
@@ -540,6 +541,7 @@ mod tests {
     const fn features() -> NativeTextCorpusFeatureBasis {
         NativeTextCorpusFeatureBasis {
             unsafe_jit: false,
+            execution_word_jit: false,
             unsafe_arena: false,
             term_heap_kernel_migration: false,
             native_text_corpus: true,

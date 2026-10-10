@@ -227,15 +227,21 @@ and compatibility entry points. Each VM completes the identity from its actual
 BIF table. The stock CLI and generic `run_with_bundle()` path carry no
 expectation.
 
-When that input finalizes exactly, the stock composition root also supplies
+When an input finalizes, the CLI composition root also supplies
 the Cranelift backend's stateless native-code service factory. Each VM
 constructs one opaque service owner after its actual BIF table exists and
 moves it into the shared scheduler environment. Scheduler siblings reuse that
 environment; they do not construct per-scheduler stores. Separate VMs retain
-separate store, worker, map, and accounting lifetimes. The concrete P3 request
-remains unreachable from production, so this construction neither duplicates
-the legacy hook's compilation nor enables generated publication or execution.
-Generic and inexact paths construct no service.
+separate store, worker, map, and accounting lifetimes. Ordinary builds supply
+lifecycle and preparation without a generated executor. The direct backend
+`execution-word-jit` feature pairs that same original service with the selected
+resident executor for qualification. It remains off by default, with no facade
+feature forwarding. Runtime identity records the backend's actual compiled
+feature rather than inferring it from CLI features. With that direct feature,
+ordinary bundle launches retain actual bundle and feature facts for the same
+final BIF/helper/capability join. Generated launches retain exact expected
+identity checks. Feature-off ordinary launches and inexact generated inputs
+construct no service.
 
 Generated application startup consumes the catalog's runtime identity metadata.
 The generated catalog contains no linked executable descriptors or entry

@@ -555,19 +555,32 @@ impl VmNativeTextPlanExpectation {
                 runtime_archives,
                 self.live_features.clone(),
             ),
-            expected: self.expected.clone(),
+            expected: Some(self.expected.clone()),
         }
     }
 }
 
 /// Bundle-bound input awaiting actual scheduler-owned runtime facts.
+/// Generated applications additionally retain their exact expected identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmNativeTextPlanInput {
     partial: PartialRuntimeIdentity,
-    expected: RuntimeIdentity,
+    expected: Option<RuntimeIdentity>,
 }
 
 impl VmNativeTextPlanInput {
+    /// Retain actual runtime facts for a directly assembled VM.
+    ///
+    /// The final identity still joins the original VM's capabilities and ABI
+    /// inventories. This constructor supplies no generated-artifact expectation
+    /// and grants no compilation, binding, or invocation authority.
+    pub const fn from_runtime(partial: PartialRuntimeIdentity) -> Self {
+        Self {
+            partial,
+            expected: None,
+        }
+    }
+
     /// Complete and verify the identity after the actual BIF table exists.
     ///
     /// The returned plan carries the selected production envelope. A
@@ -584,7 +597,9 @@ impl VmNativeTextPlanInput {
         bif_abi: Fingerprint,
     ) -> Result<VmNativeTextPlan, VmNativeTextPlanError> {
         let runtime = self.partial.finalize(capabilities, helper_abi, bif_abi);
-        if let Some(dimension) = runtime.first_mismatch(&self.expected) {
+        if let Some(expected) = &self.expected
+            && let Some(dimension) = runtime.first_mismatch(expected)
+        {
             return Err(VmNativeTextPlanError::RuntimeMismatch { dimension });
         }
         Ok(VmNativeTextPlan {
@@ -1562,6 +1577,32 @@ mod tests {
             .expect("exact facts finalize");
 
         assert_eq!(plan.runtime(), &expected());
+        assert_eq!(plan.limits(), VmNativeTextLimits::production());
+    }
+
+    #[test]
+    fn live_runtime_plan_joins_actual_facts_without_a_generated_expectation() {
+        let partial = PartialRuntimeIdentity::new(
+            "29",
+            "otp",
+            archives(1),
+            live_features("execution-word-jit"),
+        );
+        let plan = VmNativeTextPlanInput::from_runtime(partial.clone())
+            .finalize(
+                BTreeSet::from(["clock".to_owned()]),
+                Fingerprint::new([2; 32]),
+                Fingerprint::new([3; 32]),
+            )
+            .expect("actual assembled facts finalize");
+        assert_eq!(
+            plan.runtime(),
+            &partial.finalize(
+                BTreeSet::from(["clock".to_owned()]),
+                Fingerprint::new([2; 32]),
+                Fingerprint::new([3; 32])
+            )
+        );
         assert_eq!(plan.limits(), VmNativeTextLimits::production());
     }
 
