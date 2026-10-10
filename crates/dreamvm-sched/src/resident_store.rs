@@ -1732,7 +1732,7 @@ pub(crate) enum ResidentBodyOwnerRestoreError {
     Holder(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection),
 }
 
-#[cfg(all(test, feature = "beam"))]
+#[cfg(feature = "beam")]
 impl<InventoryError: core::fmt::Debug> core::fmt::Debug
     for ResidentBodyOwnerPreparationRefusal<InventoryError>
 {
@@ -1745,7 +1745,7 @@ impl<InventoryError: core::fmt::Debug> core::fmt::Debug
     }
 }
 
-#[cfg(all(test, feature = "beam"))]
+#[cfg(feature = "beam")]
 impl core::fmt::Debug for ResidentBodyOwnerRestoreError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -2708,6 +2708,10 @@ impl PreparedMigrationResidentSeat<'_> {
         let address = self.seat.address;
         let membership = self.membership;
         let pid = self.pid;
+        // This initial enqueue proof admits storage before installation. Its
+        // lane position cannot survive an arrival-fence wait; release uses a
+        // fresh proof against the then-current queue instead.
+        let _initial_enqueue = self.enqueue;
         self.seat.publish_migration_gated(body);
         activation.publish();
         ResidentMigrationArrivalInstallation {
@@ -3268,6 +3272,7 @@ impl PreparedResidentSeat<'_> {
         self.publish_with_arrival_gate(body, None, true)
     }
 
+    #[cfg(test)]
     fn publish_validated(
         self,
         body: ResidentBodyOwner,
@@ -3387,7 +3392,7 @@ pub(crate) struct ResidentStore {
 }
 
 impl ResidentStore {
-    #[cfg(feature = "beam")]
+    #[cfg(all(test, feature = "beam"))]
     pub(crate) fn prepare_migration_seat(
         &mut self,
         activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,

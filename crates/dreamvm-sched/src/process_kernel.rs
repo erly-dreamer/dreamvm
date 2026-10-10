@@ -71815,7 +71815,8 @@ impl ProcessKernel {
         );
         let (flight, inverse) = match prepared {
             Ok(prepared) => prepared,
-            Err((_error, body, storage)) => {
+            Err((error, body, storage)) => {
+                tracing::debug!(?error, "owner transfer preparation retained the original body");
                 home.source = Some(SourceMigration {
                     seat: Some(source),
                     phase: SourceMigrationPhase::Reseat {
@@ -71962,7 +71963,8 @@ impl ProcessKernel {
                         home.source = Some(source);
                         true
                     }
-                    Err((_error, custody, inverse)) => {
+                    Err((error, custody, inverse)) => {
+                        tracing::debug!(?error, "source owner restore retained original custody");
                         source.phase = SourceMigrationPhase::Restore {
                             custody,
                             inverse,
@@ -72228,7 +72230,8 @@ impl ProcessKernel {
                                     activation,
                                 ) {
                                     Ok(installation) => Ok(installation),
-                                    Err((_error, custody, activation)) => {
+                                    Err((error, custody, activation)) => {
+                                        tracing::debug!(?error, "target owner restore retained original custody");
                                         drop(activation);
                                         Err(custody)
                                     }
