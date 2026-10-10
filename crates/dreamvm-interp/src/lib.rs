@@ -95815,3 +95815,58 @@ impl PreparedResidentStatelessBifTargetTransfer {
         )
     }
 }
+
+/// Inert custody of the exact original decoded port request and code owner.
+/// It exposes no arguments, writer or port authority; canonical settlement
+/// validates the restored original coordinate before committing its terminal.
+#[doc(hidden)]
+#[must_use = "original port request custody must restore or retire"]
+pub struct ResidentPortSettlementRequestTransfer {
+    inner: ResidentPortSettlementRequestOwnerFlight,
+}
+impl ResidentPortSettlementRequest {
+    /// Preserve the original rootless request as inert transfer custody.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> ResidentPortSettlementRequestTransfer {
+        ResidentPortSettlementRequestTransfer {
+            inner: <Self as crate::resident_owner_transfer::Custody>::withdraw(self, ()),
+        }
+    }
+}
+impl ResidentPortSettlementRequestTransfer {
+    /// Restore the exact coordinate for original resident settlement validation.
+    #[doc(hidden)]
+    pub fn restore(self) -> ResidentPortSettlementRequest {
+        <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::restore(
+            self.inner,
+            (),
+        )
+    }
+}
+
+/// Inert custody retaining the original armed port settlement state.
+/// It creates no new arming or invocation authority.
+#[doc(hidden)]
+#[must_use = "original armed port custody must restore or retire"]
+pub struct ArmedResidentPortSettlementRequestTransfer {
+    request: ResidentPortSettlementRequestTransfer,
+}
+impl ArmedResidentPortSettlementRequest {
+    /// Preserve the exact original armed request without exposing its fields.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> ArmedResidentPortSettlementRequestTransfer {
+        let Self { request } = self;
+        ArmedResidentPortSettlementRequestTransfer {
+            request: request.into_owner_transfer(),
+        }
+    }
+}
+impl ArmedResidentPortSettlementRequestTransfer {
+    /// Restore the exact original armed request for canonical settlement.
+    #[doc(hidden)]
+    pub fn restore(self) -> ArmedResidentPortSettlementRequest {
+        ArmedResidentPortSettlementRequest {
+            request: self.request.restore(),
+        }
+    }
+}

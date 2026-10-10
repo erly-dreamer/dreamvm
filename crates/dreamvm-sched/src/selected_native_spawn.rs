@@ -400,3 +400,72 @@ impl dreamvm_nif::Encode for NativeSpawnOutput<'_> {
         context.tuple(&[status, value])
     }
 }
+
+/// Exact original native spawn custody, including its existing worker and outcome.
+pub(crate) struct PendingResidentNativeSpawnFlight {
+    call: Option<dreamvm_interp::ResidentProcessBifCallTransfer>,
+    request: dreamvm_process::SelectedNativeSpawnRequest,
+    generation: DirectoryGeneration,
+    resume_ip: usize,
+    phase: NativeSpawnPhase,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    output_owned: Option<Vec<OwnedTerm>>,
+    output_plan: Option<dreamvm_term::PreparedTermBuildPlanTransfer>,
+    ready_failure: Option<crate::ChildReadyError>,
+}
+impl PendingResidentNativeSpawn {
+    pub(crate) fn into_owner_transfer(self) -> PendingResidentNativeSpawnFlight {
+        let Self {
+            call,
+            request,
+            generation,
+            resume_ip,
+            phase,
+            worker,
+            output_owned,
+            output_plan,
+            ready_failure,
+        } = self;
+        let call = call.map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer);
+        let output_plan = output_plan.map(dreamvm_term::PreparedTermBuildPlan::into_transfer);
+        PendingResidentNativeSpawnFlight {
+            call,
+            request,
+            generation,
+            resume_ip,
+            phase,
+            worker,
+            output_owned,
+            output_plan,
+            ready_failure,
+        }
+    }
+}
+impl PendingResidentNativeSpawnFlight {
+    pub(crate) fn restore(self) -> PendingResidentNativeSpawn {
+        let Self {
+            call,
+            request,
+            generation,
+            resume_ip,
+            phase,
+            worker,
+            output_owned,
+            output_plan,
+            ready_failure,
+        } = self;
+        let call = call.map(dreamvm_interp::ResidentProcessBifCallTransfer::restore);
+        let output_plan = output_plan.map(dreamvm_term::PreparedTermBuildPlanTransfer::restore);
+        PendingResidentNativeSpawn {
+            call,
+            request,
+            generation,
+            resume_ip,
+            phase,
+            worker,
+            output_owned,
+            output_plan,
+            ready_failure,
+        }
+    }
+}

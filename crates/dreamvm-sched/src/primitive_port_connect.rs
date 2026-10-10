@@ -179,3 +179,104 @@ impl PendingResidentPrimitivePortConnect {
         first.map_or(Ok(()), Err)
     }
 }
+
+pub(crate) enum PrimitiveConnectCallFlight {
+    Bif(Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>),
+    Bang {
+        request: Option<dreamvm_interp::SelectedSendRequest>,
+        containment: Option<crate::process_kernel::PreparedRunningProcessBifContainment>,
+        sources: [Option<dreamvm_term::OwnedTerm>; 2],
+    },
+}
+impl PrimitiveConnectCall {
+    fn into_owner_transfer(self) -> PrimitiveConnectCallFlight {
+        match self {
+            Self::Bif(request) => PrimitiveConnectCallFlight::Bif(
+                request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer),
+            ),
+            Self::Bang {
+                request,
+                containment,
+                sources,
+            } => PrimitiveConnectCallFlight::Bang {
+                request,
+                containment,
+                sources,
+            },
+        }
+    }
+}
+impl PrimitiveConnectCallFlight {
+    fn restore(self) -> PrimitiveConnectCall {
+        match self {
+            Self::Bif(request) => PrimitiveConnectCall::Bif(
+                request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore),
+            ),
+            Self::Bang {
+                request,
+                containment,
+                sources,
+            } => PrimitiveConnectCall::Bang {
+                request,
+                containment,
+                sources,
+            },
+        }
+    }
+}
+
+pub(crate) struct PendingResidentPrimitivePortConnectFlight {
+    call: PrimitiveConnectCallFlight,
+    prepared: Option<dreamvm_port::PreparedPortConnect>,
+    phase: PrimitiveConnectPhase,
+    resume_ip: usize,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    runtime: tokio::runtime::Handle,
+    incident: Option<Box<dyn std::any::Any + Send>>,
+}
+impl PendingResidentPrimitivePortConnect {
+    pub(crate) fn into_owner_transfer(self) -> PendingResidentPrimitivePortConnectFlight {
+        let Self {
+            call,
+            prepared,
+            phase,
+            resume_ip,
+            worker,
+            runtime,
+            incident,
+        } = self;
+        let call = call.into_owner_transfer();
+        PendingResidentPrimitivePortConnectFlight {
+            call,
+            prepared,
+            phase,
+            resume_ip,
+            worker,
+            runtime,
+            incident,
+        }
+    }
+}
+impl PendingResidentPrimitivePortConnectFlight {
+    pub(crate) fn restore(self) -> PendingResidentPrimitivePortConnect {
+        let Self {
+            call,
+            prepared,
+            phase,
+            resume_ip,
+            worker,
+            runtime,
+            incident,
+        } = self;
+        let call = call.restore();
+        PendingResidentPrimitivePortConnect {
+            call,
+            prepared,
+            phase,
+            resume_ip,
+            worker,
+            runtime,
+            incident,
+        }
+    }
+}

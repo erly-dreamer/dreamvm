@@ -122,3 +122,55 @@ impl PendingResidentPortHome {
         first.map_or(Ok(()), Err)
     }
 }
+
+pub(crate) struct PendingResidentPortHomeFlight {
+    port: dreamvm_term::Port,
+    home: usize,
+    request: Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>,
+    bang: Option<PortHomeBangCaller>,
+    phase: PortHomePhase,
+    demonitor_ack: Option<PortHomeDemonitorQualifier>,
+}
+impl PendingResidentPortHome {
+    pub(crate) fn into_owner_transfer(self) -> PendingResidentPortHomeFlight {
+        let Self {
+            port,
+            home,
+            request,
+            bang,
+            phase,
+            demonitor_ack,
+        } = self;
+        let request =
+            request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
+        PendingResidentPortHomeFlight {
+            port,
+            home,
+            request,
+            bang,
+            phase,
+            demonitor_ack,
+        }
+    }
+}
+impl PendingResidentPortHomeFlight {
+    pub(crate) fn restore(self) -> PendingResidentPortHome {
+        let Self {
+            port,
+            home,
+            request,
+            bang,
+            phase,
+            demonitor_ack,
+        } = self;
+        let request = request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
+        PendingResidentPortHome {
+            port,
+            home,
+            request,
+            bang,
+            phase,
+            demonitor_ack,
+        }
+    }
+}

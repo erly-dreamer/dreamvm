@@ -5024,7 +5024,7 @@ mod tests {
 pub(crate) struct PendingResidentLocalSpawnFlight {
     call: Option<dreamvm_interp::ResidentProcessBifCallTransfer>,
     request: dreamvm_process::SelectedLocalSpawnRequest,
-    phase: PendingResidentLocalSpawnPhase,
+    phase: PendingResidentLocalSpawnPhaseFlight,
 }
 impl PendingResidentLocalSpawn {
     fn into_owner_transfer(self) -> PendingResidentLocalSpawnFlight {
@@ -5034,6 +5034,7 @@ impl PendingResidentLocalSpawn {
             phase,
         } = self;
         let call = call.map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer);
+        let phase = phase.into_owner_transfer();
         PendingResidentLocalSpawnFlight {
             call,
             request,
@@ -5049,6 +5050,7 @@ impl PendingResidentLocalSpawnFlight {
             phase,
         } = self;
         let call = call.map(dreamvm_interp::ResidentProcessBifCallTransfer::restore);
+        let phase = phase.restore();
         PendingResidentLocalSpawn {
             call,
             request,
@@ -5231,15 +5233,15 @@ pub(crate) enum PendingResidentMaterializationFlight {
     WritableInitialization(dreamvm_interp::WritableInitializationRequestTransfer),
     DistSpawn(PendingResidentDistSpawn),
     LocalSpawn(PendingResidentLocalSpawnFlight),
-    NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
-    ClassicBirth(PendingResidentClassicBirth),
-    PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
-    ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
-    PortHome(crate::port_home_operation::PendingResidentPortHome),
+    NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawnFlight),
+    ClassicBirth(PendingResidentClassicBirthFlight),
+    PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnectFlight),
+    ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagramFlight),
+    PortHome(crate::port_home_operation::PendingResidentPortHomeFlight),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistryFlight),
-    RootlessTrace(crate::process_kernel::PendingSelectedRootlessTrace),
+    RootlessTrace(crate::process_kernel::PendingSelectedRootlessTraceFlight),
     FailedNativeBuild(PendingNativeBuildRetirement),
     FiberEval(PendingResidentFiberEval),
     FiberResolver(PendingResidentFiberResolver),
@@ -5291,15 +5293,17 @@ impl PendingResidentMaterialization {
             Self::LocalSpawn(value) => {
                 PendingResidentMaterializationFlight::LocalSpawn(value.into_owner_transfer())
             }
-            Self::NativeSpawn(value) => PendingResidentMaterializationFlight::NativeSpawn(value),
-            Self::ClassicBirth(value) => PendingResidentMaterializationFlight::ClassicBirth(value),
+            Self::NativeSpawn(value) => {
+                PendingResidentMaterializationFlight::NativeSpawn(value.into_owner_transfer())
+            }
+            Self::ClassicBirth(value) => PendingResidentMaterializationFlight::ClassicBirth(value.into_owner_transfer()),
             Self::PrimitivePortConnect(value) => {
-                PendingResidentMaterializationFlight::PrimitivePortConnect(value)
+                PendingResidentMaterializationFlight::PrimitivePortConnect(value.into_owner_transfer())
             }
             Self::ClassicDatagram(value) => {
-                PendingResidentMaterializationFlight::ClassicDatagram(value)
+                PendingResidentMaterializationFlight::ClassicDatagram(value.into_owner_transfer())
             }
-            Self::PortHome(value) => PendingResidentMaterializationFlight::PortHome(value),
+            Self::PortHome(value) => PendingResidentMaterializationFlight::PortHome(value.into_owner_transfer()),
             Self::TracePatternSource(value) => {
                 PendingResidentMaterializationFlight::TracePatternSource(value)
             }
@@ -5308,7 +5312,7 @@ impl PendingResidentMaterialization {
                 PendingResidentMaterializationFlight::NameRegistry(value.into_owner_transfer())
             }
             Self::RootlessTrace(value) => {
-                PendingResidentMaterializationFlight::RootlessTrace(value)
+                PendingResidentMaterializationFlight::RootlessTrace(value.into_owner_transfer())
             }
             Self::FailedNativeBuild(value) => {
                 PendingResidentMaterializationFlight::FailedNativeBuild(value)
@@ -5367,13 +5371,15 @@ impl PendingResidentMaterializationFlight {
             }
             Self::DistSpawn(value) => PendingResidentMaterialization::DistSpawn(value),
             Self::LocalSpawn(value) => PendingResidentMaterialization::LocalSpawn(value.restore()),
-            Self::NativeSpawn(value) => PendingResidentMaterialization::NativeSpawn(value),
-            Self::ClassicBirth(value) => PendingResidentMaterialization::ClassicBirth(value),
-            Self::PrimitivePortConnect(value) => {
-                PendingResidentMaterialization::PrimitivePortConnect(value)
+            Self::NativeSpawn(value) => {
+                PendingResidentMaterialization::NativeSpawn(value.restore())
             }
-            Self::ClassicDatagram(value) => PendingResidentMaterialization::ClassicDatagram(value),
-            Self::PortHome(value) => PendingResidentMaterialization::PortHome(value),
+            Self::ClassicBirth(value) => PendingResidentMaterialization::ClassicBirth(value.restore()),
+            Self::PrimitivePortConnect(value) => {
+                PendingResidentMaterialization::PrimitivePortConnect(value.restore())
+            }
+            Self::ClassicDatagram(value) => PendingResidentMaterialization::ClassicDatagram(value.restore()),
+            Self::PortHome(value) => PendingResidentMaterialization::PortHome(value.restore()),
             Self::TracePatternSource(value) => {
                 PendingResidentMaterialization::TracePatternSource(value)
             }
@@ -5381,7 +5387,9 @@ impl PendingResidentMaterializationFlight {
             Self::NameRegistry(value) => {
                 PendingResidentMaterialization::NameRegistry(value.restore())
             }
-            Self::RootlessTrace(value) => PendingResidentMaterialization::RootlessTrace(value),
+            Self::RootlessTrace(value) => {
+                PendingResidentMaterialization::RootlessTrace(value.restore())
+            }
             Self::FailedNativeBuild(value) => {
                 PendingResidentMaterialization::FailedNativeBuild(value)
             }
@@ -5828,6 +5836,182 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
                     workspace: inverse_workspace,
                 },
             )),
+        }
+    }
+}
+
+pub(crate) enum PendingResidentLocalSpawnPhaseFlight {
+    LifecycleAdmission {
+        home: usize,
+    },
+    Enqueue {
+        source: crate::spawn_child::SelectedBeamBirthSource,
+        route: crate::spawn_child::SelectedBeamBirthRoute,
+    },
+    AwaitTarget(tokio::sync::oneshot::Receiver<crate::spawn_child::SelectedBeamBirthReply>),
+    Accepted(crate::spawn_child::SelectedBeamBirthReceipt),
+    Refused(crate::spawn_child::SelectedBeamBirthSource),
+    Published {
+        receipt: crate::spawn_child::SelectedBeamBirthReceipt,
+        traces: Option<crate::process_kernel::PendingSelectedRootlessTraceFlight>,
+    },
+    Revoked {
+        receipt: Option<crate::spawn_child::SelectedBeamBirthReceipt>,
+        sources: crate::process_kernel::PendingSelectedRevokedSpawn,
+    },
+    CompletedRefusal(crate::spawn_child::SelectedBeamBirthSource),
+    Ready,
+}
+impl PendingResidentLocalSpawnPhase {
+    fn into_owner_transfer(self) -> PendingResidentLocalSpawnPhaseFlight {
+        match self {
+            Self::LifecycleAdmission { home } => {
+                PendingResidentLocalSpawnPhaseFlight::LifecycleAdmission { home }
+            }
+            Self::Enqueue { source, route } => {
+                PendingResidentLocalSpawnPhaseFlight::Enqueue { source, route }
+            }
+            Self::AwaitTarget(value) => PendingResidentLocalSpawnPhaseFlight::AwaitTarget(value),
+            Self::Accepted(value) => PendingResidentLocalSpawnPhaseFlight::Accepted(value),
+            Self::Refused(value) => PendingResidentLocalSpawnPhaseFlight::Refused(value),
+            Self::Published { receipt, traces } => {
+                PendingResidentLocalSpawnPhaseFlight::Published {
+                    receipt,
+                    traces: traces.map(
+                        crate::process_kernel::PendingSelectedRootlessTrace::into_owner_transfer,
+                    ),
+                }
+            }
+            Self::Revoked { receipt, sources } => {
+                PendingResidentLocalSpawnPhaseFlight::Revoked { receipt, sources }
+            }
+            Self::CompletedRefusal(value) => {
+                PendingResidentLocalSpawnPhaseFlight::CompletedRefusal(value)
+            }
+            Self::Ready => PendingResidentLocalSpawnPhaseFlight::Ready,
+        }
+    }
+}
+impl PendingResidentLocalSpawnPhaseFlight {
+    fn restore(self) -> PendingResidentLocalSpawnPhase {
+        match self {
+            Self::LifecycleAdmission { home } => {
+                PendingResidentLocalSpawnPhase::LifecycleAdmission { home }
+            }
+            Self::Enqueue { source, route } => {
+                PendingResidentLocalSpawnPhase::Enqueue { source, route }
+            }
+            Self::AwaitTarget(value) => PendingResidentLocalSpawnPhase::AwaitTarget(value),
+            Self::Accepted(value) => PendingResidentLocalSpawnPhase::Accepted(value),
+            Self::Refused(value) => PendingResidentLocalSpawnPhase::Refused(value),
+            Self::Published { receipt, traces } => PendingResidentLocalSpawnPhase::Published {
+                receipt,
+                traces: traces
+                    .map(crate::process_kernel::PendingSelectedRootlessTraceFlight::restore),
+            },
+            Self::Revoked { receipt, sources } => {
+                PendingResidentLocalSpawnPhase::Revoked { receipt, sources }
+            }
+            Self::CompletedRefusal(value) => {
+                PendingResidentLocalSpawnPhase::CompletedRefusal(value)
+            }
+            Self::Ready => PendingResidentLocalSpawnPhase::Ready,
+        }
+    }
+}
+
+pub(crate) enum TaskOwnerTransferRootPlan {
+    Running {
+        x_extent: usize,
+        y_extent: usize,
+        plan: crate::root_inventory::RootCountPlan,
+    },
+    Hibernate {
+        continuation: dreamvm_interp::HibernateContinuation,
+        plan: crate::root_inventory::RootCountPlan,
+    },
+}
+
+impl Task<crate::LatencyPolicy> {
+    /// Reuse the original stopped task's existing collection lifecycle contract.
+    /// This selects counts only; the Store still supplies the original resident
+    /// inventory and heap admission proof before withdrawing either owner.
+    pub(crate) fn owner_transfer_root_plan(
+        &self,
+        process: &dreamvm_process::Process,
+    ) -> TaskOwnerTransferRootPlan {
+        if let Some(continuation) = self.pending_hibernate_collection {
+            return TaskOwnerTransferRootPlan::Hibernate {
+                continuation,
+                plan: crate::root_inventory::RootCountPlan::hibernate(
+                    process,
+                    &self.interp,
+                    continuation,
+                ),
+            };
+        }
+        let saved = self
+            .pending_post_dispatch_gc
+            .as_ref()
+            .and_then(|seat| seat[0].as_ref())
+            .and_then(|pending| pending.state.as_ref());
+        let (x_extent, y_extent) = match saved {
+            Some(crate::run_loop::PendingPostDispatchGcState::BeforeCollection {
+                x_extent,
+                y_extent,
+                ..
+            }) => (*x_extent, *y_extent),
+            None => self.interp.suspended_execution_root_extents(),
+        };
+        TaskOwnerTransferRootPlan::Running {
+            x_extent,
+            y_extent,
+            plan: crate::root_inventory::RootCountPlan::running(
+                process,
+                &self.interp,
+                x_extent,
+                y_extent,
+            ),
+        }
+    }
+}
+
+pub(crate) struct PendingResidentClassicBirthFlight {
+    trace: Option<crate::process_kernel::PendingSelectedRootlessTraceFlight>,
+    request: Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>,
+    phase: PendingResidentClassicBirthPhase,
+}
+impl PendingResidentClassicBirth {
+    pub(crate) fn into_owner_transfer(self) -> PendingResidentClassicBirthFlight {
+        let Self {
+            trace,
+            request,
+            phase,
+        } = self;
+        let request =
+            request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
+        let trace =
+            trace.map(crate::process_kernel::PendingSelectedRootlessTrace::into_owner_transfer);
+        PendingResidentClassicBirthFlight {
+            trace,
+            request,
+            phase,
+        }
+    }
+}
+impl PendingResidentClassicBirthFlight {
+    pub(crate) fn restore(self) -> PendingResidentClassicBirth {
+        let Self {
+            trace,
+            request,
+            phase,
+        } = self;
+        let request = request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
+        let trace = trace.map(crate::process_kernel::PendingSelectedRootlessTraceFlight::restore);
+        PendingResidentClassicBirth {
+            trace,
+            request,
+            phase,
         }
     }
 }

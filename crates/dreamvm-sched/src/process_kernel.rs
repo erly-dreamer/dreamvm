@@ -15055,6 +15055,95 @@ pub(crate) struct BeamResidentRootAuthorities<'scope> {
 }
 
 #[cfg(feature = "beam")]
+pub(crate) enum BeamOwnerTransferInventoryRefusal {
+    NativeOwner(TasklessGcBlock),
+    Inventory(crate::root_inventory::RootInventoryAdmissionError),
+}
+
+/// Admit the original stopped BEAM owner through its ordinary root inventory.
+/// The Store supplies the exact withdrawn-body proof; this module supplies the
+/// actual State and native-owner absence. No flight exposes a root visitor.
+#[cfg(feature = "beam")]
+pub(crate) fn admit_beam_owner_transfer_inventory(
+    state: &ProcessState,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+    parts: crate::resident_store::ResidentBodyTransferRootParts<'_>,
+    admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
+) -> Result<(), BeamOwnerTransferInventoryRefusal> {
+    let crate::resident_store::ResidentBodyTransferRootParts {
+        task,
+        process,
+        pending_owner_exit,
+        deferred_owner_exit,
+        pending_relationship_trace,
+        store,
+    } = parts;
+    if hosts.contains(&process.pid) {
+        return Err(BeamOwnerTransferInventoryRefusal::NativeOwner(
+            TasklessGcBlock::RustHost,
+        ));
+    }
+    if fibers.contains(&process.pid) {
+        return Err(BeamOwnerTransferInventoryRefusal::NativeOwner(
+            TasklessGcBlock::NativeFiber,
+        ));
+    }
+    // These original detached terminal/trace holders stay borrowed through
+    // admission under the same Store field contract used by ordinary GC.
+    let detached = (
+        pending_owner_exit,
+        deferred_owner_exit,
+        pending_relationship_trace,
+    );
+    let root_plan = task.owner_transfer_root_plan(process);
+    let native_owner = TaskNativeOwnerAuthority {
+        absence: NativeOwnerAbsence {
+            host_attachments: hosts,
+            fibers,
+        },
+    };
+    let authorities = BeamResidentRootAuthorities {
+        state: state.gc_root_authorities(),
+        store,
+    };
+    let mut task = task.split_gc_roots();
+    let (scope, plan) = match root_plan {
+        crate::task::TaskOwnerTransferRootPlan::Running {
+            x_extent,
+            y_extent,
+            plan,
+        } => (
+            RootScope::split_running(
+                process,
+                &mut task,
+                native_owner,
+                x_extent,
+                y_extent,
+                authorities,
+            ),
+            plan,
+        ),
+        crate::task::TaskOwnerTransferRootPlan::Hibernate { continuation, plan } => (
+            RootScope::split_hibernate(
+                process,
+                &mut task,
+                native_owner,
+                continuation,
+                authorities,
+            ),
+            plan,
+        ),
+    };
+    let result = RunningRootInventory::new(scope, plan)
+        .admit(admission)
+        .map(drop)
+        .map_err(BeamOwnerTransferInventoryRefusal::Inventory);
+    let _ = detached;
+    result
+}
+
+#[cfg(feature = "beam")]
 pub(crate) struct TasklessResidentRootAuthorities<'scope> {
     pub(crate) state: ProcessStateRootAuthorities,
     pub(crate) store: TasklessResidentStoreRootAuthority<'scope>,
@@ -102296,5 +102385,151 @@ pub mod fiber {
         opts: SpawnOpts,
     ) -> Pid {
         kernel.spawn_fiber(fiber, opts)
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedRootlessTraceFlight {
+    lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    cohorts: [Option<PreparedSelectedRelationshipTrace>; 3],
+    next: usize,
+    complete: bool,
+    relationship: Option<PreparedSelectedCallerRelationship>,
+    relationship_call: Option<dreamvm_interp::ResidentProcessBifCallTransfer>,
+    relationship_result: Option<dreamvm_term::AtomIndex>,
+    relationship_settled: bool,
+    relationship_revoked: bool,
+    route_sources: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    retired: bool,
+    terminal_incident: Option<crate::host_attachment::HostPanic>,
+    port_birth: Option<dreamvm_trace::registry::PreparedSelectedPortTraceBirth>,
+    port_call: Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>,
+    port_trace_phase: SelectedPortBirthTracePhase,
+    port_start: Option<PendingSelectedPortStartFlight>,
+    start_exit: Vec<PreparedPortExitEndpoint>,
+}
+#[cfg(feature = "beam")]
+impl PendingSelectedRootlessTrace {
+    pub(crate) fn into_owner_transfer(self) -> PendingSelectedRootlessTraceFlight {
+        let Self {
+            lifecycle,
+            cohorts,
+            next,
+            complete,
+            relationship,
+            relationship_call,
+            relationship_result,
+            relationship_settled,
+            relationship_revoked,
+            route_sources,
+            retired,
+            terminal_incident,
+            port_birth,
+            port_call,
+            port_trace_phase,
+            port_start,
+            start_exit,
+        } = self;
+        let relationship_call =
+            relationship_call.map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer);
+        let port_call = port_call.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
+        let port_start = port_start.map(PendingSelectedPortStart::into_owner_transfer);
+        PendingSelectedRootlessTraceFlight {
+            lifecycle,
+            cohorts,
+            next,
+            complete,
+            relationship,
+            relationship_call,
+            relationship_result,
+            relationship_settled,
+            relationship_revoked,
+            route_sources,
+            retired,
+            terminal_incident,
+            port_birth,
+            port_call,
+            port_trace_phase,
+            port_start,
+            start_exit,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingSelectedRootlessTraceFlight {
+    pub(crate) fn restore(self) -> PendingSelectedRootlessTrace {
+        let Self {
+            lifecycle,
+            cohorts,
+            next,
+            complete,
+            relationship,
+            relationship_call,
+            relationship_result,
+            relationship_settled,
+            relationship_revoked,
+            route_sources,
+            retired,
+            terminal_incident,
+            port_birth,
+            port_call,
+            port_trace_phase,
+            port_start,
+            start_exit,
+        } = self;
+        let relationship_call =
+            relationship_call.map(dreamvm_interp::ResidentProcessBifCallTransfer::restore);
+        let port_call = port_call.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
+        let port_start = port_start.map(PendingSelectedPortStartFlight::restore);
+        PendingSelectedRootlessTrace {
+            lifecycle,
+            cohorts,
+            next,
+            complete,
+            relationship,
+            relationship_call,
+            relationship_result,
+            relationship_settled,
+            relationship_revoked,
+            route_sources,
+            retired,
+            terminal_incident,
+            port_birth,
+            port_call,
+            port_trace_phase,
+            port_start,
+            start_exit,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedPortStartFlight {
+    identity: Option<dreamvm_port::DetachedPreparedPortOpenIdentity>,
+    handle: Option<tokio::runtime::Handle>,
+    armed: Option<dreamvm_interp::ArmedResidentPortSettlementRequestTransfer>,
+    caller: DreamPid,
+    resume_ip: usize,
+    out: Option<PreparedSelectedRelationshipTrace>,
+    linked: Option<PreparedSelectedRelationshipTrace>,
+    routes: Vec<dreamvm_trace::registry::SelectedPortTraceRoute>,
+    error: Option<dreamvm_port::ResidentPortOpenError>,
+    host_panicked: bool,
+    incident: Option<crate::host_attachment::HostPanic>,
+}
+#[cfg(feature = "beam")]
+impl PendingSelectedPortStart {
+    pub(crate) fn into_owner_transfer(self) -> PendingSelectedPortStartFlight {
+        let Self { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident } = self;
+        let armed = armed.map(dreamvm_interp::ArmedResidentPortSettlementRequest::into_owner_transfer);
+        PendingSelectedPortStartFlight { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingSelectedPortStartFlight {
+    pub(crate) fn restore(self) -> PendingSelectedPortStart {
+        let Self { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident } = self;
+        let armed = armed.map(dreamvm_interp::ArmedResidentPortSettlementRequestTransfer::restore);
+        PendingSelectedPortStart { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident }
     }
 }

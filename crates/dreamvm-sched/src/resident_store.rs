@@ -1438,6 +1438,597 @@ pub(crate) enum PeerDisposition {
     Close,
 }
 
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyTransferRootParts<'roots> {
+    pub(crate) task: &'roots mut Task<crate::LatencyPolicy>,
+    pub(crate) process: &'roots mut Process,
+    pub(crate) pending_owner_exit:
+        &'roots mut Option<crate::process_kernel::PendingSelectedResidentTerminal>,
+    pub(crate) deferred_owner_exit:
+        &'roots mut Option<crate::process_kernel::PreparedSelectedResidentTerminal>,
+    pub(crate) pending_relationship_trace:
+        &'roots mut Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+    pub(crate) store: BeamResidentStoreRootAuthority<'roots>,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyOwnerTransferStorage {
+    address: ResidentAddress,
+    task: crate::task::TaskOwnerTransferStorage<crate::LatencyPolicy>,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyOwnerRollbackStorage {
+    body: ResidentBodyOwner,
+    outer_task: Vec<Task<crate::LatencyPolicy>>,
+    task: crate::task::TaskOwnerRollbackStorage<crate::LatencyPolicy>,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyOwnerMetadata {
+    #[cfg(test)]
+    terminal_status_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
+    drop_probe: Option<ResidentDropProbe>,
+    startup_cleanup: Option<ExactChildCleanup>,
+    pending_self_gc: bool,
+    pending_self_system_task: bool,
+    pending_self_signal_drain: bool,
+    pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
+    pending_service: Option<PendingResidentServiceRetry>,
+    pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+    deferred_owner_exit: Option<crate::process_kernel::PreparedSelectedResidentTerminal>,
+    process: Process,
+}
+
+#[cfg(feature = "beam")]
+impl ResidentBodyOwnerMetadata {
+    fn into_contents(self, task: BeamTaskOwner, heap: ProcessHeap) -> ResidentBodyContents {
+        let Self {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_owner_exit,
+            pending_service,
+            pending_relationship_trace,
+            deferred_owner_exit,
+            process,
+        } = self;
+        ResidentBodyContents {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            execution: ResidentExecution::Active(ActiveExecution::Beam(task)),
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_owner_exit,
+            pending_service,
+            pending_relationship_trace,
+            deferred_owner_exit,
+            process,
+            heap,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyOwnerTransfer {
+    task: crate::task::TaskOwnerTransfer<crate::LatencyPolicy>,
+    metadata: ResidentBodyOwnerMetadata,
+    heap: dreamvm_gc::ProcessHeapOwnerTransfer,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum ResidentBodyOwnerPreparationRefusal<InventoryError> {
+    Seat(ResidentSeatError),
+    Task(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection),
+    Heap(dreamvm_gc::ProcessHeapOwnerTransferFailure<InventoryError>),
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum ResidentBodyOwnerRestoreError {
+    Allocation,
+    Heap(dreamvm_gc::ProcessHeapOwnerTransferFailure<core::convert::Infallible>),
+    Task(dreamvm_interp::ProcessImplOwnerRestoreRejection),
+}
+
+// Even an unexpected exact-join undo refusal retains the original receipt,
+// heap and all holders. It offers no execution or collection projection.
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyOwnerInstallationRefusal {
+    task: crate::task::TaskOwnerTransfer<crate::LatencyPolicy>,
+    metadata: ResidentBodyOwnerMetadata,
+    heap: ProcessHeap,
+    receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum ResidentBodyOwnerRefusedCustody {
+    Transfer(ResidentBodyOwnerTransfer),
+    Installed {
+        undo_error: dreamvm_gc::ProcessHeapOwnerTransferFailure<core::convert::Infallible>,
+        original: ResidentBodyOwnerInstallationRefusal,
+    },
+}
+
+#[cfg(feature = "beam")]
+impl ResidentBodyOwnerInstallationRefusal {
+    fn undo(
+        self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<ResidentBodyOwnerTransfer, (ResidentBodyOwnerRestoreError, Self)> {
+        let Self {
+            task,
+            metadata,
+            heap,
+            receipt,
+        } = self;
+        match receipt.undo_install(heap, lease) {
+            Ok(heap) => Ok(ResidentBodyOwnerTransfer {
+                task,
+                metadata,
+                heap,
+            }),
+            Err((error, heap, receipt)) => Err((
+                ResidentBodyOwnerRestoreError::Heap(error),
+                Self {
+                    task,
+                    metadata,
+                    heap,
+                    receipt,
+                },
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl ResidentBodyOwnerRefusedCustody {
+    pub(crate) fn into_original_transfer(
+        self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<ResidentBodyOwnerTransfer, (ResidentBodyOwnerRestoreError, Self)> {
+        match self {
+            Self::Transfer(transfer) => Ok(transfer),
+            Self::Installed {
+                original,
+                undo_error,
+            } => original.undo(lease).map_err(|(error, original)| {
+                // The repeated refusal returns the exact installation join.
+                (
+                    error,
+                    Self::Installed {
+                        undo_error,
+                        original,
+                    },
+                )
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl ResidentBodyOwnerTransfer {
+    pub(crate) fn pid(&self) -> &Pid {
+        &self.metadata.process.pid
+    }
+
+    fn retained_task_refusal(
+        task: crate::task::TaskOwnerTransfer<crate::LatencyPolicy>,
+        metadata: ResidentBodyOwnerMetadata,
+        heap: ProcessHeap,
+        receipt: dreamvm_gc::ProcessHeapOwnerInstallReceipt,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> ResidentBodyOwnerRefusedCustody {
+        match (ResidentBodyOwnerInstallationRefusal {
+            task,
+            metadata,
+            heap,
+            receipt,
+        })
+        .undo(lease)
+        {
+            Ok(transfer) => ResidentBodyOwnerRefusedCustody::Transfer(transfer),
+            Err((ResidentBodyOwnerRestoreError::Heap(undo_error), original)) => {
+                ResidentBodyOwnerRefusedCustody::Installed {
+                    undo_error,
+                    original,
+                }
+            }
+            Err(_) => unreachable!("exact heap undo reports only a heap refusal"),
+        }
+    }
+
+    pub(crate) fn restore_owner_transfer(
+        self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentBodyOwner,
+        (
+            ResidentBodyOwnerRestoreError,
+            ResidentBodyOwnerRefusedCustody,
+        ),
+    > {
+        let mut body = match ResidentBodyOwner::try_empty() {
+            Ok(body) => body,
+            Err(_) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Allocation,
+                    ResidentBodyOwnerRefusedCustody::Transfer(self),
+                ));
+            }
+        };
+        let mut outer_task = Vec::new();
+        if outer_task.try_reserve_exact(1).is_err() || outer_task.capacity() != 1 {
+            return Err((
+                ResidentBodyOwnerRestoreError::Allocation,
+                ResidentBodyOwnerRefusedCustody::Transfer(self),
+            ));
+        }
+        let Self {
+            task,
+            metadata,
+            heap,
+        } = self;
+        let (mut heap, receipt) = match heap.install(lease) {
+            Ok(installed) => installed,
+            Err((error, heap)) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Heap(error),
+                    ResidentBodyOwnerRefusedCustody::Transfer(Self {
+                        task,
+                        metadata,
+                        heap,
+                    }),
+                ));
+            }
+        };
+        let task = match heap
+            .with_term_scope(|mut scope| task.restore_owner_transfer(&mut scope, lease, receipt))
+        {
+            Ok(task) => task,
+            Err((error, task, receipt)) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Task(error),
+                    Self::retained_task_refusal(task, metadata, heap, receipt, lease),
+                ));
+            }
+        };
+        body.restore_transfer_contents(
+            metadata.into_contents(BeamTaskOwner::refill(outer_task, task), heap),
+        );
+        Ok(body)
+    }
+
+    pub(crate) fn restore_owner_transfer_to_source(
+        self,
+        lease: &dreamvm_term::SchedulerTermLease,
+        storage: ResidentBodyOwnerRollbackStorage,
+    ) -> Result<
+        ResidentBodyOwner,
+        (
+            ResidentBodyOwnerRestoreError,
+            ResidentBodyOwnerRefusedCustody,
+            ResidentBodyOwnerRollbackStorage,
+        ),
+    > {
+        let Self {
+            task,
+            metadata,
+            heap,
+        } = self;
+        let (mut heap, receipt) = match heap.install(lease) {
+            Ok(installed) => installed,
+            Err((error, heap)) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Heap(error),
+                    ResidentBodyOwnerRefusedCustody::Transfer(Self {
+                        task,
+                        metadata,
+                        heap,
+                    }),
+                    storage,
+                ));
+            }
+        };
+        let ResidentBodyOwnerRollbackStorage {
+            mut body,
+            outer_task,
+            task: inverse,
+        } = storage;
+        let task = match heap.with_term_scope(|mut scope| {
+            task.restore_owner_transfer_to_source(&mut scope, lease, receipt, inverse)
+        }) {
+            Ok(task) => task,
+            Err((error, task, receipt, inverse)) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Task(error),
+                    Self::retained_task_refusal(task, metadata, heap, receipt, lease),
+                    ResidentBodyOwnerRollbackStorage {
+                        body,
+                        outer_task,
+                        task: inverse,
+                    },
+                ));
+            }
+        };
+        body.restore_transfer_contents(
+            metadata.into_contents(BeamTaskOwner::refill(outer_task, task), heap),
+        );
+        Ok(body)
+    }
+}
+
+#[cfg(feature = "beam")]
+impl ResidentStore {
+    /// Exhaustive classification shared by ordinary GC and owner transfer.
+    /// This borrows metadata only; it neither visits roots nor scans residents.
+    fn assert_detached_gc_field_contract(&self) {
+        let ResidentStore {
+            accounting,
+            identity_domain,
+            directory,
+            home,
+            home_thread,
+            index,
+            arena,
+            free_head,
+            lanes,
+            queued_depth,
+            next_lease_generation,
+            next_resident_generation,
+            recovery,
+
+            pending_fiber_apply_cancels,
+            limited_residents,
+            pending_spawn,
+            pending_introspect,
+            pending_trap,
+
+            pending_owner_exit,
+
+            pending_service,
+
+            pending_action,
+            #[cfg(all(feature = "beam", feature = "test-observability"))]
+            wake_observation,
+            #[cfg(feature = "test-observability")]
+            resident_observation,
+            #[cfg(test)]
+            dequeue_validation_visits,
+            #[cfg(test)]
+            fail_next_exit_ingress_prepare,
+            #[cfg(all(test, feature = "test-observability"))]
+            fail_next_beam_child_publication,
+        } = self;
+        let _: &Option<dreamvm_alloc::VmAccounting> = accounting;
+        let _: &VmIdentityDomain = identity_domain;
+        let _: &Arc<PidDirectory> = directory;
+        let _: &usize = home;
+        let _: &Option<ThreadId> = home_thread;
+        let _: &ResidentIndex = index;
+        let _: &Vec<ResidentSlot> = arena;
+        let _: &SlotId = free_head;
+        let _: &[Lane; 3] = lanes;
+        let _: &Arc<AtomicUsize> = queued_depth;
+        let _: &LeaseGeneration = next_lease_generation;
+        let _: &ResidentGeneration = next_resident_generation;
+        let _: &Option<RecoveryMarker> = recovery;
+
+        let _: &OwnedBatchQueue<Pid> = pending_fiber_apply_cancels;
+        let _: &HashSet<SlotId> = limited_residents;
+        let _: &PendingResidentIndex = pending_spawn;
+        let _: &PendingResidentIndex = pending_introspect;
+        let _: &PendingResidentIndex = pending_trap;
+
+        let _: &PendingResidentIndex = pending_owner_exit;
+
+        let _: &PendingResidentIndex = pending_service;
+
+        let _: &PendingResidentIndex = pending_action;
+        #[cfg(all(feature = "beam", feature = "test-observability"))]
+        let _: &crate::authority_observation::WakeMembershipCounters = wake_observation;
+        #[cfg(feature = "test-observability")]
+        let _: &dreamvm_process::authority_observation::ResidentLookupCounters =
+            resident_observation;
+        let _: fn(&ResidentSlot) = ResidentSlot::assert_gc_field_contract;
+        let _: fn(&Lane) = Lane::assert_gc_field_contract;
+        let _: fn(&PendingResidentIndex) = PendingResidentIndex::assert_gc_field_contract;
+        #[cfg(test)]
+        let _: &Cell<usize> = dequeue_validation_visits;
+        #[cfg(test)]
+        let _: &bool = fail_next_exit_ingress_prepare;
+        #[cfg(all(test, feature = "test-observability"))]
+        let _: &bool = fail_next_beam_child_publication;
+    }
+
+    /// Preadmit whole Task conversion while the original body remains seated.
+    /// The source producer also preadmits every armed timer cancellation before
+    /// withdrawing the body; that custody travels in the original Process.
+    pub(crate) fn prepare_migration_body_owner_storage(
+        &mut self,
+        route: &ResolvedPidRoute,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentBodyOwnerTransferStorage,
+        ResidentBodyOwnerPreparationRefusal<core::convert::Infallible>,
+    > {
+        self.require_home()
+            .map_err(ResidentBodyOwnerPreparationRefusal::Seat)?;
+        let address = self
+            .observe(route.key().pid())
+            .map_err(ResidentBodyOwnerPreparationRefusal::Seat)?
+            .ok_or(ResidentBodyOwnerPreparationRefusal::Seat(
+                ResidentSeatError::StaleDirectory,
+            ))?;
+        if !matches!(route.state(), ResolvedPidRouteState::Active { home } if home == self.home)
+            || self
+                .validate_route(route.key().pid(), address.directory, Some(route))
+                .map_err(ResidentBodyOwnerPreparationRefusal::Seat)?
+                != address.route
+        {
+            return Err(ResidentBodyOwnerPreparationRefusal::Seat(
+                ResidentSeatError::StaleDirectory,
+            ));
+        }
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_mut()
+            .expect("a seated migration candidate owns its body");
+        let contents = body
+            .contents
+            .as_mut()
+            .expect("a seated migration candidate owns its complete payload");
+        if contents.process.scheduler_binding().is_some() {
+            return Err(ResidentBodyOwnerPreparationRefusal::Seat(
+                ResidentSeatError::AdmissionMismatch,
+            ));
+        }
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &contents.execution else {
+            return Err(ResidentBodyOwnerPreparationRefusal::Seat(
+                ResidentSeatError::AdmissionMismatch,
+            ));
+        };
+        let task = contents
+            .heap
+            .with_term_scope(|mut scope| task.prepare_owner_transfer_storage(&mut scope, lease))
+            .map_err(ResidentBodyOwnerPreparationRefusal::Task)?;
+        Ok(ResidentBodyOwnerTransferStorage { address, task })
+    }
+
+    /// Seal the original complete inventory and consume its unique body.
+    /// The callback uses actual State/native/terminal authorities and the
+    /// existing inventory admission. It may not publish, execute or collect.
+    /// Inventory refusal returns the intact original payload and forward storage.
+    pub(crate) fn prepare_migration_body_owner_transfer<InventoryError>(
+        &self,
+        source: &ResidentMigrationSource,
+        mut body: ResidentBodyOwner,
+        storage: ResidentBodyOwnerTransferStorage,
+        lease: &dreamvm_term::SchedulerTermLease,
+        admit: impl for<'roots, 'scan> FnOnce(
+            ResidentBodyTransferRootParts<'roots>,
+            &mut dreamvm_gc::ProcessRegionRootAdmission<'scan>,
+        ) -> Result<(), InventoryError>,
+    ) -> Result<
+        (ResidentBodyOwnerTransfer, ResidentBodyOwnerRollbackStorage),
+        (
+            ResidentBodyOwnerPreparationRefusal<InventoryError>,
+            ResidentBodyOwner,
+            ResidentBodyOwnerTransferStorage,
+        ),
+    > {
+        let validate = || {
+            self.migration_origin(source)?;
+            if source.address != storage.address
+                || body.process.pid != source.pid
+                || body.process.scheduler_binding().is_some()
+                || !matches!(
+                    body.execution,
+                    ResidentExecution::Active(ActiveExecution::Beam(_))
+                )
+            {
+                return Err(ResidentSeatError::AdmissionMismatch);
+            }
+            Ok(())
+        };
+        if let Err(error) = validate() {
+            return Err((
+                ResidentBodyOwnerPreparationRefusal::Seat(error),
+                body,
+                storage,
+            ));
+        }
+        self.assert_detached_gc_field_contract();
+        body.assert_gc_field_contract();
+        let ResidentBodyContents {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            execution,
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_owner_exit,
+            pending_service,
+            pending_relationship_trace,
+            deferred_owner_exit,
+            process,
+            heap,
+        } = body.take_transfer_contents();
+        let ResidentExecution::Active(ActiveExecution::Beam(mut task)) = execution else {
+            unreachable!("the exact original body was classified before withdrawal")
+        };
+        let mut metadata = ResidentBodyOwnerMetadata {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_owner_exit,
+            pending_service,
+            pending_relationship_trace,
+            deferred_owner_exit,
+            process,
+        };
+        let heap = match heap.prepare_owner_transfer(lease, |admission| {
+            admit(
+                ResidentBodyTransferRootParts {
+                    task: task.as_mut(),
+                    process: &mut metadata.process,
+                    pending_owner_exit: &mut metadata.pending_owner_exit,
+                    deferred_owner_exit: &mut metadata.deferred_owner_exit,
+                    pending_relationship_trace: &mut metadata.pending_relationship_trace,
+                    store: BeamResidentStoreRootAuthority {
+                        _scope: PhantomData,
+                    },
+                },
+                admission,
+            )
+        }) {
+            Ok(heap) => heap,
+            Err((error, heap)) => {
+                body.restore_transfer_contents(metadata.into_contents(task, heap));
+                return Err((
+                    ResidentBodyOwnerPreparationRefusal::Heap(error),
+                    body,
+                    storage,
+                ));
+            }
+        };
+        let (task, outer_task) = task.into_original_storage();
+        let (task, inverse) = task.into_prepared_owner_transfer(storage.task);
+        let transfer = ResidentBodyOwnerTransfer {
+            task,
+            metadata,
+            heap,
+        };
+        fn assert_send<T: Send>() {}
+        assert_send::<ResidentBodyOwnerTransfer>();
+        Ok((
+            transfer,
+            ResidentBodyOwnerRollbackStorage {
+                body,
+                outer_task,
+                task: inverse,
+            },
+        ))
+    }
+}
+
 /// Exact resident identity returned by one completed seat.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ResidentAddress {
@@ -7112,82 +7703,7 @@ impl<'store> RunLease<'store> {
                 return Err(ResidentRootAuthorityBlock::Execution(execution.kind()));
             }
         }
-        let ResidentStore {
-            accounting,
-            identity_domain,
-            directory,
-            home,
-            home_thread,
-            index,
-            arena,
-            free_head,
-            lanes,
-            queued_depth,
-            next_lease_generation,
-            next_resident_generation,
-            recovery,
-
-            pending_fiber_apply_cancels,
-            limited_residents,
-            pending_spawn,
-            pending_introspect,
-            pending_trap,
-
-            pending_owner_exit,
-
-            pending_service,
-
-            pending_action,
-            #[cfg(all(feature = "beam", feature = "test-observability"))]
-            wake_observation,
-            #[cfg(feature = "test-observability")]
-            resident_observation,
-            #[cfg(test)]
-            dequeue_validation_visits,
-            #[cfg(test)]
-            fail_next_exit_ingress_prepare,
-            #[cfg(all(test, feature = "test-observability"))]
-            fail_next_beam_child_publication,
-        } = self.store();
-        let _: &Option<dreamvm_alloc::VmAccounting> = accounting;
-        let _: &VmIdentityDomain = identity_domain;
-        let _: &Arc<PidDirectory> = directory;
-        let _: &usize = home;
-        let _: &Option<ThreadId> = home_thread;
-        let _: &ResidentIndex = index;
-        let _: &Vec<ResidentSlot> = arena;
-        let _: &SlotId = free_head;
-        let _: &[Lane; 3] = lanes;
-        let _: &Arc<AtomicUsize> = queued_depth;
-        let _: &LeaseGeneration = next_lease_generation;
-        let _: &ResidentGeneration = next_resident_generation;
-        let _: &Option<RecoveryMarker> = recovery;
-
-        let _: &OwnedBatchQueue<Pid> = pending_fiber_apply_cancels;
-        let _: &HashSet<SlotId> = limited_residents;
-        let _: &PendingResidentIndex = pending_spawn;
-        let _: &PendingResidentIndex = pending_introspect;
-        let _: &PendingResidentIndex = pending_trap;
-
-        let _: &PendingResidentIndex = pending_owner_exit;
-
-        let _: &PendingResidentIndex = pending_service;
-
-        let _: &PendingResidentIndex = pending_action;
-        #[cfg(all(feature = "beam", feature = "test-observability"))]
-        let _: &crate::authority_observation::WakeMembershipCounters = wake_observation;
-        #[cfg(feature = "test-observability")]
-        let _: &dreamvm_process::authority_observation::ResidentLookupCounters =
-            resident_observation;
-        let _: fn(&ResidentSlot) = ResidentSlot::assert_gc_field_contract;
-        let _: fn(&Lane) = Lane::assert_gc_field_contract;
-        let _: fn(&PendingResidentIndex) = PendingResidentIndex::assert_gc_field_contract;
-        #[cfg(test)]
-        let _: &Cell<usize> = dequeue_validation_visits;
-        #[cfg(test)]
-        let _: &bool = fail_next_exit_ingress_prepare;
-        #[cfg(all(test, feature = "test-observability"))]
-        let _: &bool = fail_next_beam_child_publication;
+        self.store().assert_detached_gc_field_contract();
         let ResidentBodyContents {
             #[cfg(test)]
             terminal_status_drop_probe,
@@ -10727,6 +11243,31 @@ mod tests {
         body.restore_transfer_contents(contents);
         assert_eq!(&*body as *const ResidentBody, original);
         assert_eq!(body.process.pid, pid);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn original_task_allocation_refills_without_replacing_its_seat() {
+        let mut fixture = Fixture::new();
+        let (pid, _, mut body) = fixture.body(ProcessPriority::Normal);
+        let original = &*body as *const ResidentBody;
+        let mut contents = body.take_transfer_contents();
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = contents.execution else {
+            panic!("the actual fixture owns one complete interpreter task")
+        };
+        let task_seat = task.as_ref() as *const Task<crate::LatencyPolicy>;
+        let (task, storage) = task.into_original_storage();
+        assert!(storage.is_empty());
+        assert_eq!(storage.capacity(), 1);
+        let task = BeamTaskOwner::refill(storage, task);
+        assert_eq!(
+            task.as_ref() as *const Task<crate::LatencyPolicy>,
+            task_seat
+        );
+        assert_eq!(task.pid, pid);
+        contents.execution = ResidentExecution::Active(ActiveExecution::Beam(task));
+        body.restore_transfer_contents(contents);
+        assert_eq!(&*body as *const ResidentBody, original);
     }
 
     #[cfg(feature = "beam")]

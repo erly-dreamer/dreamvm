@@ -5843,3 +5843,34 @@ Local spawn, name-registry and mailbox-await materializations retain their
 exact issuing call in inert custody. Their phases, outcomes, trace cursors,
 reply aliases and timeout identities move unchanged. Mailbox seed retirement
 keeps the original contained recipe and call destruction protocol.
+
+Native spawn custody also retains its original worker, phase, outcome and
+prepared output plan. Relationship trace custody keeps the same accepted
+cohorts, cursors, call coordinates and port-start state, including traces held
+by a published local spawn. No accepted effect is replayed during restoration.
+
+The original Task selects its stopped root plan from an outstanding hibernate
+continuation, an exact retained precollection GC state, or the ordinary full
+register and stack extents. It returns the same typed lifecycle metadata with
+the existing root count plan. Store admission reuses that selection and the
+original complete resident inventory; it does not infer liveness from the
+resume instruction.
+
+The body handoff preadmits whole Task conversion while that original body
+remains seated. After exact Store withdrawal, a higher-ranked callback joins
+original Task, Process and pending terminal and relationship-trace holders
+with actual State and native-owner authorities through the existing complete
+root inventory. Inventory refusal returns the intact original body. The
+opaque flight carries the same Task, Process and heap; source-local inverse
+storage retains the original empty body and Task allocations. Target seats
+are preadmitted before the unique heap receipt is consumed. Task restoration
+refusal rejoins the original heap flight, or retains the exact installed heap
+and receipt if that undo also refuses. Source inverse restoration allocates
+nothing. These custody methods remain inactive until the production source
+admission and existing queue protocol consume the complete boundary.
+
+Ordinary GC and migration proof minting consume the same exhaustive Store
+detached-field classification. It borrows only metadata and performs no root
+visitor, resident scan or alternate inventory. Pending terminal and trace
+owners additionally require their owning kernel's detached authority before
+complete migration admission can treat those holders as root-free.

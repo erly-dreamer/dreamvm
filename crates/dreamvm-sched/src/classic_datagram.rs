@@ -242,3 +242,60 @@ impl PendingResidentClassicDatagramSend {
         incident.map_or(Ok(()), Err)
     }
 }
+
+pub(crate) struct PendingResidentClassicDatagramFlight {
+    request: Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>,
+    port: dreamvm_term::Port,
+    preparation: Option<ClassicDatagramPreparation>,
+    deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    home: dreamvm_node_substrate::HostOpSender,
+    runtime: tokio::runtime::Handle,
+    published: Option<PreparedClassicDatagramCallback>,
+}
+impl PendingResidentClassicDatagram {
+    pub(crate) fn into_owner_transfer(self) -> PendingResidentClassicDatagramFlight {
+        let Self {
+            request,
+            port,
+            preparation,
+            deliveries,
+            home,
+            runtime,
+            published,
+        } = self;
+        let request =
+            request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
+        PendingResidentClassicDatagramFlight {
+            request,
+            port,
+            preparation,
+            deliveries,
+            home,
+            runtime,
+            published,
+        }
+    }
+}
+impl PendingResidentClassicDatagramFlight {
+    pub(crate) fn restore(self) -> PendingResidentClassicDatagram {
+        let Self {
+            request,
+            port,
+            preparation,
+            deliveries,
+            home,
+            runtime,
+            published,
+        } = self;
+        let request = request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
+        PendingResidentClassicDatagram {
+            request,
+            port,
+            preparation,
+            deliveries,
+            home,
+            runtime,
+            published,
+        }
+    }
+}
