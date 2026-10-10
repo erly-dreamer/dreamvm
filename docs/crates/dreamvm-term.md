@@ -507,7 +507,14 @@ preserve aliases, resident roots and retained binary charges stay unchanged,
 and all fault and final binding checks precede publication. Graphs with other
 objects or capacity misses retain the selected replacement transaction.
 Ordinary same-VM Fragment ingress uses that same checked direct-graph append
-transaction for fitting tuple and cons graphs. Single-source mailbox delivery
+transaction for fitting tuple and cons graphs, including already-qualified PID
+and reference descriptors. The original Fragment plan supplies their exact
+identity receipts, aliases and destination slots. Preparation checks vacant
+words, directory slots and the actual aligned record tail, retains complete
+existing-root tracing, and prepares all record, slot and graph fault points
+before the sole writer publishes either initialized length. Imported PID/ref
+records add no binary charge; existing virtual-heap totals stay unchanged.
+Single-source mailbox delivery
 and fused import batches retain their original admitted sources, complete
 existing roots and final binding checks. A shape or capacity miss completes the
 canonical replacement inside the same install call; it does not return a new

@@ -31839,7 +31839,7 @@ impl RegionSetOwner {
             }
             let record_count = next_descriptor - source.descriptor.cold_len;
             let Some(record_plans) =
-                Self::prepare_selected_literal_tail_layout(&source, &plans, record_count)?
+                Self::prepare_fragment_tail_record_layout(&source, &plans, record_count)?
             else {
                 return Ok(None);
             };
@@ -31913,7 +31913,7 @@ impl RegionSetOwner {
                 &plans,
                 &mut charge,
             )?;
-            tail.records = Self::prepare_selected_literal_tail_records(
+            tail.records = Self::prepare_fragment_tail_records(
                 &source,
                 &sources,
                 &mut plans,
@@ -32922,7 +32922,7 @@ impl RegionSetOwner {
             }
             let record_count = next_descriptor - descriptor.cold_len;
             let Some(record_plans) =
-                Self::prepare_selected_literal_tail_layout(&source, &plans, record_count)?
+                Self::prepare_fragment_tail_record_layout(&source, &plans, record_count)?
             else {
                 return Ok(None);
             };
@@ -33093,7 +33093,7 @@ impl RegionSetOwner {
                 &plans,
                 &mut charge,
             )?;
-            tail.records = Self::prepare_selected_literal_tail_records(
+            tail.records = Self::prepare_fragment_tail_records(
                 &source,
                 &sources,
                 &mut plans,
@@ -33180,7 +33180,7 @@ impl RegionSetOwner {
         }
     }
 
-    fn prepare_selected_literal_tail_layout(
+    fn prepare_fragment_tail_record_layout(
         source: &LiveB5Source<'_>,
         plans: &[FragmentCopyPlan],
         record_count: usize,
@@ -33210,6 +33210,12 @@ impl RegionSetOwner {
                     DescriptorRecordKind::ResidentFlatMap
                 }
                 Some(PreparedFragmentDescriptor::Fun(_)) => DescriptorRecordKind::ResidentFun,
+                Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Pid(_))) => {
+                    DescriptorRecordKind::ResidentPid
+                }
+                Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Ref(_))) => {
+                    DescriptorRecordKind::ResidentRef
+                }
                 _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
             let (next, offset) = layout
@@ -33233,7 +33239,7 @@ impl RegionSetOwner {
         clippy::type_complexity,
         reason = "the existing tail writer consumes checked record triples"
     )]
-    fn prepare_selected_literal_tail_records(
+    fn prepare_fragment_tail_records(
         source: &LiveB5Source<'_>,
         fragments: &[FragmentHeapCopySource],
         plans: &mut [FragmentCopyPlan],
@@ -33257,6 +33263,10 @@ impl RegionSetOwner {
             let inputs = copy_plan.take_descriptor_inputs();
             for input in inputs {
                 let record = match input {
+                    Some(PreparedFragmentDescriptor::Resident(
+                        record
+                        @ (ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)),
+                    )) => record,
                     Some(PreparedFragmentDescriptor::FlatMap(mut map)) => {
                         let child_count = map.source_children.len();
                         if map.pair_count.checked_mul(2) != Some(child_count) {
@@ -33320,7 +33330,9 @@ impl RegionSetOwner {
                         ResidentDescriptorInput::Fun(descriptor)
                     }
                     _ => {
-                        unreachable!("only qualified selected literal records reached preparation")
+                        unreachable!(
+                            "only admitted literal or identity tail records reached preparation"
+                        )
                     }
                 };
                 let record_plan = record_plans[ordinal];
@@ -45457,7 +45469,7 @@ impl RegionSetOwner {
             }
         }
 
-        let plan = FragmentCopyPlan::prepare_qualified(
+        let mut plan = FragmentCopyPlan::prepare_qualified(
             fragment,
             source.descriptor.young_len,
             source.descriptor.cold_len,
@@ -45533,6 +45545,59 @@ impl RegionSetOwner {
                     imported_allocation_words: plan.imported_allocation_words,
                     literal_origins: source
                         .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
+                    tail,
+                    starts,
+                    existing_roots: retained_roots,
+                    exported_roots,
+                    binary_vheap_base,
+                },
+            ));
+        }
+        if young_len <= source.descriptor.young_capacity
+            && cold_len <= source.descriptor.cold_capacity
+            && Self::is_identity_fragment_graph(&plan)
+            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
+                &source,
+                core::slice::from_ref(&plan),
+                plan.descriptor_inputs.len(),
+            )?
+        {
+            trace_b5_reachability(&source, existing_roots)
+                .map_err(map_fragment_import_scan_rejection)?;
+            let fragments = core::slice::from_ref(fragment);
+            let literal_origins = source.prepare_nonmoving_literal_origins(
+                lease,
+                fragments,
+                core::slice::from_ref(&plan),
+            )?;
+            let records = Self::prepare_fragment_tail_records(
+                &source,
+                fragments,
+                core::slice::from_mut(&mut plan),
+                &record_plans,
+                copy_faults,
+            )?;
+            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                &source,
+                fragments,
+                core::slice::from_ref(&plan),
+                young_len,
+                plan.exported().len(),
+                copy_faults,
+            )?;
+            tail.records = records;
+            tail.cold_end = cold_len;
+            let mut retained_roots = Vec::new();
+            retained_roots
+                .try_reserve_exact(existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            retained_roots.extend_from_slice(existing_roots);
+            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            return Ok(PreparedFragmentCopy::DirectGraphAppend(
+                PreparedDirectFragmentAppend {
+                    imported_allocation_words: plan.imported_allocation_words,
+                    literal_origins,
                     tail,
                     starts,
                     existing_roots: retained_roots,
@@ -45744,6 +45809,41 @@ impl RegionSetOwner {
             })
     }
 
+    fn is_identity_fragment_graph(plan: &FragmentCopyPlan) -> bool {
+        plan.descriptor_inputs.iter().all(|input| {
+            matches!(
+                input,
+                Some(PreparedFragmentDescriptor::Resident(
+                    ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)
+                ))
+            )
+        }) && plan.binary_inputs.iter().all(Option::is_none)
+            && plan.direct_starts.len() == plan.direct_words
+            && plan.objects().iter().all(|object| {
+                object.reused.is_some()
+                    || (object.binary_lease_slot.is_none()
+                        && matches!(
+                            (object.root.shape(), object.placement),
+                            (
+                                FragmentObjectShape::Tuple,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
+                                FragmentObjectShape::Cons,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Cons,
+                                    ..
+                                }
+                            ) | (
+                                FragmentObjectShape::Pid | FragmentObjectShape::Ref,
+                                FragmentCopyPlacement::Cold { .. }
+                            )
+                        ))
+            })
+    }
+
     #[allow(
         clippy::type_complexity,
         reason = "one checked tail retains packed starts and exported words until the sole writer commits"
@@ -45790,6 +45890,8 @@ impl RegionSetOwner {
                         FragmentObjectShape::FlatMap
                             | FragmentObjectShape::HamtMap
                             | FragmentObjectShape::Fun
+                            | FragmentObjectShape::Pid
+                            | FragmentObjectShape::Ref
                     ) {
                         return Err(FragmentHeapCopyRejection::InvalidReference);
                     }
@@ -46208,6 +46310,63 @@ impl RegionSetOwner {
                     imported_allocation_words,
                     literal_origins: source
                         .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
+                    tail,
+                    starts,
+                    existing_roots: retained_roots,
+                    exported_roots,
+                    binary_vheap_base,
+                }),
+                source_root_counts,
+            ));
+        }
+
+        if matches!(
+            output_plan,
+            MultiFragmentOutputPlan::ExportSelectedRoots { .. }
+        ) && next_direct <= source.descriptor.young_capacity
+            && next_descriptor <= source.descriptor.cold_capacity
+            && plans.iter().all(Self::is_identity_fragment_graph)
+            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
+                &source,
+                &plans,
+                next_descriptor - source.descriptor.cold_len,
+            )?
+        {
+            import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+            trace_b5_reachability(&source, existing_roots)
+                .map_err(map_fragment_import_scan_rejection)?;
+            let literal_origins =
+                source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
+            let records = Self::prepare_fragment_tail_records(
+                &source,
+                fragments,
+                &mut plans,
+                &record_plans,
+                copy_faults,
+            )?;
+            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                &source,
+                fragments,
+                &plans,
+                next_direct,
+                exported_root_count,
+                copy_faults,
+            )?;
+            tail.records = records;
+            tail.cold_end = next_descriptor;
+            let mut retained_roots = Vec::new();
+            retained_roots
+                .try_reserve_exact(existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            retained_roots.extend_from_slice(existing_roots);
+            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let source_root_counts = finish_exact_box(root_counts, source_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            return Ok((
+                PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
+                    imported_allocation_words,
+                    literal_origins,
                     tail,
                     starts,
                     existing_roots: retained_roots,
@@ -64379,6 +64538,71 @@ mod tests {
             (fragment, weak)
         }
 
+        fn sealed_pid_ref_graph(&self) -> SealedUniqueFragment {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let boxed = |offset| {
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(offset).unwrap(),
+                )
+            };
+            let words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
+                boxed(4),
+                boxed(7),
+                boxed(4),
+                proof.fragment_header(ObjectKind::Pid, 2).unwrap(),
+                proof.fragment_bigint_limb(17),
+                proof.fragment_bigint_limb(19),
+                proof.fragment_header(ObjectKind::Ref, 1).unwrap(),
+                proof.fragment_bigint_limb(23),
+                boxed(7),
+                proof.fragment_nil(),
+            ];
+            let starts = [
+                (0, FragmentObjectShape::Tuple),
+                (4, FragmentObjectShape::Pid),
+                (7, FragmentObjectShape::Ref),
+                (9, FragmentObjectShape::Cons),
+            ]
+            .map(|(offset, shape)| {
+                proof.fragment_object_start(WordOffset::new(offset).unwrap(), shape)
+            })
+            .into();
+            let roots = [
+                (0, FragmentRootShape::Boxed),
+                (0, FragmentRootShape::Boxed),
+                (4, FragmentRootShape::Boxed),
+                (7, FragmentRootShape::Boxed),
+                (9, FragmentRootShape::Cons),
+            ]
+            .map(|(offset, shape)| {
+                proof.fragment_root_location(shape, segment, WordOffset::new(offset).unwrap())
+            })
+            .into();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(words.len() as u64).unwrap(),
+                words,
+                starts,
+            );
+            let (storage, _) = proof
+                .fragment_storage_seal_candidate(vec![structural], roots)
+                .seal()
+                .unwrap()
+                .into_parts();
+            self.fragment_domain
+                .begin_local(
+                    storage,
+                    self.fragment_domain.empty_local_manifest().unwrap(),
+                )
+                .unwrap()
+                .seal()
+                .unwrap()
+        }
+
         fn sealed_local_identity_graph(&self) -> SealedUniqueFragment {
             let proof = execution_word_proof();
             let first = SegmentId::new(1).unwrap();
@@ -76745,6 +76969,250 @@ mod tests {
         assert_eq!(LiveB5Source::open(&second.owner).unwrap().base, base);
         assert_eq!(second.existing_roots[0], retained);
         second.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
+        for batch in [false, true] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input(2, DirectStartShape::Cons),
+                    old: direct_input(0, DirectStartShape::Cons),
+                    resident_descriptors: Box::new([]),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                },
+            )
+            .unwrap();
+            let retained = owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+                .unwrap();
+            let grown = owner
+                .grow_stopped(
+                    vec![retained].into_boxed_slice(),
+                    B5Growth {
+                        young_capacity: 64,
+                        old_capacity: 0,
+                        cold_capacity: 8,
+                    },
+                )
+                .unwrap_or_else(|_| panic!("the original receiver reserves a typed tail"));
+            let owner = grown.owner;
+            let identity = owner.owner_identity().unwrap();
+            let bytes = owner.requested_bytes().unwrap();
+            let retained = grown.roots[0];
+            let base = RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 31,
+                old_binary_words: 37,
+            };
+            let mut transits = Vec::new();
+            for _ in 0..if batch { 2 } else { 1 } {
+                transits.push(
+                    owner
+                        .prepare_fragment_heap_copy_transit(
+                            &domain.lease,
+                            fragments.sealed_pid_ref_graph(),
+                        )
+                        .unwrap(),
+                );
+            }
+            let (owner, roots, exported) = if batch {
+                let result = owner
+                    .install_multi_fragment_copy_inner(
+                        &domain.lease,
+                        grown.roots,
+                        transits,
+                        10,
+                        base,
+                        &OwnedTermImportBatchFaultSelector::default(),
+                    )
+                    .unwrap_or_else(|failure| panic!("PID/ref batch: {:?}", failure.rejection));
+                assert_eq!(result.source_root_counts.as_ref(), &[5, 5]);
+                assert_eq!(result.imported_binary_vheap, B5BinaryVHeapScan::default());
+                assert_eq!(
+                    result.replacement_young_binary_words,
+                    base.young_binary_words
+                );
+                assert_eq!(result.replacement_old_binary_words, base.old_binary_words);
+                (result.owner, result.existing_roots, result.exported_roots)
+            } else {
+                let result = owner
+                    .install_fragment_copy_inner(
+                        &domain.lease,
+                        grown.roots,
+                        transits.pop().unwrap(),
+                        base,
+                        None,
+                        None,
+                        FragmentHeapCopyFaultSelector::default(),
+                    )
+                    .unwrap_or_else(|failure| panic!("PID/ref import: {:?}", failure.rejection));
+                assert_eq!(result.imported_binary_vheap, B5BinaryVHeapScan::default());
+                assert_eq!(
+                    result.replacement_young_binary_words,
+                    base.young_binary_words
+                );
+                assert_eq!(result.replacement_old_binary_words, base.old_binary_words);
+                (result.owner, result.existing_roots, result.exported_roots)
+            };
+            assert_eq!(owner.owner_identity().unwrap(), identity);
+            assert_eq!(owner.requested_bytes().unwrap(), bytes);
+            assert_eq!(roots.as_ref(), &[retained]);
+            let source = LiveB5Source::open(&owner).unwrap();
+            for graph in exported.chunks_exact(5) {
+                assert_eq!(graph[0], graph[1]);
+                let DecodedExecutionWord::Direct(tuple) = graph[0].decode().unwrap() else {
+                    panic!("the imported tuple stays direct");
+                };
+                let (space, index, _) = source
+                    .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+                    .unwrap();
+                assert_eq!(
+                    source
+                        .word(space, index + 1)
+                        .unwrap()
+                        .decode_execution()
+                        .unwrap(),
+                    graph[2]
+                );
+                assert_eq!(
+                    source
+                        .word(space, index + 2)
+                        .unwrap()
+                        .decode_execution()
+                        .unwrap(),
+                    graph[3]
+                );
+                assert_eq!(
+                    source
+                        .word(space, index + 3)
+                        .unwrap()
+                        .decode_execution()
+                        .unwrap(),
+                    graph[2]
+                );
+                let DecodedExecutionWord::External(pid) = graph[2].decode().unwrap() else {
+                    panic!("the imported PID retains its qualified descriptor");
+                };
+                assert_eq!(
+                    owner
+                        .descriptor_reference(NonZeroU32::new(pid.owner_slot()).unwrap())
+                        .unwrap()
+                        .kind,
+                    DescriptorRecordKind::ResidentPid,
+                );
+                let DecodedExecutionWord::External(reference) = graph[3].decode().unwrap() else {
+                    panic!("the imported ref retains its qualified descriptor");
+                };
+                let descriptor = owner
+                    .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                    .unwrap();
+                match owner.project_descriptor(descriptor).unwrap() {
+                    ResidentDescriptorView::Ref(value) => {
+                        assert_eq!(value.identity.local_parts(&domain.vm), Some(&[23][..]));
+                    }
+                    _ => panic!("the imported ref keeps its original identity"),
+                }
+            }
+            trace_b5_reachability(&source, &exported).unwrap();
+            owner.close();
+        }
+    }
+
+    #[test]
+    fn fragment_heap_copy_pid_ref_byte_tail_miss_uses_replacement() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(2, 64, DirectStartShape::Cons),
+                old: direct_input(0, DirectStartShape::Cons),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 8,
+            },
+        )
+        .unwrap();
+        let retained = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let identity = owner.owner_identity().unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_pid_ref_graph())
+            .unwrap();
+        let result = owner
+            .install_fragment_copy(&domain.lease, vec![retained].into_boxed_slice(), transit)
+            .unwrap_or_else(|failure| panic!("typed byte miss: {:?}", failure.rejection));
+        assert_ne!(result.owner.owner_identity().unwrap(), identity);
+        assert_eq!(result.existing_roots.len(), 1);
+        let source = LiveB5Source::open(&result.owner).unwrap();
+        trace_b5_reachability(&source, &result.existing_roots).unwrap();
+        trace_b5_reachability(&source, &result.exported_roots).unwrap();
+        result.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_pid_ref_fitting_faults_preserve_original_owner() {
+        for fault in [
+            FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+            FragmentHeapCopyFaultPoint::AfterImportedSlot(2),
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ] {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: direct_input(2, DirectStartShape::Cons),
+                    old: direct_input(0, DirectStartShape::Cons),
+                    resident_descriptors: Box::new([]),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                },
+            )
+            .unwrap();
+            let retained = owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+                .unwrap();
+            let grown = owner
+                .grow_stopped(
+                    vec![retained].into_boxed_slice(),
+                    B5Growth {
+                        young_capacity: 64,
+                        old_capacity: 0,
+                        cold_capacity: 8,
+                    },
+                )
+                .unwrap_or_else(|_| panic!("the receiver reserves the original typed tail"));
+            let owner = grown.owner;
+            let projection = owner_projection_state(&owner);
+            let roots = grown.roots.clone();
+            let roots_pointer = grown.roots.as_ptr();
+            let source_retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let transit = owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_pid_ref_graph())
+                .unwrap();
+            let failure = owner
+                .install_fragment_copy_with_fault(&domain.lease, grown.roots, transit, fault)
+                .err()
+                .expect("the fitting import fault refuses before publication");
+            assert_eq!(
+                failure.rejection,
+                FragmentHeapCopyRejection::Injected(fault)
+            );
+            assert_eq!(owner_projection_state(&failure.owner), projection);
+            assert_eq!(failure.existing_roots.as_ref(), roots.as_ref());
+            assert_eq!(failure.existing_roots.as_ptr(), roots_pointer);
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                source_retirements + 1,
+            );
+            failure.owner.close();
+        }
     }
 
     #[test]

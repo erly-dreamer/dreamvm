@@ -14,7 +14,8 @@ heap mutation or remapping. Complete resident and continuation transfer remains
 the scheduler's responsibility and is not enabled by this pin operation.
 
 Ordinary same-VM Fragment mailbox installation keeps the complete stopped-root
-inventory through the existing nonmoving tuple/cons append transaction. Fits
+inventory through the existing nonmoving tuple/cons append transaction, including
+qualified PID and reference descriptors when words, slots and record bytes fit. Fits
 retain the receiver backing and root coordinates. Ineligible graphs and
 capacity misses consume the same admitted source through canonical replacement
 in that install call. Root rewrite, FIFO admission, binary accounting and source
