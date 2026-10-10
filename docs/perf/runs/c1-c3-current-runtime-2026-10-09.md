@@ -809,3 +809,39 @@ Raw data and reports remain outside Git as
 `integrated-correctness-gen-server-profile.data`, with adjacent `.txt` and
 `.log` files. These diagnostic profiles do not provide new command-time
 qualification or a claim about scaling.
+
+## Message caller attribution
+
+A separate diagnostic release adds only `-C force-frame-pointers=yes` to
+the ordinary release recipe. Its source also includes startup failure sealing
+and the corrected quota-retry law. This executable is not a command-time
+comparator. The same larger ring and gen_server inputs return their expected
+750 and 300,000 answers, with 3,469 and 8,033 samples and no loss.
+
+Frame-pointer stacks resolve the runtime callers that the preceding DWARF
+capture cannot unwind. Ring inbox staging and publication have 32.65 percent
+inclusive share. Owned-term import preparation admits the complete destination
+root inventory before discovering that a nonmoving tail install fits. Actual
+import also prepares copying plans. The next complete import cut qualifies the
+original detached sources and destination capacity before requesting that
+inventory, retaining the original batch for the unchanged fallback on a miss.
+
+Ring also probes four send-side consumers separately, each reacquiring the
+same resident to discover that an ordinary send needs none of them. These
+negative probes account for 3.69 percent of total samples in ArcSwap access
+alone. One classification from the original pending holder can nominate the
+relevant consumers while leaving their current source qualification in place.
+
+Gen_server inbox and signal publication have 13.62 percent inclusive share;
+send settlement has 9.82 percent. These shares identify implementation
+boundaries, not additive savings or proof that either cut closes the large
+command-time gap. The ordinary release still needs fresh measurements after
+integration and affected correctness checks.
+
+The diagnostic executable SHA-256 is
+`a859dd196c3a6ded3b11b7dc9ccbdfcb55e643119d14e31e935a0b1c377f7207`.
+Source and flags remain outside Git in
+`current-frame-pointer-diagnostic-identity.txt`. Raw data and caller reports
+are `current-frame-pointer-ring-profile.data`,
+`current-frame-pointer-gen-server-profile.data` and the adjacent
+`current-frame-pointer-*-callers.txt` files.
