@@ -483,6 +483,26 @@ struct ColdEntryObservation {
     count: u8,
     policy: ColdEntryPolicy,
 }
+#[cfg(feature = "execution-word-jit")]
+fn cold_entry_range(
+    entries: &[Option<ColdEntryObservation>],
+    source: RawBeamSha256,
+    entry_ip: usize,
+    arity: u32,
+) -> core::ops::Range<usize> {
+    let key = (source, entry_ip, arity);
+    let start = entries.partition_point(|slot| {
+        slot.as_ref()
+            .is_some_and(|row| (row.source, row.entry_ip, row.arity) < key)
+    });
+    let end = start
+        + entries[start..].partition_point(|slot| {
+            slot.as_ref()
+                .is_some_and(|row| (row.source, row.entry_ip, row.arity) <= key)
+        });
+    start..end
+}
+
 enum BindingSlot {
     Free,
     Opening,
@@ -1682,13 +1702,10 @@ impl NativeCodeService {
         let source_status = state
             .find_entry(source)
             .map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
-        for slot in &mut state.cold_entries {
+        let range = cold_entry_range(&state.cold_entries, source, entry_ip, arity);
+        for slot in &mut state.cold_entries[range] {
             if let Some(row) = slot {
-                if row.source == source
-                    && row.entry_ip == entry_ip
-                    && row.arity == arity
-                    && row.generation.matches(callable)
-                {
+                if row.generation.matches(callable) {
                     match row.policy {
                         ColdEntryPolicy::InterpreterOnly => return false,
                         ColdEntryPolicy::Pending => match source_status {
@@ -1709,15 +1726,22 @@ impl NativeCodeService {
         }
         // Known rows retain their exact weak identity without scanning expiry.
         // Only a new observation needs reclaimed directory capacity.
-        for slot in &mut state.cold_entries {
-            if slot.as_ref().is_some_and(|row| !row.generation.is_alive()) {
-                *slot = None;
+        let mut live = 0;
+        for index in 0..state.cold_entries.len() {
+            let Some(row) = state.cold_entries[index].take() else {
+                break;
+            };
+            if row.generation.is_alive() {
+                state.cold_entries[live] = Some(row);
+                live += 1;
             }
         }
-        let Some(slot) = state.cold_entries.iter_mut().find(|slot| slot.is_none()) else {
+        if live == state.cold_entries.len() {
             return false;
-        };
-        *slot = Some(ColdEntryObservation {
+        }
+        let insertion = cold_entry_range(&state.cold_entries, source, entry_ip, arity).end;
+        state.cold_entries[insertion..=live].rotate_right(1);
+        state.cold_entries[insertion] = Some(ColdEntryObservation {
             generation: callable.observe(),
             source,
             entry_ip,
@@ -1744,10 +1768,18 @@ impl NativeCodeService {
             NativeTextRequest::Pending(_) => ColdEntryPolicy::Pending,
             NativeTextRequest::Bypass(_) => ColdEntryPolicy::Observing,
         };
+        let BeamSourceIdentity::RawBeam(source) =
+            callable.module().module().metadata.source_identity
+        else {
+            return;
+        };
         let mut state = lock(&self.inner.state);
-        if let Some(row) = state.cold_entries.iter_mut().flatten().find(|row| {
-            row.entry_ip == entry_ip && row.arity == arity && row.generation.matches(callable)
-        }) {
+        let range = cold_entry_range(&state.cold_entries, source, entry_ip, arity);
+        if let Some(row) = state.cold_entries[range]
+            .iter_mut()
+            .flatten()
+            .find(|row| row.generation.matches(callable))
+        {
             if !matches!(row.policy, ColdEntryPolicy::InterpreterOnly) {
                 row.policy = policy;
             }
@@ -3421,6 +3453,26 @@ mod tests {
                 .count(),
             2
         );
+        assert!(!service.observe_cold_integer_entry(&replacement, entry + 1, 1));
+        assert!(!service.observe_cold_integer_entry(&replacement, entry - 1, 1));
+        {
+            let state = lock(&service.inner.state);
+            let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+                unreachable!("the real fixture has an exact source");
+            };
+            assert_eq!(
+                cold_entry_range(&state.cold_entries, source, entry, 1).len(),
+                2
+            );
+            let keys: Vec<_> = state
+                .cold_entries
+                .iter()
+                .flatten()
+                .map(|row| (row.source, row.entry_ip, row.arity))
+                .collect();
+            assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert_eq!(keys.len(), 4);
+        }
         drop(callable);
         drop(replacement);
         drop(first.server);

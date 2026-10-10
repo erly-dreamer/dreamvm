@@ -1916,3 +1916,10 @@ policy or accounting. Ready-entry lookup first requires the original owned
 production packet and text, then uses the module's indexed function lookup
 with exact entry-label offset and arity checks. Positive eligibility still
 comes only from that retained text's selected entry definition.
+
+The fixed cold directory retains a sorted occupied prefix by source, entry and
+arity, followed by vacant slots. Known lookup binary-searches that key and
+checks original weak generation only within its equal-key range. Admission
+misses compact surviving rows in place and insert in order; multiple live
+generations may retain the same key. Request outcomes use the same lookup.
+No allocation, capacity, accounting or eligibility authority changes.
