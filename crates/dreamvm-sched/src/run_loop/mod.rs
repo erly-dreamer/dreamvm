@@ -5295,6 +5295,7 @@ impl Scheduler {
             let resuming_slot = same_slot.take();
             let mut native_settlement = same_slot_native_settlement.take();
             let native_step = std::cell::RefCell::new(None);
+            let native_retirement = std::cell::RefCell::new(None);
             let resuming_incident = same_slot_incident.is_some();
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
@@ -6726,11 +6727,13 @@ impl Scheduler {
                         if native_settlement.is_none()
                             && let Some(continuation) = task.pending_native_execution.take()
                         {
-                            let outcome =
-                                continuation.resume_in_scope(crate::SelectedNativeRunScope::new(
+                            let native_started = std::time::Instant::now();
+                            let (outcome, retirement) = continuation
+                                .resume_in_scope(crate::SelectedNativeRunScope::new(
                                     &mut task.interp,
                                     &mut heap_scope,
-                                ));
+                                ))
+                                .into_parts();
                             operand_materialization_elapsed += native_started.elapsed();
                             native_settlement = Some(match outcome {
                                 crate::SelectedNativeOutcome::Yield(continuation) => {
@@ -6752,6 +6755,21 @@ impl Scheduler {
                                     crate::process_kernel::NativeStepOutcome::ProtocolFailure
                                 }
                             });
+                            if let Some(retirement) = retirement {
+                                native_retirement.replace(Some((
+                                    retirement,
+                                    native_settlement.take().expect("published native outcome"),
+                                )));
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    Some(operand_materialization_elapsed),
+                                );
+                            }
                         }
                         if matches!(
                             native_settlement,
@@ -8803,7 +8821,7 @@ impl Scheduler {
                     }
                     other => other,
                 };
-                if native_step.borrow().is_some() {
+                if native_step.borrow().is_some() || native_retirement.borrow().is_some() {
                     assert!(!active_kernel.has_selected_terminal());
                     assert!(!resuming_gc);
                     assert!(matches!(&post_effect, PostBeamSlotEffect::None));
@@ -10673,6 +10691,24 @@ impl Scheduler {
                     drop(scope);
                     continuation.2 = fcalls;
                     continuation.4 += started.elapsed();
+                    same_slot_native_settlement = match outcome {
+                        crate::process_kernel::NativeStepOutcome::ContinueBytecode => None,
+                        outcome => Some(outcome),
+                    };
+                    same_slot = Some(continuation);
+                    continue;
+                }
+                if let Some((retirement, outcome)) = native_retirement.borrow_mut().take() {
+                    assert!(matches!(&driven, Ok(Some(_))));
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
+                    {
+                        assert!(same_slot_incident.is_none());
+                        same_slot_incident = Some(crate::PendingSelectedSlotIncident::new(
+                            continuation.0.clone(),
+                            incident,
+                        ));
+                    }
                     same_slot_native_settlement = match outcome {
                         crate::process_kernel::NativeStepOutcome::ContinueBytecode => None,
                         outcome => Some(outcome),

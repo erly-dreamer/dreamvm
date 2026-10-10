@@ -8,8 +8,8 @@ use dreamvm_interp::{
 use dreamvm_sched::{
     PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
     SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeRunScope,
-    SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction,
-    SelectedNativeServiceFactory,
+    SelectedNativeScopedRunResult, SelectedNativeServiceBackendFactory,
+    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
 };
 use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 
@@ -185,7 +185,7 @@ impl SelectedNativeContinuation for Continuation {
     fn resume_in_scope(
         mut self: Box<Self>,
         mut scope: SelectedNativeRunScope<'_, '_>,
-    ) -> SelectedNativeOutcome {
+    ) -> SelectedNativeScopedRunResult {
         // A retained Yield already owns preadmitted scratch and any external
         // attachment. Cold preparation remains outside this lexical borrower.
         let result = {
@@ -196,7 +196,10 @@ impl SelectedNativeContinuation for Continuation {
                 ..
             } = self.as_mut();
             let Some(scratch) = scratch.as_mut() else {
-                return SelectedNativeOutcome::ContinueBytecode;
+                return SelectedNativeScopedRunResult::new(
+                    SelectedNativeOutcome::ContinueBytecode,
+                    Some(self),
+                );
             };
             scope.with_native_local_call_entry(request, |mut loan| {
                 execute(binding, request, scratch, &mut loan)
@@ -213,7 +216,16 @@ impl SelectedNativeContinuation for Continuation {
                     .source_identity,
             );
         }
-        finish_invocation(self, result)
+        if matches!(result, Ok(Ok(NativeExit::Yield | NativeExit::External))) {
+            SelectedNativeScopedRunResult::new(finish_invocation(self, result), None)
+        } else {
+            let outcome = if matches!(result, Ok(Err(()))) {
+                SelectedNativeOutcome::ProtocolFailure
+            } else {
+                SelectedNativeOutcome::ContinueBytecode
+            };
+            SelectedNativeScopedRunResult::new(outcome, Some(self))
+        }
     }
     fn resume<'store>(
         self: Box<Self>,

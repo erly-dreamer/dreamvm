@@ -6350,3 +6350,9 @@ and next-quantum qualification remain unchanged. Cold artifact binding and
 restored external-caller preparation retain their post-lease consumer. A retained
 native resume no longer restores and reacquires the same resident around its
 synchronous body or reopens that quantum solely to settle its outcome.
+Nonretained scoped outcomes carry the original rootless continuation as deferred
+retirement custody. The original same-slot cleanup stop restores all resident
+and heap borrowers before dropping that control, catches retirement panic in
+the existing incident path, and only then resumes bytecode or settles failure.
+Yield and parked external callers transfer their existing control without
+retirement. No provider destructor is treated as harmless under an active loan.

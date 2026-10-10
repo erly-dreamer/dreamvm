@@ -223,6 +223,34 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
     }
 }
 
+/// Published native outcome with rootless control retirement deferred until
+/// the scheduler restores its original active borrower.
+#[doc(hidden)]
+pub struct SelectedNativeScopedRunResult {
+    outcome: SelectedNativeOutcome,
+    retirement: Option<Box<dyn SelectedNativeContinuation>>,
+}
+impl SelectedNativeScopedRunResult {
+    /// Preserve nonretained original control until owner restoration.
+    pub fn new(
+        outcome: SelectedNativeOutcome,
+        retirement: Option<Box<dyn SelectedNativeContinuation>>,
+    ) -> Self {
+        Self {
+            outcome,
+            retirement,
+        }
+    }
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        SelectedNativeOutcome,
+        Option<Box<dyn SelectedNativeContinuation>>,
+    ) {
+        (self.outcome, self.retirement)
+    }
+}
+
 /// A refusal preserves the original execution owner and bytecode state.
 #[doc(hidden)]
 pub enum SelectedNativeLoanRefusal {
@@ -318,7 +346,7 @@ pub trait SelectedNativeContinuation: Send + Sync {
     fn resume_in_scope(
         self: Box<Self>,
         scope: SelectedNativeRunScope<'_, '_>,
-    ) -> SelectedNativeOutcome;
+    ) -> SelectedNativeScopedRunResult;
     /// Resume using a fresh lease of the same resident.
     fn resume<'store>(
         self: Box<Self>,

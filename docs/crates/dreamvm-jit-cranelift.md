@@ -2004,3 +2004,6 @@ external-caller return preparation keep the owned lease path. Both paths share
 one invocation outcome consumer; neither retains a heap loan across a yield.
 This removes duplicate same-quantum owner restoration, not required debit,
 epoch polling, canonical root publication, or next-quantum admission.
+Scoped bytecode, refusal and protocol-failure outcomes return their original
+continuation for post-restoration retirement. The backend does not release its
+final binding or artifact owner under the scheduler's active heap borrower.

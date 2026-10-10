@@ -144,8 +144,8 @@ pub use selected_native_execution::{
     NativeExternalCallerControl, PreparedNativeExternalCaller, SelectedNativeContinuation,
     SelectedNativeExecutor, SelectedNativeLoanRefusal, SelectedNativeOutcome,
     SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeRunScope,
-    SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction,
-    SelectedNativeServiceFactory,
+    SelectedNativeScopedRunResult, SelectedNativeServiceBackendFactory,
+    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
 };
 mod selected_timer_arm;
 #[cfg(feature = "beam")]
