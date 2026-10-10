@@ -1,0 +1,279 @@
+//! Original tuple and map consumers under the selected native heap loan.
+use super::*;
+
+/// Result of one original scoped term operation, without a second term bank.
+#[doc(hidden)]
+pub enum NativeTermControlResult {
+    /// The original process owns the next instruction coordinate.
+    Completed { next_ip: usize },
+    /// The original request or terminal error escapes without replaying work.
+    Pending(InterpError),
+    /// A completed map point repeats its original opcode and retained cursor.
+    RepeatOriginalOpcode,
+    /// Original heap admission requests collection before this instruction.
+    HeapCheckPending,
+    /// Return continues through the original native terminal publication.
+    Return,
+}
+
+impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
+    /// Consume one exact term-control site under the original process heap loan.
+    ///
+    /// The caller qualifies its sealed source, poll and debit obligation before
+    /// entry. This method neither charges another opcode nor publishes a native
+    /// continuation. Pending requests retain the original holder and progress.
+    ///
+    /// # Errors
+    /// Refuses a foreign source, wrong primitive or active semantic barrier
+    /// before executing the operation.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "original site and lender inputs preserve move-only escape custody"
+    )]
+    pub fn consume_term_control_site(
+        &mut self,
+        site: &dreamvm_native_statepoint::TermControlSite,
+        workspace: &PreparedLexicalSemanticWorkspace,
+        lease: &SchedulerTermLease,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::{TermControlFlow, TermControlOperation as Operation};
+        let TermControlFlow::Operation { operation, .. } = site.flow else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if self.published
+            || state.generation != self.request.generation
+            || !Arc::ptr_eq(&state.owner.0, &self.request.owner.0)
+            || site.source.function != state.source.function
+            || site.source.offset.index() != self.process.ip
+            || !workspace.is_clear()
+            || workspace.has_instruction_barrier()
+            || !self
+                .request
+                .owner
+                .activated_module()
+                .belongs_to_vm(identity_domain)
+            || !lease.belongs_to_vm(identity_domain)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let owner = self.request.owner.shared_dispatch_borrow();
+        let instruction = owner
+            .module()
+            .instructions
+            .get(self.process.ip)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        // Validate the complete primitive family before any source or destination
+        // mutation. The plan names operations, never supplies alternate operands.
+        if !matches!(
+            (operation, instruction),
+            (Operation::Move, Instruction::Move { .. })
+                | (Operation::MapTest, Instruction::IsMap { .. })
+                | (
+                    Operation::TupleTest,
+                    Instruction::IsTuple { .. }
+                        | Instruction::TestArity { .. }
+                        | Instruction::IsTaggedTuple { .. }
+                )
+                | (
+                    Operation::TupleProjection,
+                    Instruction::GetTupleElement { .. }
+                )
+                | (Operation::MapLookup, Instruction::GetMapElements { .. })
+                | (
+                    Operation::MapUpdate,
+                    Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. }
+                )
+                | (Operation::TupleConstruction, Instruction::PutTuple { .. })
+                | (Operation::HeapCheck, Instruction::TestHeap { .. })
+                | (Operation::Return, Instruction::Return)
+        ) {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        if operation == Operation::Return {
+            return Ok(NativeTermControlResult::Return);
+        }
+        if let Instruction::TestHeap { heap_need, live } = instruction {
+            self.process.record_gc_live(*live);
+            if !dreamvm_gc::request_young_capacity(*heap_need as usize) {
+                return Ok(NativeTermControlResult::HeapCheckPending);
+            }
+            self.process.ip += 1;
+            return Ok(NativeTermControlResult::Completed {
+                next_ip: self.process.ip,
+            });
+        }
+        let terms = dreamvm_process::ProcessTermContext::new(self.scope);
+        let result: Result<(), InterpError> = (|| {
+            match instruction {
+                Instruction::Move { src, dst } => {
+                    let prepared = self.process.prepare_operand(
+                        src,
+                        *dst,
+                        owner.shared_dispatch_borrow(),
+                        self.process.ip,
+                    )?;
+                    self.process.publish_prepared_operand(prepared, *dst)?;
+                    self.process.ip += 1;
+                }
+                Instruction::IsMap { fail, src } => {
+                    let passed = with_lexical_operand(
+                        src,
+                        self.process,
+                        owner.activated_module(),
+                        &terms,
+                        |term| {
+                            term.class()
+                                .map(|class| matches!(class, LexicalTermClass::Map { .. }))
+                                .map_err(|_| InterpError::MalformedLexicalOperand)
+                        },
+                    )?;
+                    self.process.ip = if passed {
+                        self.process.ip + 1
+                    } else {
+                        if *fail == Label::NO_FAIL {
+                            return Err(InterpError::GuardFailedNoBranch);
+                        }
+                        resolve_label(owner.module(), *fail)?
+                    };
+                }
+                Instruction::IsTuple { fail, src }
+                | Instruction::TestArity { fail, src, .. }
+                | Instruction::IsTaggedTuple { fail, src, .. } => {
+                    let passed = with_lexical_operand(
+                        src,
+                        self.process,
+                        owner.activated_module(),
+                        &terms,
+                        |term| {
+                            match instruction {
+                            Instruction::IsTaggedTuple { arity, tag, .. } => term.is_tagged_tuple(*arity as usize, owner.atom(*tag)),
+                            Instruction::TestArity { arity, .. } => term.class().map(|class| matches!(class, LexicalTermClass::Tuple { arity: actual } if actual == *arity as usize)),
+                            _ => term.class().map(|class| matches!(class, LexicalTermClass::Tuple { .. })),
+                        }.map_err(|_| InterpError::MalformedLexicalOperand)
+                        },
+                    )?;
+                    self.process.ip = if passed {
+                        self.process.ip + 1
+                    } else {
+                        if *fail == Label::NO_FAIL {
+                            return Err(InterpError::GuardFailedNoBranch);
+                        }
+                        resolve_label(owner.module(), *fail)?
+                    };
+                }
+                Instruction::GetTupleElement { src, index, dst } => {
+                    self.process.selected_tuple_element_projection(
+                        &terms,
+                        owner.shared_dispatch_borrow(),
+                        src,
+                        *index as usize,
+                        *dst,
+                    )?;
+                }
+                Instruction::GetMapElements { fail, src, pairs } => {
+                    match self
+                        .process
+                        .selected_get_map_elements(*fail, src, pairs, &owner)
+                    {
+                        Err(InterpError::GetMapElementsSettlementRequested { request }) => {
+                            match self
+                                .process
+                                .try_settle_lexical_get_map_elements(request, &terms, lease)
+                            {
+                                Ok(result) => result.map_err(InterpError::from)?,
+                                Err(request) => {
+                                    return Err(InterpError::GetMapElementsSettlementRequested {
+                                        request,
+                                    });
+                                }
+                            }
+                        }
+                        result => result?,
+                    }
+                }
+                Instruction::PutMapAssoc {
+                    fail,
+                    src,
+                    dst,
+                    live,
+                    pairs,
+                }
+                | Instruction::PutMapExact {
+                    fail,
+                    src,
+                    dst,
+                    live,
+                    pairs,
+                } => {
+                    let operation = if matches!(instruction, Instruction::PutMapAssoc { .. }) {
+                        ResidentMapUpdateOperation::Assoc
+                    } else {
+                        ResidentMapUpdateOperation::Exact
+                    };
+                    match self.process.admit_selected_map_update(
+                        operation, *fail, *live, src, *dst, pairs, false, &owner,
+                    ) {
+                        Err(InterpError::MapUpdateSettlementRequested { request }) => match self
+                            .process
+                            .try_settle_lexical_map_update(request, &terms, lease)
+                        {
+                            Ok(result) => result.map_err(InterpError::from)?,
+                            Err(request) => {
+                                return Err(InterpError::MapUpdateSettlementRequested { request });
+                            }
+                        },
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(MapUpdateSettlementFailure::StaleRequest.into()),
+                    }
+                }
+                Instruction::PutTuple { dst, elements } => {
+                    if self.process.resident_stateless_bif.is_some() {
+                        return Err(ResidentStatelessBifFailure::StaleRequest.into());
+                    }
+                    let request = ResidentPutTupleRequest {
+                        generation: self
+                            .process
+                            .next_resident_stateless_bif_generation
+                            .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?,
+                        resume_ip: self.process.ip,
+                        destination: *dst,
+                        arity: elements.len(),
+                    };
+                    if !self.process.try_running_put_tuple(
+                        owner.activated_module(),
+                        &request,
+                        &terms,
+                        lease,
+                        identity_domain,
+                        resolve_atom,
+                    )? {
+                        return Err(InterpError::PutTupleConstructionRequested { request });
+                    }
+                }
+                _ => unreachable!("primitive family validated before scoped execution"),
+            }
+            Ok(())
+        })();
+        Ok(match result {
+            Ok(())
+                if self.process.ip == site.source.offset.index()
+                    && matches!(operation, Operation::MapLookup | Operation::MapUpdate) =>
+            {
+                NativeTermControlResult::RepeatOriginalOpcode
+            }
+            Ok(()) => NativeTermControlResult::Completed {
+                next_ip: self.process.ip,
+            },
+            Err(error) => NativeTermControlResult::Pending(error),
+        })
+    }
+}
