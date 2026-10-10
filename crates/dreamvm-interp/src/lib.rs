@@ -56198,6 +56198,288 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
     _trace_pid_guard: TracePidGuard,
 }
 
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Settle one original map operation under its existing lexical term lender.
+    ///
+    /// The caller retains the original execution owner and a clear lexical
+    /// semantic workspace without an instruction barrier. An escaped request
+    /// retains its produced progress and pending custody for ordinary settlement.
+    ///
+    /// # Errors
+    ///
+    /// The outer error returns the original request for ordinary settlement.
+    /// The inner error reports the original operation's terminal failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a validated holder disappears during its exclusive lender or
+    /// a prepared point loses its one-shot promotion custody.
+    #[allow(
+        clippy::result_large_err,
+        reason = "escape preserves original move-only request custody"
+    )]
+    pub fn try_settle_lexical_map_update(
+        &mut self,
+        request: MapUpdateSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Result<(), MapUpdateSettlementFailure>, MapUpdateSettlementRequest> {
+        use MapUpdateSettlementAction as Action;
+        use MapUpdateSettlementFailure as Failure;
+        use MapUpdateSettlementProgress as Progress;
+        use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
+        use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
+
+        // BIF calls share Opcode completion but can owe a tail return on the
+        // next dispatcher entry. Only the actual update opcodes continue here.
+        if !matches!(
+            request.owner.module().instructions.get(request.resume_ip),
+            Some(Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. })
+        ) {
+            return Err(request);
+        }
+        if !self.resident_map_update.as_ref().is_some_and(|holder| {
+            holder.completion == ResidentMapUpdateCompletion::Opcode
+                && matches!(
+                    holder.operation,
+                    ResidentMapUpdateOperation::Assoc | ResidentMapUpdateOperation::Exact
+                )
+                && holder.prepared_action.is_none()
+                && holder.pending_point.is_none()
+        }) {
+            return Err(request);
+        }
+        let result = (|| {
+            let progress = match self.drive_map_update_settlement(&request, terms, lease) {
+                Ok(progress) => progress,
+                Err(failure) => return Err(Err(failure)),
+            };
+            let Progress::Action(Action::NeedPointInstall {
+                selection,
+                current_map_role,
+                key_role,
+                value_role,
+                hash,
+                route,
+                promotion,
+            }) = progress
+            else {
+                return Err(Ok(progress));
+            };
+            let mut promotion_slot = Some(promotion);
+            let local = self.with_map_update_point_install_slots(
+                &request,
+                selection,
+                current_map_role,
+                key_role,
+                value_role,
+                hash,
+                route,
+                |current_map, key, value| {
+                    terms.try_install_nonmoving_map_update_point(
+                        lease,
+                        request.update_generation(),
+                        current_map,
+                        key,
+                        value,
+                        hash,
+                        route,
+                        promotion_slot
+                            .take()
+                            .expect("one lexical point consumes its promotion once"),
+                    )
+                },
+            );
+            let (failure, promotion) = match local {
+                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit))) => {
+                    if commit.retirement_incident {
+                        return Err(Err(Failure::InvalidInstruction));
+                    }
+                    return Ok(self.finish_map_update_point_install(&request, selection));
+                }
+                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending))) => {
+                    self.resident_map_update
+                        .as_mut()
+                        .expect("validated original map holder")
+                        .pending_point = Some(pending);
+                    return Err(Ok(Progress::Action(Action::NeedPointInstall {
+                        selection,
+                        current_map_role,
+                        key_role,
+                        value_role,
+                        hash,
+                        route,
+                        promotion: None,
+                    })));
+                }
+                Err(failure) => (
+                    failure,
+                    promotion_slot
+                        .take()
+                        .expect("refused point lender retains promotion"),
+                ),
+                Ok(Err(PointFailure::RootScratchAllocationFailure { promotion }))
+                | Ok(Err(PointFailure::Prepare {
+                    rejection: PointRejection::Allocation,
+                    promotion,
+                })) => (Failure::Allocation, promotion),
+                Ok(Err(PointFailure::Install(mut failure)))
+                    if failure.rejection == PointRejection::Allocation =>
+                {
+                    (Failure::Allocation, failure.receipt.take_flat_promotion())
+                }
+                Ok(Err(PointFailure::Prepare { promotion, .. }))
+                | Ok(Err(PointFailure::TermDomain { promotion, .. })) => {
+                    (Failure::StaleRequest, promotion)
+                }
+                Ok(Err(PointFailure::Install(mut failure))) => {
+                    (Failure::StaleRequest, failure.receipt.take_flat_promotion())
+                }
+                Ok(Err(PointFailure::Inventory { promotion, .. }))
+                | Ok(Err(PointFailure::CommitInvariant { promotion })) => {
+                    (Failure::RootInventory, promotion)
+                }
+            };
+            if let Some(promotion) = promotion
+                && let Err(failure) =
+                    self.restore_map_update_flat_promotion(&request, selection, promotion)
+            {
+                return Err(Err(failure));
+            }
+            Err(Err(failure))
+        })();
+        match result {
+            Ok(Ok(false)) => Ok(Ok(())),
+            Ok(Ok(true)) => match self.finish_map_update_settlement(&request) {
+                Ok(()) => Ok(Ok(())),
+                Err(failure) => {
+                    let failure = self
+                        .abort_map_update_settlement(request)
+                        .err()
+                        .unwrap_or(failure);
+                    Ok(Err(failure))
+                }
+            },
+            Ok(Err(failure)) => {
+                let failure = self
+                    .abort_map_update_settlement(request)
+                    .err()
+                    .unwrap_or(failure);
+                Ok(Err(failure))
+            }
+            Err(action) => {
+                self.resident_map_update
+                    .as_mut()
+                    .expect("original map holder survives its action")
+                    .prepared_action = Some(action);
+                Err(request)
+            }
+        }
+    }
+
+    /// Settle one original map operation under its existing lexical term lender.
+    ///
+    /// The caller retains the original execution owner and a clear lexical
+    /// semantic workspace without an instruction barrier. An escaped request
+    /// retains its produced progress and pending custody for ordinary settlement.
+    ///
+    /// # Errors
+    ///
+    /// The outer error returns the original request for ordinary settlement.
+    /// The inner error reports the original operation's terminal failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a validated holder disappears during its exclusive lender or
+    /// a prepared point loses its one-shot promotion custody.
+    #[allow(
+        clippy::result_large_err,
+        reason = "escape preserves original move-only request custody"
+    )]
+    pub fn try_settle_lexical_get_map_elements(
+        &mut self,
+        mut request: GetMapElementsSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Result<(), GetMapElementsSettlementFailure>, GetMapElementsSettlementRequest> {
+        if !self
+            .resident_get_map_elements
+            .as_ref()
+            .is_some_and(|holder| holder.kind == ResidentMapQueryKind::GetMapElements)
+        {
+            return Err(request);
+        }
+        let progress = (|| {
+            let action =
+                self.start_or_resume_get_map_elements_settlement(&request, terms, lease)?;
+            match action {
+                GetMapElementsSettlementAction::Ready => {
+                    let selection = self.take_get_map_elements_selection(&request)?;
+                    let capability = request.lexical_semantic_capability();
+                    match terms.try_install_resident_get_map_elements_selection(
+                        lease,
+                        selection,
+                        &capability,
+                    ) {
+                        Ok(Ok(results)) => {
+                            // The original request is move-only. Complete using its
+                            // same identity, leaving this caller no escape obligation.
+                            Ok(Err(results))
+                        }
+                        Ok(Err(selection)) => {
+                            self.resident_get_map_elements
+                                .as_mut()
+                                .expect("validated original map holder")
+                                .selection = Some(selection);
+                            Ok(Ok(GetMapElementsOpcodeProgress::Ready))
+                        }
+                        Err((selection, failure)) => {
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(selection)
+                            }))
+                            .is_err()
+                            {
+                                return Err(GetMapElementsSettlementFailure::HeapInstall);
+                            }
+                            Err(match failure.rejection {
+                                dreamvm_term::RegionSetPersistentMapPairRejection::Allocation => {
+                                    GetMapElementsSettlementFailure::Allocation
+                                }
+                                _ => GetMapElementsSettlementFailure::HeapInstall,
+                            })
+                        }
+                    }
+                }
+                GetMapElementsSettlementAction::Service { allocation_retry } => {
+                    Ok(Ok(GetMapElementsOpcodeProgress::Service {
+                        allocation_retry,
+                    }))
+                }
+                GetMapElementsSettlementAction::NeedResidentSemanticRoot { admission } => {
+                    Ok(Ok(GetMapElementsOpcodeProgress::NeedResidentSemanticRoot {
+                        admission,
+                    }))
+                }
+                GetMapElementsSettlementAction::Missing => {
+                    Ok(Ok(GetMapElementsOpcodeProgress::Missing))
+                }
+                _ => unreachable!("the original GetMapElements opcode cannot produce a BIF action"),
+            }
+        })();
+        match progress {
+            Ok(Err(results)) => Ok(self.finish_get_map_elements_settlement(request, results)),
+            Ok(Ok(progress)) => {
+                request.prepared_progress = Some(Ok(progress));
+                Err(request)
+            }
+            Err(failure) => {
+                request.prepared_progress = Some(Err(failure));
+                Err(request)
+            }
+        }
+    }
+}
+
 // Dispatch returns move-only scheduler handoffs through InterpError; preserve
 // those inline after effects and when allocation admission is refused.
 #[allow(clippy::result_large_err)]
@@ -79140,40 +79422,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         request: MapUpdateSettlementRequest,
     ) -> Result<Result<(), MapUpdateSettlementFailure>, MapUpdateSettlementRequest> {
-        use MapUpdateSettlementAction as Action;
-        use MapUpdateSettlementFailure as Failure;
-        use MapUpdateSettlementProgress as Progress;
-        use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
-        use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
-
-        // BIF calls share Opcode completion but can owe a tail return on the
-        // next dispatcher entry. Only the actual update opcodes continue here.
-        if !matches!(
-            request.owner.module().instructions.get(request.resume_ip),
-            Some(Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. })
-        ) {
-            return Err(request);
-        }
-        if !self
-            .process
-            .resident_map_update
-            .as_ref()
-            .is_some_and(|holder| {
-                holder.completion == ResidentMapUpdateCompletion::Opcode
-                    && matches!(
-                        holder.operation,
-                        ResidentMapUpdateOperation::Assoc | ResidentMapUpdateOperation::Exact
-                    )
-                    && holder.prepared_action.is_none()
-                    && holder.pending_point.is_none()
+        if self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.lexical_semantics.as_ref())
+            .is_none_or(|semantic| {
+                !semantic.workspace.is_clear() || semantic.workspace.has_instruction_barrier()
             })
-            || self
-                .proc_ctx
-                .as_deref()
-                .and_then(|ctx| ctx.lexical_semantics.as_ref())
-                .is_none_or(|semantic| {
-                    !semantic.workspace.is_clear() || semantic.workspace.has_instruction_barrier()
-                })
         {
             return Err(request);
         }
@@ -79183,142 +79438,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(terms) = ctx.term_context else {
             return Err(request);
         };
-        let result = ctx.resident_ops.with_term_domain_lease(|lease| {
-            let progress = match self
-                .process
-                .drive_map_update_settlement(&request, terms, lease)
-            {
-                Ok(progress) => progress,
-                Err(failure) => return Err(Err(failure)),
-            };
-            let Progress::Action(Action::NeedPointInstall {
-                selection,
-                current_map_role,
-                key_role,
-                value_role,
-                hash,
-                route,
-                promotion,
-            }) = progress
-            else {
-                return Err(Ok(progress));
-            };
-            let mut promotion_slot = Some(promotion);
-            let local = self.process.with_map_update_point_install_slots(
-                &request,
-                selection,
-                current_map_role,
-                key_role,
-                value_role,
-                hash,
-                route,
-                |current_map, key, value| {
-                    terms.try_install_nonmoving_map_update_point(
-                        lease,
-                        request.update_generation(),
-                        current_map,
-                        key,
-                        value,
-                        hash,
-                        route,
-                        promotion_slot
-                            .take()
-                            .expect("one lexical point consumes its promotion once"),
-                    )
-                },
-            );
-            let (failure, promotion) = match local {
-                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit))) => {
-                    if commit.retirement_incident {
-                        return Err(Err(Failure::InvalidInstruction));
-                    }
-                    return Ok(self
-                        .process
-                        .finish_map_update_point_install(&request, selection));
-                }
-                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending))) => {
-                    self.process
-                        .resident_map_update
-                        .as_mut()
-                        .expect("validated original map holder")
-                        .pending_point = Some(pending);
-                    return Err(Ok(Progress::Action(Action::NeedPointInstall {
-                        selection,
-                        current_map_role,
-                        key_role,
-                        value_role,
-                        hash,
-                        route,
-                        promotion: None,
-                    })));
-                }
-                Err(failure) => (
-                    failure,
-                    promotion_slot
-                        .take()
-                        .expect("refused point lender retains promotion"),
-                ),
-                Ok(Err(PointFailure::RootScratchAllocationFailure { promotion }))
-                | Ok(Err(PointFailure::Prepare {
-                    rejection: PointRejection::Allocation,
-                    promotion,
-                })) => (Failure::Allocation, promotion),
-                Ok(Err(PointFailure::Install(mut failure)))
-                    if failure.rejection == PointRejection::Allocation =>
-                {
-                    (Failure::Allocation, failure.receipt.take_flat_promotion())
-                }
-                Ok(Err(PointFailure::Prepare { promotion, .. }))
-                | Ok(Err(PointFailure::TermDomain { promotion, .. })) => {
-                    (Failure::StaleRequest, promotion)
-                }
-                Ok(Err(PointFailure::Install(mut failure))) => {
-                    (Failure::StaleRequest, failure.receipt.take_flat_promotion())
-                }
-                Ok(Err(PointFailure::Inventory { promotion, .. }))
-                | Ok(Err(PointFailure::CommitInvariant { promotion })) => {
-                    (Failure::RootInventory, promotion)
-                }
-            };
-            if let Some(promotion) = promotion
-                && let Err(failure) = self
-                    .process
-                    .restore_map_update_flat_promotion(&request, selection, promotion)
-            {
-                return Err(Err(failure));
-            }
-            Err(Err(failure))
-        });
-        match result {
-            Ok(Ok(false)) => Ok(Ok(())),
-            Ok(Ok(true)) => match self.process.finish_map_update_settlement(&request) {
-                Ok(()) => Ok(Ok(())),
-                Err(failure) => {
-                    let failure = self
-                        .process
-                        .abort_map_update_settlement(request)
-                        .err()
-                        .unwrap_or(failure);
-                    Ok(Err(failure))
-                }
-            },
-            Ok(Err(failure)) => {
-                let failure = self
-                    .process
-                    .abort_map_update_settlement(request)
-                    .err()
-                    .unwrap_or(failure);
-                Ok(Err(failure))
-            }
-            Err(action) => {
-                self.process
-                    .resident_map_update
-                    .as_mut()
-                    .expect("original map holder survives its action")
-                    .prepared_action = Some(action);
-                Err(request)
-            }
-        }
+        ctx.resident_ops.with_term_domain_lease(|lease| {
+            self.process
+                .try_settle_lexical_map_update(request, terms, lease)
+        })
     }
 
     #[allow(
@@ -79327,20 +79450,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     )]
     fn try_settle_lexical_get_map_elements(
         &mut self,
-        mut request: GetMapElementsSettlementRequest,
+        request: GetMapElementsSettlementRequest,
     ) -> Result<Result<(), GetMapElementsSettlementFailure>, GetMapElementsSettlementRequest> {
-        if !self
-            .process
-            .resident_get_map_elements
-            .as_ref()
-            .is_some_and(|holder| holder.kind == ResidentMapQueryKind::GetMapElements)
-            || self
-                .proc_ctx
-                .as_deref()
-                .and_then(|ctx| ctx.lexical_semantics.as_ref())
-                .is_none_or(|semantic| {
-                    !semantic.workspace.is_clear() || semantic.workspace.has_instruction_barrier()
-                })
+        if self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.lexical_semantics.as_ref())
+            .is_none_or(|semantic| {
+                !semantic.workspace.is_clear() || semantic.workspace.has_instruction_barrier()
+            })
         {
             return Err(request);
         }
@@ -79350,78 +79468,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(terms) = ctx.term_context else {
             return Err(request);
         };
-        let progress = ctx.resident_ops.with_term_domain_lease(|lease| {
-            let action = self
-                .process
-                .start_or_resume_get_map_elements_settlement(&request, terms, lease)?;
-            match action {
-                GetMapElementsSettlementAction::Ready => {
-                    let selection = self.process.take_get_map_elements_selection(&request)?;
-                    let capability = request.lexical_semantic_capability();
-                    match terms.try_install_resident_get_map_elements_selection(
-                        lease,
-                        selection,
-                        &capability,
-                    ) {
-                        Ok(Ok(results)) => {
-                            // The original request is move-only. Complete using its
-                            // same identity, leaving this caller no escape obligation.
-                            Ok(Err(results))
-                        }
-                        Ok(Err(selection)) => {
-                            self.process
-                                .resident_get_map_elements
-                                .as_mut()
-                                .expect("validated original map holder")
-                                .selection = Some(selection);
-                            Ok(Ok(GetMapElementsOpcodeProgress::Ready))
-                        }
-                        Err((selection, failure)) => {
-                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                drop(selection)
-                            }))
-                            .is_err()
-                            {
-                                return Err(GetMapElementsSettlementFailure::HeapInstall);
-                            }
-                            Err(match failure.rejection {
-                                dreamvm_term::RegionSetPersistentMapPairRejection::Allocation => {
-                                    GetMapElementsSettlementFailure::Allocation
-                                }
-                                _ => GetMapElementsSettlementFailure::HeapInstall,
-                            })
-                        }
-                    }
-                }
-                GetMapElementsSettlementAction::Service { allocation_retry } => {
-                    Ok(Ok(GetMapElementsOpcodeProgress::Service {
-                        allocation_retry,
-                    }))
-                }
-                GetMapElementsSettlementAction::NeedResidentSemanticRoot { admission } => {
-                    Ok(Ok(GetMapElementsOpcodeProgress::NeedResidentSemanticRoot {
-                        admission,
-                    }))
-                }
-                GetMapElementsSettlementAction::Missing => {
-                    Ok(Ok(GetMapElementsOpcodeProgress::Missing))
-                }
-                _ => unreachable!("the original GetMapElements opcode cannot produce a BIF action"),
-            }
-        });
-        match progress {
-            Ok(Err(results)) => Ok(self
-                .process
-                .finish_get_map_elements_settlement(request, results)),
-            Ok(Ok(progress)) => {
-                request.prepared_progress = Some(Ok(progress));
-                Err(request)
-            }
-            Err(failure) => {
-                request.prepared_progress = Some(Err(failure));
-                Err(request)
-            }
-        }
+        ctx.resident_ops.with_term_domain_lease(|lease| {
+            self.process
+                .try_settle_lexical_get_map_elements(request, terms, lease)
+        })
     }
 
     /// Opcode helper for [`Instruction::GetMapElements`].

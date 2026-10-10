@@ -1631,6 +1631,13 @@ The lexical map snapshot uses the exact executing module capability and
 requires the scheduler lease to belong to the same VM before it observes or
 mutates continuation workspace. Flat and HAMT maps therefore survive bounded
 steps and collection without retaining a raw child word or source pointer.
+The Dispatcher delegates fitting map update and lookup settlement to the
+original ProcessImpl owner methods under that same ProcessTermContext and
+scheduler lease. The caller retains a clear lexical workspace without an
+instruction barrier. Update eligibility still names actual assoc/exact
+opcodes, excluding tail BIF completion. Escapes keep produced progress and
+prepared point custody in the original request and holder; no advancement or
+debit is replayed to transfer settlement.
 An emitted representation-order scalar key keeps a prepared tail-role
 retirement proof through the heap commit. The postcommit snapshot partition
 forgets that semantic role and releases its holder root together with result
