@@ -6,9 +6,14 @@ clears the exact retained timer Ref before recording the resume IP; duplicate
 or canceled controls cannot produce another timeout. Moving routes retain
 notices and controls at their original inbox heads, and superseded arrival
 notices restamp the same canonical ingress before forwarding to the actual
-home. Consumer claim refusal returns the notice to that same head. Eager
-receive-timer cancellation on a moved owner still needs source-preserving
-original-wheel admission before production movement can be enabled.
+home. Consumer claim refusal returns the notice to that same head. Before
+withdrawal, the whole-owner integrator must preadmit the Process's bounded
+original-wheel cancellation cohort. Receive, fiber and mailbox-await cleanup
+consume this same rootless custody rather than reselecting a wheel or allocating
+a cancellation after destructive effects. The original scheduler drops its
+wheel before its control receiver; an alive-wheel closed receiver remains a
+framework refusal with original custody retained. Complete fiber/await expiry
+forwarding remains required before those residents can move.
 
 
 Resident-body boxing and original BEAM Task admission enter the original

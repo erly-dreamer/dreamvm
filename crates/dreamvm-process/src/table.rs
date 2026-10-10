@@ -2511,6 +2511,52 @@ impl ProcessTableRootAuthorities {
     }
 }
 
+/// Preadmitted rootless cancellation tied to one exact original wheel.
+#[doc(hidden)]
+pub struct PreparedResidentTimerCancellation {
+    pub(crate) timer_ref: DreamRef,
+    pub(crate) home: usize,
+    pub(crate) sender: CrossSchedSender,
+    pub(crate) batch: Option<PreparedOwnedBatch<CrossSchedSignal>>,
+    pub(crate) retirement: dreamvm_timer::TimerWheelRetirementReceipt,
+}
+
+impl PreparedResidentTimerCancellation {
+    pub(crate) fn assert_detached_root_contract(&self) {
+        let Self {
+            timer_ref,
+            home,
+            sender,
+            batch,
+            retirement,
+        } = self;
+        let _: &DreamRef = timer_ref;
+        let _: &usize = home;
+        let _: &CrossSchedSender = sender;
+        let _: &Option<PreparedOwnedBatch<CrossSchedSignal>> = batch;
+        let _: &dreamvm_timer::TimerWheelRetirementReceipt = retirement;
+        let _: fn(&CrossSchedSignal) = CrossSchedSignal::assert_detached_root_contract;
+    }
+
+    pub(crate) fn commit(&mut self) -> Result<bool, ()> {
+        let batch = self.batch.take().ok_or(())?;
+        match self.sender.begin_prepared_commit(batch) {
+            Ok(commit) => {
+                commit.commit();
+                Ok(true)
+            }
+            Err(batch) if self.retirement.is_retired() => {
+                drop(batch);
+                Ok(false)
+            }
+            Err(batch) => {
+                self.batch = Some(batch);
+                Err(())
+            }
+        }
+    }
+}
+
 /// Scheduler-local process state which owns no resident or run membership.
 ///
 /// Production scheduler kernels own this state beside their concrete resident
@@ -12002,6 +12048,75 @@ impl ProcessState {
         self.timers.next_deadline()
     }
 
+    /// Reserve original-wheel cancellation storage before resident movement.
+    ///
+    /// # Errors
+    /// Returns refusal before changing armed timer references or wheel entries.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_owner_transfer_timer_cancellations(
+        &mut self,
+        process: &mut Process,
+    ) -> Result<(), ()> {
+        if !process.belongs_to_timer_cancellation_domain(&self.identity_domain) {
+            return Err(());
+        }
+        let refs = process.armed_owner_transfer_timer_refs();
+        if refs.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let Some(outbox) = self.cross_sched.as_ref() else {
+            return Err(());
+        };
+        let home = outbox.home;
+        let sender = outbox.senders.get(home).ok_or(())?.clone();
+        let mut additions: [Option<PreparedResidentTimerCancellation>; 3] =
+            core::array::from_fn(|_| None);
+        for (index, timer_ref) in refs.iter().enumerate() {
+            let Some(timer_ref) = timer_ref else {
+                continue;
+            };
+            if process.has_prepared_timer_cancellation(timer_ref)
+                || additions
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.timer_ref == *timer_ref)
+            {
+                continue;
+            }
+            if dreamvm_timer::arming_home_of_ref(timer_ref) != Some(home) {
+                return Err(());
+            }
+            let mut batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+            batch.push_prepared(CrossSchedSignal::SelectedTimerAccess {
+                requester: process.pid.clone(),
+                arming_home: home,
+                timer_ref: timer_ref.clone(),
+                cancel: true,
+                completion: dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false },
+            });
+            additions[index] = Some(PreparedResidentTimerCancellation {
+                timer_ref: timer_ref.clone(),
+                home,
+                sender: sender.clone(),
+                batch: Some(batch),
+                retirement: self.timers.retirement_receipt(),
+            });
+        }
+        process.install_prepared_timer_cancellations(refs, additions)
+    }
+
+    /// Notify the original wheel after successful cancellation admission.
+    #[doc(hidden)]
+    pub fn wake_timer_cancellation_home(&self, home: usize) {
+        if let Some(outbox) = &self.cross_sched {
+            outbox.record_activity();
+            if let Some(wake) = &outbox.wake_home {
+                wake(home);
+            }
+        }
+    }
+
     /// Cancel one exact receive timer reference in this wheel.
     #[doc(hidden)]
     pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
@@ -16629,6 +16744,77 @@ impl ProcessTable {
     /// [`Process::take_armed_receive_timer`], which yields the ref passed here.
     /// Lets the interpreter's `remove_message` fold the token consume and timer
     /// take into one current-process borrow, then cancel the wheel entry once.
+    /// Reserve original-wheel cancellation storage before resident movement.
+    ///
+    /// # Errors
+    /// Returns refusal before changing armed timer references or wheel entries.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_owner_transfer_timer_cancellations(
+        &mut self,
+        process: &mut Process,
+    ) -> Result<(), ()> {
+        if !process.belongs_to_timer_cancellation_domain(&self.identity_domain) {
+            return Err(());
+        }
+        let refs = process.armed_owner_transfer_timer_refs();
+        if refs.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let Some(outbox) = self.cross_sched.as_ref() else {
+            return Err(());
+        };
+        let home = outbox.home;
+        let sender = outbox.senders.get(home).ok_or(())?.clone();
+        let mut additions: [Option<PreparedResidentTimerCancellation>; 3] =
+            core::array::from_fn(|_| None);
+        for (index, timer_ref) in refs.iter().enumerate() {
+            let Some(timer_ref) = timer_ref else {
+                continue;
+            };
+            if process.has_prepared_timer_cancellation(timer_ref)
+                || additions
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.timer_ref == *timer_ref)
+            {
+                continue;
+            }
+            if dreamvm_timer::arming_home_of_ref(timer_ref) != Some(home) {
+                return Err(());
+            }
+            let mut batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+            batch.push_prepared(CrossSchedSignal::SelectedTimerAccess {
+                requester: process.pid.clone(),
+                arming_home: home,
+                timer_ref: timer_ref.clone(),
+                cancel: true,
+                completion: dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false },
+            });
+            additions[index] = Some(PreparedResidentTimerCancellation {
+                timer_ref: timer_ref.clone(),
+                home,
+                sender: sender.clone(),
+                batch: Some(batch),
+                retirement: self.timers.retirement_receipt(),
+            });
+        }
+        process.install_prepared_timer_cancellations(refs, additions)
+    }
+
+    /// Notify the original wheel after successful cancellation admission.
+    #[doc(hidden)]
+    pub fn wake_timer_cancellation_home(&self, home: usize) {
+        if let Some(outbox) = &self.cross_sched {
+            outbox.record_activity();
+            if let Some(wake) = &outbox.wake_home {
+                wake(home);
+            }
+        }
+    }
+
+    /// Cancel one exact receive timer reference in this wheel.
+    #[doc(hidden)]
     pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
         // `now` is only used for the discarded remaining-ms return value.
         self.timers.cancel(timer_ref, 0);

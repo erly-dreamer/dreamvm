@@ -6588,7 +6588,31 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
-        self.state.cancel_receive_timer_ref(timer_ref);
+        let prepared = match &mut self.residents {
+            ResidentAccess::Current(resident) => resident
+                .process_mut()
+                .commit_prepared_timer_cancellation(timer_ref),
+            ResidentAccess::Unleased(_) => None,
+        };
+        match prepared {
+            Some(Ok(Some(home))) => self.state.wake_timer_cancellation_home(home),
+            Some(Ok(None)) => {}
+            Some(Err(())) => {
+                panic!(
+                    "original timer receiver closed before its exact wheel retired; custody retained"
+                );
+            }
+            None => {
+                assert!(
+                    self.state.cross_sched_home().is_none_or(|local| {
+                        dreamvm_timer::arming_home_of_ref(timer_ref)
+                            .is_none_or(|home| home == local)
+                    }),
+                    "a moved armed timer requires original preadmitted cancellation custody"
+                );
+                self.state.cancel_receive_timer_ref(timer_ref);
+            }
+        }
     }
 
     fn take_pending_self_gc(&mut self) -> bool {
@@ -26939,7 +26963,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         } = wait
                         {
                             if let Some(timer) = self.process_mut().take_fiber_wake_timer() {
-                                self.context.state.cancel_receive_timer_ref(&timer);
+                                self.context.cancel_receive_timer_ref(&timer);
                             }
                             if let Some(incident) = self
                                 .cleanup_selected_fiber_gen_call_monitor(reply_ref, server, monitor)
@@ -26994,7 +27018,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         {
             self.context.state.remove_alias(&cleanup.reply_alias);
             if let Some(timer) = cleanup.timeout_ref {
-                self.context.state.cancel_receive_timer_ref(&timer);
+                self.context.cancel_receive_timer_ref(&timer);
             }
         }
         let caller = self.process().pid.clone();
@@ -27103,7 +27127,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let caller = self.process().pid.clone();
         self.context.state.remove_alias(&cleanup.reply_alias);
         if let Some(timer) = cleanup.timeout_ref.as_ref() {
-            self.context.state.cancel_receive_timer_ref(timer);
+            self.context.cancel_receive_timer_ref(timer);
         }
         match demonitor {
             PreparedSelectedMailboxAwaitDemonitor::Resident => {
@@ -28321,7 +28345,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             residents.commit_exact_current_fiber_receive_removal(&pid, removal)
         });
         if let Some(timer) = timer {
-            self.context.state.cancel_receive_timer_ref(&timer);
+            self.context.cancel_receive_timer_ref(&timer);
         }
         let mut refs = refs;
         let resume = match purpose {

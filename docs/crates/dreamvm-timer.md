@@ -12,6 +12,13 @@ the scheduler's poll time.
 
 ## Selected ownership
 
+Owner-transfer preadmission may mint an immutable weak retirement receipt
+for the exact original wheel. Its optional owner token is created only at that
+boundary and drops after the wheel's entries, heap and retained backing.
+Receiver closure alone is not retirement. The receipt grants no timer access,
+cancellation, delivery or lifecycle mutation; ordinary timer use allocates no
+receipt token.
+
 `TimerWheel` is a scheduler-owned, sans-I/O data structure. A timer payload
 is an immutable `OwnedTerm` outside every process heap. The wheel retains a
 scalar local pid or atom destination. It never retains an execution word,

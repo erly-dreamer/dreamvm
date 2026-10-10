@@ -36,7 +36,7 @@
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 
 use dreamvm_term::{OwnedTerm, Pid};
 use dreamvm_term::{Ref, VmIdentityDomain};
@@ -70,6 +70,36 @@ mod selected_tests {
 
     fn timer_wheel() -> TimerWheel {
         TimerWheel::new_in_domain(VmIdentityDomain::new())
+    }
+
+    #[test]
+    fn retirement_receipt_observes_only_original_wheel_destruction() {
+        let mut original = timer_wheel();
+        let mut other = timer_wheel();
+        assert!(original.retirement_owner.is_none());
+        let receipt = original.retirement_receipt();
+        let observer = receipt.clone();
+        let other_receipt = other.retirement_receipt();
+        let reference = original.reserve_selected_ref();
+        original.reserve_selected_insertion().unwrap();
+        let destination = original.identity_domain.mint_pid(11, 0).unwrap();
+        original
+            .commit_selected(
+                reference.clone(),
+                17,
+                SelectedTimerDestination::Pid(destination),
+                OwnedTerm::portable_small(41).unwrap(),
+                DeliveryKind::Bare,
+            )
+            .unwrap();
+        assert!(!receipt.is_retired());
+        drop(other);
+        assert!(other_receipt.is_retired());
+        assert!(!observer.is_retired());
+        assert_eq!(original.read(&reference, 0), Some(17));
+        drop(original);
+        assert!(receipt.is_retired());
+        assert!(observer.is_retired());
     }
 
     #[test]
@@ -372,6 +402,25 @@ impl PartialOrd for HeapSlot {
     }
 }
 
+/// Immutable observation that one original timer wheel has retired.
+///
+/// This receipt grants no wheel access, cancellation, delivery or lifecycle
+/// authority. Receiver closure is not retirement. Only destruction of the
+/// original wheel after its retained entries and backing makes it retired.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct TimerWheelRetirementReceipt {
+    owner: Weak<()>,
+}
+
+impl TimerWheelRetirementReceipt {
+    /// Whether the exact original wheel and all its retained entries retired.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.owner.upgrade().is_none()
+    }
+}
+
 /// A deadline-ordered set of one-shot timers.
 ///
 /// A binary min-heap provides deadline order and a hash map provides constant-
@@ -395,6 +444,9 @@ pub struct TimerWheel {
     identity_domain: VmIdentityDomain,
     /// `0`-based home index stamped into freshly minted timer references.
     arming_home: Option<u16>,
+    // Rust drops fields in declaration order. This sole owner must remain
+    // last, after every original wheel entry and retained backing.
+    retirement_owner: Option<Arc<()>>,
 }
 
 /// Heap size below which [`TimerWheel::compact_stale_slots`] never rebuilds.
@@ -419,6 +471,19 @@ pub fn arming_home_of_ref(r: &Ref) -> Option<usize> {
 }
 
 impl TimerWheel {
+    /// Observe eventual destruction of this exact original wheel.
+    ///
+    /// The optional owner token is created only when an owner-transfer
+    /// producer needs this proof. Ordinary timer operations allocate nothing
+    /// for it. Its immutable weak observers never control the wheel.
+    #[doc(hidden)]
+    pub fn retirement_receipt(&mut self) -> TimerWheelRetirementReceipt {
+        let owner = self.retirement_owner.get_or_insert_with(|| Arc::new(()));
+        TimerWheelRetirementReceipt {
+            owner: Arc::downgrade(owner),
+        }
+    }
+
     /// Prove that this wheel contributes no process-heap roots.
     ///
     /// This performs no entry traversal. The function-item reference keeps the
@@ -432,12 +497,14 @@ impl TimerWheel {
             seq,
             identity_domain,
             arming_home,
+            retirement_owner,
         } = self;
         let _: &BinaryHeap<Reverse<HeapSlot>> = heap;
         let _: &HashMap<Ref, LiveTimer> = entries;
         let _: &u64 = seq;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Option<u16> = arming_home;
+        let _: &Option<Arc<()>> = retirement_owner;
         let _: fn(&HeapSlot) = HeapSlot::assert_detached_root_contract;
         let _: fn(&LiveTimer) = LiveTimer::assert_detached_root_contract;
         TimerRootAuthority { _private: () }
@@ -452,6 +519,7 @@ impl TimerWheel {
             seq: 0,
             identity_domain,
             arming_home: None,
+            retirement_owner: None,
         }
     }
 
@@ -867,7 +935,6 @@ fn standalone_host_now_ns() -> i64 {
 // Virtual clock (testing-experience pillar 3)
 // ---------------------------------------------------------------------------
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// A per-VM injectable monotonic time source for test-capability VMs.

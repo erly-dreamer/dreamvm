@@ -3772,6 +3772,8 @@ impl ResidentSignalFoldHolder {
 /// `monitors_out`. Whatever removes the relationship removes its priority mark
 /// in the same step.
 pub struct ProcessRareState {
+    /// Original preadmitted cancellation controls for armed moved-owner refs.
+    timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
     /// Process-local sequential-trace Lamport counter.
     ///
     /// The full unsigned counter survives token clearing. Token publication
@@ -4055,6 +4057,7 @@ impl ProcessRareState {
     )]
     fn assert_gc_field_contract(&self) {
         let Self {
+            timer_cancellations,
             seq_trace_clock,
             seq_trace_lastcnt,
 
@@ -4119,6 +4122,10 @@ impl ProcessRareState {
             fiber_wake_timer,
         } = self;
 
+        let _: &Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> =
+            timer_cancellations;
+        let _: fn(&crate::table::PreparedResidentTimerCancellation) =
+            crate::table::PreparedResidentTimerCancellation::assert_detached_root_contract;
         let _: &u64 = seq_trace_clock;
         let _: &u64 = seq_trace_lastcnt;
 
@@ -4233,6 +4240,7 @@ impl ProcessRareState {
 
     pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
+            timer_cancellations: None,
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
 
@@ -7060,6 +7068,119 @@ impl Process {
         })
     }
 
+    pub(crate) fn belongs_to_timer_cancellation_domain(&self, domain: &VmIdentityDomain) -> bool {
+        self.identity_domain.same_vm(domain)
+    }
+
+    pub(crate) fn armed_owner_transfer_timer_refs(&self) -> [Option<DreamRef>; 3] {
+        [
+            self.receive_timer.clone(),
+            self.fiber_wake_timer().cloned(),
+            self.rare_opt()
+                .and_then(|rare| rare.selected_mailbox_await.as_ref())
+                .and_then(|state| state.common().timeout_ref.clone()),
+        ]
+    }
+
+    pub(crate) fn has_prepared_timer_cancellation(&self, timer_ref: &DreamRef) -> bool {
+        self.rare_opt()
+            .and_then(|rare| rare.timer_cancellations.as_ref())
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.timer_ref == *timer_ref)
+            })
+    }
+
+    pub(crate) fn install_prepared_timer_cancellations(
+        &mut self,
+        refs: [Option<DreamRef>; 3],
+        additions: [Option<crate::table::PreparedResidentTimerCancellation>; 3],
+    ) -> Result<(), ()> {
+        if self.armed_owner_transfer_timer_refs() != refs {
+            return Err(());
+        }
+        let prepared_rare = if self.rare.is_none() {
+            Some(ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?)
+        } else {
+            None
+        };
+        let prepared_cohort =
+            if self
+                .rare_opt()
+                .is_none_or(|rare| rare.timer_cancellations.is_none())
+            {
+                let mut storage = Vec::new();
+                storage.try_reserve_exact(3).map_err(|_| ())?;
+                storage.resize_with(3, || None);
+                Some(storage.into_boxed_slice().try_into().unwrap_or_else(|_| {
+                    unreachable!("one bounded cancellation cohort fills its box")
+                }))
+            } else {
+                None
+            };
+        if let Some(rare) = prepared_rare {
+            self.rare = Some(rare);
+        }
+        let rare = self
+            .rare_opt_mut()
+            .expect("complete cancellation preadmission retained cold state");
+        if let Some(cohort) = prepared_cohort {
+            rare.timer_cancellations = Some(cohort);
+        }
+        let entries = rare
+            .timer_cancellations
+            .as_mut()
+            .expect("complete cancellation preadmission retained its cohort");
+        for entry in entries.iter_mut() {
+            if entry.as_ref().is_some_and(|entry| {
+                !refs
+                    .iter()
+                    .flatten()
+                    .any(|reference| *reference == entry.timer_ref)
+            }) {
+                drop(entry.take());
+            }
+        }
+        for addition in additions.into_iter().flatten() {
+            let seat = entries
+                .iter_mut()
+                .find(|entry| entry.is_none())
+                .expect("three distinct armed refs fit their original bounded cohort");
+            *seat = Some(addition);
+        }
+        Ok(())
+    }
+
+    /// Consume one original preadmitted cancellation, retaining alive-wheel refusal.
+    ///
+    /// `None` means no moved-owner custody. A successful inner `Some(home)`
+    /// requires a wake of that original wheel; inner `None` proves wheel teardown.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn commit_prepared_timer_cancellation(
+        &mut self,
+        timer_ref: &DreamRef,
+    ) -> Option<Result<Option<usize>, ()>> {
+        let entries = self.rare_opt_mut()?.timer_cancellations.as_mut()?;
+        let index = entries.iter().position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.timer_ref == *timer_ref)
+        })?;
+        let mut entry = entries[index]
+            .take()
+            .expect("the exact original cancellation retains its entry");
+        match entry.commit() {
+            Ok(posted) => Some(Ok(posted.then_some(entry.home))),
+            Err(()) => {
+                entries[index] = Some(entry);
+                Some(Err(()))
+            }
+        }
+    }
+
     /// Materialise the cold-state cluster on first access and return a mutable
     /// reference to it.
     ///
@@ -9684,6 +9805,107 @@ mod migration_tests {
         let admission = Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease)
             .expect("the matching scheduler lease admits one process");
         (admission, lease, term_owner, runtime_owner)
+    }
+
+    fn prepared_timer_cancellation(
+        process: &Process,
+        wheel: &mut dreamvm_timer::TimerWheel,
+        sender: dreamvm_resources::cross_sched::Sender<
+            dreamvm_resources::cross_sched::CrossSchedSignal,
+        >,
+        timer_ref: DreamRef,
+    ) -> crate::table::PreparedResidentTimerCancellation {
+        let mut batch =
+            dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1).unwrap();
+        batch.push_prepared(
+            dreamvm_resources::cross_sched::CrossSchedSignal::SelectedTimerAccess {
+                requester: process.pid.clone(),
+                arming_home: 0,
+                timer_ref: timer_ref.clone(),
+                cancel: true,
+                completion: dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false },
+            },
+        );
+        crate::table::PreparedResidentTimerCancellation {
+            timer_ref,
+            home: 0,
+            sender,
+            batch: Some(batch),
+            retirement: wheel.retirement_receipt(),
+        }
+    }
+
+    #[test]
+    fn moved_timer_cancellation_retains_alive_wheel_refusal_and_accepts_exact_teardown() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let mut wheel = dreamvm_timer::TimerWheel::new_in_domain(process.identity_domain.clone());
+        let reference = wheel.reserve_selected_ref();
+        process.receive_timer = Some(reference.clone());
+        let (sender, receiver) = dreamvm_resources::cross_sched::Channel::new();
+        let entry = prepared_timer_cancellation(process, &mut wheel, sender, reference.clone());
+        process
+            .install_prepared_timer_cancellations(
+                process.armed_owner_transfer_timer_refs(),
+                [Some(entry), None, None],
+            )
+            .unwrap();
+        drop(receiver);
+        assert_eq!(
+            process.commit_prepared_timer_cancellation(&reference),
+            Some(Err(()))
+        );
+        assert!(process.has_prepared_timer_cancellation(&reference));
+        assert_eq!(process.receive_timer, Some(reference.clone()));
+        drop(wheel);
+        assert_eq!(
+            process.commit_prepared_timer_cancellation(&reference),
+            Some(Ok(None))
+        );
+        assert!(!process.has_prepared_timer_cancellation(&reference));
+        assert_eq!(process.commit_prepared_timer_cancellation(&reference), None);
+    }
+
+    #[test]
+    fn moved_timer_cancellation_posts_original_control_once_without_reconstruction() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let mut wheel = dreamvm_timer::TimerWheel::new_in_domain(process.identity_domain.clone());
+        let reference = wheel.reserve_selected_ref();
+        process.receive_timer = Some(reference.clone());
+        let (sender, receiver) = dreamvm_resources::cross_sched::Channel::new();
+        let entry = prepared_timer_cancellation(process, &mut wheel, sender, reference.clone());
+        process
+            .install_prepared_timer_cancellations(
+                process.armed_owner_transfer_timer_refs(),
+                [Some(entry), None, None],
+            )
+            .unwrap();
+        assert_eq!(
+            process.commit_prepared_timer_cancellation(&reference),
+            Some(Ok(Some(0)))
+        );
+        assert_eq!(process.commit_prepared_timer_cancellation(&reference), None);
+        let control = receiver.take_front().unwrap();
+        let dreamvm_resources::cross_sched::CrossSchedSignal::SelectedTimerAccess {
+            requester,
+            arming_home,
+            timer_ref,
+            cancel,
+            completion,
+        } = control
+        else {
+            panic!("the original rootless cancellation is retained");
+        };
+        assert_eq!(requester, process.pid);
+        assert_eq!(arming_home, 0);
+        assert_eq!(timer_ref, reference);
+        assert!(cancel);
+        assert!(matches!(
+            completion,
+            dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false }
+        ));
+        assert!(receiver.take_front().is_none());
     }
 
     #[test]

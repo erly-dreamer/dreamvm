@@ -1,5 +1,16 @@
 # dreamvm-process
 
+Owner-transfer preadmission stores one cold bounded cohort of original timer
+cancellation controls beside the original Process's armed receive, fiber and
+mailbox-await refs. Each distinct ref retains the original queue sender,
+prepared rootless control and exact wheel retirement observer. It moves
+unchanged with that Process through flight and rollback. Repeated movement
+retains earlier-wheel custody instead of reconstructing it. Cancellation
+consumes the matching entry once without allocation. Receiver refusal while
+the original wheel lives retains the same entry and returns a typed refusal;
+only exact wheel retirement permits otherwise unposted cancellation to retire.
+The local unmoved path creates no cohort.
+
 Recovering arrival-notice, exact PID-control and rootless-control reposting
 reuse the installed scheduler queues. Admission failure returns original
 custody; successful admission publishes once before waking the selected home.
