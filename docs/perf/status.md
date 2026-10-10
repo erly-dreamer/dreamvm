@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.244 s | 0.137 s | 1.78 |
+| Fib 35 | 0.232 s | 0.138 s | 1.68 |
 | Mutual recursion | 0.156 s | 0.100 s | 1.56 |
 | Tail chain | 0.280 s | 0.189 s | 1.48 |
-| Ring | 2.078 s | 0.166 s | 12.52 |
-| Gen_server | 1.465 s | 0.207 s | 7.08 |
+| Ring | 2.088 s | 0.159 s | 13.13 |
+| Gen_server | 1.457 s | 0.205 s | 7.11 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -44,7 +44,9 @@ The next fitting parser source and cold-exit layout cut improves that diagnostic
 by a further 4.98 percent. Mutual cycles decrease by 7.29 percent with negligible
 instruction change; tail cycles decrease by 3.42 percent while instructions rise
 by 2.00 percent. Fib and tail command-time samples overlap their adjacent
-controls. These changes still qualify no recovery row.
+controls. The next lexical single-cons cut improves the one-pass parser
+diagnostic by 4.05 percent, but ring and gen_server show no meaningful gain.
+These changes still qualify no recovery row.
 Passive observation cleanup reduces the earlier selected Mix rebuild and no-op
 times by 29.09 and 10.73 percent, but selected execution still adds 6.86 and
 8.72 percent against its same-source interpreter control. Subsequent indexed

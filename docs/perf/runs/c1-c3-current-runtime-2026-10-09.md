@@ -1187,3 +1187,55 @@ External records are `parser-source-native-cold-source-identity.txt`,
 `parser-one-pass-source-native-cold.log`, `*-source-native-cold-wall.log`,
 `parser-native-cold-current-counters.log`,
 `parser-native-cold-previous-counters.log` and their replay files.
+
+## Lexical fitting cons construction
+
+The next ordinary release qualifies an opcode's cons inputs through one lexical
+source loan and publishes through the existing canonical writer. It removes
+temporary portable plans, pins and scratch vectors from a fitting `PutList`.
+Capacity misses retain the complete-root fallback, original request and charges.
+The executable SHA-256 is
+`009d003e286287e78117becb4465fffe54d89bb965d528cd351e576ef48930cf`.
+All affected focused checks and all-target term, GC and interpreter clippy pass.
+Independent source review finds no ownership or refusal blocker.
+
+Three quiet CPU-2 rounds retain the unchanged interleaved harness and matched
+answers. The adjacent preceding executable is the fitting parser and cold-exit
+candidate, not the earlier arithmetic candidate.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 2,088 | 2,091 | 159 | 111 |
+| Gen_server | 1,457 | 1,458 | 205 | 98 |
+| Fib 35 | 232 | 240 | 99 | 138 |
+| Parser, one pass | 1,613 | 1,681 | 216 | 89 |
+
+Current/preceding samples are ring 2,084/2,088/2,385 versus
+2,050/2,091/2,138 ms, gen_server 1,435/1,457/1,459 versus
+1,451/1,458/1,472 ms, fib 226/232/243 versus 233/240/246 ms, and parser
+1,602/1,613/1,744 versus 1,678/1,681/1,695 ms. Ring, gen_server and fib
+samples overlap their adjacent controls; no meaningful gain is established
+for those rows. The one-pass parser median decreases by 4.05 percent, with
+some sample overlap, and remains 7.47 times its slower reference. It does not
+qualify the maintained full parser row. No recovery row qualifies.
+
+The modest parser benefit does not establish that ordinary construction explains
+the larger compiler and message gaps. Subsequent cuts need attribution to those
+actual workloads rather than assuming that every removed allocation matters.
+Integrated acceptance remains pending; the earlier loaded TLS differential
+failure is still unexplained despite passing quiet probes.
+
+External records are `single-cons-fitting-source-identity.txt`,
+`single-cons-fitting-focused.log`, `single-cons-fitting-clippy.log`,
+`{ring,gen_server,fib}-single-cons-fitting.log`,
+`parser-one-pass-single-cons-fitting.log` and their replay files.
+
+A fresh user-cycle profile of ring with its existing 1,000-process,
+750,000-message input records 7,365 samples with none lost. Coarse symbol
+self shares include ArcSwap local-node debt access at 9.34 percent, allocation
+origin admission and removal at 3.81 and 3.74 percent, and microstate home
+transition at 2.30 percent. Host-operation sender capture and sender drop have
+0.78 and 0.67 percent. These shares identify repeated ownership-context and
+allocation work for source review; they are not inclusive caller attribution or
+proof that those contracts can be removed. Raw profile records are
+`single-cons-ring-profile.{data,log,txt}`.
