@@ -2089,3 +2089,16 @@ cost, but remains 10.14 times its recovery ceiling. Fresh remaining application
 attribution takes priority over extending more small scalar shortcuts.
 No recovery row meets its ceiling. Raw identities, builds, commands, samples
 and host records use `float-trace-phase-` in the existing external directory.
+
+One further existing Mix round profiles that same normal executable with
+199-Hz user-cycle leaf sampling. All artifact and no-op checks pass and no
+lost samples are reported. This capture has no call graph; it supplies current
+self attribution, not exact callers or qualified command times. Heap-word
+rewriting has 10.15 percent of rebuild samples and 18.30 percent of no-op
+samples. It remains the largest named leaf, while rebuild's share is much
+smaller than the earlier diagnostic's 26.97 percent. Differences in source,
+compiler flags and sampled denominators prevent treating those shares as an
+isolated CPU saving. The remaining rebuild gap cannot be explained by removing
+that leaf alone. General dispatch, allocation ownership, slot execution and
+semantic operation boundaries remain distributed across the profile. Raw
+captures and reports use `float-trace-phase-profile-` outside Git.
