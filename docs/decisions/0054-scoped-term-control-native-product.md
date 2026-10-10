@@ -105,8 +105,9 @@ the complete graph and actual prefix requirements before service admission.
 ### Control and original continuation
 
 Helper results are Success `0`, original Fail `1`, Pending `2`, Terminal `3`,
-RepeatOriginalOpcode `4`, BudgetBeforeInstruction `5` and
-EpochBeforeInstruction `6`. Entry/body exits are Return `0`, Pending `1`,
+RepeatOriginalOpcode `4`, BudgetBeforeInstruction `5`,
+EpochBeforeInstruction `6` and BeforeInstructionDeopt `7`.
+Entry/body exits are Return `0`, Pending `1`,
 Terminal `2`, ProtocolFailure `3`, BeforeInstructionDeopt `4`, Budget `5`,
 Epoch `6` and entry Refused `7`. The two result vocabularies are distinct.
 Unknown outcomes terminate through the original protocol-failure path.

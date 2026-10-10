@@ -985,6 +985,7 @@ fn dimensions_json(dimensions: &ArtifactDimensions) -> Value {
         "product": match dimensions.product {
             NativeExecutionProduct::LegacyOwningAbi12 => "legacy_owning_abi_1_2",
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => "execution_word_integer_abi_2_0",
+            NativeExecutionProduct::ScopedTermControlAbi30 => "scoped_term_control_abi_3_0",
         },
         "schemas": {
             "manifest": dimensions.schemas.manifest(),

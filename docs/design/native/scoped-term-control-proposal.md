@@ -60,8 +60,8 @@ by the owning runtime bridge, not read from bytecode or supplied by a caller.
 The code context binds the original packet and activated generation. The
 frame context contains the original scoped invocation handle and source
 selector. Register extents and reductions stay in the original lender. It
-exports no ExecutionWord bank to generated code. The existing NativeIntegerSlot and integer scratch
-remain Small/Nil/NonValue only. There is no private duplicate term bank or
+exports no ExecutionWord bank to generated code. The existing NativeIntegerSlot
+and integer scratch remain Small/Nil/NonValue only. There is no private duplicate term bank or
 native parent stack.
 
 The helper receives no raw argument words or destination addresses. Its site
