@@ -1,0 +1,141 @@
+//! Private ABI3 invocation under one original scoped term lender.
+use super::term_entry_adapter::*;
+use dreamvm_interp::{NativeTermControlInvocationEscape, NativeTermControlStep};
+use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
+use dreamvm_native_statepoint::{TermControlFlow, TermControlPlan};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+pub(crate) struct TermInvocationResult {
+    pub(crate) status: u32,
+    pub(crate) output: Option<NativeTermControlInvocationEscape>,
+}
+
+extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan>(
+    runtime: *mut TermRuntimePrefix<'outer>,
+    code: *const TermCodePrefix<'plan>,
+    frame: *mut TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan>,
+    ordinal: u32,
+    debit: u32,
+    poll: u32,
+) -> u32 {
+    if runtime.is_null() || code.is_null() || frame.is_null() || poll > 1 {
+        return 3;
+    }
+    // SAFETY: The private entry receives these exact stack prefixes from
+    // invoke below. Their original lenders stay live for the synchronous call.
+    // Generated code passes handles unchanged through the closed thunk.
+    let (code, frame) = unsafe { (&*code, &mut *frame) };
+    if !frame.lender.matches_plan(code.packet) {
+        return 3;
+    }
+    let Some(site) = code.packet.sites().get(ordinal as usize) else {
+        return 3;
+    };
+    let TermControlFlow::Operation {
+        success, failure, ..
+    } = site.flow
+    else {
+        return 3;
+    };
+    let success = code
+        .packet
+        .read_span(ordinal)
+        .map_or(success, |span| Some(span.terminal_success));
+    // A panic never crosses FFI and never discards original pending control.
+    // The outer one-shot take_output still carries any seated request.
+    let _caught = dreamvm_resources::CaughtDispatch::new();
+    match catch_unwind(AssertUnwindSafe(|| {
+        frame.lender.invoke(ordinal, debit, poll == 1)
+    })) {
+        Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(ordinal) == success => 0,
+        Ok(Ok(NativeTermControlStep::BranchFailure { ordinal })) if Some(ordinal) == failure => 1,
+        Ok(Ok(NativeTermControlStep::Return)) if success.is_none() => 0,
+        Ok(Ok(NativeTermControlStep::Pending)) => 2,
+        Ok(Ok(NativeTermControlStep::Terminal)) => 3,
+        Ok(Ok(NativeTermControlStep::RepeatOriginalOpcode)) => 4,
+        Ok(Ok(NativeTermControlStep::Yield)) => 5,
+        Ok(Ok(NativeTermControlStep::Interrupt)) => 6,
+        Ok(Ok(NativeTermControlStep::BeforeInstructionDeopt)) => 7,
+        Err(payload) => {
+            match frame.lender.retain_framework_panic(payload) {
+                Ok(()) => 3,
+                // The closed body stops after the first terminal helper. A
+                // second panic escrow would violate that framework invariant.
+                Err(_unchanged_payload) => std::process::abort(),
+            }
+        }
+        _ => 3,
+    }
+}
+
+/// Invoke only text borrowed from the exact selected artifact and binding.
+/// All compound values remain in the original interpreter banks and holders.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "retain the original scoped ABI lifetime extents"
+)]
+pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan>(
+    entry: &[u8],
+    packet: &'plan TermControlPlan,
+    scope: &mut dreamvm_interp::NativeTermControlInvocationScope<
+        'services,
+        'scope,
+        'loan,
+        'heap,
+        'plan,
+        dreamvm_interp::LatencyPolicy,
+    >,
+) -> TermInvocationResult {
+    let Some(source_ordinal) = scope.source_ordinal() else {
+        return TermInvocationResult {
+            status: 7,
+            output: scope.take_output(),
+        };
+    };
+    if entry.is_empty() || !scope.matches_plan(packet) {
+        return TermInvocationResult {
+            status: 7,
+            output: scope.take_output(),
+        };
+    }
+    let epoch = scope.code_epoch();
+    let mut runtime = TermRuntimePrefix {
+        header: AbiHeader::new(
+            AbiKind::RUNTIME_CTX,
+            AbiVersion::new(3, 0),
+            AbiLayout::of::<TermRuntimePrefix<'_>>(),
+        ),
+        operation,
+        interrupt: epoch,
+    };
+    let code = TermCodePrefix {
+        header: AbiHeader::new(
+            AbiKind::CODE_CTX,
+            AbiVersion::new(3, 0),
+            AbiLayout::of::<TermCodePrefix<'_>>(),
+        ),
+        packet,
+    };
+    let mut frame = TermFramePrefix {
+        header: AbiHeader::new(
+            AbiKind::NATIVE_FRAME,
+            AbiVersion::new(3, 0),
+            AbiLayout::of::<TermFramePrefix<'_, '_, '_, '_, '_, '_>>(),
+        ),
+        lender: scope,
+        source_ordinal,
+    };
+    // SAFETY: The caller lends an RX entry from its exact selected artifact
+    // under its retained binding. The header-qualified closed ABI3 entry and
+    // body consume only these live stack prefixes for this synchronous call.
+    let status = unsafe {
+        let entry: unsafe extern "C" fn(
+            *mut TermRuntimePrefix<'_>,
+            *const TermCodePrefix<'_>,
+            *mut TermFramePrefix<'_, '_, '_, '_, '_, '_>,
+        ) -> u32 = core::mem::transmute(entry.as_ptr());
+        entry(&mut runtime, &code, &mut frame)
+    };
+    let output = frame.lender.take_output();
+    TermInvocationResult { status, output }
+}

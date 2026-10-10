@@ -602,3 +602,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(feature = "scoped-term-control-jit")]
+pub(crate) mod term_invocation;

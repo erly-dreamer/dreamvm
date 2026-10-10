@@ -477,6 +477,8 @@ enum ColdEntryPolicy {
 }
 #[cfg(feature = "execution-word-jit")]
 struct ColdEntryObservation {
+    #[cfg(feature = "scoped-term-control-jit")]
+    product: dreamvm_native_code::NativeExecutionProduct,
     generation: dreamvm_code_server::CallableGenerationObserver,
     source: RawBeamSha256,
     entry_ip: usize,
@@ -485,21 +487,62 @@ struct ColdEntryObservation {
     policy: ColdEntryPolicy,
 }
 #[cfg(feature = "execution-word-jit")]
+impl ColdEntryObservation {
+    fn product(&self) -> dreamvm_native_code::NativeExecutionProduct {
+        #[cfg(feature = "scoped-term-control-jit")]
+        {
+            self.product
+        }
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        {
+            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+        }
+    }
+}
+#[cfg(feature = "execution-word-jit")]
 fn cold_entry_range(
     entries: &[Option<ColdEntryObservation>],
     source: RawBeamSha256,
     entry_ip: usize,
     arity: u32,
 ) -> core::ops::Range<usize> {
-    let key = (source, entry_ip, arity);
+    cold_product_range(
+        entries,
+        source,
+        entry_ip,
+        arity,
+        dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+    )
+}
+#[cfg(feature = "execution-word-jit")]
+fn cold_product_range(
+    entries: &[Option<ColdEntryObservation>],
+    source: RawBeamSha256,
+    entry_ip: usize,
+    arity: u32,
+    product: dreamvm_native_code::NativeExecutionProduct,
+) -> core::ops::Range<usize> {
+    let key = (source, entry_ip, arity, product.abi_version().major());
     let start = entries.partition_point(|slot| {
-        slot.as_ref()
-            .is_some_and(|row| (row.source, row.entry_ip, row.arity) < key)
+        slot.as_ref().is_some_and(|row| {
+            (
+                row.source,
+                row.entry_ip,
+                row.arity,
+                row.product().abi_version().major(),
+            ) < key
+        })
     });
     let end = start
         + entries[start..].partition_point(|slot| {
-            slot.as_ref()
-                .is_some_and(|row| (row.source, row.entry_ip, row.arity) <= key)
+            slot.as_ref().is_some_and(|row| {
+                (
+                    row.source,
+                    row.entry_ip,
+                    row.arity,
+                    row.product().abi_version().major(),
+                ) <= key
+            })
         });
     start..end
 }
@@ -569,14 +612,61 @@ impl Drop for BindingOpen {
     }
 }
 
+enum SelectedPacket {
+    Integer(OwnedIntegerRecursionStatepoints),
+    #[cfg(feature = "scoped-term-control-jit")]
+    Term(dreamvm_native_statepoint::TermControlPlan),
+}
+impl SelectedPacket {
+    fn retained_heap_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Integer(packet) => packet.retained_heap_bytes(),
+            #[cfg(feature = "scoped-term-control-jit")]
+            Self::Term(packet) => packet.retained_heap_bytes(),
+        }
+    }
+    fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
+        match self {
+            Self::Integer(packet) => {
+                for member in packet.execution() {
+                    member
+                        .bind(module)
+                        .map_err(|_| SelectedBindingError::Source)?;
+                }
+            }
+            #[cfg(feature = "scoped-term-control-jit")]
+            Self::Term(packet) => {
+                packet
+                    .execution()
+                    .bind(module)
+                    .map_err(|_| SelectedBindingError::Source)?;
+            }
+        }
+        Ok(())
+    }
+}
 struct SelectedArtifactOwner {
     text: Option<Arc<TextArtifact>>,
-    statepoints: Option<OwnedIntegerRecursionStatepoints>,
+    packet: Option<SelectedPacket>,
     actual: BuildActual,
     accounting: BuildProductAccounting,
     retirement: Mutex<Option<Arc<ServiceInner>>>,
 }
 impl SelectedArtifactOwner {
+    fn integer_packet(&self) -> Option<&OwnedIntegerRecursionStatepoints> {
+        match self.packet.as_ref()? {
+            SelectedPacket::Integer(packet) => Some(packet),
+            #[cfg(feature = "scoped-term-control-jit")]
+            SelectedPacket::Term(_) => None,
+        }
+    }
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn term_packet(&self) -> Option<&dreamvm_native_statepoint::TermControlPlan> {
+        match self.packet.as_ref()? {
+            SelectedPacket::Term(packet) => Some(packet),
+            SelectedPacket::Integer(_) => None,
+        }
+    }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
         let mut retirement = lock(&self.retirement);
         assert!(retirement.is_none(), "an admitted artifact retires once");
@@ -585,7 +675,7 @@ impl SelectedArtifactOwner {
 }
 impl Drop for SelectedArtifactOwner {
     fn drop(&mut self) {
-        drop(self.statepoints.take());
+        drop(self.packet.take());
         drop(self.text.take());
         self.accounting.record_release(self.actual);
         if let Some(inner) = lock(&self.retirement).take() {
@@ -612,11 +702,8 @@ impl fmt::Debug for StoredArtifact {
                 .field(
                     "statepoint_members",
                     &owner
-                        .statepoints
-                        .as_ref()
-                        .expect("live packet")
-                        .execution()
-                        .len(),
+                        .integer_packet()
+                        .map_or(1, |packet| packet.execution().len()),
                 )
                 .finish(),
             #[cfg(test)]
@@ -1487,6 +1574,11 @@ struct ProductionBuildRequest {
 )]
 enum WorkerBuild {
     Production(ProductionBuildRequest),
+    #[cfg(feature = "scoped-term-control-jit")]
+    TermProduction {
+        source: RawBeamSha256,
+        prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
+    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -1639,6 +1731,94 @@ impl NativeCodeService {
         )
     }
 
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn request_term_head(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return self.inner.reject_invalid_source();
+        };
+        {
+            let mut state = lock(&self.inner.state);
+            if let Some(request) = self.inner.join_existing_locked(&mut state, source) {
+                increment_counter!(state.counters, requests);
+                return request;
+            }
+            if state.lifecycle != ServiceLifecycle::Open {
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        let prepared =
+            match crate::compiler::term_text_provider::PreparedTermTextArtifactBuild::prepare(
+                module,
+                head,
+                bifs,
+                self.inner.plan.runtime().clone(),
+            ) {
+                Ok(prepared) => prepared,
+                Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+            };
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::TermProduction { source, prepared },
+        )
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn term_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        let Some(index) = state.find_entry(source) else {
+            return false;
+        };
+        let EntryState::Owned { product, .. } = &state.entry(index).state else {
+            return false;
+        };
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return false;
+        };
+        let (Some(packet), Some(text)) = (artifact.term_packet(), artifact.text.as_ref()) else {
+            return false;
+        };
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        if head.arity != arity
+            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
+            || packet.execution().source.entry != head.entry
+        {
+            return false;
+        }
+        text.term_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
+            head.entry.0,
+            dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
+        ))
+        .is_some()
+    }
+
     fn submit(
         &self,
         source: RawBeamSha256,
@@ -1698,6 +1878,21 @@ impl NativeCodeService {
         entry_ip: usize,
         arity: u32,
     ) -> bool {
+        self.observe_cold_product_entry(
+            callable,
+            entry_ip,
+            arity,
+            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+        )
+    }
+    #[cfg(feature = "execution-word-jit")]
+    fn observe_cold_product_entry(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) -> bool {
         let BeamSourceIdentity::RawBeam(source) =
             callable.module().module().metadata.source_identity
         else {
@@ -1719,11 +1914,14 @@ impl NativeCodeService {
             + state.cold_entries[start..]
                 .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
         if state.cold_entries[start..end].iter().flatten().any(|row| {
-            matches!(row.policy, ColdEntryPolicy::NoDefinitions) && row.generation.matches(callable)
+            product == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+                && row.product() == product
+                && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+                && row.generation.matches(callable)
         }) {
             return false;
         }
-        let range = cold_entry_range(&state.cold_entries, source, entry_ip, arity);
+        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
         for row in state.cold_entries[range].iter_mut().flatten() {
             if row.generation.matches(callable) {
                 match row.policy {
@@ -1760,9 +1958,12 @@ impl NativeCodeService {
         if live == state.cold_entries.len() {
             return false;
         }
-        let insertion = cold_entry_range(&state.cold_entries, source, entry_ip, arity).end;
+        let insertion =
+            cold_product_range(&state.cold_entries, source, entry_ip, arity, product).end;
         state.cold_entries[insertion..=live].rotate_right(1);
         state.cold_entries[insertion] = Some(ColdEntryObservation {
+            #[cfg(feature = "scoped-term-control-jit")]
+            product,
             generation: callable.observe(),
             source,
             entry_ip,
@@ -1781,6 +1982,23 @@ impl NativeCodeService {
         arity: u32,
         request: &NativeTextRequest,
     ) {
+        self.observe_cold_product_result(
+            callable,
+            entry_ip,
+            arity,
+            request,
+            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+        )
+    }
+    #[cfg(feature = "execution-word-jit")]
+    fn observe_cold_product_result(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        request: &NativeTextRequest,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) {
         let policy = match request {
             NativeTextRequest::Owned => ColdEntryPolicy::InterpreterOnly,
             NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions) => {
@@ -1795,7 +2013,7 @@ impl NativeCodeService {
             return;
         };
         let mut state = lock(&self.inner.state);
-        let range = cold_entry_range(&state.cold_entries, source, entry_ip, arity);
+        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
         if let Some(row) = state.cold_entries[range]
             .iter_mut()
             .flatten()
@@ -1833,7 +2051,7 @@ impl NativeCodeService {
         let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
             return false;
         };
-        if artifact.statepoints.is_none() {
+        if artifact.integer_packet().is_none() {
             return false;
         }
         let Some(text) = artifact.text.as_ref() else {
@@ -1870,8 +2088,20 @@ impl NativeCodeService {
             if state.lifecycle != ServiceLifecycle::Open {
                 return Err(Error::Closed);
             }
+            let index = state.find_entry(source).ok_or(Error::Unavailable)?;
+            let artifact = match &state.entry(index).state {
+                EntryState::Owned { product, .. } => match &product.artifact {
+                    Some(StoredArtifact::Production(artifact)) => Arc::clone(artifact),
+                    _ => return Err(Error::Unavailable),
+                },
+                EntryState::Building { .. } => return Err(Error::Unavailable),
+            };
             for slot in &state.bindings {
                 if let BindingSlot::Owned(binding) = slot
+                    && binding
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|owned| Arc::ptr_eq(owned, &artifact))
                     && binding
                         .admission
                         .as_ref()
@@ -1883,14 +2113,6 @@ impl NativeCodeService {
                     });
                 }
             }
-            let index = state.find_entry(source).ok_or(Error::Unavailable)?;
-            let artifact = match &state.entry(index).state {
-                EntryState::Owned { product, .. } => match &product.artifact {
-                    Some(StoredArtifact::Production(artifact)) => Arc::clone(artifact),
-                    _ => return Err(Error::Unavailable),
-                },
-                EntryState::Building { .. } => return Err(Error::Unavailable),
-            };
             let slot = state
                 .bindings
                 .iter()
@@ -1911,16 +2133,11 @@ impl NativeCodeService {
                 committed: false,
             }
         };
-        let packet = open
-            .artifact
-            .statepoints
+        open.artifact
+            .packet
             .as_ref()
-            .expect("retained original packet");
-        for member in packet.execution() {
-            member
-                .bind(callable.module().module())
-                .map_err(|_| Error::Source)?;
-        }
+            .expect("retained original packet")
+            .bind(callable.module().module())?;
         let reject = |refusal: dreamvm_code_server::NativeGenerationBindingRefusal| {
             drop(refusal.request);
             Error::Generation(refusal.reason)
@@ -2102,50 +2319,34 @@ fn build_product(
                 .map_err(|_| NativeTextTerminal::BackendRejected)?;
             let statepoints = emitted.statepoints;
             let artifact = emitted.artifact;
-            let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
-                .map_err(|_| NativeTextTerminal::BackendRejected)?;
-            if text_artifact_digest(&artifact) != key.digest() {
-                return Err(NativeTextTerminal::BackendRejected);
-            }
-            let actuals = budget_actuals(&artifact);
-            let mut actual = build_actual(actuals)?;
-            let packet_bytes = statepoints
-                .retained_heap_bytes()
-                .and_then(|bytes| bytes.checked_add(size_of::<SelectedArtifactOwner>() as u64))
-                .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
-            let metadata = actual
-                .retained
-                .metadata_bytes()
-                .checked_add(packet_bytes)
-                .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
-            actual.retained = VmNativeTextRetainedActual::new(
-                actual.retained.text_mapped_bytes(),
-                actual.retained.material_mapped_bytes(),
-                metadata,
+            finish_selected_product(
+                &inner,
+                request.source,
+                &key,
+                artifact,
+                SelectedPacket::Integer(statepoints),
             )
-            .map_err(|_| NativeTextTerminal::ActualExceedsDeclaration)?;
-            actual.transient_build_bytes = actual
-                .transient_build_bytes
-                .checked_add(packet_bytes)
-                .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
-            inner.product_accounting.record_creation(actual);
-            let owner = Arc::new(SelectedArtifactOwner {
-                text: Some(artifact),
-                statepoints: Some(statepoints),
-                actual,
-                accounting: inner.product_accounting.clone(),
-                retirement: Mutex::new(None),
-            });
-            Ok((
-                BuildProduct::new(
-                    request.source,
-                    key.digest(),
-                    StoredArtifact::Production(owner),
-                    actual,
-                    inner.product_accounting.clone(),
-                ),
-                false,
-            ))
+        }
+        #[cfg(feature = "scoped-term-control-jit")]
+        WorkerBuild::TermProduction { source, prepared } => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            let key = prepared.key().clone();
+            if key.beam() != source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
+            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
+                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
+            })?;
+            let emitted = prepared
+                .emit(max)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            finish_selected_product(
+                &inner,
+                source,
+                &key,
+                emitted.artifact,
+                SelectedPacket::Term(emitted.packet),
+            )
         }
         #[cfg(test)]
         WorkerBuild::Test(build) => {
@@ -2153,6 +2354,59 @@ fn build_product(
             build.run(_source, inner.product_accounting.clone())
         }
     }
+}
+
+fn finish_selected_product(
+    inner: &Arc<ServiceInner>,
+    source: RawBeamSha256,
+    key: &dreamvm_native_code::PersistentArtifactKey,
+    artifact: crate::StaticModuleArtifact,
+    packet: SelectedPacket,
+) -> Result<(BuildProduct, bool), NativeTextTerminal> {
+    let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
+        .map_err(|_| NativeTextTerminal::BackendRejected)?;
+    if text_artifact_digest(&artifact) != key.digest() {
+        return Err(NativeTextTerminal::BackendRejected);
+    }
+    let actuals = budget_actuals(&artifact);
+    let mut actual = build_actual(actuals)?;
+    let packet_bytes = packet
+        .retained_heap_bytes()
+        .and_then(|bytes| bytes.checked_add(size_of::<SelectedArtifactOwner>() as u64))
+        .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
+    let metadata = actual
+        .retained
+        .metadata_bytes()
+        .checked_add(packet_bytes)
+        .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
+    actual.retained = VmNativeTextRetainedActual::new(
+        actual.retained.text_mapped_bytes(),
+        actual.retained.material_mapped_bytes(),
+        metadata,
+    )
+    .map_err(|_| NativeTextTerminal::ActualExceedsDeclaration)?;
+    actual.transient_build_bytes = actual
+        .transient_build_bytes
+        .checked_add(packet_bytes)
+        .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
+    inner.product_accounting.record_creation(actual);
+    let owner = Arc::new(SelectedArtifactOwner {
+        text: Some(artifact),
+        packet: Some(packet),
+        actual,
+        accounting: inner.product_accounting.clone(),
+        retirement: Mutex::new(None),
+    });
+    Ok((
+        BuildProduct::new(
+            source,
+            key.digest(),
+            StoredArtifact::Production(owner),
+            actual,
+            inner.product_accounting.clone(),
+        ),
+        false,
+    ))
 }
 
 fn build_actual(actual: TextArtifactBudgetActuals) -> Result<BuildActual, NativeTextTerminal> {
@@ -4400,8 +4654,7 @@ mod tests {
                 .artifact
                 .as_ref()
                 .unwrap()
-                .statepoints
-                .as_ref()
+                .integer_packet()
                 .unwrap()
                 .execution()
                 .is_empty()
@@ -4486,8 +4739,7 @@ mod tests {
         assert_eq!(service.snapshot().product_accounting.products_released, 0);
         assert!(
             !retained
-                .statepoints
-                .as_ref()
+                .integer_packet()
                 .expect("original packet remains live")
                 .execution()
                 .is_empty()

@@ -66,6 +66,53 @@ struct Executor {
     service: Weak<NativeCodeService>,
 }
 impl NativeLocalCallEntryProbe for Executor {
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn should_nominate_term_control(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+    ) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        if service.term_entry_ready(callable, entry_ip, arity) {
+            return true;
+        }
+        if !service.observe_cold_product_entry(
+            callable,
+            entry_ip,
+            arity,
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30,
+        ) {
+            return false;
+        }
+        let declaration = service
+            .inner
+            .plan
+            .limits()
+            .artifact()
+            .prebuild_declaration();
+        let request = service.request_term_head(
+            callable.module().module(),
+            entry_ip,
+            arity,
+            bifs,
+            declaration,
+        );
+        let ready = matches!(request, NativeTextRequest::Owned)
+            && service.term_entry_ready(callable, entry_ip, arity);
+        service.observe_cold_product_result(
+            callable,
+            entry_ip,
+            arity,
+            &request,
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30,
+        );
+        drop(request);
+        ready
+    }
     fn should_nominate(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -158,6 +205,22 @@ impl SelectedNativeExecutor for Executor {
         let Some(binding) = binding else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
+        #[cfg(feature = "scoped-term-control-jit")]
+        if binding
+            .binding
+            .artifact
+            .as_ref()
+            .is_some_and(|artifact| artifact.term_packet().is_some())
+        {
+            return run_term(
+                lease,
+                Box::new(TermContinuation {
+                    request,
+                    binding,
+                    retired_output: None,
+                }),
+            );
+        }
         let Some(scratch) = Scratch::new(&binding) else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
@@ -249,7 +312,7 @@ fn run<'store>(
         .binding
         .artifact
         .as_ref()
-        .and_then(|artifact| artifact.statepoints.as_ref())
+        .and_then(|artifact| artifact.integer_packet())
         .is_some_and(|packet| packet.has_external_calls());
     if external_calls && continuation.external.is_none() {
         let Ok(prepared) = lease.prepare_external_caller(&continuation.request) else {
@@ -304,7 +367,7 @@ struct Scratch {
 }
 impl Scratch {
     fn new(binding: &CodeBindingLease) -> Option<Self> {
-        let packet = binding.binding.artifact.as_ref()?.statepoints.as_ref()?;
+        let packet = binding.binding.artifact.as_ref()?.integer_packet()?;
         // This initial admission is a bounded capacity, not a claimed peak or
         // a semantic recursion limit. A full bank deopts before its next push.
         let capacity = usize::try_from(packet.maximum_parent_records())
@@ -370,7 +433,7 @@ fn execute(
         return Ok(NativeExit::Bytecode);
     }
     let artifact = binding.binding.artifact.as_ref().ok_or(())?;
-    let packet = artifact.statepoints.as_ref().ok_or(())?;
+    let packet = artifact.integer_packet().ok_or(())?;
     let module = request.callable().module().module();
     let Some(head) = module.functions.iter().find(|function| {
         module.label_offsets.get(&function.entry) == Some(&request.entry_ip())
@@ -632,5 +695,175 @@ pub(super) mod observation {
             *count += 1;
         }
         WATCH.set(watch);
+    }
+}
+
+#[cfg(feature = "scoped-term-control-jit")]
+struct TermContinuation {
+    request: NativeLocalCallEntryRequest,
+    binding: CodeBindingLease,
+    retired_output: Option<dreamvm_interp::NativeTermControlResult>,
+}
+#[cfg(feature = "scoped-term-control-jit")]
+impl SelectedNativeContinuation for TermContinuation {
+    fn invocation(&self) -> &NativeLocalCallEntryRequest {
+        &self.request
+    }
+    fn resume_in_scope(
+        mut self: Box<Self>,
+        mut scope: SelectedNativeRunScope<'_, '_>,
+    ) -> SelectedNativeScopedRunResult {
+        let result = {
+            let Some(artifact) = self.binding.binding.artifact.as_ref() else {
+                return SelectedNativeScopedRunResult::new(
+                    SelectedNativeOutcome::ProtocolFailure,
+                    Some(self),
+                );
+            };
+            let Some(packet) = artifact.term_packet() else {
+                return SelectedNativeScopedRunResult::new(
+                    SelectedNativeOutcome::ProtocolFailure,
+                    Some(self),
+                );
+            };
+            scope.with_native_term_control_entry(&self.request, packet, |scope| {
+                execute_term(
+                    artifact,
+                    packet,
+                    scope,
+                    self.request
+                        .callable()
+                        .module()
+                        .module()
+                        .metadata
+                        .source_identity,
+                )
+            })
+        };
+        let (outcome, retained, retired) = finish_term_invocation(result);
+        self.retired_output = retired;
+        if retained {
+            SelectedNativeScopedRunResult::new(SelectedNativeOutcome::Yield(self), None)
+        } else {
+            SelectedNativeScopedRunResult::new(outcome, Some(self))
+        }
+    }
+    fn resume<'store>(
+        self: Box<Self>,
+        lease: SelectedNativeRunLease<'store>,
+    ) -> SelectedNativeRunResult<'store> {
+        run_term(lease, self)
+    }
+}
+#[cfg(feature = "scoped-term-control-jit")]
+fn run_term<'store>(
+    mut lease: SelectedNativeRunLease<'store>,
+    mut continuation: Box<TermContinuation>,
+) -> SelectedNativeRunResult<'store> {
+    let result = {
+        let Some(artifact) = continuation.binding.binding.artifact.as_ref() else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ProtocolFailure);
+        };
+        let Some(packet) = artifact.term_packet() else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ProtocolFailure);
+        };
+        lease.with_native_term_control_entry(&continuation.request, packet, |scope| {
+            execute_term(
+                artifact,
+                packet,
+                scope,
+                continuation
+                    .request
+                    .callable()
+                    .module()
+                    .module()
+                    .metadata
+                    .source_identity,
+            )
+        })
+    };
+    let (outcome, retained, retired) = finish_term_invocation(result);
+    continuation.retired_output = retired;
+    let outcome = if retained {
+        SelectedNativeOutcome::Yield(continuation)
+    } else {
+        drop(continuation);
+        outcome
+    };
+    SelectedNativeRunResult::new(lease, outcome)
+}
+#[cfg(feature = "scoped-term-control-jit")]
+fn execute_term<'services, 'scope, 'loan, 'heap, 'plan>(
+    artifact: &SelectedArtifactOwner,
+    packet: &'plan dreamvm_native_statepoint::TermControlPlan,
+    scope: &mut dreamvm_interp::NativeTermControlInvocationScope<
+        'services,
+        'scope,
+        'loan,
+        'heap,
+        'plan,
+        dreamvm_interp::LatencyPolicy,
+    >,
+    source: BeamSourceIdentity,
+) -> crate::execution_word_lowering::term_invocation::TermInvocationResult {
+    let identity = dreamvm_native_code::NativeFunctionIdentity::new(
+        packet.execution().source.entry.0,
+        dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
+    );
+    let entry = artifact
+        .text
+        .as_ref()
+        .and_then(|text| text.term_entry_bytes(identity))
+        .unwrap_or(&[]);
+    #[cfg(test)]
+    let resumed = scope.source_ordinal() != Some(packet.entry());
+    let result = crate::execution_word_lowering::term_invocation::invoke(entry, packet, scope);
+    #[cfg(test)]
+    observation::record(source, resumed, result.status);
+    #[cfg(not(test))]
+    let _ = source;
+    result
+}
+#[cfg(feature = "scoped-term-control-jit")]
+fn finish_term_invocation(
+    result: Result<
+        crate::execution_word_lowering::term_invocation::TermInvocationResult,
+        dreamvm_sched::SelectedNativeLoanRefusal,
+    >,
+) -> (
+    SelectedNativeOutcome,
+    bool,
+    Option<dreamvm_interp::NativeTermControlResult>,
+) {
+    use dreamvm_interp::NativeTermControlResult as Result;
+    let Ok(result) = result else {
+        return (SelectedNativeOutcome::ContinueBytecode, false, None);
+    };
+    let (output, panic) = result
+        .output
+        .map_or((None, None), |escape| escape.into_parts());
+    if let Some(payload) = panic {
+        return (
+            SelectedNativeOutcome::FrameworkPanic {
+                payload,
+                displaced: output,
+            },
+            false,
+            None,
+        );
+    }
+    match (result.status, output) {
+        (0, Some(Result::Return(request))) => (SelectedNativeOutcome::Return(request), false, None),
+        (1 | 2, Some(Result::Pending(error))) => {
+            (SelectedNativeOutcome::Pending(error), false, None)
+        }
+        (5, Some(Result::BudgetBeforeInstruction)) => {
+            (SelectedNativeOutcome::ContinueBytecode, true, None)
+        }
+        (6, Some(Result::EpochBeforeInstruction))
+        | (4, Some(Result::BeforeInstructionDeopt))
+        | (1, Some(Result::HeapCheckPending))
+        | (7, None) => (SelectedNativeOutcome::ContinueBytecode, false, None),
+        (_, original) => (SelectedNativeOutcome::ProtocolFailure, false, original),
     }
 }

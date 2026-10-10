@@ -66,6 +66,8 @@ default = ["execution-word-jit"]
 # ADR 0053: private generated invocation under the actual resident lease.
 # Default-candidate qualification remains pending under the owning ADR.
 execution-word-jit = []
+# Governed scoped term invocation remains independently default off.
+scoped-term-control-jit = ["execution-word-jit", "dreamvm-interp/scoped-term-control-jit"]
 
 # Retained feature forwarding for object inspection consumers. The interpreter
 # feature supplies no generated execution entry; safe lowering is the default.
