@@ -424,3 +424,53 @@ accepted.
 The executable SHA-256 is
 `24884c09b386c3129129334cb84192dd307c0e8b3c645f7559b43871ab9da379`.
 Raw commands and samples remain outside Git under `hotness-cut` names.
+
+## Ordinary detach and current external-call admission
+
+New send sessions advance in their original running root scope without an
+initial zero-work retry. The bounded detach path retains its discovered graph
+when no hybrid maps require replacement, matching the existing synchronous
+path and avoiding a second graph walk and unused scratch allocation.
+Focused detach, fault, collection and shared-hybrid laws pass.
+
+Current external and generic apply targets retain original CodeServer callable
+admission. Reconstructing an Activated owner prevents their selected native
+nomination. The real generic apply caller now reaches native yield; an actual
+major collection precedes resume and preserves its ordinary heap-backed
+ancestor arguments for the second apply. Native/apply laws and selected send,
+external-call and live-frame purge oracles pass. These changes are measured
+together; no independent detach or scheduling gain is claimed.
+
+| Command time | Previous selected candidate | Integrated candidate | Pre-arc | OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ring, processes 1000, hops 100000 | 3.119 s | 2.638 s | 0.160 s | 0.111 s | 0.160 s |
+| Gen_server, requests 10000 | 1.857 s | 3.998 s | 0.204 s | 0.098 s | 0.204 s |
+
+Three interleaved rounds return matching answers. Ring candidate samples are
+2.625, 2.638 and 2.638 seconds; preceding selected samples are 3.092, 3.119
+and 3.124 seconds. Gen_server candidate samples are 3.988, 3.998 and 4.007
+seconds; preceding selected samples are 1.843, 1.857 and 1.863 seconds.
+Ring improves about 15%, but gen_server regresses 2.15-fold. Neither meets
+its recovery ceiling, and the regression prevents candidate acceptance.
+
+Fib 35 samples are 0.279, 0.283 and 0.294 seconds versus pre-arc and OTP
+medians of 0.096 and 0.138 seconds. The preceding selected candidate is not
+interleaved for this row. Startup candidate samples of 0.140, 0.187 and
+0.195 seconds have a large minimum-to-median spread; the OTP samples also
+vary (0.086, 0.097 and 0.120 seconds). They do not qualify a new startup
+comparison. Full recovery and default activation remain open.
+
+A fresh gen_server user-cycle profile records 831 samples with none lost.
+Allocation-origin admission/removal, allocation/deallocation, hash-map
+insertion and hashing account for much of the sampled cost. Compiler SCC
+preparation and native request submission are visible. Newly admitted
+external calls expose repeated canonical preparation after the saturated
+cold-call threshold. Restoring the historical compile-once treatment of
+unsupported heads is the next bounded investigation, while transient resource
+refusals must remain retryable. This profile guides the cut and makes no
+independent allocation or helper performance claim.
+
+The executable SHA-256 is
+`6aa7da9b893ca827e589377c985bea26e0a59301c6a7991c4181065e2a696ec2`.
+Raw commands, samples and profile remain outside Git under `send-detach-cut`
+names.

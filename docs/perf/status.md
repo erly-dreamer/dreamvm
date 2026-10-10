@@ -11,9 +11,14 @@ boot-driver path. Qualifying ABI fingerprints only after successful lowering
 and restoring the historical cold-call threshold reduce matched fib 35 time
 from 1.245 to 0.255 seconds, still 1.85 times above the 0.138-second recovery
 ceiling. Startup falls to 0.141 seconds, above its 0.121-second ceiling.
-Actual native execution, yield/resume, deoptimization, reload, purge and trace
-interruption checks pass. Selected ring is near its
-paired interpreter baseline; gen_server still regresses. Neither meets its
+Actual native execution, yield/resume, deoptimization, reload, purge, trace
+interruption and collection with ordinary ancestor roots pass. An integrated
+send and external-call cut lowers matched ring time from 3.119 to 2.638
+seconds, but regresses gen_server from 1.857 to 3.998 seconds. Newly admitted
+external calls expose repeated unsupported native preparation; the profile
+shows allocation and hash work alongside compiler SCC preparation. The
+current fib command takes 0.283 seconds. Its startup samples are noisy and
+do not qualify a new startup result. Neither message row meets its
 recovery ceiling. These results do not accept recovery or default JIT
 activation. The [current evidence](runs/c1-c3-current-runtime-2026-10-09.md)
 retains the matched comparison and qualification.
