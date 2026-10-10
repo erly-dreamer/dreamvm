@@ -1109,3 +1109,16 @@ Measure the actual active receive window while retaining its original bounds;
 keep cold socket setup CPU cost visible as a separate performance owner.
 External records are `ssl-close-recv-quiet-rerun.log` and
 `tcp-active-stage-diagnostic.log`. Temporary fixture substitution is restored.
+
+The corrected real TCP fixture starts the peer's unchanged 800 ms delay after
+active-once is armed and returns monotonic milliseconds around only the
+active receive. DREAM reports 803 ms against pinned OTP's 801 ms; whole DREAM
+execution remains 17.146 seconds. The original 700 to 3,500 ms wake band,
+4-second receive and independent 20-second whole-test cap are unchanged.
+This closes the timing assertion's setup attribution defect, not the cold
+socket setup performance gap. The existing parser cursor law also passes
+after reserving the additional descriptor consumed by its added fitting step;
+the other affected cursor, bitfield, refusal, fault and native exit checks pass.
+External records are `tcp-active-receive-window-dream.log`,
+`tcp-active-receive-window-otp.log`, `parser-cold-layout-focused-corrected.log`
+and `parser-source-join-reserve-corrected.log`.
