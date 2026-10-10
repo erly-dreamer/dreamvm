@@ -1676,6 +1676,32 @@ pub(crate) enum ResidentBodyOwnerRestoreError {
     Holder(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection),
 }
 
+#[cfg(all(test, feature = "beam"))]
+impl<InventoryError: core::fmt::Debug> core::fmt::Debug
+    for ResidentBodyOwnerPreparationRefusal<InventoryError>
+{
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Seat(reason) => formatter.debug_tuple("Seat").field(reason).finish(),
+            Self::Task(reason) => formatter.debug_tuple("Task").field(reason).finish(),
+            Self::Heap(reason) => formatter.debug_tuple("Heap").field(reason).finish(),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+impl core::fmt::Debug for ResidentBodyOwnerRestoreError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Allocation => formatter.write_str("Allocation"),
+            Self::Seat(reason) => formatter.debug_tuple("Seat").field(reason).finish(),
+            Self::Heap(reason) => formatter.debug_tuple("Heap").field(reason).finish(),
+            Self::Task(reason) => formatter.debug_tuple("Task").field(reason).finish(),
+            Self::Holder(reason) => formatter.debug_tuple("Holder").field(reason).finish(),
+        }
+    }
+}
+
 // Even an unexpected exact-join undo refusal retains the original receipt,
 // heap and all holders. It offers no execution or collection projection.
 #[cfg(feature = "beam")]

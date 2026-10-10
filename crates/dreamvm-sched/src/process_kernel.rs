@@ -16336,6 +16336,18 @@ pub(crate) enum BeamOwnerTransferInventoryRefusal {
     Inventory(crate::root_inventory::RootInventoryAdmissionError),
 }
 
+#[cfg(all(test, feature = "beam"))]
+impl core::fmt::Debug for BeamOwnerTransferInventoryRefusal {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NativeOwner(reason) => {
+                formatter.debug_tuple("NativeOwner").field(reason).finish()
+            }
+            Self::Inventory(reason) => formatter.debug_tuple("Inventory").field(reason).finish(),
+        }
+    }
+}
+
 /// Admit the original stopped BEAM owner through its ordinary root inventory.
 /// The Store supplies the exact withdrawn-body proof; this module supplies the
 /// actual State and native-owner absence. No flight exposes a root visitor.
@@ -96149,7 +96161,7 @@ mod tests {
             let storage = kernel
                 .residents
                 .prepare_migration_body_owner_storage(&route, kernel.state.term_domain_lease())
-                .unwrap_or_else(|_| panic!("source preadmission"));
+                .unwrap_or_else(|error| panic!("source preadmission: {error:?}"));
             let fence = route
                 .open_arrival_ingress()
                 .unwrap()
@@ -96178,7 +96190,7 @@ mod tests {
                         )
                     },
                 )
-                .unwrap_or_else(|_| panic!("canonical whole inventory"));
+                .unwrap_or_else(|(error, _, _)| panic!("canonical whole inventory: {error:?}"));
             let migration = directory
                 .begin_owner_migration(route, 1, fence)
                 .unwrap_or_else(|_| panic!("exact original ingress fence"));
@@ -96224,7 +96236,9 @@ mod tests {
                     ));
                     let flight = custody
                         .into_original_transfer(&target_lease)
-                        .unwrap_or_else(|_| panic!("restore refusal retains original custody"));
+                        .unwrap_or_else(|(error, _)| {
+                            panic!("restore refusal retains original custody: {error:?}")
+                        });
                     drop(seat);
                     drop(activation);
                     result_tx
@@ -96234,7 +96248,7 @@ mod tests {
                 }
                 let body = flight
                     .restore_owner_transfer(&target_lease, &mut seat, &origin)
-                    .unwrap_or_else(|_| panic!("all target holders admitted"));
+                    .unwrap_or_else(|(error, _)| panic!("all target holders admitted: {error:?}"));
                 let ack = seat
                     .publish(body, activation)
                     .unwrap_or_else(|_| panic!("actual target body installation"));
@@ -96280,7 +96294,9 @@ mod tests {
                     let restoration = migration.prepare_source_restoration().unwrap();
                     let body = flight
                         .restore_owner_transfer_to_source(kernel.state.term_domain_lease(), inverse)
-                        .unwrap_or_else(|_| panic!("original source inverse needs no allocation"));
+                        .unwrap_or_else(|(error, _, _)| {
+                            panic!("original source inverse needs no allocation: {error:?}")
+                        });
                     kernel
                         .residents
                         .restore_migration(source, body, &restoration)
