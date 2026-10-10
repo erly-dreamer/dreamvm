@@ -96039,6 +96039,7 @@ mod tests {
                 .with_active_beam(|scope| {
                     let (task, _, _, resident) = scope.into_parts();
                     let ip = task.interp.ip;
+                    task.pending_resident_materialization.try_admit().unwrap();
                     if retained_kind == 0 {
                         let terminal = prepare_active_resident_terminal(
                             &resident,
