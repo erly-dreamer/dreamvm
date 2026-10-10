@@ -3914,25 +3914,28 @@ mod tests {
             .admit_current_module(module.module_name())
             .expect("original callable");
         let entry = module
-            .resolve_function(&erly_symbols::Atom::known("call_local_fun"), 1)
-            .expect("unsupported multiply entry");
+            .resolve_function(&erly_symbols::Atom::known("compose"), 2)
+            .expect("unsupported dynamic fun entry");
         for _ in 0..7 {
-            assert!(!service.observe_cold_integer_entry(&callable, entry, 1));
+            assert!(!service.observe_cold_integer_entry(&callable, entry, 2));
         }
-        assert!(service.observe_cold_integer_entry(&callable, entry, 1));
+        assert!(service.observe_cold_integer_entry(&callable, entry, 2));
+        // The module has supported scalar heads, but dynamic fun dispatch remains
+        // interpreted. Module preparation must not repeatedly retry this head.
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        assert!(!service.integer_entry_ready(&callable, entry, 2));
         let request = service.request_module(&module, &bifs, declaration(plan.limits()));
-        assert!(matches!(
-            request,
-            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
-        ));
-        service.observe_cold_request_result(&callable, entry, 1, &request);
+        assert!(matches!(request, NativeTextRequest::Owned));
+        service.observe_cold_request_result(&callable, entry, 2, &request);
         for _ in 0..16 {
-            assert!(!service.observe_cold_integer_entry(&callable, entry, 1));
+            assert!(!service.observe_cold_integer_entry(&callable, entry, 2));
         }
         let transient = NativeTextRequest::Bypass(NativeTextTerminal::WorkerUnavailable);
-        service.observe_cold_request_result(&callable, entry, 1, &transient);
+        service.observe_cold_request_result(&callable, entry, 2, &transient);
         assert!(
-            !service.observe_cold_integer_entry(&callable, entry, 1),
+            !service.observe_cold_integer_entry(&callable, entry, 2),
             "a delayed transient result cannot erase definite unsupported observation"
         );
         publish_real_binding_module(&mut harness, Arc::clone(&module));
@@ -3941,13 +3944,13 @@ mod tests {
             .admit_current_module(module.module_name())
             .expect("fresh exact generation");
         for _ in 0..7 {
-            assert!(!service.observe_cold_integer_entry(&replacement, entry, 1));
+            assert!(!service.observe_cold_integer_entry(&replacement, entry, 2));
         }
-        assert!(service.observe_cold_integer_entry(&replacement, entry, 1));
+        assert!(service.observe_cold_integer_entry(&replacement, entry, 2));
         // Unit-level typed transient outcome, independent of actual allocation pressure.
         let transient = NativeTextRequest::Bypass(NativeTextTerminal::WorkerUnavailable);
-        service.observe_cold_request_result(&replacement, entry, 1, &transient);
-        assert!(service.observe_cold_integer_entry(&replacement, entry, 1));
+        service.observe_cold_request_result(&replacement, entry, 2, &transient);
+        assert!(service.observe_cold_integer_entry(&replacement, entry, 2));
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
