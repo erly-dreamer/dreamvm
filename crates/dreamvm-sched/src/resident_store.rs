@@ -2642,40 +2642,67 @@ impl PreparedMigrationResidentSeat<'_> {
         })
     }
 
-    /// Seat the original body behind its arrival gate, then publish its route.
-    /// Queue and pending discovery remain withheld until restamp succeeds.
+    /// Restore and install through the same original target seat and route guard.
+    ///
+    /// All refusals precede successful whole restoration. Rebound tickets never
+    /// escape beside a borrowed seat which a later retry could replace.
     #[allow(
         clippy::result_large_err,
-        reason = "refusal retains original target seat, body and route guard"
+        reason = "refusal retains the complete inert flight and original uncommitted route guard"
     )]
-    pub(crate) fn install<'route>(
-        self,
-        body: ResidentBodyOwner,
+    pub(crate) fn restore_and_install<'route>(
+        mut self,
+        flight: ResidentBodyOwnerTransfer,
+        lease: &dreamvm_term::SchedulerTermLease,
+        origin: &ResidentMigrationPendingOrigin,
         activation: dreamvm_process::PreparedPidMigrationActivation<'route>,
     ) -> Result<
         ResidentMigrationArrivalInstallation,
         (
-            ResidentSeatError,
-            Self,
-            ResidentBodyOwner,
+            ResidentBodyOwnerRestoreError,
+            ResidentBodyOwnerRefusedCustody,
             dreamvm_process::PreparedPidMigrationActivation<'route>,
         ),
     > {
-        if !activation.matches_destination_seat(
-            &self.seat.store.directory,
-            &body.process.pid,
-            self.seat.address.directory,
-            self.seat.address.route.expect("movement has a route epoch"),
-            self.seat.store.home,
-        ) || !body.execution.attachments_match(
-            &self.seat.store.identity_domain,
-            &self.pid,
-            self.seat.address.directory,
-        ) || body.process.scheduler_binding().is_some()
-            || !body.execution.is_migratable_beam()
+        let task_matches = match &flight.task {
+            ResidentBodyExecutionTransfer::ActiveTask(task) => {
+                task.matches_resident_pid(flight.metadata.process.pid())
+            }
+            ResidentBodyExecutionTransfer::PendingBeam(..) => true,
+        };
+        if self.pid != *flight.metadata.process.pid()
+            || !activation.matches_destination_seat(
+                &self.seat.store.directory,
+                flight.metadata.process.pid(),
+                self.seat.address.directory,
+                self.seat.address.route.expect("movement has a route epoch"),
+                self.seat.store.home,
+            )
+            || flight.metadata.process.scheduler_binding().is_some()
+            || !task_matches
         {
-            return Err((ResidentSeatError::AdmissionMismatch, self, body, activation));
+            return Err((
+                ResidentBodyOwnerRestoreError::Seat(ResidentSeatError::AdmissionMismatch),
+                ResidentBodyOwnerRefusedCustody::Transfer(flight),
+                activation,
+            ));
         }
+        let body = match flight.restore_owner_transfer(lease, &mut self, origin) {
+            Ok(body) => body,
+            Err((error, original)) => return Err((error, original, activation)),
+        };
+        // The complete restore preserves Process identity and binding, and its
+        // execution enum restores only the original active Task or pending
+        // BEAM plan. Both variants have no external attachment. This same
+        // activation remains pinned until the original seat installs below.
+        Ok(self.install_restored(body, activation))
+    }
+
+    fn install_restored(
+        self,
+        body: ResidentBodyOwner,
+        activation: dreamvm_process::PreparedPidMigrationActivation<'_>,
+    ) -> ResidentMigrationArrivalInstallation {
         let directory = Arc::clone(&self.seat.store.directory);
         let home = self.seat.store.home;
         let address = self.seat.address;
@@ -2683,14 +2710,14 @@ impl PreparedMigrationResidentSeat<'_> {
         let pid = self.pid;
         self.seat.publish_migration_gated(body);
         activation.publish();
-        Ok(ResidentMigrationArrivalInstallation {
+        ResidentMigrationArrivalInstallation {
             directory,
             pid,
             home,
             address,
             membership,
             _thread_bound: PhantomData,
-        })
+        }
     }
 
     #[cfg(test)]

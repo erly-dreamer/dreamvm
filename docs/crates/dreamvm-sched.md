@@ -5898,6 +5898,12 @@ queue gap can evolve with neighboring residents without admitting an Action.
 The current queue plan is qualified before restamping, and no fallible step
 follows release. The body and all roots remain in the original canonical Store
 slot throughout this boundary; the gate carries no execution authority.
+The target seat owns complete flight prevalidation, original whole restoration
+and its infallible installation tail as one operation. The same route guard
+and prepared target address remain borrowed until installation. Successful
+restoration can therefore never return rebound pending tickets alongside a
+seat that a later retry might replace. Refusal retains inert flight custody
+and the uncommitted route guard before installation.
 
 The Store owns one boxed resident body with one optional complete payload.
 Ordinary seating allocates that box once. Whole owner withdrawal takes the
