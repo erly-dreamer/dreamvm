@@ -1449,3 +1449,51 @@ Increasing stack capture again is not a justified next step; remaining
 boundary attribution needs a working unwind method. The raw record is
 `native-entry-preflight-gen-server-wide-stack.data` and its report and log
 remain outside Git.
+
+
+## Lexical identity descriptor sources
+
+The normal default release reuses the owner lender's immutable B5 source for
+PID and reference descriptor projection. Exact descriptor validation remains;
+standalone views retain their original full-source refusal order. Its SHA-256
+is `996d34dccb58a8f78f0455ce774cd502036ed3a37dfb01752a67aadc0dba6a60`.
+Existing affected identity, relocation, resource and publication laws pass.
+The updated cold native-admission law also passes using the real unsupported
+dynamic fun head in a partially supported fixture module. Offline assembled
+Phoenix lock validation passes after adding the scheduler's triomphe edge.
+
+The existing CPU-2 interleaved commands compare this ordinary release against
+the frozen early-argument-admission release and both qualified references.
+The host has no Cargo, rustc or nextest process during measurement. No PGO or
+RUSTFLAGS applies. All answers match.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 2,039 | 2,066 | 161 | 111 |
+| Gen_server | 1,379 | 1,419 | 204 | 97 |
+| Fib 35 | 243 | 242 | 96 | 138 |
+| Parser, one pass | 1,442 | 1,442 | 217 | 90 |
+
+Current/preceding samples are ring 2,006/2,039/2,254 versus
+2,056/2,066/2,127 ms, gen_server 1,372/1,379/1,386 versus
+1,383/1,419/1,442 ms, fib 236/243/245 versus 238/242/245 ms, and parser
+1,438/1,442/1,454 versus 1,437/1,442/1,442 ms. Ring and gen_server medians
+fall by 1.31 and 2.82 percent, but their samples overlap. Parser and fib
+establish no gain. No recovery row qualifies; the one-pass diagnostic still
+does not accept the maintained full parser workload.
+
+The preceding integrated workspace nextest completes without fail-fast:
+8,879 pass, seven fail and seven time out, with 107 skipped. The native
+cold-admission failure is the stale unsupported-multiply premise corrected
+above. The remaining failures cover binary/unicode and calendar escripts,
+protocol consolidation, IEx completion, flat-body memory, ETS, filename,
+address parsing, Mnesia, xmerl and TLS socket-close receive. Empty child
+output and deadlines do not prove one shared runtime cause or justify
+loosening limits. Diagnose affected paths before another integrated sweep.
+
+Raw records are `identity-projection-source-identity.txt`,
+`identity-projection-default-release-build.log`,
+`identity-projection-focused.log`, `cold-unsupported-head-corrected.log`,
+`phoenix-locks-corrected-check.log`, `{ring,gen_server,fib}-identity-projection.log`,
+`parser-one-pass-identity-projection.log`, and
+`structural-corrected-workspace-nextest.log`. They remain outside Git.

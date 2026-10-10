@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.239 s | 0.138 s | 1.73 |
+| Fib 35 | 0.243 s | 0.138 s | 1.76 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 2.089 s | 0.158 s | 13.22 |
-| Gen_server | 1.402 s | 0.205 s | 6.84 |
+| Ring | 2.039 s | 0.158 s | 12.91 |
+| Gen_server | 1.379 s | 0.205 s | 6.73 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -198,7 +198,8 @@ checked selected descriptor, while retaining standalone refusal order and
 the original identity lifecycle consumers. This is an implementation cost,
 not required by receiver-owned graph copying. Existing affected identity,
 relocation, resource and publication laws pass. Workload measurement remains
-pending; no performance gain is claimed.
+complete. Matched quiet-host samples overlap for ring and gen_server; parser
+and fib establish no gain. No recovery row qualifies.
 
 The maintained mutual-recursion and tail-chain fixtures already execute
 complete fused native regions. Retained resume performs no compilation.
