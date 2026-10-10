@@ -1941,3 +1941,36 @@ active-writable alias constraints.
 It does not establish that all sampled replacements fit those writers or that
 removing this work alone closes the application gap. Raw profiles and reports
 use `structural-current-macro-` under the existing external scratch directory.
+
+## Complete borrowed Dispatcher send comparison
+
+The ordinary release now includes the complete direct-PID Opcode send consumer,
+retaining the original Dispatcher and process heap lender through the original
+owner-local publication transaction. The existing affected real-BEAM send, GC,
+root and retry batch passes, as do strict process, interpreter and scheduler
+library lints. The separately frozen non-tail `send/3` extension is absent.
+
+The existing CPU-2 interleaved sampler runs three rounds against the adjacent
+integrated front/physical-owner release, reconstructed pre-arc default and
+pinned OTP. No build or profiler runs concurrently; host samples remain at
+least 96 percent idle. Every command returns the same expected answer.
+
+| Command | Borrowed send ms | Adjacent control ms | Pre-arc ms | OTP ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring, 1,000 processes and 100,000 hops | 1,260 | 1,664 | 159 | 112 |
+| Gen_server, 10,000 calls | 1,366 | 1,347 | 206 | 100 |
+
+Ring samples are 1,246/1,260/1,374 milliseconds versus
+1,653/1,664/1,682 milliseconds. Its median improves by 24.28 percent, while
+remaining 7.88 times the qualified recovery ceiling. Gen_server samples are
+1,352/1,366/1,366 milliseconds versus 1,341/1,347/1,351 milliseconds; this
+establishes no benefit and a 1.41 percent increase. Its finite-timeout request
+and alias reply remain outside the exercised borrowed consumer. No recovery
+row meets its ceiling, and these observations do not isolate required graph
+copying from all remaining publication work.
+
+The frozen executable has SHA-256
+`53e9708eb86add229fd223c832d7f17594ae836eee2e2a604f9cc229ba5801e0`.
+It uses the ordinary release profile without PGO or extra compiler flags.
+External source, build, command and host records use
+`borrowed-dispatcher-send-` under the existing scratch directory.

@@ -18,8 +18,8 @@ The latest qualified command-time observations are:
 | Fib 35 | 0.254 s | 0.139 s | 1.83 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 1.677 s | 0.160 s | 10.48 |
-| Gen_server | 1.347 s | 0.211 s | 6.38 |
+| Ring | 1.260 s | 0.160 s | 7.88 |
+| Gen_server | 1.366 s | 0.211 s | 6.47 |
 | Mix app rebuild | 66.619 s | 4.539 s | 14.68 |
 | Mix no-op | 6.169 s | 1.078 s | 5.72 |
 
@@ -75,6 +75,15 @@ Correctness checks and structural deletion do not substitute for demonstrated
 recovery. The wider maintained basket below still needs current qualification.
 
 ## Structural recovery assessment
+
+The complete borrowed Dispatcher PID-send consumer improves the existing ring
+command from 1.664 to 1.260 seconds against its adjacent frozen control, or
+24.28 percent. The affected real-BEAM send, root, GC and retry checks and strict
+owning-library lints pass. Gen_server establishes no gain and rises from 1.347
+to 1.366 seconds; its maintained request and alias reply do not qualify for this
+opcode-only consumer. The improvement supports execution continuity as one
+substantial cost, but ring remains 7.88 times its recovery ceiling. It neither
+explains the application gap nor settles the required copying model.
 
 The next implementation choice depends on three unresolved design questions,
 in priority order:
