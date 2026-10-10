@@ -116,7 +116,12 @@ ADR 0054 selects the next coverage boundary, coupling generated tuple/type
 control to canonical map operations under the original lender. The
 [scoped term-control proposal](../design/native/scoped-term-control-proposal.md)
 specifies the operation and suspension boundary; actual invocation and
-performance qualification remain required.
+performance qualification remain required for promotion. The combined real
+fixture now qualifies actual invocation and original Pending completion, but
+the same-source release counterfactual substantially regresses compiler work
+and gen_server. Keep the owning feature default off. Resume with attribution
+of actual coverage, admission, helper work and native-to-Task escape before
+extending the product; passing structural checks does not establish a win.
 
 The complete v0.8 baseline exposes order-of-magnitude gaps in Phoenix scheduler
 saturation, socket-list construction, process and message protocols,

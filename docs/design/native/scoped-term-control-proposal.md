@@ -1,6 +1,7 @@
 # Scoped native term-control regions
 
-Status: Selected contract under ADR 0054; invocation and acceptance pending.
+Status: Selected contract under ADR 0054; actual combined-fixture invocation
+qualified, production promotion pending.
 Documentation effect: maintainer execution and reconstruction contract.
 
 ## Region boundary

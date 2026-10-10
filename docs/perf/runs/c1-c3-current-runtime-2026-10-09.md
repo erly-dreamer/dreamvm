@@ -2519,3 +2519,74 @@ alias, cycle, hashing and collection laws pass, as does strict all-target
 term clippy. External records use `scoped-hybrid-child-`. This is a qualified
 source cut without a measured performance claim; the frozen timing table
 remains unchanged until a meaningful integrated execution candidate is ready.
+
+## Scoped term-control release counterfactual
+
+One frozen source produces an ordinary release and a second release with only
+`dreamvm-jit-cranelift/scoped-term-control-jit` enabled directly. Neither build
+uses diagnostic flags or PGO. CPU 2 and the existing unchanged workloads are
+retained. No build runs during measurement. Recorded host samples have at
+least 96 percent idle time.
+
+The existing command runner interleaves three rounds across the feature
+candidate, same-source default, reconstructed pre-arc DREAM and pinned OTP
+29.0.5. Every command finishes successfully; the printed result checks agree.
+
+| Command | Ordinary default ms | Term candidate ms | Pre-arc ms | OTP ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 223 | 220 | 99 | 139 |
+| Mutual recursion | 153 | 154 | 67 | 101 |
+| Tail chain | 241 | 247 | 157 | 191 |
+| Ring | 1005 | 1007 | 160 | 110 |
+| Gen_server | 1271 | 1622 | 204 | 99 |
+
+Fib has startup outliers in both products; the small command differences do
+not establish useful gains. Gen_server regresses by 27.62 percent.
+
+Each product separately runs the existing paired Mix sampler for three rounds,
+interleaved with pinned OTP and one scheduler. The two DREAM campaigns are
+serialized, rather than interleaved with one another. Every rebuild reproduces
+the reference artifact set; every no-op compiles no source and preserves its
+preceding manifest. They remain fresh-VM measurements, with no boot subtraction.
+
+| Mix command | Ordinary default s | Term candidate s | Adjacent OTP default/candidate s |
+| --- | ---: | ---: | ---: |
+| App rebuild | 43.246 | 120.848 | 0.358 / 0.355 |
+| No-op | 4.807 | 7.609 | 0.227 / 0.227 |
+
+Ordinary rebuild samples are 43.290/43.246/43.098 seconds; term samples are
+120.848/120.713/121.026. Ordinary no-op samples are 4.846/4.807/4.802;
+term samples are 7.609/7.615/7.597. The large losses are not accompanied by a
+comparable OTP change. The term candidate is 2.79 times slower on rebuild and
+1.58 times slower on no-op. It does not meet ADR 0009's promotion requirement.
+No maintained recovery row meets its historical or OTP ceiling.
+
+### Qualification and restart boundary
+
+The current candidate admits multiple exact term heads within the original
+native service, seals its authenticated plan/layout in the retained executable
+owner, and rejoins original Task settlement without replaying the escaped
+operation. Completed native paid control retires by exact execution owner and
+IP; same-site retries retain custody. Existing scheduled native tests and the
+real multi-head law pass together, including an actual compound-key Pending
+escape. Strict backend all-target clippy, formatting and documentation checks
+pass. Existing pinned-OTP equality, tuple and map evidence covers unchanged
+semantic consumers. This is affected qualification, not integrated promotion
+or final preflight acceptance.
+
+Keep the owning feature default off. The next session starts with attribution
+of this exact compiler regression: establish actual generated coverage and the
+cost of admission, helper dispatch and native-to-Task escape. Decide whether
+that boundary can eliminate repeated work before extending coverage or tuning
+small leaves. Do not infer a speedup from the structural source cut or passing
+fixtures. Gate, workspace nextest and final preflight remain promotion and
+recovery acceptance work.
+
+The ordinary executable SHA-256 is
+`3d3b35c4d83c16a28e86f9eeb5e3739f470445b7fb87283e8109100a45707fae`;
+the feature executable is
+`edb708a2982f0dd261e28439bb7e5e2b6a216d4c940910115ee08fc242070589`.
+Frozen executables, source identity, commands, logs and host samples use
+`scoped-term-wrap-` under
+`/home/devuser/dream-main-disk/tmp/c1-post-closeout-perf/`. Raw evidence remains
+outside Git.

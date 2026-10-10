@@ -11,95 +11,37 @@ open. Compatible bounded integer native execution has a committed ordinary
 product default candidate, but its integrated acceptance is pending. Broader
 native coverage and useful scheduler scaling remain incomplete.
 
-The latest command-time observations are:
+The latest same-source ordinary release observations are:
 
-| Command | Selected candidate | Recovery ceiling | Remaining ratio |
+| Command | Ordinary default | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
 | Fib 35 | 0.223 s | 0.139 s | 1.60 |
-| Mutual recursion | 0.148 s | 0.100 s | 1.48 |
-| Tail chain | 0.241 s | 0.190 s | 1.27 |
-| Ring | 1.000 s | 0.160 s | 6.25 |
-| Gen_server | 1.262 s | 0.211 s | 5.98 |
-| Mix app rebuild | 42.821 s | 4.539 s | 9.43 |
+| Mutual recursion | 0.153 s | 0.101 s | 1.51 |
+| Tail chain | 0.241 s | 0.191 s | 1.26 |
+| Ring | 1.005 s | 0.160 s | 6.28 |
+| Gen_server | 1.271 s | 0.204 s | 6.23 |
+| Mix app rebuild | 43.246 s | 4.539 s | 9.53 |
 | Mix no-op | 4.807 s | 1.078 s | 4.46 |
 
-These rows use frozen ordinary releases with matched inputs. Arithmetic and
-messaging retain the corrected opcode candidate; Mix uses the subsequent
-stable-merge construction candidate. Recovery ceilings retain the qualified
-reference measurements. The
+All seven rows use one frozen ordinary release with unchanged workloads.
+Command references are measured alongside it; Mix retains the qualified
+historical reference, with adjacent pinned-OTP controls. Command time includes
+startup. No row meets its recovery ceiling. The
 [current runtime evidence](runs/c1-c3-current-runtime-2026-10-09.md) records
-source identities, matched inputs, references, variation and attribution limits.
-The latest cold migration-home cut removes an unconditional large copy from
-ordinary slot service. Paired ring and tail medians decrease by 2.6 and
-3.6 percent against the adjacent frozen normal control; gen_server is
-unchanged. Mix rebuild and no-op are slightly below the preceding qualified
-campaign, without an interleaved adjacent control for those two rows. These
-small gains do not establish compiler recovery or explain the remaining gap. The
-subsequent lexical opcode map-lookup cut establishes no useful command or
-Mix gain. The subsequent opcode map-update cut likewise establishes no
-substantial command or compiler win. Its producer must qualify the actual
-activated opcode: map BIFs share a completion variant and tail calls require
-the original return boundary. Correcting that eligibility clears the reproduced
-Mix compiler failure. Command samples overlap their adjacent control; mutual
-recursion varies enough that its median does not establish an improvement.
-Stable-merge construction eliminates quadratic coordinate shifting in a
-family used by actual pinned compiler callers, but establishes no useful
-compiler gain. Its real duplicate-key and numeric-order laws pass. Current CPU
-attribution and broader native execution must guide the next structural choice;
-an earlier inclusive profile does not prove that a named producer dominates. The unchanged
-calendar differential now passes in 54.179 seconds under its original
-60-second deadline. Its frozen normal-release driver also completes in
-39.838 seconds; neither observation isolates the lookup change from earlier
-intervening cuts. Further structural work must address compiler
-execution and useful generated coverage rather than infer success from
-removing smaller leaves. The debug-only quadratic mailbox correction makes
-the original long-sort fixture pass without changing release algorithms.
-No measured recovery row meets its ceiling. The last maintained full binary-parser run reaches its unchanged 120-second
-correctness limit without an answer. That row remains unqualified after the
-latest arithmetic cut; its completed one-pass diagnostic does not accept it.
+variation, product comparisons, correctness and attribution limits.
 
-The combined external-caller, inline-build, checked-small and direct-copy
-candidate establishes no messaging win against its adjacent frozen control.
-Gen_server becomes 59.33 percent slower, and the completed one-pass parser
-diagnostic becomes 19.50 times slower. All compared answers match. Early actual
-native input admission removes that regression: gen_server returns to 1.402
-seconds and the one-pass parser diagnostic to 1.453 seconds. Parser is also
-9.98 percent faster than the adjacent lexical tuple control. Messaging and
-fib samples establish no further gain against that control. The corrected
-candidate is unaccepted and still qualifies no recovery row.
-
-Same-source selected native execution reduces fib command time by 98.37 percent
-against the interpreter. Ring and gen_server show no meaningful native gain.
-The combined fitting inbox import and send-side consumer nomination cut reduces
-ring and gen_server command time by 15.96 and 3.53 percent against its adjacent
-preceding build. Fib shows no meaningful change. A subsequent export and arithmetic cut
-establishes no additional message gain, but reduces tail-chain instructions by
-21.04 percent and mutual instructions by 4.39 percent. Tail-chain cycles remain
-1.65 times OTP despite near instruction parity. A completed one-pass parser
-diagnostic improves by 7.79 percent and remains far above its references.
-The next fitting parser source and cold-exit layout cut improves that diagnostic
-by a further 4.98 percent. Mutual cycles decrease by 7.29 percent with negligible
-instruction change; tail cycles decrease by 3.42 percent while instructions rise
-by 2.00 percent. Fib and tail command-time samples overlap their adjacent
-controls. The next lexical single-cons cut improves the one-pass parser
-diagnostic by 4.05 percent, but ring and gen_server show no meaningful gain.
-Exact unsigned interval checks then reduce mutual instructions by 1.13 percent
-with little cycle change; tail command time decreases by 2.14 percent while its
-boot-subtracted instructions remain unchanged. These changes still qualify no
-recovery row. The subsequent lexical tuple cut reduces ring and gen_server
-medians by 2.39 and 2.07 percent, while parser and fib show no meaningful gain.
-Passive observation cleanup reduces the earlier selected Mix rebuild and no-op
-times by 29.09 and 10.73 percent, but selected execution still adds 6.86 and
-8.72 percent against its same-source interpreter control. Subsequent indexed
-observations and amortized imports establish no additional Mix speedup.
-
-The original accepted interpreter snapshot also has large CPU gaps: ring and
-gen_server instruction ratios are 109.23 and 137.47; socket list receive and
-ETF round-trip ratios are 78.72 and 177.81. These are earlier frozen controls,
-not fresh measurements of the native default candidate. Current work targets
-message and term construction, binary matching and application execution.
-Correctness checks and structural deletion do not substitute for demonstrated
-recovery. The wider maintained basket below still needs current qualification.
+The direct default-off scoped term-control product has actual scheduled
+execution evidence, including compound results and original Pending settlement.
+It shares the original heap, roots, generation binding and scheduler owners.
+Its same-source release counterfactual regresses gen_server by 27.62 percent,
+Mix rebuild from 43.246 to 120.848 seconds, and no-op from 4.807 to 7.609.
+Other command differences establish no useful gain. It remains default off.
+The next investigation attributes this exact regression before expanding
+coverage: actual generated execution, admission, helper work and original
+Task escape need measured separation. Structural source convergence and
+passing fixtures do not qualify performance or production promotion. The unchanged full binary-parser row
+remains unqualified after reaching its correctness deadline; the wider basket
+below also needs current qualification.
 
 ## Structural recovery assessment
 
