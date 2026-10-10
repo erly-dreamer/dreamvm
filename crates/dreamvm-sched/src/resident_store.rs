@@ -884,6 +884,11 @@ impl ResidentExecution {
 
 /// Complete resident payload owned by one stable slot.
 pub(crate) struct ResidentBody {
+    contents: Option<ResidentBodyContents>,
+}
+
+/// Complete payload of the sole body allocation, absent only in transfer custody.
+pub(crate) struct ResidentBodyContents {
     #[cfg(test)]
     terminal_status_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)]
@@ -1028,7 +1033,42 @@ fn selected_exit_trace_observation(
     })
 }
 
+impl core::ops::Deref for ResidentBody {
+    type Target = ResidentBodyContents;
+
+    fn deref(&self) -> &Self::Target {
+        self.contents
+            .as_ref()
+            .expect("a seated resident owns its complete body")
+    }
+}
+
+impl core::ops::DerefMut for ResidentBody {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.contents
+            .as_mut()
+            .expect("a seated resident owns its complete body")
+    }
+}
+
 impl ResidentBody {
+    /// Withdraw every original field while retaining this allocation locally.
+    #[cfg(feature = "beam")]
+    fn take_transfer_contents(&mut self) -> ResidentBodyContents {
+        self.contents
+            .take()
+            .expect("one whole body withdrawal consumes its payload once")
+    }
+
+    /// Restore the original allocation without allocating or cloning a holder.
+    #[cfg(feature = "beam")]
+    fn restore_transfer_contents(&mut self, contents: ResidentBodyContents) {
+        assert!(
+            self.contents.is_none(),
+            "whole body rollback fills only its original empty seat"
+        );
+        self.contents = Some(contents);
+    }
     fn heap_observation(&self) -> dreamvm_process::ProcessHeapObservation {
         dreamvm_process::ProcessHeapObservation::from_gc(self.heap.observation())
     }
@@ -1076,7 +1116,7 @@ impl ResidentBody {
     }
 
     fn assert_gc_field_contract(&self) {
-        let Self {
+        let ResidentBodyContents {
             #[cfg(test)]
             terminal_status_drop_probe,
             #[cfg(test)]
@@ -1097,7 +1137,7 @@ impl ResidentBody {
             process,
 
             heap,
-        } = self;
+        } = &**self;
         #[cfg(test)]
         let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
         #[cfg(test)]
@@ -1171,26 +1211,28 @@ impl ResidentBody {
         }
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
             Box::new(Self {
-                #[cfg(test)]
-                terminal_status_drop_probe: None,
-                #[cfg(test)]
-                drop_probe: None,
-                execution,
-                startup_cleanup,
-                pending_self_gc: false,
-                pending_self_system_task: false,
-                pending_self_signal_drain: false,
+                contents: Some(ResidentBodyContents {
+                    #[cfg(test)]
+                    terminal_status_drop_probe: None,
+                    #[cfg(test)]
+                    drop_probe: None,
+                    execution,
+                    startup_cleanup,
+                    pending_self_gc: false,
+                    pending_self_system_task: false,
+                    pending_self_signal_drain: false,
 
-                pending_owner_exit: None,
+                    pending_owner_exit: None,
 
-                pending_service: None,
-                #[cfg(feature = "beam")]
-                pending_relationship_trace: None,
+                    pending_service: None,
+                    #[cfg(feature = "beam")]
+                    pending_relationship_trace: None,
 
-                deferred_owner_exit: None,
-                process,
+                    deferred_owner_exit: None,
+                    process,
 
-                heap,
+                    heap,
+                }),
             })
         })
     }
@@ -3745,6 +3787,10 @@ impl ResidentStore {
             .body
             .as_mut()
             .expect("the exact qualified closing body remains installed");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         let on_load = match &mut body.execution {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => task
                 .take_on_load_terminal_effect(
@@ -3828,6 +3874,10 @@ impl ResidentStore {
                 .body
                 .as_mut()
                 .expect("the exact qualified closing body remains installed");
+            let body = body
+                .contents
+                .as_mut()
+                .expect("a borrowed resident owns its complete payload");
             let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut body.execution else {
                 return Ok(None);
             };
@@ -3896,6 +3946,10 @@ impl ResidentStore {
             .body
             .as_mut()
             .expect("the exact qualified classic body remains installed");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         if let Some(pending) = body.pending_owner_exit.as_mut().and_then(
             crate::process_kernel::PendingSelectedResidentTerminal::take_classic_port_retirement,
         ) {
@@ -7036,7 +7090,7 @@ impl<'store> RunLease<'store> {
         let _: &bool = fail_next_exit_ingress_prepare;
         #[cfg(all(test, feature = "test-observability"))]
         let _: &bool = fail_next_beam_child_publication;
-        let ResidentBody {
+        let ResidentBodyContents {
             #[cfg(test)]
             terminal_status_drop_probe,
             #[cfg(test)]
@@ -7057,7 +7111,7 @@ impl<'store> RunLease<'store> {
             process: _,
 
             heap: _,
-        } = self.body();
+        } = &**self.body();
         #[cfg(test)]
         let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
         #[cfg(test)]
@@ -7111,7 +7165,7 @@ impl<'store> RunLease<'store> {
             .store
             .as_deref_mut()
             .expect("an armed lease retains its resident store");
-        let ResidentBody {
+        let ResidentBodyContents {
             #[cfg(test)]
                 terminal_status_drop_probe: _,
             #[cfg(test)]
@@ -7135,7 +7189,10 @@ impl<'store> RunLease<'store> {
         } = self
             .body
             .as_deref_mut()
-            .expect("an armed lease owns its resident body");
+            .expect("an armed lease owns its resident body")
+            .contents
+            .as_mut()
+            .expect("a leased resident owns its payload");
         let startup_child_kind = execution.startup_child_kind(process);
         let ResidentExecution::Active(ActiveExecution::Beam(execution)) = execution else {
             unreachable!("the execution kind was classified before projection")
@@ -7199,6 +7256,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed native lease owns its body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7232,6 +7293,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7267,6 +7332,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7313,6 +7382,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed taskless lease owns its body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7353,6 +7426,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7396,6 +7473,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7450,6 +7531,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed RustHost lease owns its body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7511,7 +7596,7 @@ impl<'store> RunLease<'store> {
             .store
             .as_deref_mut()
             .expect("an armed lease retains its resident store");
-        let ResidentBody {
+        let ResidentBodyContents {
             #[cfg(test)]
                 terminal_status_drop_probe: _,
             #[cfg(test)]
@@ -7537,7 +7622,10 @@ impl<'store> RunLease<'store> {
         } = self
             .body
             .as_deref_mut()
-            .expect("an armed lease owns its resident body");
+            .expect("an armed lease owns its resident body")
+            .contents
+            .as_mut()
+            .expect("a leased resident owns its payload");
         #[cfg(feature = "beam")]
         let startup_child_kind = execution.startup_child_kind(process);
         heap.with_term_scope(|heap_scope| {
@@ -7875,6 +7963,10 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its pending fiber body");
+        let body = body
+            .contents
+            .as_mut()
+            .expect("a borrowed resident owns its complete payload");
         Ok(body.heap.with_term_scope(run))
     }
 
@@ -10185,7 +10277,7 @@ impl CloseTransaction<'_> {
 }
 
 fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<()> {
-    let ResidentBody {
+    let ResidentBodyContents {
         #[cfg(test)]
         terminal_status_drop_probe,
         #[cfg(test)]
@@ -10206,7 +10298,9 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
         process,
 
         heap,
-    } = *body;
+    } = body
+        .contents
+        .expect("terminal destruction owns its complete body");
     let mut first = None;
     #[cfg(test)]
     if let Some(observed) = terminal_status_drop_probe.as_ref() {
@@ -10475,7 +10569,7 @@ mod tests {
 
     #[cfg(feature = "beam")]
     fn install_active_beam(lease: &mut RunLease<'_>, table: &dreamvm_process::ProcessTable) {
-        let body = lease.body_mut();
+        let body = lease.body_mut().contents.as_mut().unwrap();
         let task = active_beam_task(&body.process.pid, table, &mut body.heap);
         lease.body_mut().execution =
             ResidentExecution::Active(ActiveExecution::Beam(Box::new(task)));
@@ -10520,6 +10614,20 @@ mod tests {
             seat.commit();
         }
         directory
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn original_body_allocation_refills_without_replacing_its_seat() {
+        let mut fixture = Fixture::new();
+        let (pid, _, mut body) = fixture.body(ProcessPriority::Normal);
+        let original = &*body as *const ResidentBody;
+        let contents = body.take_transfer_contents();
+        assert!(body.contents.is_none());
+        assert_eq!(contents.process.pid, pid);
+        body.restore_transfer_contents(contents);
+        assert_eq!(&*body as *const ResidentBody, original);
+        assert_eq!(body.process.pid, pid);
     }
 
     #[cfg(feature = "beam")]

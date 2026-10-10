@@ -5810,3 +5810,14 @@ Node-down snapshots the exact epoch-bound unclaimed remote-monitor cohort
 before effects. Each original DOWN publishes through the retained monitor
 terminal before the matching pending source withdraws. Refusal retains both
 sources; no node-name scan retires replacement monitors.
+
+### Original resident body allocation during owner transfer
+
+The Store owns one boxed resident body with one optional complete payload.
+Ordinary seating allocates that box once. Whole owner withdrawal takes the
+payload while retaining the original empty allocation locally, without roots
+or execution authority. Source refusal refills the same allocation without
+allocation. An empty body cannot be projected or seated as a live resident;
+existing exact source placeholders and target installation acknowledgements
+continue to govern membership. The complete production handoff additionally
+requires the existing root inventory admission and whole Task restore join.
