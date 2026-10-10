@@ -733,6 +733,17 @@ enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 enum ArtifactEmissionRecipe {
+    TermEntry {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
+    TermBody {
+        entry_label: u32,
+        thunk: NativeFunctionIdentity,
+    },
+    TermThunk {
+        entry_label: u32,
+    },
     IntegerBody {
         members: Vec<u32>,
         selected_entry: u32,
@@ -1185,7 +1196,10 @@ impl ArtifactEmissionRecipe {
             Self::RecursionBody {
                 calling_convention, ..
             } => *calling_convention,
-            Self::IntegerBody { .. }
+            Self::TermEntry { .. }
+            | Self::TermBody { .. }
+            | Self::TermThunk { .. }
+            | Self::IntegerBody { .. }
             | Self::IntegerEntryWrapper { .. }
             | Self::Ordinary { .. }
             | Self::ListFilterRemNeZero { .. }
@@ -1474,7 +1488,10 @@ fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>>
         | ArtifactEmissionRecipe::FusedCall { members, .. }
         | ArtifactEmissionRecipe::FusedSharedBody { members }
         | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
-        ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
+        ArtifactEmissionRecipe::TermEntry { .. }
+        | ArtifactEmissionRecipe::TermBody { .. }
+        | ArtifactEmissionRecipe::TermThunk { .. }
+        | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
         | ArtifactEmissionRecipe::Ordinary { .. }
         | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
         | ArtifactEmissionRecipe::TailEntryWrapper { .. }
@@ -1648,6 +1665,26 @@ impl ArtifactModuleBindingArena {
             };
             let linkage = definition.linkage.cranelift();
             let signature = match &definition.recipe {
+                ArtifactEmissionRecipe::TermEntry { .. }
+                | ArtifactEmissionRecipe::TermBody { .. }
+                | ArtifactEmissionRecipe::TermThunk { .. } => {
+                    let mut signature = module_backend.make_signature();
+                    signature.call_conv = CallConv::SystemV;
+                    let (pointers, scalars) = match definition.recipe {
+                        ArtifactEmissionRecipe::TermEntry { .. } => (3, 0),
+                        ArtifactEmissionRecipe::TermBody { .. } => (4, 1),
+                        ArtifactEmissionRecipe::TermThunk { .. } => (4, 3),
+                        _ => unreachable!(),
+                    };
+                    signature
+                        .params
+                        .extend((0..pointers).map(|_| AbiParam::new(I64)));
+                    signature
+                        .params
+                        .extend((0..scalars).map(|_| AbiParam::new(I32)));
+                    signature.returns.push(AbiParam::new(I32));
+                    signature
+                }
                 ArtifactEmissionRecipe::IntegerBody { .. }
                 | ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => {
                     let mut signature = module_backend.make_signature();
@@ -2923,11 +2960,14 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
-        ArtifactEmissionRecipe::IntegerBody { .. }
+        ArtifactEmissionRecipe::TermEntry { .. }
+        | ArtifactEmissionRecipe::TermBody { .. }
+        | ArtifactEmissionRecipe::TermThunk { .. }
+        | ArtifactEmissionRecipe::IntegerBody { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => {
             Err(ArtifactObjectError::IncompatibleRecipe {
                 definition: definition_identity,
-                reason: "selected integer recipes require their sealed prepared Context and packet",
+                reason: "selected native recipes require their sealed prepared Context and packet",
             })
         }
         ArtifactEmissionRecipe::Ordinary { entry_label } => {
@@ -16844,7 +16884,10 @@ mod tests {
                 | ArtifactEmissionRecipe::FusedCall { members, .. }
                 | ArtifactEmissionRecipe::FusedSharedBody { members }
                 | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
-                ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
+                ArtifactEmissionRecipe::TermEntry { .. }
+                | ArtifactEmissionRecipe::TermBody { .. }
+                | ArtifactEmissionRecipe::TermThunk { .. }
+                | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
                 | ArtifactEmissionRecipe::Ordinary { .. }
                 | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
                 | ArtifactEmissionRecipe::TailEntryWrapper { .. }
@@ -18914,6 +18957,9 @@ mod tests {
                     ArtifactEmissionRecipe::FusedSharedBody { .. } => "fused-body",
                     ArtifactEmissionRecipe::FusedEntryWrapper { .. } => "fused-wrapper",
                     ArtifactEmissionRecipe::FusedTail { .. } => "fused-tail",
+                    ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
+                    ArtifactEmissionRecipe::TermBody { .. } => "term-body",
+                    ArtifactEmissionRecipe::TermThunk { .. } => "term-thunk",
                     ArtifactEmissionRecipe::IntegerBody { .. } => "integer-body",
                     ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => "integer-wrapper",
                 });
@@ -20093,3 +20139,5 @@ mod tests {
 
 #[path = "integer_text_provider.rs"]
 pub(crate) mod integer_text_provider;
+#[path = "term_text_provider.rs"]
+pub(crate) mod term_text_provider;

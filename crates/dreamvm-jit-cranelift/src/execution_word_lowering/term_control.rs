@@ -41,6 +41,10 @@ pub(crate) struct TermControlDraft {
 }
 
 impl TermControlDraft {
+    pub(crate) fn plan(&self) -> &TermControlPlan {
+        &self.plan
+    }
+
     /// Requalify actual emitted helper arguments against the original source.
     /// Must run before codegen rewrites the original CLIF values/instructions.
     pub(crate) fn verify_operation_receipts(
@@ -409,6 +413,37 @@ mod tests {
         )
         .expect("actual closed entry/body/thunk graph");
         assert_eq!(packet.fingerprint(), draft.plan.fingerprint());
+        let runtime = dreamvm_native_code::RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: std::collections::BTreeMap::new(),
+            features: std::collections::BTreeSet::new(),
+            capabilities: std::collections::BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+                .expect("actual BIF ABI"),
+        };
+        let prepared = crate::compiler::term_text_provider::PreparedTermTextArtifactBuild::prepare(
+            &module, function, &bif_table, runtime,
+        )
+        .expect("exact prepared term artifact");
+        let key = prepared.key().clone();
+        let emitted = prepared
+            .emit(&module, 1024 * 1024)
+            .expect("closed inspected term artifact");
+        assert_eq!(emitted.packet.fingerprint(), draft.plan.fingerprint());
+        assert_eq!(
+            key.scoped_term_control_fingerprints()
+                .expect("separate term key")
+                .0,
+            dreamvm_native_code::Fingerprint::new(*emitted.packet.fingerprint())
+        );
+        assert_eq!(emitted.artifact.manifest.definitions().len(), 3);
+        emitted
+            .artifact
+            .manifest
+            .validate_object(&emitted.artifact.object)
+            .expect("exact manifest object");
         let geometry = super::super::term_entry_adapter::term_prefix_geometry();
         assert_eq!((geometry.runtime.size(), geometry.runtime.align()), (40, 8));
         assert_eq!((geometry.code.size(), geometry.code.align()), (32, 8));
@@ -637,9 +672,34 @@ pub(crate) fn emit_term_control_definitions(
     entry_name: &str,
     version: dreamvm_native_code::AbiVersion,
 ) -> Result<TermControlPlan, super::term_entry_adapter::TermEntryAdapterError> {
+    emit_prepared_term_control_definitions(
+        object,
+        module,
+        lower_term_control(module, function)?,
+        entry_name,
+        &format!("{entry_name}_body"),
+        &format!("{entry_name}_operation"),
+        version,
+    )
+}
+
+/// Consume the original lowered context and packet without rerunning preparation.
+#[allow(
+    clippy::result_large_err,
+    reason = "retain original typed source refusal"
+)]
+pub(crate) fn emit_prepared_term_control_definitions(
+    object: &mut cranelift_object::ObjectModule,
+    module: &DreamModule,
+    mut draft: TermControlDraft,
+    entry_name: &str,
+    body_name: &str,
+    thunk_name: &str,
+    version: dreamvm_native_code::AbiVersion,
+) -> Result<TermControlPlan, super::term_entry_adapter::TermEntryAdapterError> {
     use cranelift_codegen::ir::{InstructionData, Opcode};
     use cranelift_module::{Linkage, Module};
-    let mut draft = lower_term_control(module, function)?;
+    draft.verify_operation_receipts(module)?;
     let mut thunk_context = object.make_context();
     thunk_context.func.signature.call_conv = CallConv::SystemV;
     thunk_context
@@ -657,11 +717,8 @@ pub(crate) fn emit_term_control_definitions(
         .signature
         .returns
         .push(AbiParam::new(I32));
-    let thunk = object.declare_function(
-        &format!("{entry_name}_operation"),
-        Linkage::Local,
-        &thunk_context.func.signature,
-    )?;
+    let thunk =
+        object.declare_function(thunk_name, Linkage::Local, &thunk_context.func.signature)?;
     let thunk_ref = object.declare_func_in_func(thunk, &mut draft.context.func);
     for receipt in &draft.calls {
         let InstructionData::CallIndirect { args, .. } =
@@ -677,11 +734,7 @@ pub(crate) fn emit_term_control_definitions(
     }
     draft.direct_thunk = Some(thunk_ref);
     draft.verify_operation_receipts(module)?;
-    let body = object.declare_function(
-        &format!("{entry_name}_body"),
-        Linkage::Local,
-        &draft.context.func.signature,
-    )?;
+    let body = object.declare_function(body_name, Linkage::Local, &draft.context.func.signature)?;
     let mut adapter =
         super::term_entry_adapter::emit_term_entry_adapter(object, body, entry_name, version)?;
     let mut helper_signature = Signature::new(CallConv::SystemV);

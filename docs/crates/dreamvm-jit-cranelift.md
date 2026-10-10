@@ -2022,10 +2022,9 @@ final binding or artifact owner under the scheduler's active heap borrower.
 The inactive term-control emitter carries exact source ordinal, original
 StandardCost debit, and pre-effect poll operands into each scoped operation
 call. Before codegen, its receipt check independently joins actual call
-constants to bound source instructions and the owned plan. This is not yet a
-complete branch or publication seal. Canonical helper custody, grouped source
-projection, actual context layout, and distinct product admission remain
-prerequisites for runtime activation.
+constants to bound source instructions and the owned plan. The branch seal joins original source successors and ordered tuple read-span
+terminal edges. Runtime publication and original helper custody still require
+the complete invocation consumer.
 
 The inactive general-term object now emits a closed entry, clause body, and
 operation thunk. Only the thunk calls the installed scoped operation pointer.
@@ -2035,5 +2034,10 @@ reference; and a header, original typed lender reference and source ordinal.
 It checks an explicit distinct version and exact declared geometry before
 loading body inputs. No termword banks or duplicate reduction state are added.
 Budget and epoch stops remain distinct from original request, Return, deopt,
-protocol and entry refusal. The service-bearing invocation scope and original
-result escrow must still complete before the product can be activated.
+protocol and entry refusal. The frame borrows the original service-bearing invocation scope. The prepared
+term build retains the original lowered context and owned plan through exact
+key construction, closed object emission, inspection, and manifest validation.
+Physical admission requires the separately selected term product and actual
+provider layout fingerprint; it grants no runtime invocation authority.
+Grouped read custody, original result escrow, scheduler invocation and the
+default-off feature gate remain activation prerequisites.
