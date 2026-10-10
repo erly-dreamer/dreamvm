@@ -1082,6 +1082,11 @@ pub(super) struct TextArtifact {
     text: TrackedMap<Mmap>,
     material: Option<TrackedMap<Mmap>>,
     final_owner: FinalOwnerTerminal,
+    #[cfg(feature = "scoped-term-control-jit")]
+    term_commitment: Option<(
+        dreamvm_native_code::Fingerprint,
+        dreamvm_native_code::Fingerprint,
+    )>,
 }
 
 #[cfg(feature = "execution-word-jit")]
@@ -1118,14 +1123,9 @@ impl TextArtifact {
         &self,
         packet: &dreamvm_native_statepoint::TermControlPlan,
     ) -> Option<&[u8]> {
-        let key = dreamvm_native_code::PersistentArtifactKey::decode_canonical(
-            self.descriptor.canonical_key(),
-        )
-        .ok()?;
-        let (plan, layout) = key.scoped_term_control_fingerprints().ok()?;
+        let (plan, layout) = self.term_commitment?;
         if plan != dreamvm_native_code::Fingerprint::new(*packet.fingerprint())
             || layout != crate::execution_word_lowering::term_entry_adapter::term_provider_layout_fingerprint()
-            || self.descriptor.canonical_key() != key.canonical_bytes()
         { return None; }
         self.term_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
             packet.execution().source.entry.0,
@@ -4075,7 +4075,24 @@ fn seal_artifact_draft_with_join_mutation(
         map.mapped_bytes = mapped_bytes;
     }
     join?;
+    #[cfg(feature = "scoped-term-control-jit")]
+    let term_commitment = if descriptor.product()
+        == dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30
+    {
+        let key = dreamvm_native_code::PersistentArtifactKey::decode_canonical(
+            descriptor.canonical_key(),
+        )
+        .map_err(|_| SafeArtifactLoadError::TermProductCommitment)?;
+        Some(
+            key.scoped_term_control_fingerprints()
+                .map_err(|_| SafeArtifactLoadError::TermProductCommitment)?,
+        )
+    } else {
+        None
+    };
     let artifact = Arc::new(TextArtifact {
+        #[cfg(feature = "scoped-term-control-jit")]
+        term_commitment,
         descriptor,
         text,
         material,
