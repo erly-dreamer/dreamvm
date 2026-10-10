@@ -1,24 +1,17 @@
 //! Differential: what a *closed* connected TLS socket owes a receive already
 //! parked on it, DREAM vs the pinned OTP 29.
 //!
-//! `ssl:close/1` must end every `ssl:recv/2,3` parked on the socket. OTP wakes
-//! each of them with `{error, closed}`; DREAM left them parked forever, because
-//! `tls_socket_recv` held the read-half guard across its read and selected only
-//! on the post-handshake control channel.
+//! `ssl:close/1` must end every `ssl:recv/2,3` parked on the socket.
+//! The current runtime executes the original OTP BEAM SSL implementation:
+//! `ssl:recv/3` calls the connection-handler process through
+//! `ssl_gen_statem:recv/3`, and `ssl_gen_statem` maps a terminated handler's
+//! `noproc`, `normal`, or `shutdown` call exit to `{error, closed}`.
 //!
-//! It is the connected-socket sibling of the listener-accept
-//! (`ssl_listener_close_accept_diff`) and datagram-receive
-//! (`dream_inet_close_recv_diff`) defects, and for an acceptor pool it is the
-//! more damaging half: a graceful stop closes the accepted connections, not only
-//! the listener.
-//!
-//! **What makes it a different defect, and why the probe reports two verdicts
-//! per shape.** `tls_socket_close` is itself async and takes the very read-half
-//! lock the parked receive is holding, so it does not merely fail to wake the
-//! receive -- it queues *behind* it. Waking the receive is a precondition for the
-//! close completing at all. Every close/shutdown shape below therefore prints its
-//! own verdict alongside the receive's: `close_parked_forever` is a distinct
-//! observable from `parked_forever`, and before the fix both appeared together.
+//! This differential covers both receives already parked when close begins
+//! and a receive issued after close. Each close/shutdown shape reports the
+//! close result separately from the receive result, so a stalled close is
+//! distinguishable from a stalled receive. A failing timing bound alone does
+//! not identify which runtime stage stalled.
 //!
 //! **One shape per VM run, deliberately.** An earlier draft ran all the shapes in
 //! one escript and reported `{error, closed}` for three shapes that, run alone,
@@ -76,7 +69,7 @@ const SHAPES: &[Shape] = &[
         ],
     },
     // `ssl:shutdown(S, read)` rather than a close: the read direction is exactly
-    // what the parked receive is waiting on, and it takes the same guard.
+    // what the parked receive is waiting on; test its completion separately.
     Shape {
         name: "owner_shutdown_read",
         verdicts: &[
