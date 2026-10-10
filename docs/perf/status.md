@@ -76,6 +76,25 @@ recovery. The wider maintained basket below still needs current qualification.
 
 ## Structural recovery assessment
 
+The current ring evidence challenges the uniform request/result protocol on
+ordinary operations. Disassembly proves kilobyte-sized control-carrier moves
+around a message containing only three heap words. Keeping the RunLease alive
+is insufficient if dispatch, settlement and completion still reconstruct and
+move general-purpose custody between them. The next architectural question is
+whether the original dispatcher, heap lender and resident custody can cover
+the complete common send/receive operation, with exceptional custody prepared
+only at actual refusal, effects or suspension. Receiver copying and fresh
+publication fences remain required.
+
+Earlier publication of an exact copied FIFO front tests one part of that
+composition. It retains the original Action, so it cannot establish removal
+of the whole completion path or answer the larger design question. A complete
+operation correction should remove the identified carrier moves and redundant
+completion work in the existing profile. If the large gap remains, the heap
+copy and lifetime model still needs reconsideration; small improvements do not
+settle that choice. Current attribution does not establish that required
+graph copying explains the dominant regression.
+
 The accepted authority cut proves ownership and deletion, not that the new
 operation paths require less CPU work. Recent small improvements do not close
 the much larger messaging and application gaps. Further recovery work must
