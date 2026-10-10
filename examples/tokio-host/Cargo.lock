@@ -392,6 +392,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "triomphe",
 ]
 
 [[package]]
