@@ -76,6 +76,9 @@ pub fn bif_band_selected<'call>(
         if left_class != LexicalTermClass::Integer || right_class != LexicalTermClass::Integer {
             return Ok(SelectedBandOperands::Badarith);
         }
+        if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
+            return Ok(SelectedBandOperands::Small(left & right));
+        }
         match (left.as_number()?, right.as_number()?) {
             (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right))) => {
                 Ok(SelectedBandOperands::Integers(left, right))
@@ -84,6 +87,14 @@ pub fn bif_band_selected<'call>(
         }
     });
     let (left, right) = match operands {
+        Ok(Ok(SelectedBandOperands::Small(result))) => {
+            return match call.return_small(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+                }
+            };
+        }
         Ok(Ok(SelectedBandOperands::Integers(left, right))) => (left, right),
         Ok(Ok(SelectedBandOperands::Badarith)) => {
             return selected_bitwise_exception(call, ExceptionSpec::Badarith);
@@ -123,6 +134,7 @@ pub fn bif_band_selected<'call>(
 }
 
 enum SelectedBandOperands {
+    Small(i64),
     Integers(NumBigInt, NumBigInt),
     Badarith,
     InvariantMismatch,

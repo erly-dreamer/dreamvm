@@ -1031,6 +1031,12 @@ The selected scheduler builds that frame from the exact resident argument
 cohort; `/2` retains OTP's arglist flag without replacing the BIF frame's
 argument list.
 
+Selected `band/2` retains pair qualification and integer classification before
+projecting immediate operands. Two small integers use signed AND and the
+existing small-result publication path without allocating arbitrary-precision
+operands. All other integers retain complete signed bignum projection and
+normalization, with the same exception and result-installation boundaries.
+
 ## Surface organization
 
 The source modules are grouped by the state they need rather than mirroring

@@ -357,6 +357,9 @@ fn band_mixed_sign_bignum_is_two_complement() {
     );
     //   (1 bsl 200) band -2 -> 2^200 (clears the low bit, which is already 0)
     assert_int(call("band", 2, &[big(P200), int(-2)]), P200);
+    // Immediate byte masks and mixed signs use the same signed AND law.
+    assert_int(call("band", 2, &[int(0xab), int(0x0f)]), "11");
+    assert_int(call("band", 2, &[int(-7), int(3)]), "1");
     //   small negatives: (-7) band (-3) -> -7
     assert_int(call("band", 2, &[int(-7), int(-3)]), "-7");
     //   (-9223372036854775808) band 1 -> 0  (i64::MIN low bit clear)
