@@ -34826,11 +34826,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
-            tracing::error!(
-                ip = self.ip,
-                ?failure,
-                "GetMapElements candidate semantics rejected"
-            );
             charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
             GetMapElementsSettlementFailure::StaleRequest
         })?;
@@ -35121,14 +35116,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         }
-        .map_err(|failure| {
-            tracing::error!(
-                ip = self.ip,
-                ?failure,
-                "GetMapElements selection preparation rejected"
-            );
-            GetMapElementsSettlementFailure::StaleRequest
-        })?;
+        .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?;
         let holder = self
             .resident_get_map_elements
             .as_mut()
@@ -35804,18 +35792,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || !holder.semantic_roots.is_empty()
             || !holder.candidate_semantics.is_clear()
         {
-            tracing::error!(
-                ip = self.ip,
-                request_ip = request.resume_ip,
-                holder_ip = holder.resume_ip,
-                selection = holder.selection.is_some(),
-                missing = holder.missing,
-                initialized = holder.result_initialized,
-                complete = holder.result_complete,
-                semantic_roots = holder.semantic_roots.len(),
-                semantics_clear = holder.candidate_semantics.is_clear(),
-                "GetMapElements final publication qualification rejected"
-            );
             self.resident_get_map_elements = Some(holder);
             return Err(GetMapElementsSettlementFailure::StaleRequest);
         }
@@ -56398,28 +56374,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
-        if let Some(holder) = self.process.resident_get_map_elements.as_ref()
-            && (holder.resume_ip != self.process.ip
-                || !holder.owner.same_owner(self.cur_module.owner()))
-        {
-            tracing::error!(
-                ip = self.process.ip,
-                holder_ip = holder.resume_ip,
-                holder_module = holder.owner.module().module_name().as_str(),
-                dispatch_module = self.cur_module.owner().module().module_name().as_str(),
-                kind = ?holder.kind,
-                next_pair = holder.next_pair,
-                selection = holder.selection.is_some(),
-                direct_tail = self.process.direct_tail_return_pending,
-                yielding_tail = self.process.direct_tail_return_after_yielding,
-                sentinel_return = self.process.resume_via_sentinel_return,
-                exception = self.process.exception.is_some(),
-                caught_exception = self.process.caught_exception_pending,
-                exception_materialization = self.process.pending_resident_exception_materialization.is_some(),
-                exception_unwind = self.process.pending_resident_exception_unwind.is_some(),
-                "Dispatcher entry disagrees with its retained map lookup"
-            );
-        }
         if self.process.resident_code_mutation_retirement.is_some() {
             self.save_dispatch_module();
             return Err(InterpError::ResidentSourceRetirementRequired {
@@ -60641,21 +60595,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             || holder.selection.is_some()
         {
-            tracing::error!(
-                ip,
-                holder_ip = holder.resume_ip,
-                next_pair = holder.next_pair,
-                selection = holder.selection.is_some(),
-                holder_module = holder.owner.module().module_name().as_str(),
-                dispatch_module = owner.module().module_name().as_str(),
-                same_owner = holder.owner.same_dispatch_owner(&owner),
-                kind = ?holder.kind,
-                direct_tail = self.process.direct_tail_return_pending,
-                yielding_tail = self.process.direct_tail_return_after_yielding,
-                sentinel_return = self.process.resume_via_sentinel_return,
-                exception = self.process.exception.is_some(),
-                "GetMapElements opcode nomination qualification rejected"
-            );
             return Err(GetMapElementsSettlementFailure::StaleRequest.into());
         }
         Err(InterpError::GetMapElementsSettlementRequested {
