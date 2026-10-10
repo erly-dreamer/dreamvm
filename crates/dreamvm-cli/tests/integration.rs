@@ -7060,9 +7060,8 @@ fn dream_monitor_custom_tag_drives_down_first_element() {
 /// An ETS table's heir `Data` (`ets:new(_, [{heir, Pid, Data}])`) is retained
 /// in the table config and read into the `{'ETS-TRANSFER', Tid, From, Data}`
 /// message on owner exit. It must be retained as an owned graph, not stored via a
-/// sharing `clone`: under the C4 flip a share would leave it pointing into the
-/// owner's young arena, dangling once the owner GCs -- so the transfer reads
-/// freed memory. This drives the full path: an owner spawns, sets a fresh-list
+/// borrow of the caller's resident storage: collection or owner exit must not
+/// invalidate the retained data. This drives the full path: an owner spawns, sets a fresh-list
 /// heir Data, GCs (reclaiming the un-detached cells), then exits; the heir must
 /// receive the Data intact.
 #[cfg(unix)]
@@ -7123,12 +7122,9 @@ fn dream_ets_heir_data_survives_owner_gc_and_exit() {
 }
 
 /// `ets:update_element` (and `update_counter`/`select_replace`) must store the
-/// new value into the table-owned graph, not via a sharing
-/// `clone`. Under the C4 copying collector a shared store leaves the
-/// ETS row pointing into the updating process's young arena; the process's next
-/// GC frees those cells and a later `ets:lookup` reads freed memory (an
-/// ASan-confirmed use-after-free that crashed `mix test` of a GenServer using
-/// `cast`). This pins the scenario: update a row to a freshly-built list, force
+/// new value into the table-owned graph. The retained row must remain valid
+/// after collection of the updating process, without borrowing its resident
+/// storage. This pins the scenario: update a row to a freshly-built list, force
 /// the caller's GC, churn the heap to reuse the freed cells, then read it back.
 #[cfg(unix)]
 #[test]

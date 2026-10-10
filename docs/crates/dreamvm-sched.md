@@ -1520,9 +1520,9 @@ Factory resolution and initialization are never replayed after acceptance.
 The capability is installed once per VM and grants no raw state or Store
 access to host runtime.
 
-Unsafe-JIT execution uses the same lease-owned `ProcessBifCtx`. Inline
-fast-resume is conservatively disabled until exact Store selection can prove
-the continuation identity without raw scheduler reads.
+Selected native execution uses the original active BEAM lender. Retained
+continuations resume within that quantum, and retirement occurs after borrower
+restoration. A real yield releases the lease before scheduling.
 
 The cooperative live crashdump path uses the same transition shape at a cold
 scheduler-owner boundary. It binds `ResidentOps` once, takes only owned PID and
@@ -2377,8 +2377,9 @@ once. The RunLease keeps the exact Task and Process withdrawn for the whole
 interpreter, GC, trap, yield, and terminal slot. Lease-bounded HRTB projections
 prevent either borrow from escaping.
 
-Inline same-process continuation is conservatively disabled until exact Store
-selection can prove the expected continuation identity.
+Same-process continuation remains within the original lease only while its
+exact retained owner and continuation qualify; actual suspension restores the
+resident before any later selection.
 
 The run queue has the four BEAM priorities. `max` and `high` are strict FIFO
 lanes. `normal` and `low` share one FIFO; low-priority entries use an eight-pass

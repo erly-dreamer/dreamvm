@@ -214,9 +214,11 @@ the frame until entry or unwind commits. Synchronous tail returns scrub only
 storage above every surviving caller or catch ceiling after restoring the
 caller. The complete root inventory still scans the retained backing extent.
 
-The interpreter is the sole executable semantic path. Offline JIT artifact
-inspection and compiler lowering remain available, but generated code does
-not enter the runtime. `fconv` delegates bignum coercion to `dreamvm-term`'s
+The interpreter owns bytecode semantics and canonical resident state. The
+ordinary selected native provider may execute admitted integer regions under
+the same active lender, exact generation binding and reduction contract.
+Unsupported operations retain bytecode execution. Overall performance
+recovery and final acceptance remain pending. `fconv` delegates bignum coercion to `dreamvm-term`'s
 shared OTP-compatible machine-word limb conversion.
 
 Local `call` and `call_only` to a function entry select its registered public
@@ -1883,12 +1885,14 @@ with the interpreter because those checks need the active module context.
 The displaced raw record assembly helpers and callback process interface are
 deleted; higher-order calls use the selected dynamic-apply boundary.
 
-## Offline JIT artifacts
+## Selected native execution and offline artifacts
 
-The executable JIT hook, native-entry binding, and owning-term process-JIT
-helpers are absent. The interpreter and ordered resident services own
-execution, mailbox operations, and send publication. Offline compilation
-and object inspection do not grant generated code a runtime entry.
+The owning-term process-JIT backend is retired. The selected execution-word
+provider executes admitted scalar integer recursion, scalar leaves and
+qualified external-caller regions. Canonical interpreter frames and resident
+services retain roots, exception behavior, mailbox operations and send
+publication. Exact binding and active callable leases qualify invocation;
+offline compilation and object inspection alone grant no runtime entry.
 
 Selected stateless BIF routes withdraw one exact resident request before
 calling native code. The request preserves its generation, instruction
@@ -2002,42 +2006,18 @@ future. Fatal exit retires the future before process teardown drops the holder;
 other teardown retires both authorities exactly once. No path adapts the
 arguments back to `Term` or `[Term]`.
 
-Each slot picks one of two dispatch monomorphizations: hooks live, or hooks
-compiled out entirely. The pick is one branch at the slot boundary, driven by
-whether the previous slot actually ran generated code. A process that spends
-`JIT_IDLE_SLOTS_TO_DISABLE` consecutive slots without one is demoted, and
-re-arms a single trial slot after `JIT_REARM_SLOTS`.
+Native nomination consults the installed provider through the original
+callable generation and BIF table. Its bounded cold observations cannot grant
+execution authority. Retained native continuations resume under the original
+active lender and publish exact scalar state before an actual yield or deopt.
+The interpreter and native provider share the VM's original BIF registry.
 
-Both numbers are tuning, not semantics, and both are measured against the
-reduction model rather than assumed. A slot is a reduction budget and reductions
-are charged per call, so the idle threshold has to exceed the longest stretch a
-compute process spends in BIF or fun work between native runs, or that process
-loses the JIT once per loop iteration. The re-arm interval is set by
-code-diverse work instead: a promoted slot costs a JIT-useless process cold
-admission attempts at call sites it has not met before, not the per-call hook,
-which a declined call site reduces to one relaxed load. `DREAM_JIT_IDLE_SLOTS`
-and `DREAM_JIT_REARM_SLOTS` override them for the perf lab.
-
-The hook receives the running process's `Arc<BifTable>`. When compiled code
-falls back through a fresh interpreter process, that process retains the same
-owner before constructing its dispatcher. Scheduled execution therefore has
-one BIF registry per VM; it does not rebuild the registry maps at JIT re-entry.
-Standalone interpreter and JIT helpers that have only a borrowed `BifTable`
-retain the compatibility fallback and may clone it once.
-
-One native-observability predicate governs local, external, and process-aware
-JIT entry plus parked typed-recursion resume. It rejects process trace flags,
-`save_calls`, alias tracing, call-count, call-time, and call-memory profiles,
-`erts_debug` interpreted breakpoints, and both an attached `erl_debugger` and
-installed debugger line breakpoints. The process checks use slot-local cached
-fields. The remaining disabled-path checks are relaxed atomics, while alias
-tracing compiles to false without its feature.
-
-The predicate is rechecked before a parked typed continuation can resume
-natively. If an authority became active while the continuation was parked, the
-interpreter reconstructs its ordinary typed frames at the pending call
-boundary and continues in bytecode without invoking the native hook. Native
-execution is an optimization, not a semantic boundary. See the
+Native entry declines active tracing and profiling obligations. The generated
+body polls the original shared epoch; a changed epoch publishes the verified
+before-instruction state and returns to bytecode. Yield retains only the
+original typed continuation and generation binding, with canonical roots in
+the interpreter. Native execution is an optimization, not a semantic boundary.
+See the
 [JIT scope page](dreamvm-jit-cranelift.md) and `docs/perf/` for current
 performance work and measurements; this page does not duplicate experiment
 logs.
