@@ -8010,6 +8010,14 @@ impl<'store> RunLease<'store> {
         prevalidate: impl FnOnce(&Self),
     ) -> Result<(), ResidentRootAuthorityBlock> {
         prevalidate(self);
+        self.validate_gc_root_authority_after_prevalidation()
+    }
+
+    // Only the immediately preceding validation in this same borrower may
+    // qualify these detached-field checks. No proof is retained between calls.
+    fn validate_gc_root_authority_after_prevalidation(
+        &self,
+    ) -> Result<(), ResidentRootAuthorityBlock> {
         match &self.body().execution {
             ResidentExecution::Active(ActiveExecution::Taskless)
             | ResidentExecution::Active(ActiveExecution::RustHost(_)) => {}
@@ -8087,7 +8095,7 @@ impl<'store> RunLease<'store> {
         if kind != ResidentExecutionKind::Beam {
             return Err(kind);
         }
-        self.validate_gc_root_authority()
+        self.validate_gc_root_authority_after_prevalidation()
             .expect("an unparked active BEAM lease has enumerable Store roots");
 
         let address = self.address;

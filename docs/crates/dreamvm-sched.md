@@ -6045,3 +6045,9 @@ Selected ordinary sends install their original source detach holder and
 perform the first bounded advance within the same running root scope. Actual
 work, capacity, semantic-root, and entry-allocation needs retain the original
 retry paths and debit; preparation alone does not force a zero-work retry.
+
+An active BEAM projection validates its original lease once before
+classifying execution and performing the exhaustive detached-root authority
+checks. Those checks consume the immediately preceding qualification within
+the same borrower. Other root-scope entry points perform fresh validation;
+no qualification or borrowed descriptor is retained between projections.

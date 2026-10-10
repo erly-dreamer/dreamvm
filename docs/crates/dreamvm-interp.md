@@ -2935,3 +2935,9 @@ uses that same generation, including the retained missing-export outcome;
 absence remains distinct. Registry-free execution keeps its explicit activated
 module route. External calls and generic apply therefore retain the same
 callable lifetime and purge accounting as other admitted execution.
+
+The native integer loan recognizes only its scope's exact canonical NonValue
+sentinel before term projection. Every other slot uses the original owner term
+projection once, retaining malformed, foreign and stale-word refusal without
+a preceding duplicate owner validation. The sentinel remains control state,
+not a projectable BEAM term.

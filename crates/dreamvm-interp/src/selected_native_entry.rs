@@ -329,11 +329,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         &mut self,
         word: ProcessWord,
     ) -> Result<NativeIntegerSlot, NativeLocalCallEntryRefusal> {
-        if self
-            .scope
-            .is_non_value(word)
-            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
-        {
+        if word == self.scope.non_value() {
             return Ok(NativeIntegerSlot::NonValue);
         }
         self.scope
