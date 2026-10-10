@@ -2816,7 +2816,9 @@ mod tests {
             (
                 "jit_callext_native_a",
                 "hot",
-                vec![erly_etf::Term::Atom("not_integer".into())],
+                vec![erly_etf::Term::Atom(erly_symbols::Atom::known(
+                    "not_integer",
+                ))],
                 None,
                 false,
             ),
@@ -2893,7 +2895,9 @@ mod tests {
                             };
                             assert_eq!(
                                 fields.first(),
-                                Some(&erly_etf::Term::Atom("function_clause".into()))
+                                Some(&erly_etf::Term::Atom(erly_symbols::Atom::known(
+                                    "function_clause"
+                                )))
                             );
                         }
                         finished = true;
