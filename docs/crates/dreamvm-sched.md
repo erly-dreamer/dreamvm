@@ -5902,3 +5902,14 @@ payloads, exit signals, timer stages, gen-call requests and multi-call scatter
 progress. Contained holders retain their original destruction order in flight
 and after restoration. A failed native send retains its mailbox completion
 allocation through the same materialization ordinal inverse.
+
+The terminal cohort handoff preserves every original cleanup field and phase.
+Marked code-mutation retirement uses the interpreter's opaque lower custody;
+callback materialization uses the existing Task materialization carrier.
+Source preparation admits forward and inverse storage while original holders
+remain intact. The original cleanup vector stays empty in source-local
+inverse storage. Target restoration qualifies and preadmits all terminal
+holders before Task consumes the unique original heap receipt; source
+restoration uses original inverse storage without allocation. Canonical
+Closing claims and source Store reservation provenance remain unchanged
+through this custody conversion and require the owning consumer protocol.

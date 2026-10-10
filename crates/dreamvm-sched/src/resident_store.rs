@@ -1455,6 +1455,7 @@ pub(crate) struct ResidentBodyTransferRootParts<'roots> {
 pub(crate) struct ResidentBodyOwnerTransferStorage {
     address: ResidentAddress,
     task: crate::task::TaskOwnerTransferStorage<crate::LatencyPolicy>,
+    terminals: crate::process_kernel::ResidentBodyTerminalsForward,
 }
 
 #[cfg(feature = "beam")]
@@ -1462,10 +1463,11 @@ pub(crate) struct ResidentBodyOwnerRollbackStorage {
     body: ResidentBodyOwner,
     outer_task: Vec<Task<crate::LatencyPolicy>>,
     task: crate::task::TaskOwnerRollbackStorage<crate::LatencyPolicy>,
+    terminals: crate::process_kernel::ResidentBodyTerminalsInverse,
 }
 
 #[cfg(feature = "beam")]
-pub(crate) struct ResidentBodyOwnerMetadata {
+pub(crate) struct ResidentBodyOwnerOriginalMetadata {
     #[cfg(test)]
     terminal_status_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)]
@@ -1482,7 +1484,23 @@ pub(crate) struct ResidentBodyOwnerMetadata {
 }
 
 #[cfg(feature = "beam")]
-impl ResidentBodyOwnerMetadata {
+pub(crate) struct ResidentBodyOwnerMetadata {
+    #[cfg(test)]
+    terminal_status_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
+    drop_probe: Option<ResidentDropProbe>,
+    startup_cleanup: Option<ExactChildCleanup>,
+    pending_self_gc: bool,
+    pending_self_system_task: bool,
+    pending_self_signal_drain: bool,
+    pending_service: Option<PendingResidentServiceRetry>,
+    pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+    terminals: crate::process_kernel::ResidentBodyTerminalsFlight,
+    process: Process,
+}
+
+#[cfg(feature = "beam")]
+impl ResidentBodyOwnerOriginalMetadata {
     fn into_contents(self, task: BeamTaskOwner, heap: ProcessHeap) -> ResidentBodyContents {
         let Self {
             #[cfg(test)]
@@ -1520,6 +1538,94 @@ impl ResidentBodyOwnerMetadata {
 }
 
 #[cfg(feature = "beam")]
+impl ResidentBodyOwnerOriginalMetadata {
+    fn into_owner_transfer(
+        self,
+        storage: crate::process_kernel::ResidentBodyTerminalsForward,
+    ) -> (
+        ResidentBodyOwnerMetadata,
+        crate::process_kernel::ResidentBodyTerminalsInverse,
+    ) {
+        let Self {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_owner_exit,
+            pending_service,
+            pending_relationship_trace,
+            deferred_owner_exit,
+            process,
+        } = self;
+        let (terminals, inverse) = crate::process_kernel::into_resident_body_terminal_transfer(
+            pending_owner_exit,
+            deferred_owner_exit,
+            storage,
+        );
+        (
+            ResidentBodyOwnerMetadata {
+                #[cfg(test)]
+                terminal_status_drop_probe,
+                #[cfg(test)]
+                drop_probe,
+                startup_cleanup,
+                pending_self_gc,
+                pending_self_system_task,
+                pending_self_signal_drain,
+                pending_service,
+                pending_relationship_trace,
+                process,
+                terminals,
+            },
+            inverse,
+        )
+    }
+}
+#[cfg(feature = "beam")]
+impl ResidentBodyOwnerMetadata {
+    fn into_original(
+        self,
+        storage: crate::process_kernel::ResidentBodyTerminalsInverse,
+    ) -> ResidentBodyOwnerOriginalMetadata {
+        let Self {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_service,
+            pending_relationship_trace,
+            process,
+            terminals,
+        } = self;
+        let (pending_owner_exit, deferred_owner_exit) =
+            terminals.into_prepared_owner_restore(storage);
+        ResidentBodyOwnerOriginalMetadata {
+            #[cfg(test)]
+            terminal_status_drop_probe,
+            #[cfg(test)]
+            drop_probe,
+            startup_cleanup,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_owner_exit,
+            pending_service,
+            pending_relationship_trace,
+            deferred_owner_exit,
+            process,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
 pub(crate) struct ResidentBodyOwnerTransfer {
     task: crate::task::TaskOwnerTransfer<crate::LatencyPolicy>,
     metadata: ResidentBodyOwnerMetadata,
@@ -1538,6 +1644,7 @@ pub(crate) enum ResidentBodyOwnerRestoreError {
     Allocation,
     Heap(dreamvm_gc::ProcessHeapOwnerTransferFailure<core::convert::Infallible>),
     Task(dreamvm_interp::ProcessImplOwnerRestoreRejection),
+    Holder(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection),
 }
 
 // Even an unexpected exact-join undo refusal retains the original receipt,
@@ -1691,6 +1798,19 @@ impl ResidentBodyOwnerTransfer {
                 ));
             }
         };
+        let terminal_storage = match heap.with_term_scope(|mut scope| {
+            metadata
+                .terminals
+                .prepare_owner_restore_storage(&mut scope, lease)
+        }) {
+            Ok(storage) => storage,
+            Err(error) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Holder(error),
+                    Self::retained_task_refusal(task, metadata, heap, receipt, lease),
+                ));
+            }
+        };
         let task = match heap
             .with_term_scope(|mut scope| task.restore_owner_transfer(&mut scope, lease, receipt))
         {
@@ -1703,7 +1823,9 @@ impl ResidentBodyOwnerTransfer {
             }
         };
         body.restore_transfer_contents(
-            metadata.into_contents(BeamTaskOwner::refill(outer_task, task), heap),
+            metadata
+                .into_original(terminal_storage)
+                .into_contents(BeamTaskOwner::refill(outer_task, task), heap),
         );
         Ok(body)
     }
@@ -1739,10 +1861,20 @@ impl ResidentBodyOwnerTransfer {
                 ));
             }
         };
+        if let Err(error) = heap.with_term_scope(|mut scope| {
+            metadata.terminals.validate_owner_restore(&mut scope, lease)
+        }) {
+            return Err((
+                ResidentBodyOwnerRestoreError::Holder(error),
+                Self::retained_task_refusal(task, metadata, heap, receipt, lease),
+                storage,
+            ));
+        }
         let ResidentBodyOwnerRollbackStorage {
             mut body,
             outer_task,
             task: inverse,
+            terminals: terminal_storage,
         } = storage;
         let task = match heap.with_term_scope(|mut scope| {
             task.restore_owner_transfer_to_source(&mut scope, lease, receipt, inverse)
@@ -1756,18 +1888,20 @@ impl ResidentBodyOwnerTransfer {
                         body,
                         outer_task,
                         task: inverse,
+                        terminals: terminal_storage,
                     },
                 ));
             }
         };
         body.restore_transfer_contents(
-            metadata.into_contents(BeamTaskOwner::refill(outer_task, task), heap),
+            metadata
+                .into_original(terminal_storage)
+                .into_contents(BeamTaskOwner::refill(outer_task, task), heap),
         );
         Ok(body)
     }
 }
 
-#[cfg(feature = "beam")]
 impl ResidentStore {
     /// Exhaustive classification shared by ordinary GC and owner transfer.
     /// This borrows metadata only; it neither visits roots nor scans residents.
@@ -1849,7 +1983,10 @@ impl ResidentStore {
         #[cfg(all(test, feature = "test-observability"))]
         let _: &bool = fail_next_beam_child_publication;
     }
+}
 
+#[cfg(feature = "beam")]
+impl ResidentStore {
     /// Preadmit whole Task conversion while the original body remains seated.
     /// The source producer also preadmits every armed timer cancellation before
     /// withdrawing the body; that custody travels in the original Process.
@@ -1897,11 +2034,26 @@ impl ResidentStore {
                 ResidentSeatError::AdmissionMismatch,
             ));
         };
-        let task = contents
+        let (task, terminals) = contents
             .heap
-            .with_term_scope(|mut scope| task.prepare_owner_transfer_storage(&mut scope, lease))
+            .with_term_scope(|mut scope| {
+                let task = task.prepare_owner_transfer_storage(&mut scope, lease)?;
+                let terminals = crate::process_kernel::prepare_resident_body_terminal_transfer(
+                    &contents.pending_owner_exit,
+                    &contents.deferred_owner_exit,
+                    &mut scope,
+                    lease,
+                )?;
+                Ok::<_, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection>((
+                    task, terminals,
+                ))
+            })
             .map_err(ResidentBodyOwnerPreparationRefusal::Task)?;
-        Ok(ResidentBodyOwnerTransferStorage { address, task })
+        Ok(ResidentBodyOwnerTransferStorage {
+            address,
+            task,
+            terminals,
+        })
     }
 
     /// Seal the original complete inventory and consume its unique body.
@@ -1969,7 +2121,7 @@ impl ResidentStore {
         let ResidentExecution::Active(ActiveExecution::Beam(mut task)) = execution else {
             unreachable!("the exact original body was classified before withdrawal")
         };
-        let mut metadata = ResidentBodyOwnerMetadata {
+        let mut metadata = ResidentBodyOwnerOriginalMetadata {
             #[cfg(test)]
             terminal_status_drop_probe,
             #[cfg(test)]
@@ -2011,6 +2163,7 @@ impl ResidentStore {
         };
         let (task, outer_task) = task.into_original_storage();
         let (task, inverse) = task.into_prepared_owner_transfer(storage.task);
+        let (metadata, terminals) = metadata.into_owner_transfer(storage.terminals);
         let transfer = ResidentBodyOwnerTransfer {
             task,
             metadata,
@@ -2024,6 +2177,7 @@ impl ResidentStore {
                 body,
                 outer_task,
                 task: inverse,
+                terminals,
             },
         ))
     }
@@ -2051,6 +2205,16 @@ pub(crate) struct ResidentMigrationSource {
     transfer: LeaseGeneration,
     membership: ResidentMigrationMembership,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Inert provenance for rebinding original pending reservations at a target.
+/// Only the actual source Store can mint this after validating its withdrawn
+/// seat. It grants no route publication, execution or closing permission.
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentMigrationPendingOrigin {
+    directory: Arc<PidDirectory>,
+    pid: Pid,
+    address: ResidentAddress,
 }
 
 #[derive(Clone, Copy)]
@@ -2094,6 +2258,39 @@ pub(crate) struct PreparedMigrationResidentSeat<'store> {
 
 #[cfg(feature = "beam")]
 impl PreparedMigrationResidentSeat<'_> {
+    /// Reserve an original pending ticket against this actual target seat.
+    /// The caller retains the unchanged source ticket until installation
+    /// succeeds, so refusal and source rollback preserve its original address.
+    pub(crate) fn prepare_pending_rebind(
+        &mut self,
+        origin: &ResidentMigrationPendingOrigin,
+        original: PreparedPendingResident,
+    ) -> Result<PreparedPendingResident, ResidentSeatError> {
+        if !Arc::ptr_eq(&origin.directory, &self.seat.store.directory)
+            || origin.pid != self.pid
+            || origin.address.directory != self.seat.address.directory
+            || origin.address.key != self.seat.address.key
+            || original.address != origin.address
+        {
+            return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        let already_pending = ResidentMigrationMembership::KINDS
+            .into_iter()
+            .zip(self.membership.pending)
+            .any(|(kind, present)| kind == original.kind && present);
+        let insert = !already_pending
+            && self
+                .seat
+                .store
+                .pending_index_mut(original.kind)
+                .prepare_insert(self.seat.address.slot)?;
+        Ok(PreparedPendingResident {
+            address: self.seat.address,
+            kind: original.kind,
+            insert,
+        })
+    }
+
     /// Install the already requalified complete original body, then publish
     /// the pinned route. No fallible step follows body ownership publication.
     #[allow(
@@ -2933,6 +3130,19 @@ impl ResidentStore {
             self.prevalidate_gap(source.address.slot, gap)?;
         }
         Ok(origin)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_migration_pending_origin(
+        &self,
+        source: &ResidentMigrationSource,
+    ) -> Result<ResidentMigrationPendingOrigin, ResidentSeatError> {
+        self.migration_origin(source)?;
+        Ok(ResidentMigrationPendingOrigin {
+            directory: Arc::clone(&self.directory),
+            pid: source.pid.clone(),
+            address: source.address,
+        })
     }
 
     /// Reseat the original complete body at its evolving source queue position.
@@ -11337,10 +11547,23 @@ mod tests {
         let mut fixture = Fixture::new();
         let (moving, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let directory = route_fixture_residents(&mut fixture);
+        let original_retry = fixture
+            .store
+            .prepare_pending_pid(&moving, PendingResidentKind::OwnerExit)
+            .unwrap();
+        let pending_trap = fixture
+            .store
+            .prepare_pending_pid(&moving, PendingResidentKind::Trap)
+            .unwrap();
+        fixture.store.commit_prepared_pending(pending_trap);
         let route = directory.resolve_route(&moving).unwrap();
         let ingress = route.open_arrival_ingress().unwrap();
         let fence = ingress.prepare_owner_transfer(None).unwrap();
         let (source, body) = fixture.store.withdraw_migration(&route).unwrap();
+        let pending_origin = fixture
+            .store
+            .prepare_migration_pending_origin(&source)
+            .unwrap();
         let original_body = &*body as *const ResidentBody;
         let membership = source.membership();
         let mut migration = directory
@@ -11353,13 +11576,43 @@ mod tests {
         );
         target.claim_current_thread().unwrap();
         let activation = migration.prepare_activation().unwrap();
-        let seat = target
+        let mut seat = target
             .prepare_migration_seat(&activation, &body, membership)
             .unwrap();
+        assert!(matches!(
+            seat.prepare_pending_rebind(
+                &pending_origin,
+                PreparedPendingResident {
+                    address: seat.seat.address,
+                    ..original_retry
+                }
+            ),
+            Err(ResidentSeatError::AdmissionMismatch)
+        ));
+        let target_retry = seat
+            .prepare_pending_rebind(&pending_origin, original_retry)
+            .unwrap();
+        let target_trap = seat
+            .prepare_pending_rebind(&pending_origin, pending_trap)
+            .unwrap();
+        assert!(target_retry.insert);
+        assert!(!target_trap.insert);
+        assert_eq!(original_retry.address, source.address);
+        assert_ne!(target_retry.address, original_retry.address);
         let ack = seat
             .publish(body, activation)
             .unwrap_or_else(|_| panic!("the exact target seat publishes the original body"));
         migration.finish_arrival_transfer(None).unwrap();
+        target.commit_prepared_pending(target_retry);
+        target.commit_prepared_pending(target_trap);
+        assert_eq!(
+            target.pending_pids(PendingResidentKind::OwnerExit),
+            vec![moving.clone()]
+        );
+        assert_eq!(
+            target.pending_pids(PendingResidentKind::Trap),
+            vec![moving.clone()]
+        );
         fixture
             .store
             .commit_migration(source, ack)

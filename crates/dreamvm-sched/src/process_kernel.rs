@@ -12499,6 +12499,836 @@ pub(crate) struct PreparedSelectedResidentCloseState {
     schedule_close_handed_off: bool,
 }
 
+#[cfg(feature = "beam")]
+struct PreparedTerminalCleanupFlight {
+    classic_exit: PreparedClassicPortExitProgress,
+    trace_lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    record: Option<PreparedResidentTerminalRecord>,
+    halted_reason_retirement: Option<ExitReason>,
+    close_state: Option<PreparedSelectedResidentCloseState>,
+    owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit>,
+    live_panic_retirement: Option<LivePanicOwnerExitPayload>,
+    nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirementTransfer>,
+    birth_plan_retirement: Option<crate::resident_store::ColdPendingPlan>,
+    ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
+    ets_fixation_exit: Vec<PreparedEtsFixationExit>,
+    trace_callback_retirement: Option<crate::task::ResidentMaterializationSeatFlight>,
+    active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
+    active_reason_replacement: Option<OwnedTerm>,
+    active_reason_retirement: Option<OwnedTerm>,
+    active_status_replacement: Option<ExitStatusReason>,
+    exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest>,
+}
+
+#[cfg(feature = "beam")]
+struct PreparedTerminalStateForward {
+    code: Option<dreamvm_interp::ResidentCodeMutationRetirementForward>,
+    materialization: Option<crate::task::ResidentMaterializationSeatForward>,
+}
+#[cfg(feature = "beam")]
+struct PreparedTerminalStateInverse {
+    code: Option<dreamvm_interp::ResidentCodeMutationRetirementInverse>,
+    materialization: Option<crate::task::ResidentMaterializationSeatInverse>,
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PreparedTerminalOwnerForward {
+    values: Vec<PreparedTerminalCleanupFlight>,
+    forward: Vec<PreparedTerminalStateForward>,
+    inverse: Vec<PreparedTerminalStateInverse>,
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PreparedTerminalOwnerInverse {
+    values: Vec<PreparedResidentTerminalCleanup>,
+    inverse: Vec<PreparedTerminalStateInverse>,
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PreparedTerminalOwnerFlight {
+    values: Vec<PreparedTerminalCleanupFlight>,
+}
+#[cfg(feature = "beam")]
+type TerminalTransferRefusal = dreamvm_term::RegionSetSemanticWorkspaceTransferRejection;
+
+#[cfg(feature = "beam")]
+impl PreparedResidentTerminalCleanupOwner {
+    fn prepare_terminal_owner_transfer(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<PreparedTerminalOwnerForward, TerminalTransferRefusal> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.storage.capacity())
+            .map_err(|_| TerminalTransferRefusal::Allocation)?;
+        let mut forward = Vec::new();
+        forward
+            .try_reserve_exact(self.storage.len())
+            .map_err(|_| TerminalTransferRefusal::Allocation)?;
+        let mut inverse = Vec::new();
+        inverse
+            .try_reserve_exact(self.storage.len())
+            .map_err(|_| TerminalTransferRefusal::Allocation)?;
+        for value in &self.storage {
+            let code = value
+                .nif_init_retirement
+                .as_ref()
+                .map(|owner| owner.prepare_owner_transfer_storage(scope, lease))
+                .transpose()?;
+            let (code, code_inverse) = match code {
+                Some((forward, inverse)) => (Some(forward), Some(inverse)),
+                None => (None, None),
+            };
+            let materialization = value
+                .trace_callback_retirement
+                .as_ref()
+                .map(crate::task::ResidentMaterializationSeat::prepare_owner_transfer_storage)
+                .transpose()?;
+            forward.push(PreparedTerminalStateForward {
+                code,
+                materialization,
+            });
+            inverse.push(PreparedTerminalStateInverse {
+                code: code_inverse,
+                materialization: None,
+            });
+        }
+        Ok(PreparedTerminalOwnerForward {
+            values,
+            forward,
+            inverse,
+        })
+    }
+
+    fn into_terminal_owner_transfer(
+        self,
+        storage: PreparedTerminalOwnerForward,
+    ) -> (PreparedTerminalOwnerFlight, PreparedTerminalOwnerInverse) {
+        let Self {
+            storage: mut original,
+        } = self;
+        let PreparedTerminalOwnerForward {
+            mut values,
+            forward,
+            mut inverse,
+        } = storage;
+        assert!(values.is_empty() && values.capacity() >= original.len());
+        assert_eq!(forward.len(), original.len());
+        assert_eq!(inverse.len(), original.len());
+        for ((value, forward), inverse) in original.drain(..).zip(forward).zip(inverse.iter_mut()) {
+            values.push(value.into_terminal_owner_transfer(forward, inverse));
+        }
+        (
+            PreparedTerminalOwnerFlight { values },
+            PreparedTerminalOwnerInverse {
+                values: original,
+                inverse,
+            },
+        )
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedResidentTerminalCleanup {
+    fn into_terminal_owner_transfer(
+        self,
+        storage: PreparedTerminalStateForward,
+        inverse: &mut PreparedTerminalStateInverse,
+    ) -> PreparedTerminalCleanupFlight {
+        let Self {
+            classic_exit,
+            trace_lifecycle,
+            record,
+            halted_reason_retirement,
+            close_state,
+            owner_exit,
+            live_panic_retirement,
+            nif_init_retirement,
+            birth_plan_retirement,
+            ets_clear_retirement,
+            ets_fixation_exit,
+            trace_callback_retirement,
+            active_completion,
+            active_reason_replacement,
+            active_reason_retirement,
+            active_status_replacement,
+            exit_traces,
+        } = self;
+        let PreparedTerminalStateForward {
+            code,
+            materialization,
+        } = storage;
+        let nif_init_retirement = match (nif_init_retirement, code) {
+            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_transfer(storage)),
+            (None, None) => None,
+            _ => panic!("original code retirement and admitted forward must match"),
+        };
+        let trace_callback_retirement = match (trace_callback_retirement, materialization) {
+            (Some(owner), Some(storage)) => {
+                let (flight, original_inverse) = owner.into_prepared_owner_transfer(storage);
+                inverse.materialization = Some(original_inverse);
+                Some(flight)
+            }
+            (None, None) => None,
+            _ => panic!("original materialization and admitted forward must match"),
+        };
+        PreparedTerminalCleanupFlight {
+            classic_exit,
+            trace_lifecycle,
+            record,
+            halted_reason_retirement,
+            close_state,
+            owner_exit,
+            live_panic_retirement,
+            nif_init_retirement,
+            birth_plan_retirement,
+            ets_clear_retirement,
+            ets_fixation_exit,
+            trace_callback_retirement,
+            active_completion,
+            active_reason_replacement,
+            active_reason_retirement,
+            active_status_replacement,
+            exit_traces,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedTerminalCleanupFlight {
+    fn prepare_terminal_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<PreparedTerminalStateInverse, TerminalTransferRefusal> {
+        let code = self
+            .nif_init_retirement
+            .as_ref()
+            .map(|owner| owner.prepare_owner_restore_storage(scope, lease))
+            .transpose()?;
+        let materialization = self
+            .trace_callback_retirement
+            .as_ref()
+            .map(crate::task::ResidentMaterializationSeatFlight::prepare_owner_restore_storage)
+            .transpose()?;
+        Ok(PreparedTerminalStateInverse {
+            code,
+            materialization,
+        })
+    }
+    fn validate_terminal_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), TerminalTransferRefusal> {
+        if let Some(owner) = &self.nif_init_retirement {
+            owner.validate_owner_restore(scope, lease)?;
+        }
+        Ok(())
+    }
+    fn into_terminal_owner_restore(
+        self,
+        storage: PreparedTerminalStateInverse,
+    ) -> PreparedResidentTerminalCleanup {
+        let Self {
+            classic_exit,
+            trace_lifecycle,
+            record,
+            halted_reason_retirement,
+            close_state,
+            owner_exit,
+            live_panic_retirement,
+            nif_init_retirement,
+            birth_plan_retirement,
+            ets_clear_retirement,
+            ets_fixation_exit,
+            trace_callback_retirement,
+            active_completion,
+            active_reason_replacement,
+            active_reason_retirement,
+            active_status_replacement,
+            exit_traces,
+        } = self;
+        let PreparedTerminalStateInverse {
+            code,
+            materialization,
+        } = storage;
+        let nif_init_retirement = match (nif_init_retirement, code) {
+            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
+            (None, None) => None,
+            _ => panic!("original code retirement and admitted inverse must match"),
+        };
+        let trace_callback_retirement = match (trace_callback_retirement, materialization) {
+            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
+            (None, None) => None,
+            _ => panic!("original materialization and admitted inverse must match"),
+        };
+        PreparedResidentTerminalCleanup {
+            classic_exit,
+            trace_lifecycle,
+            record,
+            halted_reason_retirement,
+            close_state,
+            owner_exit,
+            live_panic_retirement,
+            nif_init_retirement,
+            birth_plan_retirement,
+            ets_clear_retirement,
+            ets_fixation_exit,
+            trace_callback_retirement,
+            active_completion,
+            active_reason_replacement,
+            active_reason_retirement,
+            active_status_replacement,
+            exit_traces,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedTerminalOwnerFlight {
+    fn prepare_terminal_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<PreparedTerminalOwnerInverse, TerminalTransferRefusal> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.values.capacity())
+            .map_err(|_| TerminalTransferRefusal::Allocation)?;
+        let mut inverse = Vec::new();
+        inverse
+            .try_reserve_exact(self.values.len())
+            .map_err(|_| TerminalTransferRefusal::Allocation)?;
+        for value in &self.values {
+            inverse.push(value.prepare_terminal_owner_restore(scope, lease)?);
+        }
+        Ok(PreparedTerminalOwnerInverse { values, inverse })
+    }
+    fn validate_terminal_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), TerminalTransferRefusal> {
+        for value in &self.values {
+            value.validate_terminal_owner_restore(scope, lease)?;
+        }
+        Ok(())
+    }
+    fn into_terminal_owner_restore(
+        self,
+        storage: PreparedTerminalOwnerInverse,
+    ) -> PreparedResidentTerminalCleanupOwner {
+        let PreparedTerminalOwnerInverse {
+            mut values,
+            inverse,
+        } = storage;
+        assert!(values.is_empty() && values.capacity() >= self.values.len());
+        assert_eq!(inverse.len(), self.values.len());
+        for (value, inverse) in self.values.into_iter().zip(inverse) {
+            values.push(value.into_terminal_owner_restore(inverse));
+        }
+        PreparedResidentTerminalCleanupOwner { storage: values }
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum PendingTerminalForward {
+    Admission,
+    Prepare(PreparedTerminalOwnerForward),
+    DeferredOverride(PreparedTerminalOwnerForward),
+    LivePanic(PreparedTerminalOwnerForward),
+    PreparedContainment(PreparedTerminalOwnerForward),
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum PendingTerminalInverse {
+    Admission,
+    Prepare(PreparedTerminalOwnerInverse),
+    DeferredOverride(PreparedTerminalOwnerInverse),
+    LivePanic(PreparedTerminalOwnerInverse),
+    PreparedContainment(PreparedTerminalOwnerInverse),
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum PendingTerminalFlight {
+    Admission(TerminalCleanupAdmission),
+    Prepare {
+        prepared: PreparedTerminalOwnerFlight,
+        halted: bool,
+        containment: bool,
+        pending_work_overflow: Option<PendingWorkOverflowReason>,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    DeferredOverride {
+        prepared: PreparedTerminalOwnerFlight,
+        payload: DeferredOwnerExitOverride,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    LivePanic {
+        prepared: PreparedTerminalOwnerFlight,
+        payload: LivePanicOwnerExitPayload,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    },
+    PreparedContainment {
+        prepared: PreparedTerminalOwnerFlight,
+        retry_not_before_ms: u64,
+    },
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedResidentTerminal {
+    fn prepare_terminal_owner_transfer(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<PendingTerminalForward, TerminalTransferRefusal> {
+        Ok(match self {
+            Self::Admission(_) => PendingTerminalForward::Admission,
+            Self::Prepare {
+                prepared,
+                halted: _,
+                containment: _,
+                pending_work_overflow: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => PendingTerminalForward::Prepare(
+                prepared
+                    .cleanup
+                    .prepare_terminal_owner_transfer(scope, lease)?,
+            ),
+            Self::DeferredOverride {
+                prepared,
+                payload: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => PendingTerminalForward::DeferredOverride(
+                prepared
+                    .prepared
+                    .cleanup
+                    .prepare_terminal_owner_transfer(scope, lease)?,
+            ),
+            Self::LivePanic {
+                prepared,
+                payload: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => PendingTerminalForward::LivePanic(
+                prepared
+                    .cleanup
+                    .prepare_terminal_owner_transfer(scope, lease)?,
+            ),
+            Self::PreparedContainment {
+                prepared,
+                retry_not_before_ms: _,
+            } => PendingTerminalForward::PreparedContainment(
+                prepared
+                    .prepared
+                    .cleanup
+                    .prepare_terminal_owner_transfer(scope, lease)?,
+            ),
+        })
+    }
+    fn into_terminal_owner_transfer(
+        self,
+        storage: PendingTerminalForward,
+    ) -> (PendingTerminalFlight, PendingTerminalInverse) {
+        match (self, storage) {
+            (Self::Admission(admission), PendingTerminalForward::Admission) => (
+                PendingTerminalFlight::Admission(admission),
+                PendingTerminalInverse::Admission,
+            ),
+            (
+                Self::Prepare {
+                    prepared,
+                    halted,
+                    containment,
+                    pending_work_overflow,
+                    attempt,
+                    retry_not_before_ms,
+                },
+                PendingTerminalForward::Prepare(storage),
+            ) => {
+                let (prepared, inverse) = prepared.cleanup.into_terminal_owner_transfer(storage);
+                (
+                    PendingTerminalFlight::Prepare {
+                        prepared,
+                        halted,
+                        containment,
+                        pending_work_overflow,
+                        attempt,
+                        retry_not_before_ms,
+                    },
+                    PendingTerminalInverse::Prepare(inverse),
+                )
+            }
+            (
+                Self::DeferredOverride {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                },
+                PendingTerminalForward::DeferredOverride(storage),
+            ) => {
+                let (prepared, inverse) = prepared
+                    .prepared
+                    .cleanup
+                    .into_terminal_owner_transfer(storage);
+                (
+                    PendingTerminalFlight::DeferredOverride {
+                        prepared,
+                        payload,
+                        attempt,
+                        retry_not_before_ms,
+                    },
+                    PendingTerminalInverse::DeferredOverride(inverse),
+                )
+            }
+            (
+                Self::LivePanic {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                },
+                PendingTerminalForward::LivePanic(storage),
+            ) => {
+                let (prepared, inverse) = prepared.cleanup.into_terminal_owner_transfer(storage);
+                (
+                    PendingTerminalFlight::LivePanic {
+                        prepared,
+                        payload,
+                        attempt,
+                        retry_not_before_ms,
+                    },
+                    PendingTerminalInverse::LivePanic(inverse),
+                )
+            }
+            (
+                Self::PreparedContainment {
+                    prepared,
+                    retry_not_before_ms,
+                },
+                PendingTerminalForward::PreparedContainment(storage),
+            ) => {
+                let (prepared, inverse) = prepared
+                    .prepared
+                    .cleanup
+                    .into_terminal_owner_transfer(storage);
+                (
+                    PendingTerminalFlight::PreparedContainment {
+                        prepared,
+                        retry_not_before_ms,
+                    },
+                    PendingTerminalInverse::PreparedContainment(inverse),
+                )
+            }
+            _ => panic!("original pending terminal and admitted forward shape must match"),
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingTerminalFlight {
+    fn prepare_terminal_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<PendingTerminalInverse, TerminalTransferRefusal> {
+        Ok(match self {
+            Self::Admission(_) => PendingTerminalInverse::Admission,
+            Self::Prepare {
+                prepared,
+                halted: _,
+                containment: _,
+                pending_work_overflow: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => PendingTerminalInverse::Prepare(
+                prepared.prepare_terminal_owner_restore(scope, lease)?,
+            ),
+            Self::DeferredOverride {
+                prepared,
+                payload: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => PendingTerminalInverse::DeferredOverride(
+                prepared.prepare_terminal_owner_restore(scope, lease)?,
+            ),
+            Self::LivePanic {
+                prepared,
+                payload: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => PendingTerminalInverse::LivePanic(
+                prepared.prepare_terminal_owner_restore(scope, lease)?,
+            ),
+            Self::PreparedContainment {
+                prepared,
+                retry_not_before_ms: _,
+            } => PendingTerminalInverse::PreparedContainment(
+                prepared.prepare_terminal_owner_restore(scope, lease)?,
+            ),
+        })
+    }
+    fn validate_terminal_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), TerminalTransferRefusal> {
+        match self {
+            Self::Admission(_) => Ok(()),
+            Self::Prepare {
+                prepared,
+                halted: _,
+                containment: _,
+                pending_work_overflow: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => prepared.validate_terminal_owner_restore(scope, lease),
+            Self::DeferredOverride {
+                prepared,
+                payload: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => prepared.validate_terminal_owner_restore(scope, lease),
+            Self::LivePanic {
+                prepared,
+                payload: _,
+                attempt: _,
+                retry_not_before_ms: _,
+            } => prepared.validate_terminal_owner_restore(scope, lease),
+            Self::PreparedContainment {
+                prepared,
+                retry_not_before_ms: _,
+            } => prepared.validate_terminal_owner_restore(scope, lease),
+        }
+    }
+    fn into_terminal_owner_restore(
+        self,
+        storage: PendingTerminalInverse,
+    ) -> PendingSelectedResidentTerminal {
+        match (self, storage) {
+            (Self::Admission(admission), PendingTerminalInverse::Admission) => {
+                PendingSelectedResidentTerminal::Admission(admission)
+            }
+            (
+                Self::Prepare {
+                    prepared,
+                    halted,
+                    containment,
+                    pending_work_overflow,
+                    attempt,
+                    retry_not_before_ms,
+                },
+                PendingTerminalInverse::Prepare(storage),
+            ) => {
+                let cleanup = prepared.into_terminal_owner_restore(storage);
+                let prepared = PreparedResidentTerminal { cleanup };
+                PendingSelectedResidentTerminal::Prepare {
+                    prepared,
+                    halted,
+                    containment,
+                    pending_work_overflow,
+                    attempt,
+                    retry_not_before_ms,
+                }
+            }
+            (
+                Self::DeferredOverride {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                },
+                PendingTerminalInverse::DeferredOverride(storage),
+            ) => {
+                let cleanup = prepared.into_terminal_owner_restore(storage);
+                let prepared = PreparedSelectedResidentTerminal {
+                    prepared: PreparedResidentTerminal { cleanup },
+                };
+                PendingSelectedResidentTerminal::DeferredOverride {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                }
+            }
+            (
+                Self::LivePanic {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                },
+                PendingTerminalInverse::LivePanic(storage),
+            ) => {
+                let cleanup = prepared.into_terminal_owner_restore(storage);
+                let prepared = PreparedResidentTerminal { cleanup };
+                PendingSelectedResidentTerminal::LivePanic {
+                    prepared,
+                    payload,
+                    attempt,
+                    retry_not_before_ms,
+                }
+            }
+            (
+                Self::PreparedContainment {
+                    prepared,
+                    retry_not_before_ms,
+                },
+                PendingTerminalInverse::PreparedContainment(storage),
+            ) => {
+                let cleanup = prepared.into_terminal_owner_restore(storage);
+                let prepared = PreparedSelectedResidentTerminal {
+                    prepared: PreparedResidentTerminal { cleanup },
+                };
+                PendingSelectedResidentTerminal::PreparedContainment {
+                    prepared,
+                    retry_not_before_ms,
+                }
+            }
+            _ => panic!("original pending terminal and admitted inverse shape must match"),
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyTerminalsForward {
+    pending: Option<PendingTerminalForward>,
+    deferred: Option<PreparedTerminalOwnerForward>,
+}
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyTerminalsInverse {
+    pending: Option<PendingTerminalInverse>,
+    deferred: Option<PreparedTerminalOwnerInverse>,
+}
+#[cfg(feature = "beam")]
+pub(crate) struct ResidentBodyTerminalsFlight {
+    pending: Option<PendingTerminalFlight>,
+    deferred: Option<PreparedTerminalOwnerFlight>,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn prepare_resident_body_terminal_transfer(
+    pending: &Option<PendingSelectedResidentTerminal>,
+    deferred: &Option<PreparedSelectedResidentTerminal>,
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    lease: &dreamvm_term::SchedulerTermLease,
+) -> Result<ResidentBodyTerminalsForward, TerminalTransferRefusal> {
+    let pending = pending
+        .as_ref()
+        .map(|owner| owner.prepare_terminal_owner_transfer(scope, lease))
+        .transpose()?;
+    let deferred = deferred
+        .as_ref()
+        .map(|owner| {
+            owner
+                .prepared
+                .cleanup
+                .prepare_terminal_owner_transfer(scope, lease)
+        })
+        .transpose()?;
+    Ok(ResidentBodyTerminalsForward { pending, deferred })
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn into_resident_body_terminal_transfer(
+    pending: Option<PendingSelectedResidentTerminal>,
+    deferred: Option<PreparedSelectedResidentTerminal>,
+    storage: ResidentBodyTerminalsForward,
+) -> (ResidentBodyTerminalsFlight, ResidentBodyTerminalsInverse) {
+    let ResidentBodyTerminalsForward {
+        pending: pending_storage,
+        deferred: deferred_storage,
+    } = storage;
+    let (pending, pending_inverse) = match (pending, pending_storage) {
+        (Some(owner), Some(storage)) => {
+            let (flight, inverse) = owner.into_terminal_owner_transfer(storage);
+            (Some(flight), Some(inverse))
+        }
+        (None, None) => (None, None),
+        _ => panic!("original pending terminal and forward storage must match"),
+    };
+    let (deferred, deferred_inverse) = match (deferred, deferred_storage) {
+        (Some(owner), Some(storage)) => {
+            let (flight, inverse) = owner.prepared.cleanup.into_terminal_owner_transfer(storage);
+            (Some(flight), Some(inverse))
+        }
+        (None, None) => (None, None),
+        _ => panic!("original deferred terminal and forward storage must match"),
+    };
+    (
+        ResidentBodyTerminalsFlight { pending, deferred },
+        ResidentBodyTerminalsInverse {
+            pending: pending_inverse,
+            deferred: deferred_inverse,
+        },
+    )
+}
+
+#[cfg(feature = "beam")]
+impl ResidentBodyTerminalsFlight {
+    pub(crate) fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<ResidentBodyTerminalsInverse, TerminalTransferRefusal> {
+        let pending = self
+            .pending
+            .as_ref()
+            .map(|owner| owner.prepare_terminal_owner_restore(scope, lease))
+            .transpose()?;
+        let deferred = self
+            .deferred
+            .as_ref()
+            .map(|owner| owner.prepare_terminal_owner_restore(scope, lease))
+            .transpose()?;
+        Ok(ResidentBodyTerminalsInverse { pending, deferred })
+    }
+    pub(crate) fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), TerminalTransferRefusal> {
+        if let Some(owner) = &self.pending {
+            owner.validate_terminal_owner_restore(scope, lease)?;
+        }
+        if let Some(owner) = &self.deferred {
+            owner.validate_terminal_owner_restore(scope, lease)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn into_prepared_owner_restore(
+        self,
+        storage: ResidentBodyTerminalsInverse,
+    ) -> (
+        Option<PendingSelectedResidentTerminal>,
+        Option<PreparedSelectedResidentTerminal>,
+    ) {
+        let ResidentBodyTerminalsInverse {
+            pending: pending_storage,
+            deferred: deferred_storage,
+        } = storage;
+        let pending = match (self.pending, pending_storage) {
+            (Some(owner), Some(storage)) => Some(owner.into_terminal_owner_restore(storage)),
+            (None, None) => None,
+            _ => panic!("original pending terminal and inverse storage must match"),
+        };
+        let deferred = match (self.deferred, deferred_storage) {
+            (Some(owner), Some(storage)) => Some(PreparedSelectedResidentTerminal {
+                prepared: PreparedResidentTerminal {
+                    cleanup: owner.into_terminal_owner_restore(storage),
+                },
+            }),
+            (None, None) => None,
+            _ => panic!("original deferred terminal and inverse storage must match"),
+        };
+        (pending, deferred)
+    }
+}
+
 /// Borrowed authority for the original detached terminal and trace holders.
 ///
 /// Live terminal reasons remain in Process and enter its existing inventory.
