@@ -2784,8 +2784,9 @@ and control traffic, but blocks fresh ordinary execution on physical offline
 homes. Unbound ordinary BEAM residents, including original pending spawn
 intents, move through the owner-granted complete handoff to an online home.
 Explicitly bound residents retain their original seats without opcode execution
-until their home returns online. Existing accepted trace settlement and
-already-open slot receipts may finish without admitting new opcodes. The
+until their home returns online. Accepted trace settlement stops before any
+opcode. An already-open slot can finish its original budget and receipts;
+its home cannot acknowledge the transition until that slot finishes. The
 original online count is published at request activation; the BIF result waits
 for physical-home acknowledgements after evacuation and suspension.
 
