@@ -72,11 +72,10 @@ ETF_ITERS="${ETF_ITERS:-500}"
 TIMER_N="${TIMER_N:-200000}"
 COUNTER_WORKERS="${COUNTER_WORKERS:-4}"
 COUNTER_PER="${COUNTER_PER:-3000000}"
-# DREAM admits these ordinary worker children on the evaluator's fixed owner.
-# The +S4 row therefore preserves one-owner concurrent counter correctness and
-# records idle-owner overhead. It is not an N-owner contention measurement.
-# True per-owner contention awaits directed spawn after ResidentStore owns
-# placement.
+# Ordinary DREAM worker births select online scheduler homes. The +S4 row
+# can therefore exercise shared-counter contention across owners. Establish
+# actual placement and CPU/time scaling from the measured run before claiming
+# a scaling benefit; configured scheduler count alone does not prove one.
 CPU_SET_S1="${CPU_SET_S1:-}"
 CPU_SET_S4="${CPU_SET_S4:-}"
 
@@ -266,8 +265,8 @@ row tls_record         1 "$TLS_EXPR"
 row binary_parse       1 "$BINPARSE_EXPR"
 row zlib_codec         1 "$ZLIB_EXPR"
 row etf_roundtrip      1 "$ETF_EXPR"
-# Timers and counters. The counter rows compare one-owner work at +S1 and +S4;
-# the wider row includes the overhead of configured but idle DREAM owners.
+# Timers and counters. Compare the same counter workload at +S1 and +S4;
+# qualify the wider row with actual owner placement and scaling evidence.
 row timer_churn        1 "$TIMER_EXPR"
 row counters_add       1 "$COUNTER_EXPR"
 row counters_add       4 "$COUNTER_EXPR"
