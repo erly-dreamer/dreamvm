@@ -6405,3 +6405,12 @@ restoration. A paid native Return carries only its original source and owner;
 Task validates it and arms the existing ordinary return continuation. X0 and
 all other roots remain in their canonical banks. No term error bank or queue
 is added, and compound returns never use integer-result publication.
+
+Scoped term entry lends the original Task semantic workspace beside its
+ProcessImpl and ProcessTermScope, with the scheduler State's existing term
+lease and VM identity and the Environment's atom resolver and epoch. Cold
+entry and retained quantum entry use the same purpose-bound invocation
+constructor. The cold lease retains borrowed original services, never a
+fresh scheduler term lease. Absent workspace or stale entry refuses before
+the callback. Original output escrow ends before the existing Task outcome
+seating and native-control retirement; it is not another root holder.

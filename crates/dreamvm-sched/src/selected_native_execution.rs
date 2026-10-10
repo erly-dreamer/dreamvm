@@ -90,11 +90,23 @@ impl From<NativeCodeServiceOwner> for SelectedNativeServiceConstruction {
 pub struct SelectedNativeRunLease<'store> {
     lease: RunLease<'store>,
     environment: Arc<crate::Environment>,
+    term_lease: &'store dreamvm_term::SchedulerTermLease,
+    identity_domain: &'store dreamvm_term::VmIdentityDomain,
 }
 
 impl<'store> SelectedNativeRunLease<'store> {
-    pub(crate) fn new(lease: RunLease<'store>, environment: Arc<crate::Environment>) -> Self {
-        Self { lease, environment }
+    pub(crate) fn new(
+        lease: RunLease<'store>,
+        environment: Arc<crate::Environment>,
+        term_lease: &'store dreamvm_term::SchedulerTermLease,
+        identity_domain: &'store dreamvm_term::VmIdentityDomain,
+    ) -> Self {
+        Self {
+            lease,
+            environment,
+            term_lease,
+            identity_domain,
+        }
     }
 
     pub(crate) fn into_inner(self) -> RunLease<'store> {
@@ -168,6 +180,47 @@ impl<'store> SelectedNativeRunLease<'store> {
         callback(&mut server, &self.environment.bifs.bif_table)
     }
 
+    /// Lend the original stopped resident and services to a sealed term invocation.
+    ///
+    /// # Errors
+    /// Refuses a non-BEAM resident, unavailable workspace or stale original entry.
+    pub fn with_native_term_control_entry<'plan, R>(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+        plan: &'plan dreamvm_interp::TermControlPlan,
+        callback: impl for<'services, 'source, 'loan, 'term> FnOnce(
+            &mut dreamvm_interp::NativeTermControlInvocationScope<
+                'services,
+                'source,
+                'loan,
+                'term,
+                'plan,
+                crate::LatencyPolicy,
+            >,
+        ) -> R,
+    ) -> Result<R, SelectedNativeLoanRefusal> {
+        let environment = &self.environment;
+        let term_lease = self.term_lease;
+        let identity_domain = self.identity_domain;
+        self.lease
+            .with_active_beam(|scope| {
+                let (task, mut heap, _store, _resident) = scope.into_parts();
+                task.with_optional_lexical_semantic_workspace(|process, workspace, _home| {
+                    SelectedNativeRunScope::new(
+                        process,
+                        &mut heap,
+                        workspace.as_deref(),
+                        term_lease,
+                        identity_domain,
+                        &environment.atom_table,
+                        environment.code_load_epoch.as_atomic(),
+                    )
+                    .with_native_term_control_entry(request, plan, callback)
+                })
+            })
+            .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
+    }
+
     /// Borrow typed integer state under the original process heap scope.
     ///
     /// # Errors
@@ -198,14 +251,72 @@ impl<'store> SelectedNativeRunLease<'store> {
 pub struct SelectedNativeRunScope<'scope, 'heap> {
     process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
     heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
+    workspace: Option<&'scope dreamvm_term::PreparedLexicalSemanticWorkspace>,
+    term_lease: &'scope dreamvm_term::SchedulerTermLease,
+    identity_domain: &'scope dreamvm_term::VmIdentityDomain,
+    atoms: &'scope dreamvm_atom_table::AtomTable,
+    epoch: &'scope std::sync::atomic::AtomicU64,
 }
 impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
     pub(crate) fn new(
         process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
+        workspace: Option<&'scope dreamvm_term::PreparedLexicalSemanticWorkspace>,
+        term_lease: &'scope dreamvm_term::SchedulerTermLease,
+        identity_domain: &'scope dreamvm_term::VmIdentityDomain,
+        atoms: &'scope dreamvm_atom_table::AtomTable,
+        epoch: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
-        Self { process, heap }
+        Self {
+            process,
+            heap,
+            workspace,
+            term_lease,
+            identity_domain,
+            atoms,
+            epoch,
+        }
     }
+    /// Lend the sealed term invocation with this quantum's original services.
+    ///
+    /// # Errors
+    /// Refuses absent workspace or stale original source before invoking the callback.
+    pub fn with_native_term_control_entry<'plan, R>(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+        plan: &'plan dreamvm_interp::TermControlPlan,
+        callback: impl for<'services, 'source, 'loan, 'term> FnOnce(
+            &mut dreamvm_interp::NativeTermControlInvocationScope<
+                'services,
+                'source,
+                'loan,
+                'term,
+                'plan,
+                crate::LatencyPolicy,
+            >,
+        ) -> R,
+    ) -> Result<R, SelectedNativeLoanRefusal> {
+        let workspace = self.workspace.ok_or(SelectedNativeLoanRefusal::Entry(
+            dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+        ))?;
+        self.process
+            .with_native_local_call_entry(request, self.heap, |mut original| {
+                original.with_term_control_plan(plan, |mut sealed| {
+                    let mut invocation = dreamvm_interp::NativeTermControlInvocationScope::new(
+                        &mut sealed,
+                        workspace,
+                        self.term_lease,
+                        self.identity_domain,
+                        self.atoms,
+                        self.epoch,
+                    )?;
+                    Ok(callback(&mut invocation))
+                })?
+            })
+            .map_err(SelectedNativeLoanRefusal::Entry)?
+            .map_err(SelectedNativeLoanRefusal::Entry)
+    }
+
     /// Lend the original accepted invocation in this already active quantum.
     ///
     /// # Errors

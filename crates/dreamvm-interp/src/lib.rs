@@ -187,6 +187,8 @@ mod code_service;
 mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
+#[doc(hidden)]
+pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,

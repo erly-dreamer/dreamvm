@@ -656,7 +656,7 @@ pub struct NativeTermControlInvocationScope<
     atoms: &'services dreamvm_atom_table::AtomTable,
     output: Option<NativeTermControlResult>,
     steps: u32,
-    epoch: Arc<CodeLoadEpoch>,
+    epoch: &'services std::sync::atomic::AtomicU64,
 }
 impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'plan, P>
@@ -671,6 +671,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         lease: &'services SchedulerTermLease,
         identity_domain: &'services dreamvm_term::VmIdentityDomain,
         atoms: &'services dreamvm_atom_table::AtomTable,
+        epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         if !workspace.is_clear()
             || workspace.has_instruction_barrier()
@@ -684,7 +685,6 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        let epoch = Arc::clone(loan.original.process.code_load_epoch());
         Ok(Self {
             loan,
             workspace,
@@ -870,7 +870,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 opcode_debit,
                 poll_before_operation,
                 self.steps,
-                self.epoch.as_atomic(),
+                self.epoch,
                 self.workspace,
                 self.lease,
                 self.identity_domain,
@@ -1078,12 +1078,10 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         self.loan
             .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
         let owner = self.loan.original.request.owner.shared_dispatch_borrow();
-        let epoch = &self.epoch;
+        let epoch = self.epoch;
         let process = &mut *self.loan.original.process;
         self.steps = self.steps.saturating_add(1);
-        if let Some(stop) =
-            charge_and_poll_term_site(process, epoch.as_atomic(), &first, self.steps)?
-        {
+        if let Some(stop) = charge_and_poll_term_site(process, epoch, &first, self.steps)? {
             let step = if matches!(stop, NativeTermControlResult::BudgetBeforeInstruction) {
                 NativeTermControlStep::Yield
             } else {
@@ -1144,9 +1142,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                     .expect("original native holder")
                     .paid = None;
                 *steps = steps.saturating_add(1);
-                if let Some(stop) =
-                    charge_and_poll_term_site(process, epoch.as_atomic(), &heap, *steps)
-                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                if let Some(stop) = charge_and_poll_term_site(process, epoch, &heap, *steps)
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?
                 {
                     return Ok((heap_ordinal, Some(stop)));
                 }
@@ -1165,9 +1162,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                     .expect("original native holder")
                     .paid = None;
                 *steps = steps.saturating_add(1);
-                if let Some(stop) =
-                    charge_and_poll_term_site(process, epoch.as_atomic(), &read, *steps)
-                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                if let Some(stop) = charge_and_poll_term_site(process, epoch, &read, *steps)
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?
                 {
                     return Ok((read_ordinal, Some(stop)));
                 }

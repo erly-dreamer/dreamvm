@@ -6728,12 +6728,15 @@ impl Scheduler {
                             && let Some(continuation) = task.pending_native_execution.take()
                         {
                             let native_started = std::time::Instant::now();
-                            let (outcome, retirement) = continuation
-                                .resume_in_scope(crate::SelectedNativeRunScope::new(
-                                    &mut task.interp,
-                                    &mut heap_scope,
-                                ))
-                                .into_parts();
+                            let (outcome, retirement) = task.with_optional_lexical_semantic_workspace(
+                                |process, workspace, _home| {
+                                    continuation.resume_in_scope(crate::SelectedNativeRunScope::new(
+                                        process, &mut heap_scope, workspace.as_deref(),
+                                        active_kernel.native_term_lease(), active_kernel.identity_domain(),
+                                        &slot.env.atom_table, slot.env.code_load_epoch.as_atomic(),
+                                    )).into_parts()
+                                },
+                            );
                             operand_materialization_elapsed += native_started.elapsed();
                             native_settlement = Some(match outcome {
                                 crate::SelectedNativeOutcome::Yield(continuation) => {
