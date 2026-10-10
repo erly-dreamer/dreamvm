@@ -6097,3 +6097,7 @@ and original argument pins. Alternate-home refusal keeps its original birth
 source until exception installation succeeds and post-lease retirement runs.
 Asynchronous spawn requests retain their existing error reply settlement.
 The VM-wide process quota and original retry admission remain unchanged.
+A synchronous quota refusal whose exception builder needs holder or root
+storage retains its original call and request in the existing local-spawn
+materialization. Its dedicated refusal phase retries only exception settlement;
+a later quota release cannot turn that already refused operation into a birth.

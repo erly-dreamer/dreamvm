@@ -39838,6 +39838,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let phase = std::mem::replace(&mut pending.phase, Phase::Ready);
         match phase {
+            Phase::QuotaRefused => {
+                let result = self.settle_running_selected_spawn_limit(
+                    task,
+                    heap_scope,
+                    process_table,
+                    &mut pending.call,
+                );
+                return match result {
+                    Ok(settlement) => Ok(settlement),
+                    Err(Failure::HolderAllocation | Failure::RootInventory) => {
+                        pending.phase = Phase::QuotaRefused;
+                        Ok(RunningSelectedProcessBifSettlement::LocalSpawn(pending))
+                    }
+                    Err(failure) => {
+                        pending.phase = Phase::QuotaRefused;
+                        task.pending_resident_materialization
+                            .set(Some(Materialization::LocalSpawn(pending)));
+                        Err(failure)
+                    }
+                };
+            }
             Phase::LifecycleAdmission { home } => {
                 pending.phase = Phase::LifecycleAdmission { home };
                 let lifecycle = match self
@@ -40137,12 +40158,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             "system_limit",
                         );
                     }
-                    return self.settle_running_selected_spawn_limit(
+                    return match self.settle_running_selected_spawn_limit(
                         task,
                         heap_scope,
                         process_table,
                         call_owner,
-                    );
+                    ) {
+                        Err(
+                            ResidentStatelessBifFailure::HolderAllocation
+                            | ResidentStatelessBifFailure::RootInventory,
+                        ) => Ok(RunningSelectedProcessBifSettlement::LocalSpawn(
+                            crate::task::PendingResidentLocalSpawn {
+                                call: call_owner.take(),
+                                request: retry_request,
+                                phase: crate::task::PendingResidentLocalSpawnPhase::QuotaRefused,
+                            },
+                        )),
+                        result => result,
+                    };
                 }
             };
             let child = reserved.pid().clone();

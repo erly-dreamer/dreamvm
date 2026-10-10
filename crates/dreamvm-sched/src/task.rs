@@ -205,6 +205,7 @@ impl PendingResidentMaterialization {
             Self::LocalSpawn(pending) => !matches!(
                 pending.phase,
                 PendingResidentLocalSpawnPhase::LifecycleAdmission { .. }
+                    | PendingResidentLocalSpawnPhase::QuotaRefused
                     | PendingResidentLocalSpawnPhase::Ready
             ),
             Self::ClassicBirth(pending) => matches!(
@@ -4970,6 +4971,7 @@ pub(crate) struct PendingResidentLocalSpawn {
     reason = "the admitted move-only source stays inline without a new fallible allocation"
 )]
 pub(crate) enum PendingResidentLocalSpawnPhase {
+    QuotaRefused,
     LifecycleAdmission {
         home: usize,
     },
@@ -6428,6 +6430,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
 }
 
 pub(crate) enum PendingResidentLocalSpawnPhaseFlight {
+    QuotaRefused,
     LifecycleAdmission {
         home: usize,
     },
@@ -6456,6 +6459,7 @@ impl PendingResidentLocalSpawnPhase {
         containment_inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
     ) -> PendingResidentLocalSpawnPhaseFlight {
         match self {
+            Self::QuotaRefused => PendingResidentLocalSpawnPhaseFlight::QuotaRefused,
             Self::LifecycleAdmission { home } => {
                 PendingResidentLocalSpawnPhaseFlight::LifecycleAdmission { home }
             }
@@ -6490,6 +6494,7 @@ impl PendingResidentLocalSpawnPhaseFlight {
         containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
     ) -> PendingResidentLocalSpawnPhase {
         match self {
+            Self::QuotaRefused => PendingResidentLocalSpawnPhase::QuotaRefused,
             Self::LifecycleAdmission { home } => {
                 PendingResidentLocalSpawnPhase::LifecycleAdmission { home }
             }
