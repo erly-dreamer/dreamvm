@@ -11,17 +11,17 @@ open. Compatible bounded integer native execution has a committed ordinary
 product default candidate, but its integrated acceptance is pending. Broader
 native coverage and useful scheduler scaling remain incomplete.
 
-The latest qualified command-time observations are:
+The latest command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.220 s | 0.139 s | 1.58 |
-| Mutual recursion | 0.154 s | 0.100 s | 1.54 |
-| Tail chain | 0.244 s | 0.190 s | 1.28 |
-| Ring | 1.009 s | 0.160 s | 6.31 |
-| Gen_server | 1.254 s | 0.211 s | 5.94 |
-| Mix app rebuild | 43.346 s | 4.539 s | 9.55 |
-| Mix no-op | 4.843 s | 1.078 s | 4.49 |
+| Fib 35 | 0.223 s | 0.139 s | 1.60 |
+| Mutual recursion | 0.148 s | 0.100 s | 1.48 |
+| Tail chain | 0.241 s | 0.190 s | 1.27 |
+| Ring | 1.000 s | 0.160 s | 6.25 |
+| Gen_server | 1.262 s | 0.211 s | 5.98 |
+| Mix app rebuild | 42.938 s | 4.539 s | 9.46 |
+| Mix no-op | 4.830 s | 1.078 s | 4.48 |
 
 These candidate rows use the same frozen ordinary release in separate
 same-host command and Mix campaigns. Recovery ceilings retain the qualified
@@ -35,10 +35,15 @@ unchanged. Mix rebuild and no-op are slightly below the preceding qualified
 campaign, without an interleaved adjacent control for those two rows. These
 small gains do not establish compiler recovery or explain the remaining gap. The
 subsequent lexical opcode map-lookup cut establishes no useful command or
-Mix gain. Its original fitting and escape laws pass, but the measured shared
-map-settlement function also serves map-query BIFs outside that cut. The next
-operation choice must establish its actual compiler producer family before
-assuming that removing another opcode handoff covers the profile. The unchanged
+Mix gain. The subsequent opcode map-update cut likewise establishes no
+substantial command or compiler win. Its producer must qualify the actual
+activated opcode: map BIFs share a completion variant and tail calls require
+the original return boundary. Correcting that eligibility clears the reproduced
+Mix compiler failure. Command samples overlap their adjacent control; mutual
+recursion varies enough that its median does not establish an improvement.
+The next structural candidate replaces quadratic coordinate shifting in
+yielding map construction, used by actual pinned compiler callers. Its current
+dynamic share and runtime gain remain unmeasured. The unchanged
 calendar differential now passes in 54.179 seconds under its original
 60-second deadline. Its frozen normal-release driver also completes in
 39.838 seconds; neither observation isolates the lookup change from earlier

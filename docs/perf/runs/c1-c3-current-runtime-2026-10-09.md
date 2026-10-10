@@ -2447,3 +2447,19 @@ Qualify the actual activated producer instruction before driving the fitting
 update; return BIF requests intact to their original consumer. Independent
 source review agrees. Temporary fault diagnostics are removed. The corrected
 normal release and dedicated real tail-call law remain pending.
+
+The corrected frozen ordinary release completes all three existing Mix
+rounds and their exact artifact/module-set checks. Rebuild samples are
+43.000, 42.938 and 42.867 seconds; no-op samples are 4.830, 4.845 and
+4.824. OTP medians are 0.357 and 0.227 seconds. These are separate from
+the preceding DREAM campaign, not an interleaved adjacent DREAM compiler
+comparison. They establish no substantial compiler recovery.
+
+The corrected release also completes the existing paired command campaign
+with matching answers. Candidate/control medians in milliseconds are fib
+223/220, mutual 148/154, tail 241/242, ring 1000/1009 and gen_server
+1262/1259. Fib has paired startup outliers. Mutual ranges from 139 to 154
+milliseconds, so its median difference does not establish a useful gain.
+No recovery row meets its ceiling, even at the fastest observed samples.
+External records use `lexical-map-update-qualified-opcode-`; source and
+binary identity remain external with the raw logs.
