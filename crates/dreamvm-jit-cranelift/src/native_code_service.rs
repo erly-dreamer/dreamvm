@@ -3455,7 +3455,22 @@ mod tests {
         drop(activated);
         execution_word_invocation::observation::begin(source, 256);
         for _ in 0..1000 {
-            scheduler.run_one();
+            match scheduler.run_one() {
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("real ancestor wrapper raised before native yield: {error:?}");
+                }
+                RunResult::Exited(owner, reason, value) if owner == pid => {
+                    panic!(
+                        "real ancestor wrapper exited before native yield: {reason:?}, {:?}, counts {:?}",
+                        dreamvm_etf::owned_to_etf(value),
+                        execution_word_invocation::observation::snapshot()
+                    );
+                }
+                RunResult::NodeTerminated(reason) => {
+                    panic!("node terminated before ancestor native yield: {reason:?}")
+                }
+                _ => {}
+            }
             if execution_word_invocation::observation::snapshot().exits[1] > 0 {
                 break;
             }

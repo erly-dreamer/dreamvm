@@ -2928,3 +2928,10 @@ its actual callable lease, matching callee and current BIF table. A negative
 observation continues ordinary bytecode before trace scanning or minting a
 native operation nonce or control holder. The probe grants neither binding nor
 invocation authority; accepted handoffs retain their existing qualifications.
+
+Current direct and runtime-selected MFA resolution through a live code server
+retains its original callable admission as the dispatch owner. Export lookup
+uses that same generation, including the retained missing-export outcome;
+absence remains distinct. Registry-free execution keeps its explicit activated
+module route. External calls and generic apply therefore retain the same
+callable lifetime and purge accounting as other admitted execution.

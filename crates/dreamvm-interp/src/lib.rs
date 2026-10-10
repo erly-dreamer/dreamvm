@@ -54766,11 +54766,11 @@ fn resolve_dynamic_mfa_target(
         let current = server
             .lock()
             .expect("code server lock poisoned")
-            .acquire_current_for_dispatch(target_module.atom());
+            .admit_current_module(target_module.atom());
         let Some(current) = current else {
             return DirectMfaTargetResolution::Absent;
         };
-        ExecutionModuleOwner::activated(current)
+        ExecutionModuleOwner::callable(current)
     } else if running_owner.module().module_name() == target_module.atom() {
         running_owner.shared_execution_handle()
     } else {
@@ -54803,10 +54803,10 @@ fn resolve_direct_mfa_target(
         let current = server
             .lock()
             .expect("code server lock poisoned")
-            .acquire_current_for_dispatch(target_module.atom());
+            .admit_current_module(target_module.atom());
         return match current {
-            Some(module) => {
-                let owner = ExecutionModuleOwner::activated(module);
+            Some(callable) => {
+                let owner = ExecutionModuleOwner::callable(callable);
                 match owner
                     .module()
                     .resolve_exported_function(target_function.atom(), dest.arity)
