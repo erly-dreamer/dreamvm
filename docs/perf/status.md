@@ -76,6 +76,36 @@ recovery. The wider maintained basket below still needs current qualification.
 
 ## Structural recovery assessment
 
+The performance objective is not established by the authority cut. The current
+evidence separates necessary ownership costs from implementation choices that
+can erase the expected benefit of compact storage:
+
+| Boundary | Required contract | Design choice under examination |
+| --- | --- | --- |
+| Ordinary construction | Exact destination accounting, aliases and moving roots when growth relocates storage | Unsupported fitting recipes still replace and rewrite the existing heap |
+| Message operation | Receiver-owned graph, ordered publication and fresh lifecycle admission | Successful local work passes through general request/result custody and repeated context transitions |
+| Native quantum | Exact reduction debit, interrupt observation and publication at suspension | Retained execution repeatedly reconstructs and qualifies general backend and scheduler state |
+
+These are structural questions about complete operations. Removing one
+unsupported writer or cold lock can test part of the explanation, but does not
+vindicate the remaining design. The Float correction has affected ownership
+and pinned-OTP numeric evidence; its real application gain remains to be
+measured. The retained native tail already executes its full zero-parent
+region, so missing broader JIT coverage does not explain that row's residual.
+Broader coverage remains necessary for other workloads.
+
+Source also identifies a separate construction boundary: generated
+multi-Fragment outputs, including persistent-term snapshot assembly, bypass
+the general fitting graph-append branches. Complete relocation requires whole
+roots once selected, but the result lifetime alone does not require selecting
+relocation. Fresh no-op attribution to the actual output variant and capacity
+refusal must establish whether this is a material caller before another writer
+cut. Similarly, messaging needs attribution through the complete successful
+hop, and native execution needs its remaining slot/control costs separated
+from frame publication. If the required copying and lifetime costs dominate
+after repeated protocol work is removed, the selected model needs
+reconsideration under its existing safety and BEAM contracts.
+
 The complete borrowed Dispatcher PID-send consumer improves the existing ring
 command from 1.664 to 1.260 seconds against its adjacent frozen control, or
 24.28 percent. The affected real-BEAM send, root, GC and retry checks and strict
