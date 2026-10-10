@@ -2294,3 +2294,42 @@ This identifies complete map-operation and slot-transition boundaries as
 practical structural targets; it does not justify attributing the entire gap
 to one weak-owner check or copying leaf. Diagnostic identity and callers use
 `structural-cut-frame-` and `compiler-frame-` outside Git.
+
+### Cold migration-home release outcome
+
+Exact diagnostic caller attribution locates the dominant large copy after
+`service_offline_owner_transfers`: taking the inline migration home moves
+109 KiB even when no migration exists. Keeping that sole cold owner boxed
+removes the unconditional copy in the frozen normal executable. Actual
+transfer custody and its original rollback protocol remain unchanged. The
+existing movement, scheduler online/offline, queue and send-order batch passes.
+Large cold stack probes remain, but their runtime share is unestablished;
+this evidence does not select another speculative layout change.
+
+The frozen ordinary release has no diagnostic or PGO flags and SHA-256
+`acf9bbe98e8d3c7b2ec4ffc944ebfce06212e8d2c3d864510a097ae23f097ff1`.
+Three CPU-2 rounds interleave it with the adjacent structural-cut control,
+pre-arc DREAM and pinned OTP. All answers match.
+
+| Command | Current median ms | Adjacent median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 220 | 228 | 99 | 137 |
+| Mutual recursion | 151 | 152 | 64 | 100 |
+| Tail chain | 240 | 249 | 156 | 191 |
+| Ring | 1,003 | 1,030 | 161 | 110 |
+| Gen_server | 1,247 | 1,247 | 203 | 98 |
+
+Ring and tail medians decrease by 2.6 and 3.6 percent. Fib samples include
+284 and 257 ms outliers for candidate and control; no large numeric gain
+follows. Gen_server is unchanged. The existing three-round paired Mix harness
+records rebuild samples 43.000/43.066/43.089 seconds and no-op samples
+4.832/4.860/4.819. Pinned OTP records 0.372/0.374/0.357 and
+0.231/0.228/0.228 seconds. Rebuild artifact sets match and every no-op
+preserves its preceding manifest without compiling sources. These Mix
+medians are slightly below the preceding qualified campaign, without an
+interleaved adjacent DREAM control; they do not isolate that difference.
+
+No recovery row meets its ceiling. The next complete map-lookup cut is
+separately committed and remains unqualified by this frozen measurement.
+External records use `cold-migration-home-` and row-specific
+`-cold-migration-home.log` names. No raw evidence is committed.

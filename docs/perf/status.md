@@ -15,25 +15,25 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.225 s | 0.139 s | 1.62 |
-| Mutual recursion | 0.155 s | 0.100 s | 1.55 |
-| Tail chain | 0.251 s | 0.190 s | 1.32 |
-| Ring | 1.039 s | 0.160 s | 6.49 |
-| Gen_server | 1.254 s | 0.211 s | 5.94 |
-| Mix app rebuild | 43.923 s | 4.539 s | 9.68 |
-| Mix no-op | 4.897 s | 1.078 s | 4.54 |
+| Fib 35 | 0.220 s | 0.139 s | 1.58 |
+| Mutual recursion | 0.151 s | 0.100 s | 1.51 |
+| Tail chain | 0.240 s | 0.190 s | 1.26 |
+| Ring | 1.003 s | 0.160 s | 6.27 |
+| Gen_server | 1.247 s | 0.211 s | 5.91 |
+| Mix app rebuild | 43.066 s | 4.539 s | 9.49 |
+| Mix no-op | 4.832 s | 1.078 s | 4.48 |
 
 These candidate rows use the same frozen ordinary release in separate
 same-host command and Mix campaigns. Recovery ceilings retain the qualified
 reference measurements. The
 [current runtime evidence](runs/c1-c3-current-runtime-2026-10-09.md) records
 source identities, matched inputs, references, variation and attribution limits.
-The latest combined fitting-import, same-owner send-completion and vacant
-BIF-storage cut improves ring by 10.3 percent and gen_server by 3.9 percent
-against the adjacent frozen normal control. Numeric rows establish no gain;
-a short fib repeat resolves its first campaign's variation. Mix rebuild is
-unchanged, and no-op is slightly slower than the preceding qualified campaign.
-These results do not assign savings to individual edits. The unchanged
+The latest cold migration-home cut removes an unconditional large copy from
+ordinary slot service. Paired ring and tail medians decrease by 2.6 and
+3.6 percent against the adjacent frozen normal control; gen_server is
+unchanged. Mix rebuild and no-op are slightly below the preceding qualified
+campaign, without an interleaved adjacent control for those two rows. These
+small gains do not establish compiler recovery or explain the remaining gap. The unchanged
 calendar fixture still times out during actual OTP compiler execution, before
 its first calendar result. Further structural work must address compiler
 execution and useful generated coverage rather than infer success from
