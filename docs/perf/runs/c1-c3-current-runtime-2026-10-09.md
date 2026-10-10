@@ -845,3 +845,50 @@ Source and flags remain outside Git in
 are `current-frame-pointer-ring-profile.data`,
 `current-frame-pointer-gen-server-profile.data` and the adjacent
 `current-frame-pointer-*-callers.txt` files.
+
+
+## Fitting inbox imports and send-side nomination
+
+An ordinary release combines fitting Owned inbox imports before root inventory
+with one ephemeral send-side consumer nomination. Fitting imports retain the
+canonical copy plan, semantic allocation charge and existing record writers.
+Moving imports still admit the complete root inventory. Downstream scheduler
+publication now retains an admission guard only when that inventory actually
+runs, including the native-only consumer. Identity records use the existing
+qualified PID and reference writers rather than forcing a second planning pass.
+
+The corrected affected nextest batch passes its real trace, Port, alias,
+publication and import laws. The initial batch exposes the old scheduler's
+mandatory-inventory assumption; the fix preserves both publication paths.
+Workspace acceptance is still pending.
+
+The frozen ordinary executable has SHA-256
+`0d8f43a236be8b9c9e4a7272f48c0e62ebc7865e180faf734993e383aecd3a79`.
+It uses release defaults without frame pointers or PGO. CPU 2 is quiet with the
+powersave governor. The existing interleaved harness runs three rounds against
+the adjacent preceding frozen ordinary executable, pre-arc default and pinned
+OTP 29.0.5. Every answer matches the unchanged input's expected result.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms | Recovery ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ring | 2,149 | 2,557 | 166 | 111 | 12.95 |
+| Gen_server | 1,477 | 1,531 | 207 | 98 | 7.14 |
+| Fib 35 | 249 | 251 | 99 | 139 | 1.79 |
+
+Current ring samples are 2,099, 2,149 and 2,237 ms; preceding samples are
+2,540, 2,557 and 2,558 ms. Current gen_server samples are 1,464, 1,477 and
+1,480 ms; preceding samples are 1,529, 1,531 and 1,555 ms. Fib samples are
+249, 249 and 251 ms against 251, 251 and 253 ms. Recovery ratios use the
+slower fresh reference, so small reference variation changes the ceiling.
+
+The combined cut improves ring by 15.96 percent and gen_server by 3.53 percent.
+Fib shows no meaningful gain. This campaign does not attribute improvement to
+one edit within the combined cut. None of these rows meets the recovery bar.
+Mix rows retain their preceding campaign; parser completion is not remeasured
+because this cut does not change its known failing execution boundary.
+
+External raw evidence stays under the existing `c1-post-closeout-perf` scratch
+root: `inbox-send-cut-source-identity.txt`, `ring-inbox-send-cut.log`,
+`gen_server-inbox-send-cut.log`, `fib-inbox-send-cut.log` and
+`integrated-inbox-send-side-corrected-focused.log`. The identity record joins
+source, build flags, inputs, harness, executables and toolchains.

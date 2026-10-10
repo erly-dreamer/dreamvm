@@ -15,9 +15,9 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.247 s | 0.140 s | 1.76 |
-| Ring | 2.564 s | 0.163 s | 15.73 |
-| Gen_server | 1.566 s | 0.207 s | 7.57 |
+| Fib 35 | 0.249 s | 0.139 s | 1.79 |
+| Ring | 2.149 s | 0.166 s | 12.95 |
+| Gen_server | 1.477 s | 0.207 s | 7.14 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -31,6 +31,9 @@ timeout, not a differing computed result.
 
 Same-source selected native execution reduces fib command time by 98.37 percent
 against the interpreter. Ring and gen_server show no meaningful native gain.
+The combined fitting inbox import and send-side consumer nomination cut reduces
+ring and gen_server command time by 15.96 and 3.53 percent against its adjacent
+preceding build. Fib shows no meaningful change.
 Passive observation cleanup reduces the earlier selected Mix rebuild and no-op
 times by 29.09 and 10.73 percent, but selected execution still adds 6.86 and
 8.72 percent against its same-source interpreter control. Subsequent indexed
