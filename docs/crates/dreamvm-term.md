@@ -1270,3 +1270,11 @@ qualifies the selected published source; no source projection or receipt is
 retained beyond its borrow. Standalone views without an opened source retain
 the original complete-source opening and refusal order. VM lifecycle and wire
 identity checks remain in their original payload and semantic consumers.
+
+Finite Float build nodes use the existing nonmoving canonical term-tail
+writer alongside compound nodes. Their original typed Float descriptor is
+validated and staged before publication. Fitting cold slots, aligned record
+bytes and direct words preserve the original owner and aliases; any capacity
+miss retains the original plan for the complete-root replacement fallback.
+Non-finite inputs retain the original builder and descriptor refusals. This
+closes a result-family gap rather than changing growth or accounting policy.

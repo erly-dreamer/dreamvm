@@ -29309,6 +29309,7 @@ impl RegionSetOwner {
                         | TermBuildNode::Ref { .. }
                         | TermBuildNode::MagicRef { .. }
                         | TermBuildNode::BigInt { .. }
+                        | TermBuildNode::Float { .. }
                 )
             })
             || plan.nodes.iter().any(|node| {
@@ -29389,6 +29390,7 @@ impl RegionSetOwner {
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
                 TermBuildNode::BigInt { .. } => Some(DescriptorRecordKind::ResidentBigInt),
+                TermBuildNode::Float { .. } => Some(DescriptorRecordKind::ResidentFloat),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::BinaryView { .. }
@@ -29464,6 +29466,17 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let record = match node {
+                TermBuildNode::Float { bits } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    Some(ResidentDescriptorInput::Float(
+                        ResidentFloatDescriptor::new(f64::from_bits(*bits))
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    ))
+                }
                 TermBuildNode::BigInt { sign, limbs } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
                         if ordinal == records.len())
@@ -71913,6 +71926,95 @@ mod tests {
     }
 
     #[test]
+    fn fitting_float_term_tail_preserves_aliases_and_capacity_miss() {
+        let domain = Domain::new();
+        let make_plan = || {
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let float = builder.float(-1.25)?;
+                let tuple = builder.tuple(&[float, float])?;
+                builder.select_result(tuple)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap()
+        };
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                PreparedTermBuildPlan::build(0, |builder, _| {
+                    let float = builder.float(value)?;
+                    builder.select_result(float)
+                }),
+                Err(RegionSetTermBuildRejection::Capacity)
+            ));
+        }
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        let plan = owner
+            .try_install_prepared_term_tail_build(
+                &domain.lease,
+                &[],
+                make_plan(),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .err()
+            .expect("an empty owner cannot append the compound float");
+        assert_eq!(owner_projection_state(&owner), before);
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([]),
+                B5Growth {
+                    young_capacity: 16,
+                    old_capacity: 0,
+                    cold_capacity: 2,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("float reserve: {:?}", failure.rejection));
+        owner = grown.owner;
+        let before = owner_projection_state(&owner);
+        let commit = owner
+            .try_install_prepared_term_tail_build(
+                &domain.lease,
+                &[],
+                plan,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .ok()
+            .expect("reserved float and tuple must append");
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(
+            owner_projection_state(&owner).base_address,
+            before.base_address
+        );
+        owner
+            .with_owner_term_ref(commit.exported_root, |term| {
+                let first = term
+                    .with_tuple_element(0, |field| {
+                        assert_eq!(field.exact_f64().unwrap(), Some(-1.25));
+                        field.word
+                    })
+                    .unwrap()
+                    .unwrap();
+                let second = term
+                    .with_tuple_element(1, |field| {
+                        assert_eq!(field.exact_f64().unwrap(), Some(-1.25));
+                        field.word
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(first, second);
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
     fn fitting_native_record_term_tail_preserves_roots_and_field_aliases() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -91848,8 +91950,7 @@ mod tests {
         let mut roots = batch.existing_roots.into_vec();
         roots.extend(batch.exported_roots);
         let roots = roots.into_boxed_slice();
-        // A different result family uses the complete replacement transaction.
-        // Its existing unused record bytes must survive that replacement.
+        // A fitting float retains the original typed record reserve and roots.
         let float = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = builder.float(1.25)?;
             builder.select_result(result)
@@ -91860,10 +91961,17 @@ mod tests {
             TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([])).unwrap(),
         )
         .unwrap();
-        let fallback = owner
+        let original_roots = roots.clone();
+        let before_float = owner_projection_state(&owner);
+        let commit = owner
             .install_prepared_term_build(&domain.lease, roots, base, float)
             .unwrap();
-        let roots = fallback.rewritten_existing_roots.unwrap();
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(
+            owner_projection_state(&owner).base_address,
+            before_float.base_address
+        );
+        let roots = original_roots;
         let before = owner_projection_state(&owner);
         let before_base = owner.live_base_and_layout().unwrap().0;
         let before_bytes = owner.requested_bytes().unwrap();
