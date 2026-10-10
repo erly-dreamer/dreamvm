@@ -5348,6 +5348,10 @@ impl Drop for PendingResidentMailboxAwaitSeedFlight {
 }
 
 // Materialization flight preserves every original purpose and its admitted seat.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the flight moves every original materialization phase without new allocation"
+)]
 pub(crate) enum PendingResidentMaterializationFlight {
     Operand(OperandMaterializationRequest),
     ListDeconstruction(ListDeconstructionRequest),
@@ -6429,6 +6433,10 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "spawn phases preserve original birth and trace custody without new allocation"
+)]
 pub(crate) enum PendingResidentLocalSpawnPhaseFlight {
     QuotaRefused,
     LifecycleAdmission {
@@ -6845,6 +6853,10 @@ impl PendingResidentSendPreflightFlight {
         self.completion.prepare_owner_restore_storage()
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the flight preserves each original send completion and its preadmitted storage"
+)]
 pub(crate) enum PendingResidentSendCompletionFlight {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
@@ -6994,6 +7006,10 @@ impl PendingResidentSendCompletionFlight {
         }
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the flight moves the complete original send phase and its rollback custody"
+)]
 pub(crate) enum PendingResidentSendFlight {
     ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagramSend),
     BeamUnprepared {
@@ -7485,6 +7501,10 @@ impl PendingResidentFiberResolverOperationFlight {
     }
 }
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fiber exit phases retain original payload and trace custody without allocation"
+)]
 pub(crate) enum PendingResidentFiberExitFlight {
     Unprepared {
         target: Pid,
@@ -7620,6 +7640,10 @@ impl PendingResidentFiberMultiCallFlight {
     }
 }
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "native build purposes preserve original completion custody without allocation"
+)]
 pub(crate) enum PendingNativeBuildPurposeFlight {
     Eval {
         module: erly_symbols::Atom,
@@ -8740,6 +8764,10 @@ impl<P: SchedulingPolicy> Task<P> {
 }
 
 /// Original committed send outcome while its complete Task owner is withdrawn.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "native send success preserves the original receive wait without allocation"
+)]
 pub(crate) enum PendingNativeFiberSendSuccessFlight {
     DistPending {
         receipt: dreamvm_term::Ref,
@@ -8798,6 +8826,10 @@ impl PendingNativeFiberSendSuccessFlight {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "send outcomes retain original native continuation custody without allocation"
+)]
 pub(crate) enum PendingResidentSendOutcomeFlight {
     BeamContinue,
     MailboxAwaitStarted,
@@ -8926,6 +8958,10 @@ pub(crate) struct ReceiveRemovalCustodyInverse {
     inet: Option<Vec<PendingResidentInetControl>>,
     await_admission: Option<dreamvm_process::SelectedMailboxAwaitAdmissionInverse>,
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "receive phases preserve original prepared removal and purpose custody"
+)]
 pub(crate) enum PendingResidentFiberReceiveFlight {
     Waiting {
         refs: Vec<dreamvm_term::Ref>,
@@ -9130,6 +9166,10 @@ impl PendingNativeBuildRetirementFlight {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "receive removal flight retains original prepared trace custody without allocation"
+)]
 pub(crate) enum PendingResidentReceiveRemovalFlight {
     Unprepared {
         request: ResidentReceiveRemovalRequest,

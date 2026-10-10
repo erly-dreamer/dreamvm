@@ -180,6 +180,10 @@ impl PendingResidentPrimitivePortConnect {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the flight moves original call custody without a new fallible allocation"
+)]
 pub(crate) enum PrimitiveConnectCallFlight {
     Bif(Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>),
     Bang {

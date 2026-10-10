@@ -36638,6 +36638,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original interpreter error custody without allocation"
+    )]
     pub(crate) fn settle_running_bs_match(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -55329,6 +55333,10 @@ fn selected_builtin_tracer_destination(
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::result_large_err,
+    reason = "route refusal preserves the original encoded trace event for source retry"
+)]
 fn prepare_routed_port_trace(
     table: &dreamvm_port::PortTable,
     router: Option<&HostOpRouter>,
@@ -60610,6 +60618,10 @@ impl ProcessKernel {
     /// The caller retains scalar slot accounting only; the prior RunLease has
     /// been restored before arbitrary source retirement runs.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "exact slot identity and original accounting lenders remain separate from callbacks"
+    )]
     pub(crate) fn drive_same_beam_slot<R>(
         &mut self,
         online_count: usize,
@@ -60634,6 +60646,10 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one selected owner drive joins exact slot accounting and original cleanup callbacks"
+    )]
     fn drive_selected_beam<R>(
         &mut self,
         online_count: usize,
@@ -66297,6 +66313,10 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "publication refusal returns the original staged report without allocation"
+    )]
     pub(crate) fn publish_emulator_report_message(
         &mut self,
         target: &DreamPid,

@@ -1287,6 +1287,10 @@ impl PendingActiveBeamCompletionFlight {
         }
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the flight preserves the original complete post-slot effect and staged report"
+)]
 pub(crate) enum PostBeamSlotEffectFlight {
     None,
     ApplyResult {
@@ -3431,6 +3435,11 @@ impl Scheduler {
     ///
     /// Returns [`DirectSpawnError`] before publication when entry resolution
     /// or an exact process-capacity reservation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a freshly reserved entry rejects its exact admitted callable
+    /// generation, which violates the activated entry ownership invariant.
     pub fn try_spawn_activated_module(
         &mut self,
         module: Arc<ActivatedExecutionModule>,
