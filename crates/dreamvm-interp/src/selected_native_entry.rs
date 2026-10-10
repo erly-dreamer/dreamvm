@@ -17,6 +17,20 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
         arity: u32,
         bifs: &dreamvm_bif_erlang::BifTable,
     ) -> bool;
+
+    /// Observe an exact ready sealed term body, or submit its original cold source.
+    ///
+    /// A cold request returns false. Readiness grants no entry or binding
+    /// authority and must name this callable generation, entry and arity.
+    fn should_nominate_term_control(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+        _bifs: &dreamvm_bif_erlang::BifTable,
+    ) -> bool {
+        false
+    }
 }
 
 /// Canonical scalar value of one selected integer slot.
@@ -419,28 +433,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(probe) = ctx.native_local_entry_probe else {
             return Ok(DispatchStep::Continue);
         };
-        // The selected product accepts only Small arguments at a fresh entry.
-        // Read them through the original current lender before service work or
-        // allocating a request. This grants no native eligibility or binding.
-        if !(1..=2).contains(&arity) {
-            return Ok(DispatchStep::Continue);
-        }
-        let Some(terms) = ctx.term_context else {
-            return Ok(DispatchStep::Continue);
-        };
-        for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
-            let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
-                return Ok(DispatchStep::Continue);
-            };
-            let mut small = false;
-            if terms
-                .with_term_ref(word, &mut |term| small = term.as_small().is_some())
-                .is_err()
-                || !small
-            {
-                return Ok(DispatchStep::Continue);
-            }
-        }
         let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
         else {
             return Ok(DispatchStep::Continue);
@@ -449,10 +441,37 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(function) = owner.function_at_ip(target_ip) else {
             return Ok(DispatchStep::Continue);
         };
-        if function.arity != arity
-            || !probe.should_nominate(callable, target_ip, arity, self.bif_table)
-        {
+        if function.arity != arity {
             return Ok(DispatchStep::Continue);
+        }
+        // Only the exact ready sealed term product can bypass the integer
+        // argument shape. Cold submission never grants native entry.
+        let term_ready =
+            probe.should_nominate_term_control(callable, target_ip, arity, self.bif_table);
+        let Some(terms) = ctx.term_context else {
+            return Ok(DispatchStep::Continue);
+        };
+        if !term_ready {
+            // Preserve the integer-only cold path's original early refusal.
+            if !(1..=2).contains(&arity) {
+                return Ok(DispatchStep::Continue);
+            }
+            for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
+                let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
+                    return Ok(DispatchStep::Continue);
+                };
+                let mut small = false;
+                if terms
+                    .with_term_ref(word, &mut |term| small = term.as_small().is_some())
+                    .is_err()
+                    || !small
+                {
+                    return Ok(DispatchStep::Continue);
+                }
+            }
+            if !probe.should_nominate(callable, target_ip, arity, self.bif_table) {
+                return Ok(DispatchStep::Continue);
+            }
         }
         // Observe the epoch before the canonical rows. A later publication
         // either appears under this read guard or invalidates the observed epoch.

@@ -3120,3 +3120,10 @@ the sealed terminal successor, while guard failure keeps the original
 branch. Intermediate sites remain individually resumable with a fresh
 view. The span does not retain a source across generated helper returns
 or extend the map lookup's backing loan into tuple mutation.
+
+Fresh native term nomination observes only an exact ready sealed body for
+the original callable generation, entry and arity. A cold observation can
+submit that original source but cannot bypass the integer argument gate
+until readiness exists. Integer-only cold calls keep their original early
+small-argument refusal. The existing request, trace exclusion, epoch and
+opcode debit still govern entry after either readiness observation.

@@ -6414,3 +6414,10 @@ constructor. The cold lease retains borrowed original services, never a
 fresh scheduler term lease. Absent workspace or stale entry refuses before
 the callback. Original output escrow ends before the existing Task outcome
 seating and native-control retirement; it is not another root holder.
+
+Cold sealed term entry fallibly prepares the original Task semantic
+workspace before its invocation callback. Allocation refusal preserves the
+accepted request for original bytecode fallback without callback effects.
+Retained entry borrows the same workspace instead of constructing another
+semantic owner. Code-prefix observations name only the exact original plan
+and source ordinal; the epoch borrow remains the original service atomic.

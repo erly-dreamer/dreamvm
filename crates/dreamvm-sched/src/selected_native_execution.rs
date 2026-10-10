@@ -205,6 +205,11 @@ impl<'store> SelectedNativeRunLease<'store> {
         self.lease
             .with_active_beam(|scope| {
                 let (task, mut heap, _store, _resident) = scope.into_parts();
+                task.try_prepare_lexical_semantic_workspace().map_err(|_| {
+                    SelectedNativeLoanRefusal::Entry(
+                        dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
+                    )
+                })?;
                 task.with_optional_lexical_semantic_workspace(|process, workspace, _home| {
                     SelectedNativeRunScope::new(
                         process,

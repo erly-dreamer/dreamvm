@@ -698,6 +698,33 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         })
     }
 
+    /// Borrow the original service epoch independently of mutable invocation control.
+    #[must_use]
+    pub fn code_epoch(&self) -> &'services std::sync::atomic::AtomicU64 {
+        self.epoch
+    }
+
+    /// Observe whether a code prefix names this exact original sealed plan.
+    #[must_use]
+    pub fn matches_plan(&self, plan: &dreamvm_native_statepoint::TermControlPlan) -> bool {
+        core::ptr::eq(self.loan.plan, plan)
+    }
+
+    /// Observe the sealed ordinal at the original current instruction.
+    /// This is source metadata, not permission to advance or debit it.
+    #[must_use]
+    pub fn source_ordinal(&self) -> Option<u32> {
+        self.loan
+            .plan
+            .sites()
+            .iter()
+            .position(|site| {
+                site.source.offset.index() == self.loan.original.process.ip
+                    && site.source.function == self.loan.plan.execution().source
+            })
+            .and_then(|ordinal| u32::try_from(ordinal).ok())
+    }
+
     fn stop_at_direct_source(&mut self, source: InstructionSource) {
         let state = self
             .loan
