@@ -2,15 +2,18 @@
 
 use crate::AbiVersion;
 
-/// Historical native product identity for artifact inspection and rejection.
+/// Closed native product identity for artifact inspection and selection.
 ///
 /// The runtime recognizes this identity and rejects it before resolving a
 /// provider or linked entry. Passive artifact validators retain its original
-/// ABI metadata. No replacement executable product is represented here.
+/// ABI metadata. The integer replacement still requires runtime admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeExecutionProduct {
     /// Retired owning-term product with historical native ABI 1.2 metadata.
     LegacyOwningAbi12,
+    /// Selected execution-word integer product with native ABI 2.0.
+    /// Invocation remains gated independently from artifact inspection.
+    ExecutionWordIntegerAbi20,
 }
 
 impl NativeExecutionProduct {
@@ -20,18 +23,21 @@ impl NativeExecutionProduct {
     pub const fn abi_version(self) -> AbiVersion {
         match self {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
+            Self::ExecutionWordIntegerAbi20 => AbiVersion::new(2, 0),
         }
     }
 
     pub(crate) const fn artifact_discriminant(self) -> u8 {
         match self {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
+            Self::ExecutionWordIntegerAbi20 => 2,
         }
     }
 
     pub(crate) const fn from_artifact_discriminant(discriminant: u8) -> Option<Self> {
         match discriminant {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
+            2 => Some(Self::ExecutionWordIntegerAbi20),
             _ => None,
         }
     }
@@ -46,6 +52,9 @@ mod tests {
         let product = NativeExecutionProduct::LegacyOwningAbi12;
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
+            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                panic!("historical identity changed")
+            }
         }
         assert_eq!(product.abi_version(), AbiVersion::new(1, 2));
         assert_eq!(product.artifact_discriminant(), 1);
@@ -55,8 +64,8 @@ mod tests {
         );
         assert_eq!(
             NativeExecutionProduct::from_artifact_discriminant(2),
-            None,
-            "reserved ABI-2 and execution-word names have no persistent product"
+            Some(NativeExecutionProduct::ExecutionWordIntegerAbi20),
+            "selected integer product has its own exact persistent identity"
         );
     }
 }

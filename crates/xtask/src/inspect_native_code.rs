@@ -681,6 +681,7 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
         &format!("{prefix}.product"),
         match dimensions.product {
             NativeExecutionProduct::LegacyOwningAbi12 => "LegacyOwningAbi12",
+            NativeExecutionProduct::ExecutionWordIntegerAbi20 => "ExecutionWordIntegerAbi20",
         },
     );
     let provider_abi = dimensions.product.abi_version();

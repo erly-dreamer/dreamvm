@@ -521,7 +521,18 @@ impl ArtifactDimensions {
 /// The source digest remains the loader-owned [`RawBeamSha256`]. All other
 /// fields are value-owned and canonical; native addresses cannot be expressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum PersistentProductInputs {
+    Legacy,
+    ExecutionWordInteger {
+        reconstruction: Fingerprint,
+        layout: Fingerprint,
+    },
+}
+
+/// Exact source and selected product inputs of one persistent artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistentArtifactKey {
+    inputs: PersistentProductInputs,
     beam: RawBeamSha256,
     dimensions: ArtifactDimensions,
 }
@@ -537,12 +548,60 @@ impl PersistentArtifactKey {
         source: BeamSourceIdentity,
         dimensions: ArtifactDimensions,
     ) -> Result<Self, PersistentArtifactError> {
+        if dimensions.product != NativeExecutionProduct::LegacyOwningAbi12 {
+            return Err(PersistentArtifactError::RequiredProductFingerprints);
+        }
         match source {
-            BeamSourceIdentity::RawBeam(beam) => Ok(Self { beam, dimensions }),
+            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
+                beam,
+                dimensions,
+                inputs: PersistentProductInputs::Legacy,
+            }),
             BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
         }
     }
 
+    /// Construct the selected integer key with both actual canonical commitments.
+    /// Producers must recompute these from the emitted reconstruction and layout.
+    ///
+    /// # Errors
+    /// Rejects synthetic source or a different execution product.
+    pub fn try_new_execution_word_integer(
+        source: BeamSourceIdentity,
+        dimensions: ArtifactDimensions,
+        reconstruction: Fingerprint,
+        layout: Fingerprint,
+    ) -> Result<Self, PersistentArtifactError> {
+        if dimensions.product != NativeExecutionProduct::ExecutionWordIntegerAbi20 {
+            return Err(PersistentArtifactError::WrongProduct);
+        }
+        match source {
+            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
+                beam,
+                dimensions,
+                inputs: PersistentProductInputs::ExecutionWordInteger {
+                    reconstruction,
+                    layout,
+                },
+            }),
+            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
+        }
+    }
+    /// Return the selected integer product's two mandatory commitments.
+    ///
+    /// # Errors
+    /// Rejects the historical product, which has no reconstruction commitment.
+    pub fn execution_word_integer_fingerprints(
+        &self,
+    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
+        match self.inputs {
+            PersistentProductInputs::ExecutionWordInteger {
+                reconstruction,
+                layout,
+            } => Ok((reconstruction, layout)),
+            PersistentProductInputs::Legacy => Err(PersistentArtifactError::WrongProduct),
+        }
+    }
     /// Return the exact raw BEAM identity.
     pub const fn beam(&self) -> RawBeamSha256 {
         self.beam
@@ -563,6 +622,16 @@ impl PersistentArtifactKey {
         out.u16(ARTIFACT_KEY_ENCODING_VERSION);
         out.fixed(self.beam.as_bytes());
         out.u8(self.dimensions.product.artifact_discriminant());
+        match self.inputs {
+            PersistentProductInputs::Legacy => {}
+            PersistentProductInputs::ExecutionWordInteger {
+                reconstruction,
+                layout,
+            } => {
+                out.fixed(reconstruction.as_bytes());
+                out.fixed(layout.as_bytes());
+            }
+        }
 
         let schemas = &self.dimensions.schemas;
         out.u32(schemas.manifest());
@@ -662,6 +731,16 @@ impl PersistentArtifactKey {
                 tag: product_discriminant,
             })?;
 
+        let inputs = match product {
+            NativeExecutionProduct::LegacyOwningAbi12 => PersistentProductInputs::Legacy,
+            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                PersistentProductInputs::ExecutionWordInteger {
+                    reconstruction: Fingerprint::new(decoder.array()?),
+                    layout: Fingerprint::new(decoder.array()?),
+                }
+            }
+        };
+
         let schemas = ArtifactSchemaVersions::new(
             decoder.u32()?,
             decoder.u32()?,
@@ -747,6 +826,7 @@ impl PersistentArtifactKey {
         }
 
         let key = Self {
+            inputs,
             beam,
             dimensions: ArtifactDimensions {
                 product,
@@ -816,11 +896,21 @@ pub(crate) fn classify_artifact_key_prefix(
 pub enum PersistentArtifactError {
     /// No canonical raw BEAM byte stream exists for the module.
     SyntheticSource,
+    /// The selected product requires both actual reconstruction and layout commitments.
+    RequiredProductFingerprints,
+    /// A product-specific operation received a different closed product.
+    WrongProduct,
 }
 
 impl fmt::Display for PersistentArtifactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RequiredProductFingerprints => {
+                f.write_str("selected product requires reconstruction and layout fingerprints")
+            }
+            Self::WrongProduct => {
+                f.write_str("artifact operation requires the exact selected product")
+            }
             Self::SyntheticSource => {
                 f.write_str("synthetic modules cannot have persistent AOT artifacts")
             }
@@ -1158,6 +1248,43 @@ mod tests {
     fn key(dimensions: ArtifactDimensions) -> PersistentArtifactKey {
         PersistentArtifactKey::try_new(fixture_source(), dimensions)
             .expect("raw BEAM source has persistent identity")
+    }
+
+    #[test]
+    fn integer_product_key_requires_both_closed_fingerprint_fields() {
+        let mut selected_dimensions = dimensions(false);
+        selected_dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        assert_eq!(
+            PersistentArtifactKey::try_new(fixture_source(), selected_dimensions.clone()),
+            Err(PersistentArtifactError::RequiredProductFingerprints)
+        );
+        // Canonical-field unit inputs; this test grants no producer certificate.
+        let reconstruction = Fingerprint::new(Sha256::digest(b"reconstruction-field-unit").into());
+        let layout = Fingerprint::new(Sha256::digest(b"layout-field-unit").into());
+        let selected_key = PersistentArtifactKey::try_new_execution_word_integer(
+            fixture_source(),
+            selected_dimensions,
+            reconstruction,
+            layout,
+        )
+        .expect("both mandatory fields supplied");
+        let bytes = selected_key.canonical_bytes();
+        assert_eq!(bytes[42], 2);
+        assert_eq!(&bytes[43..75], reconstruction.as_bytes());
+        assert_eq!(&bytes[75..107], layout.as_bytes());
+        assert_eq!(
+            PersistentArtifactKey::decode_canonical(&bytes).unwrap(),
+            selected_key
+        );
+        for end in 43..107 {
+            assert!(PersistentArtifactKey::decode_canonical(&bytes[..end]).is_err());
+        }
+        let mut legacy_bytes = key(dimensions(false)).canonical_bytes();
+        legacy_bytes[42] = 2;
+        assert!(
+            PersistentArtifactKey::decode_canonical(&legacy_bytes).is_err(),
+            "legacy fields cannot replace mandatory selected commitments"
+        );
     }
 
     #[test]

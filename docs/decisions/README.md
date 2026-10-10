@@ -59,6 +59,8 @@ supersede older ones.
 - [0051: Put production authority before reversible policy](0051-production-before-reversible-policy.md) (accepted; amends 0048, makes safe production cuts precede reversible policy, and constrains new tournaments to decision-changing direct-crate evidence)
 - [0052: Observe VM allocation origins without replacing value owners](0052-observe-vm-allocation-origins.md) (accepted for safe runtime integration of the qualified provider; complete accounting and global activation remain open)
 
+- [0053: Select the execution-word integer native product](0053-execution-word-integer-native-product.md) (accepted contract; selects exact ABI 2.0, product and artifact commitments; invocation remains default-off pending the production lease, root, lifetime and performance evidence)
+
 ## How to add an ADR
 
 Pick the next number. Use the template at the bottom of this file

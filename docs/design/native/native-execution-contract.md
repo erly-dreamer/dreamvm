@@ -5,8 +5,9 @@
 Status: Selected contract for C0. The inactive P1 loader, private caller-scoped
 accounting, P2 `TextArtifact` seal, and bounded VM-local P3 store are
 implemented. The P3 request remains unreachable. The code-server half of P4
-now retains one unissued `CommittedGenerationSeal` only after the complete
-load publication transaction. The service binding directory, `BindingOpen`,
+retains the original `CommittedGenerationSeal` only after the complete
+load publication transaction and issues one exact generation admission. Idle
+admission retains no callable activation count. The service binding directory, `BindingOpen`,
 `CodeBinding`, and production adoption remain absent. The owning work is the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
 Production adoption belongs to C4 and C5.
@@ -57,8 +58,10 @@ VM-neutral source and closed graph plan
 ```
 
 The arrows are authority transitions, not claims that the named types exist in
-production. C0 retains the current per-hook bridge while making its deletion
-conditions explicit.
+production. The per-hook execution bridge is retired.
+[ADR 0053](../../decisions/0053-execution-word-integer-native-product.md) selects
+the exact replacement integer product and artifact commitments; production
+invocation remains gated on its root, lease, lifetime and execution evidence.
 
 ## Authorities that must not collapse
 

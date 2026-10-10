@@ -1,0 +1,123 @@
+# 0053: Select the execution-word integer native product
+
+Status: Accepted (execution admission remains gated)
+Date: 2026-10-10
+
+Amends: ADRs 0042 and 0050.
+Relates to: ADRs 0009, 0041, 0044 and 0049.
+
+## Context
+
+C1 and C3 have replaced owning-term execution and resident authority. The
+retired JIT cannot execute against these owners. Performance recovery needs
+actual generated execution, while the measured interpreter regressions also
+require work outside JIT coverage. Restoring the old lifetime system would
+restore authorities that the production cut deletes.
+
+The existing integer emitter now has a real three-context entry, a closed
+local body, independently verified before-instruction reconstruction and
+parked-parent records, and an owned canonical packet sealed before object
+emission mutates its compiler instruction identities. Its object and
+reconstruction laws pass. Those facts permit selecting the concrete product;
+they do not prove safe runtime invocation or acceptable workload performance.
+
+## Decision
+
+### Exact product and encoding
+
+Select `ExecutionWordIntegerAbi20`, persistent product discriminant `2`,
+ABI `2.0`. Equality is exact. Historical discriminant `1` remains rejection
+only until the replacement switch deletes its remaining producer scaffolding.
+Unknown discriminants refuse.
+
+The initial target is little-endian x86-64 Linux with System V calling
+convention. The public entry accepts runtime, code and frame context pointers
+and returns a `u32` exit. Its sole direct call reaches a local ten-word integer
+body in the same object. There are no external imports or helper relocations.
+Other targets and unsupported source regions retain interpreter execution.
+
+Select these context prefixes, all beginning with the existing `AbiHeader`:
+
+| Context | Bytes | Alignment | Fields after the header |
+| --- | ---: | ---: | --- |
+| Runtime | 32 | 8 | Pointer to the original atomic interrupt word |
+| Code | 24 | 4 | No additional fields |
+| Frame | 96 | 8 | X, Y, parent bank, parent capacity, metadata, reductions, observed interrupt, resume selector, active parent count |
+
+The frame fields start at byte 24 and occupy successive eight-byte slots.
+Metadata contains reductions, observed interrupt, semantic source coordinate
+and active parent count. A parent record contains writable caller Y0 followed
+by a non-term return coordinate. There are no owning `Term` fields.
+Concrete providers must satisfy the existing header magic, kind, major,
+minimum minor, size and power-of-two alignment checks after product equality.
+
+### Canonical reconstruction and artifact join
+
+The reconstruction schema is the owned integer before-instruction packet's
+existing canonical v1 encoding, domain
+`DREAM.integer-recursion.before-instruction.v1` followed by a zero byte.
+Its SHA-256 binds the complete ordered semantic IR, exact source sites,
+initialized current-frame slots, reduction phases, parent directory and bound.
+The independent current-frame and parent verifiers remain authoritative.
+A digest alone cannot replace the owned packet or qualify runtime words.
+
+Artifact-key v2 assigns a distinct encoding branch to this product. It requires
+the real reconstruction digest and a separate canonical digest of the selected
+entry/provider layouts, calling conventions and exit meanings, in addition to
+its existing exact source and compiler inputs. No empty digest or legacy
+helper digest fills these fields. The producer recomputes both from actual
+inputs before accepting a key.
+
+Manifest v1 binds that exact key, actual finished object hash and size, both
+actual definition extents, the sole closed local relocation and the concrete
+prefix requirements. The safe P1/P2 loader remains the physical map owner.
+The service's selected artifact owner retains the original owned packet beside
+its text owner. Packet IR and descriptor storage enter bounded P3 accounting
+before admission. Initial reload regenerates and verifies the packet from
+exact loaded IR; a new persistent packet decoder is unnecessary.
+
+### Execution and lifetime
+
+Exit codes are Return `0`, Yield `1`, Interrupt `2`, Deopt `3` and Refused `4`.
+Guard failure and overflow deopt before their bytecode operation. No completed
+result or exception is fabricated. The interpreter then applies the original
+operation's exception semantics. Return and interruption publish their actual
+banks, reductions, source coordinate and active parent count before returning.
+The runtime rejects invalid exit codes and validates every publication before
+reconstructing a scheduled continuation.
+
+The complete frame and active parent words enter the canonical process root
+inventory under the original heap. Runtime qualification uses that heap's
+normal owner-bound root loan, never compiler addresses or a fingerprint.
+Unused slots are NonValue, and inactive parent records are not roots.
+Reduction subtraction and interrupt observation use the verified actual phase;
+resume cannot replay a completed debit or operation.
+
+The service publishes one binding only after joining a complete admitted text
+and packet owner to the original code-server generation admission. Preparation
+must precede its one-shot generation claim. Idle bindings retain no callable
+activation count. Each active or suspended region separately owns its ordinary
+callable-generation lease and exact service binding lease. Purge closes entry
+before binding retirement. The service retains no replacement generation
+lifecycle or module/literal authority.
+
+Initial routes are committed scheduled local Call, CallOnly, collapsed
+CallLast and same-binding fused recursion. Admission consumes the actual
+production RunLease. Return, yield, interrupt and deopt return that lease once
+before queue or park publication. Resume consumes a fresh lease. Misses and
+refusals preserve the interpreter's lease without entering generated code.
+
+### Opening and performance acceptance
+
+The replacement invocation feature is `execution-word-jit`, initially off in
+its owning backend crate. It inherits no activation evidence from `unsafe-jit`
+or the retired product. New invocation unsafe stays confined to its private
+audited bridge; the existing safe-loader mapping exception does not authorize
+that bridge. Required fault, ownership, root, purge, real-BEAM differential and
+ADR 0009 benchmark evidence must close before enabling it by default.
+
+Default activation requires an explicit evidence-backed amendment here. The
+C1/C3 recovery goal additionally requires every maintained metric to meet its
+qualified pre-arc or pinned-OTP threshold. Integer lowering laws, artifact
+proofs, a microbenchmark or a faster Fibonacci result cannot accept that goal.
+Use existing same-host workload harnesses and keep raw evidence outside Git.

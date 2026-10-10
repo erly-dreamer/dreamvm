@@ -504,3 +504,16 @@ product, semantic IR or invocation authority is exposed. Service close remains
 the concrete backend's admission responsibility. This seam supplies provenance
 for the code server's exact one-shot generation claim; it creates no service
 binding directory or artifact owner.
+
+### Selected integer product identity
+
+ADR 0053 selects `ExecutionWordIntegerAbi20`, product discriminant 2 and ABI
+2.0, independently from gated invocation. Artifact-key v2 keeps historical
+product bytes unchanged. Its selected integer branch requires reconstruction
+and provider-layout fingerprints immediately after the product tag, before the
+existing schema inputs. A private closed input enum distinguishes this branch
+from the historical product, which has no such fingerprint fields. The typed
+integer constructor requires both commitments; the ordinary constructor refuses
+the selected product. Strict decoding consumes both full fields and refuses
+missing or truncated commitments. Concrete producer admission must recompute
+both from actual emitted statepoints and selected physical prefixes.
