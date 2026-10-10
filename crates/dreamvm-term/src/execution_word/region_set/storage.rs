@@ -46588,8 +46588,6 @@ impl RegionSetOwner {
             && cold_len == source.descriptor.cold_len
             && Self::is_direct_fragment_graph(&plan)
         {
-            validate_b5_reachability_for_fitting_append(&source, existing_roots)
-                .map_err(map_fragment_import_scan_rejection)?;
             let fragments = core::slice::from_ref(fragment);
             let plans = core::slice::from_ref(&plan);
             let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
@@ -46629,8 +46627,6 @@ impl RegionSetOwner {
                 plan.descriptor_inputs.len(),
             )?
         {
-            validate_b5_reachability_for_fitting_append(&source, existing_roots)
-                .map_err(map_fragment_import_scan_rejection)?;
             let fragments = core::slice::from_ref(fragment);
             let literal_origins = source.prepare_nonmoving_literal_origins(
                 lease,
@@ -47376,8 +47372,6 @@ impl RegionSetOwner {
             )?
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            validate_b5_reachability_for_fitting_append(&source, existing_roots)
-                .map_err(map_fragment_import_scan_rejection)?;
             let literal_origins =
                 source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
             let fragment_direct_end = next_direct
@@ -47502,8 +47496,6 @@ impl RegionSetOwner {
             && plans.iter().all(Self::is_direct_fragment_graph)
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            validate_b5_reachability_for_fitting_append(&source, existing_roots)
-                .map_err(map_fragment_import_scan_rejection)?;
             let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
                 &source,
                 fragments,
@@ -47549,8 +47541,6 @@ impl RegionSetOwner {
             )?
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            validate_b5_reachability_for_fitting_append(&source, existing_roots)
-                .map_err(map_fragment_import_scan_rejection)?;
             let literal_origins =
                 source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
             let records = Self::prepare_fragment_tail_records(
@@ -47780,10 +47770,8 @@ impl RegionSetOwner {
                     locator: PackedDescriptorRecordLocator::new(record.kind, record.offset)
                         .map_err(map_fragment_build_rejection)?,
                 };
-                // Validate the entire retained cohort before preparing any
-                // live writes. The sole added object has no children or leases.
-                validate_b5_reachability_for_fitting_append(&source, existing_roots)
-                    .map_err(map_fragment_import_scan_rejection)?;
+                // Retained root loci were qualified above. The published prefix
+                // is unchanged; the added object has no children or leases.
                 let mut retained_roots = Vec::new();
                 retained_roots
                     .try_reserve_exact(existing_roots.len())
@@ -61335,24 +61323,8 @@ fn trace_b5_reachability_charging_descriptor_suffix(
     roots: &[ExecutionWord],
     first_charged_descriptor: usize,
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    trace_b5_reachability_with_reservation(source, roots, first_charged_descriptor, false)
-}
-
-fn validate_b5_reachability_for_fitting_append(
-    source: &LiveB5Source<'_>,
-    roots: &[ExecutionWord],
-) -> Result<(), B5RelocationRejection> {
-    trace_b5_reachability_with_reservation(source, roots, 0, true).map(|_| ())
-}
-
-fn trace_b5_reachability_with_reservation(
-    source: &LiveB5Source<'_>,
-    roots: &[ExecutionWord],
-    first_charged_descriptor: usize,
-    roots_only_reservation: bool,
-) -> Result<B5Reachability, B5RelocationRejection> {
     let (mut reachability, mut pending, mut origin_allocations, traversal_bound) =
-        new_b5_reachability_trace_with_reservation(source, roots.len(), roots_only_reservation)?;
+        new_b5_reachability_trace(source, roots.len())?;
     reachability.binary_charge_descriptor_start = first_charged_descriptor;
     let mut cursor = 0;
     extend_b5_reachability(
@@ -61382,23 +61354,11 @@ fn new_b5_reachability_trace(
     source: &LiveB5Source<'_>,
     root_bound: usize,
 ) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
-    new_b5_reachability_trace_with_reservation(source, root_bound, false)
-}
-
-fn new_b5_reachability_trace_with_reservation(
-    source: &LiveB5Source<'_>,
-    root_bound: usize,
-    roots_only_reservation: bool,
-) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
     let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
     let allocator = capture_allocator();
     let mut pending = BuildVec::new_in(allocator.clone());
     pending
-        .try_reserve_exact(if roots_only_reservation {
-            root_bound
-        } else {
-            traversal_bound
-        })
+        .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     let reachability = B5Reachability {
         young_object_starts: zeroed_trace_marks(source.descriptor.young_len, allocator.clone())?,

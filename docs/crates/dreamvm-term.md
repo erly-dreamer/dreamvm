@@ -1,5 +1,20 @@
 # `dreamvm-term`
 
+Fitting Fragment import qualifies each retained root's current owner locus,
+VM domain and descriptor slot, then validates the complete incoming graph and
+its destination staging. It does not traverse retained descendants. Ordinary
+RegionSet publication starts empty and installs child edges only through the
+canonical qualified construction, import and relocation writers. Vacant-tail
+commit preserves that initialized prefix. Writable binary operations change
+checked bytes, extents and writer epochs, not graph edges; immutable HAMT
+records retain their original store and origin custody. Current semantic
+lifecycle checks remain at projections and moving consumers. Moving import,
+collection and detach still traverse all relevant descendants. Foundation
+fixtures can deliberately violate publication invariants; their malformed
+payloads remain observed by the operations that project or traverse them,
+rather than by an unrelated nonmoving tail import. No retained validity flag
+or root-inventory certificate replaces these construction contracts.
+
 Borrowing the original VM runtime owner permits exact same-VM local PID
 projection without rereading identity terminal state. The owner group can
 terminalize only after its last owner drops, which cannot occur during this
@@ -1195,13 +1210,13 @@ flat-map canonical order and native-record field counts remain qualified by
 their existing validators. HAMT roots retain the original semantic projection.
 No reader or classification proof survives the lexical callback.
 
-Fitting Fragment append validates the complete retained graph with the original
-B5 traversal and dense visited marks. Its temporary worklist initially reserves
-only the retained roots and grows fallibly up to the same checked traversal
-bound. The bound still validates all cold payloads and attachment markers;
-reachable payload and binary accounting checks retain the original traversal.
-Collection and replacement retain their eager worklist reservation. No trace
-or validation proof survives the append preparation.
+Fitting Fragment append qualifies each retained root's current locus and
+preserves the canonically published descendant graph without traversing it.
+The incoming graph, destination staging, literal origins and attachment markers
+retain their original qualification. Selected semantic projections still check
+current payloads and lifecycle state. Collection and replacement retain complete
+retained-graph traversal and their eager worklist reservation. No trace or
+validation proof survives append preparation.
 
 Fragment import laws distinguish fitting append from replacement. Physical
 allocation checks include the selected young-word capacity, packed start marks,
@@ -1283,8 +1298,10 @@ Fused owned-role builds can append imported tuple, cons, ordinary PID and
 reference graphs together with generated tuple or cons output in one fitting
 canonical tail transaction. Their original shared-root alias mapping selects
 unpublished staging coordinates; those coordinates are never admitted as
-published current roots. Complete retained-graph validation, literal-origin
-admission, word/slot/typed-byte capacity and allocation accounting remain in
-the original importer. Other generated nodes and capacity misses retain the
-complete-root replacement fallback. Selected fault tests retain that original
+published current roots. Fitting append qualifies retained root loci and
+preserves their published descendants; complete incoming-graph validation,
+literal-origin admission, word/slot/typed-byte capacity and allocation
+accounting remain in the original importer. Other generated nodes and capacity
+misses retain the complete-root replacement fallback, including retained-graph
+validation. Selected fault tests retain that original
 replacement transaction and its precommit and retirement observations.
