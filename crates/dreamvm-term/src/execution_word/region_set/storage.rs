@@ -29221,8 +29221,15 @@ impl RegionSetOwner {
         }
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
-        let stage =
-            Self::prepare_term_tail_in_source(lease, roots, plan, binary_base, &source, None)?;
+        let stage = Self::prepare_term_tail_in_source(
+            lease,
+            roots,
+            plan,
+            binary_base,
+            &source,
+            None,
+            None,
+        )?;
         drop(source);
         Ok(stage.map(|stage| self.finish_prepared_term_tail_stage(plan, binary_base, stage)))
     }
@@ -29338,8 +29345,18 @@ impl RegionSetOwner {
         binary_base: RegionSetFragmentInstallVHeapBase,
         source: &LiveB5Source<'_>,
         qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
+        imported: Option<(&[ExecutionWord], usize, usize)>,
     ) -> Result<Option<PreparedTermBuildTailStage>, RegionSetTermBuildRejection> {
-        let descriptor = source.descriptor;
+        let mut descriptor = source.descriptor;
+        let imported_roots = if let Some((roots, first_direct, first_descriptor)) = imported {
+            // These coordinates name staged inputs, not published current roots.
+            // Only source-independent generated tuple/cons nodes use this join.
+            descriptor.young_len = first_direct;
+            descriptor.cold_len = first_descriptor;
+            roots
+        } else {
+            &[]
+        };
         let young_end = descriptor
             .young_len
             .checked_add(plan.direct_words)
@@ -29355,11 +29372,11 @@ impl RegionSetOwner {
             // A header-only owner has no physical descriptor layout. No-op
             // publication reserves no record tail and never enters its writer.
             source.allocation.size()
-        } else if descriptor.cold_len == 0 {
+        } else if source.descriptor.cold_len == 0 {
             source.direct.through_cold_slots.size()
         } else {
             let last = source
-                .record_pointer(descriptor.cold_len - 1)
+                .record_pointer(source.descriptor.cold_len - 1)
                 .map_err(map_term_build_relocation_rejection)?
                 .1;
             last.offset
@@ -29666,7 +29683,7 @@ impl RegionSetOwner {
                         let word = resolve_term_build_value(
                             plan,
                             roots,
-                            &[],
+                            imported_roots,
                             *value,
                             source,
                             source.base,
@@ -29706,7 +29723,7 @@ impl RegionSetOwner {
                         let word = resolve_term_build_value(
                             plan,
                             roots,
-                            &[],
+                            imported_roots,
                             *value,
                             source,
                             source.base,
@@ -29756,7 +29773,7 @@ impl RegionSetOwner {
                         children.push(resolve_term_build_value(
                             plan,
                             roots,
-                            &[],
+                            imported_roots,
                             value,
                             source,
                             source.base,
@@ -29821,7 +29838,7 @@ impl RegionSetOwner {
                         children.push(resolve_term_build_value(
                             plan,
                             roots,
-                            &[],
+                            imported_roots,
                             field,
                             source,
                             source.base,
@@ -29883,7 +29900,7 @@ impl RegionSetOwner {
                         children.push(resolve_term_build_value(
                             plan,
                             roots,
-                            &[],
+                            imported_roots,
                             value,
                             source,
                             source.base,
@@ -29929,7 +29946,7 @@ impl RegionSetOwner {
                     let source_word = resolve_term_build_match_context_source_with_loan(
                         plan,
                         roots,
-                        &[],
+                        imported_roots,
                         *value,
                         expected.as_ref(),
                         source,
@@ -29986,7 +30003,7 @@ impl RegionSetOwner {
         let exported_root = resolve_term_build_value(
             plan,
             roots,
-            &[],
+            imported_roots,
             plan.root,
             source,
             source.base,
@@ -30472,6 +30489,7 @@ impl RegionSetOwner {
                 base,
                 &source,
                 qualified.as_ref(),
+                None,
             )?
         } else {
             None
@@ -47325,6 +47343,155 @@ impl RegionSetOwner {
         };
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+        // Imported roles stay unpublished until this single canonical tail
+        // commit. Generated tuple/cons nodes need only their staged coordinates,
+        // never a semantic projection of an uninstalled imported object.
+        let imported_append_allowed = {
+            #[cfg(test)]
+            {
+                import_faults.selected.is_none()
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
+        if imported_append_allowed
+            && let MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } = output_plan
+            && plan.cohort_outputs.is_none()
+            && plan.active_writable_alias.is_none()
+            && plan.nodes.iter().all(|node| {
+                matches!(
+                    node,
+                    TermBuildNode::Tuple { .. } | TermBuildNode::Cons { .. }
+                )
+            })
+            && next_direct <= source.descriptor.young_capacity
+            && next_descriptor <= source.descriptor.cold_capacity
+            && plans.iter().all(Self::is_identity_fragment_graph)
+            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
+                &source,
+                &plans,
+                next_descriptor - source.descriptor.cold_len,
+            )?
+        {
+            import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+            validate_b5_reachability_for_fitting_append(&source, existing_roots)
+                .map_err(map_fragment_import_scan_rejection)?;
+            let literal_origins =
+                source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
+            let fragment_direct_end = next_direct
+                .checked_sub(plan.direct_words)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let fragment_descriptor_end = next_descriptor;
+            let mut imported_roots = Vec::new();
+            imported_roots
+                .try_reserve_exact(roles.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for role in roles.iter() {
+                let word = match role {
+                    PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Small(value)) => {
+                        ExecutionWord::small(*value)
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                    }
+                    PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Atom(atom)) => {
+                        ExecutionWord::atom(atom.index())
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                    }
+                    PreparedImportedTermBuildRole::Inline(DetachedInlineTerm::Nil) => {
+                        ExecutionWord::nil()
+                    }
+                    PreparedImportedTermBuildRole::SharedRoot {
+                        source: ordinal,
+                        root,
+                    } => {
+                        let imported = plans
+                            .get(*ordinal)
+                            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                        let object = imported
+                            .exported()
+                            .get(*root)
+                            .and_then(|index| imported.objects().get(*index))
+                            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                        fragment_root_word(imported, object.root, source.base, &source.direct)?
+                    }
+                };
+                imported_roots.push(word);
+            }
+            if let Some(stage) = Self::prepare_term_tail_in_source(
+                lease,
+                existing_roots,
+                plan,
+                binary_vheap_base,
+                &source,
+                None,
+                Some((
+                    &imported_roots,
+                    fragment_direct_end,
+                    fragment_descriptor_end,
+                )),
+            )
+            .map_err(map_term_build_fragment_rejection)?
+            {
+                let records = Self::prepare_fragment_tail_records(
+                    &source,
+                    fragments,
+                    &mut plans,
+                    &record_plans,
+                    copy_faults,
+                )?;
+                let (mut tail, starts, _imported_exports) = Self::prepare_direct_fragment_tail(
+                    &source,
+                    fragments,
+                    &plans,
+                    fragment_direct_end,
+                    exported_root_count,
+                    copy_faults,
+                )?;
+                tail.words
+                    .try_reserve_exact(stage.words.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                tail.words.extend(stage.words);
+                let mut starts = starts.into_vec();
+                starts
+                    .try_reserve_exact(plan.direct_starts.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                starts.extend_from_slice(&plan.direct_starts);
+                let starts = finish_exact_box(starts, next_direct - source.descriptor.young_len)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                tail.young_end = next_direct;
+                tail.cold_end = next_descriptor;
+                tail.records = records;
+                let mut retained = Vec::new();
+                retained
+                    .try_reserve_exact(existing_roots.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                retained.extend_from_slice(existing_roots);
+                let retained = finish_exact_box(retained, existing_roots.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let mut outputs = Vec::new();
+                outputs
+                    .try_reserve_exact(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                outputs.push(stage.exported_root);
+                let outputs = finish_exact_box(outputs, 1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let source_root_counts = finish_exact_box(root_counts, source_count)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                return Ok((
+                    PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
+                        literal_origins,
+                        tail,
+                        starts,
+                        existing_roots: retained,
+                        exported_roots: outputs,
+                        binary_vheap_base,
+                        imported_allocation_words,
+                    }),
+                    source_root_counts,
+                ));
+            }
+        }
         // The same admitted descriptor-free Fragment graph can use the sole
         // nonmoving writer for ordinary messages and activated literals alike.
         if matches!(
@@ -72814,6 +72981,92 @@ mod tests {
             drop(resource_survivor);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn fitting_imported_term_build_preserves_owner_and_compound_aliases() {
+        use core::convert::Infallible;
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let value = fragments
+            .sealed_tuple(&[41])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let prepared = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let first = builder.existing(roots.get(0).unwrap())?;
+            let alias = builder.existing(roots.get(1).unwrap())?;
+            let tuple = builder.tuple(&[first, alias])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_owned_term_term_build(vec![value.clone(), value], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let retained = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([retained]),
+                B5Growth {
+                    young_capacity: 128,
+                    old_capacity: 128,
+                    cold_capacity: 16,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("import reserve: {:?}", failure.rejection));
+        owner = grown.owner;
+        let retained = grown.roots[0];
+        let before = owner_projection_state(&owner);
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([retained]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 11,
+                    old_binary_words: 13,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            owner_projection_state(&owner).base_address,
+            before.base_address
+        );
+        assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
+        assert_eq!(commit.report.imported_young_binary_words, 0);
+        assert_eq!(commit.report.replacement_young_binary_words, 11);
+        assert_eq!(commit.report.replacement_old_binary_words, 13);
+        let mut first = ExecutionWord::nil();
+        let mut alias = ExecutionWord::nil();
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, 0, &mut first)
+                .unwrap()
+        );
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, 1, &mut alias)
+                .unwrap()
+        );
+        assert_eq!(first, alias);
+        owner
+            .with_owner_term_ref(first, |term| {
+                assert_eq!(term.tuple_arity().unwrap(), Some(1));
+                term.with_tuple_element(0, |field| assert_eq!(field.as_small(), Some(41)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        owner.close();
     }
 
     #[test]
