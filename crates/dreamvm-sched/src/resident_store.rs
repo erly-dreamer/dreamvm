@@ -117,6 +117,18 @@ type ResidentIndex = HashMap<ResidentKey, SlotId, BuildHasherDefault<ResidentHas
 pub(crate) struct ResidentKey(u64);
 
 impl ResidentKey {
+    fn from_pid_with_runtime(
+        domain: &VmIdentityDomain,
+        pid: &Pid,
+        owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Option<Self> {
+        let (id, serial) = match owner {
+            Some(owner) => pid.local_parts_in_runtime(domain, owner)?,
+            None => pid.local_parts(domain)?,
+        };
+        Some(Self(u64::from(id) | (u64::from(serial) << 32)))
+    }
+
     fn from_pid(domain: &VmIdentityDomain, pid: &Pid) -> Option<Self> {
         let (id, serial) = pid.local_parts(domain)?;
         Some(Self(u64::from(id) | (u64::from(serial) << 32)))
@@ -4300,13 +4312,48 @@ impl ResidentStore {
         })
     }
 
+    fn resolve_route_with_runtime(
+        &self,
+        pid: &Pid,
+        owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<ResolvedPidRoute, PidMigrationError> {
+        match owner {
+            Some(owner) => self.directory.resolve_route_in_runtime(pid, owner),
+            None => self.directory.resolve_route(pid),
+        }
+    }
+
+    fn directory_generation_with_runtime(
+        &self,
+        pid: &Pid,
+        owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Option<DirectoryGeneration> {
+        match owner {
+            Some(owner) => self.directory.directory_generation_in_runtime(pid, owner),
+            None => self.directory.directory_generation(pid),
+        }
+    }
+
     fn validate_route(
         &self,
         pid: &Pid,
         directory: DirectoryGeneration,
         observed: Option<&ResolvedPidRoute>,
     ) -> Result<Option<RouteEpoch>, ResidentSeatError> {
-        match (self.directory.resolve_route(pid), observed) {
+        self.validate_route_with_runtime(pid, directory, observed, None)
+    }
+
+    fn validate_route_with_runtime(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        observed: Option<&ResolvedPidRoute>,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<Option<RouteEpoch>, ResidentSeatError> {
+        match (
+            self.resolve_route_with_runtime(pid, runtime_owner),
+            observed,
+        ) {
             (Err(PidMigrationError::RoutesDisabled), None) => Ok(None),
             (Err(error), _) => Err(ResidentSeatError::Route(error)),
             (Ok(_), None) => Err(ResidentSeatError::Route(PidMigrationError::MissingRoute)),
@@ -4340,6 +4387,14 @@ impl ResidentStore {
     }
 
     fn current_address(&self, slot_id: SlotId) -> Result<ResidentAddress, ResidentSeatError> {
+        self.current_address_with_runtime(slot_id, None)
+    }
+
+    fn current_address_with_runtime(
+        &self,
+        slot_id: SlotId,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<ResidentAddress, ResidentSeatError> {
         #[cfg(test)]
         self.dequeue_validation_visits
             .set(self.dequeue_validation_visits.get().saturating_add(1));
@@ -4355,14 +4410,16 @@ impl ResidentStore {
         let directory = slot
             .directory_generation
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        let route = match self.directory.resolve_route(pid) {
+        let route = match self.resolve_route_with_runtime(pid, runtime_owner) {
             Ok(route) => Some(route),
             Err(PidMigrationError::RoutesDisabled) => None,
             Err(error) => return Err(ResidentSeatError::Route(error)),
         };
-        let epoch = self.validate_route(pid, directory, route.as_ref())?;
+        let epoch =
+            self.validate_route_with_runtime(pid, directory, route.as_ref(), runtime_owner)?;
         if epoch != slot.route_epoch
-            || ResidentKey::from_pid(&self.identity_domain, pid) != Some(slot.key)
+            || ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner)
+                != Some(slot.key)
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -4406,10 +4463,20 @@ impl ResidentStore {
     /// cleanup therefore observes it as no longer writable, while every other
     /// address or membership inconsistency remains a structural error.
     fn writable_address(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
+        self.writable_address_with_runtime(pid, None)
+    }
+
+    fn writable_address_with_runtime(
+        &self,
+        pid: &Pid,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        let Some(key) =
+            ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner)
+        else {
             return Ok(None);
         };
-        self.writable_address_by_resident_key(key)
+        self.writable_address_by_resident_key_with_runtime(key, runtime_owner)
     }
 
     fn writable_address_by_key(
@@ -4425,6 +4492,14 @@ impl ResidentStore {
     fn writable_address_by_resident_key(
         &self,
         key: ResidentKey,
+    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        self.writable_address_by_resident_key_with_runtime(key, None)
+    }
+
+    fn writable_address_by_resident_key_with_runtime(
+        &self,
+        key: ResidentKey,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
@@ -4459,7 +4534,8 @@ impl ResidentStore {
                 return Ok(None);
             }
         }
-        self.current_address(slot_id).map(Some)
+        self.current_address_with_runtime(slot_id, runtime_owner)
+            .map(Some)
     }
 
     /// Validate one indexed owner-exit address through its current authority.
@@ -7057,6 +7133,14 @@ impl ResidentStore {
     }
 
     fn prevalidate_address(&self, address: ResidentAddress) -> Result<(), ResidentSeatError> {
+        self.prevalidate_address_with_runtime(address, None)
+    }
+
+    fn prevalidate_address_with_runtime(
+        &self,
+        address: ResidentAddress,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<(), ResidentSeatError> {
         let Some(indexed) = self.index.get(&address.key) else {
             return Err(ResidentSeatError::StaleDirectory);
         };
@@ -7072,7 +7156,7 @@ impl ResidentStore {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        let current = self.current_address(address.slot)?;
+        let current = self.current_address_with_runtime(address.slot, runtime_owner)?;
         (current == address)
             .then_some(())
             .ok_or(ResidentSeatError::StaleDirectory)
@@ -7083,17 +7167,32 @@ impl ResidentStore {
         address: ResidentAddress,
         body: &ResidentBody,
     ) -> Result<(), ResidentSeatError> {
-        self.prevalidate_extracted_local(address, body)?;
+        self.prevalidate_extracted_with_runtime(address, body, None)
+    }
+
+    fn prevalidate_extracted_with_runtime(
+        &self,
+        address: ResidentAddress,
+        body: &ResidentBody,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<(), ResidentSeatError> {
+        self.prevalidate_extracted_local_with_runtime(address, body, runtime_owner)?;
         let pid = &body.process.pid;
-        if self.directory.directory_generation(pid) != Some(address.directory) {
+        if self.directory_generation_with_runtime(pid, runtime_owner) != Some(address.directory) {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        let route = match self.directory.resolve_route(pid) {
+        let route = match self.resolve_route_with_runtime(pid, runtime_owner) {
             Ok(route) => Some(route),
             Err(PidMigrationError::RoutesDisabled) => None,
             Err(error) => return Err(ResidentSeatError::Route(error)),
         };
-        if self.validate_route(pid, address.directory, route.as_ref())? != address.route {
+        if self.validate_route_with_runtime(
+            pid,
+            address.directory,
+            route.as_ref(),
+            runtime_owner,
+        )? != address.route
+        {
             return Err(ResidentSeatError::StaleDirectory);
         }
         Ok(())
@@ -7103,6 +7202,15 @@ impl ResidentStore {
         &self,
         address: ResidentAddress,
         body: &ResidentBody,
+    ) -> Result<(), ResidentSeatError> {
+        self.prevalidate_extracted_local_with_runtime(address, body, None)
+    }
+
+    fn prevalidate_extracted_local_with_runtime(
+        &self,
+        address: ResidentAddress,
+        body: &ResidentBody,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<(), ResidentSeatError> {
         if self.index.get(&address.key) != Some(&address.slot) {
             return Err(ResidentSeatError::StaleDirectory);
@@ -7121,7 +7229,8 @@ impl ResidentStore {
             return Err(ResidentSeatError::StaleDirectory);
         }
         let pid = &body.process.pid;
-        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
+        if ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner)
+            != Some(address.key)
             || !body
                 .execution
                 .attachments_match(&self.identity_domain, pid, address.directory)
@@ -8257,7 +8366,27 @@ impl<'store> RunLease<'store> {
         &mut self,
         run: impl for<'scope> FnOnce(ActiveBeamLeaseScope<'scope>) -> R,
     ) -> Result<R, ResidentExecutionKind> {
-        self.prevalidate();
+        self.with_active_beam_owner(None, run)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_active_beam_owner<R>(
+        &mut self,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+        run: impl for<'scope> FnOnce(ActiveBeamLeaseScope<'scope>) -> R,
+    ) -> Result<R, ResidentExecutionKind> {
+        self.store()
+            .prevalidate_extracted_with_runtime(self.address, self.body(), runtime_owner)
+            .expect("an armed lease retains exact runtime identity and lifecycle authority");
+        // Membership is still checked by the original local lease geometry.
+        let slot = &self.store().arena[self.address.slot.index()];
+        assert_eq!(
+            slot.membership,
+            Membership::Leased {
+                lease: self.lease_generation,
+                origin: self.origin
+            }
+        );
         let kind = self.body().execution.kind();
         if kind != ResidentExecutionKind::Beam {
             return Err(kind);
@@ -8313,6 +8442,7 @@ impl<'store> RunLease<'store> {
                     _scope: PhantomData,
                 },
                 resident: ActiveBeamResidentScope {
+                    runtime_owner,
                     startup_child_kind,
                     terminal_attachment: ResidentTerminalAttachment::None,
                     startup_cleanup,
@@ -8738,6 +8868,7 @@ impl<'store> RunLease<'store> {
         heap.with_term_scope(|heap_scope| {
             run(
                 ActiveBeamResidentScope {
+                    runtime_owner: None,
                     #[cfg(feature = "beam")]
                     startup_child_kind,
                     terminal_attachment,
@@ -9801,6 +9932,7 @@ impl<'scope> ActiveBeamLeaseScope<'scope> {
 /// store, and saved queue origin. It deliberately cannot recover or replace
 /// the task lent beside it by [`ActiveBeamLeaseScope::into_parts`].
 pub(crate) struct ActiveBeamResidentScope<'scope> {
+    runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     #[cfg(feature = "beam")]
     startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
     terminal_attachment: ResidentTerminalAttachment,
@@ -9969,7 +10101,8 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     fn addresses_pid(&self, pid: &Pid) -> bool {
-        ResidentKey::from_pid(&self.store.identity_domain, pid) == Some(self.address.key)
+        ResidentKey::from_pid_with_runtime(&self.store.identity_domain, pid, self.runtime_owner)
+            == Some(self.address.key)
     }
 
     pub(crate) fn is_current_pid(&self, pid: &Pid) -> bool {
@@ -9984,7 +10117,8 @@ impl ActiveBeamResidentScope<'_> {
         // A prepared terminal still occupies its indexed seat after live route
         // withdrawal. Qualify its original close authority before observing
         // that peer as absent, just as reciprocal writes do.
-        self.store.writable_address(pid)
+        self.store
+            .writable_address_with_runtime(pid, self.runtime_owner)
     }
 
     fn address_by_key(
@@ -10003,19 +10137,22 @@ impl ActiveBeamResidentScope<'_> {
                 closing.address == self.address
                     && self
                         .store
-                        .directory
-                        .directory_generation(&self.process.pid)
+                        .directory_generation_with_runtime(&self.process.pid, self.runtime_owner)
                         .is_none()
             }
             None => {
-                self.store.directory.directory_generation(&self.process.pid)
+                self.store
+                    .directory_generation_with_runtime(&self.process.pid, self.runtime_owner)
                     == Some(self.address.directory)
             }
         };
 
         if self.store.index.get(&self.address.key) != Some(&self.address.slot)
-            || ResidentKey::from_pid(&self.store.identity_domain, &self.process.pid)
-                != Some(self.address.key)
+            || ResidentKey::from_pid_with_runtime(
+                &self.store.identity_domain,
+                &self.process.pid,
+                self.runtime_owner,
+            ) != Some(self.address.key)
             || !directory_matches
         {
             return Err(ResidentSeatError::StaleDirectory);
@@ -10060,7 +10197,7 @@ impl ActiveBeamResidentScope<'_> {
     fn read_peer_body(&self, peer: ResidentAddress) -> &ResidentBody {
         assert_ne!(peer.slot, self.address.slot);
         self.store
-            .prevalidate_address(peer)
+            .prevalidate_address_with_runtime(peer, self.runtime_owner)
             .expect("an active BEAM scope observes a live peer");
         self.store.arena[peer.slot.index()]
             .body
@@ -10244,7 +10381,8 @@ impl ActiveBeamResidentScope<'_> {
             let address = self
                 .address_by_pid(pid)?
                 .ok_or(ResidentSeatError::StaleDirectory)?;
-            self.store.prevalidate_address(address)?;
+            self.store
+                .prevalidate_address_with_runtime(address, self.runtime_owner)?;
             address
         };
         let insert = self
@@ -10384,7 +10522,7 @@ impl ActiveBeamResidentScope<'_> {
         if peer.slot == self.address.slot {
             return Err(ResidentSeatError::Duplicate);
         }
-        let mut peer = PeerWithdrawal::new(self.store, peer)?;
+        let mut peer = PeerWithdrawal::new_with_runtime(self.store, peer, self.runtime_owner)?;
         let (value, disposition) = visit(self.process, &mut peer.body_mut().process);
         peer.finish(
             disposition,
@@ -10408,7 +10546,10 @@ impl ActiveBeamResidentScope<'_> {
         if self.addresses_pid(pid) {
             return Err(ResidentSeatError::Duplicate);
         }
-        let Some(peer) = self.store.writable_address(pid)? else {
+        let Some(peer) = self
+            .store
+            .writable_address_with_runtime(pid, self.runtime_owner)?
+        else {
             return Ok(None);
         };
         self.with_peer_process_address_mut(peer, visit).map(Some)
@@ -10443,7 +10584,8 @@ impl ActiveBeamResidentScope<'_> {
             return Ok(None);
         };
         self.prevalidate()?;
-        let mut peer = PeerWithdrawal::new(self.store, peer_address)?;
+        let mut peer =
+            PeerWithdrawal::new_with_runtime(self.store, peer_address, self.runtime_owner)?;
         let current = CurrentResidentProjection {
             _current_process_borrow: self.process,
         };
@@ -10685,6 +10827,7 @@ impl ActiveBeamResidentScope<'_> {
 /// scheduler and its exact queue position is restored on drop. It is not
 /// movement, and nothing here transfers residency to another owner.
 struct PeerWithdrawal<'store> {
+    runtime_owner: Option<&'store dreamvm_term::VmIdentityRuntimeOwner>,
     store: &'store mut ResidentStore,
     address: ResidentAddress,
     lease_generation: LeaseGeneration,
@@ -10913,10 +11056,18 @@ impl<'store> PeerWithdrawal<'store> {
         store: &'store mut ResidentStore,
         address: ResidentAddress,
     ) -> Result<Self, ResidentSeatError> {
+        Self::new_with_runtime(store, address, None)
+    }
+
+    fn new_with_runtime(
+        store: &'store mut ResidentStore,
+        address: ResidentAddress,
+        runtime_owner: Option<&'store dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<Self, ResidentSeatError> {
         if store.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        store.prevalidate_address(address)?;
+        store.prevalidate_address_with_runtime(address, runtime_owner)?;
         let origin = match store.arena[address.slot.index()].membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => {
@@ -10951,6 +11102,7 @@ impl<'store> PeerWithdrawal<'store> {
         store.arena[address.slot.index()].membership = Membership::Leased { lease, origin };
         store.next_lease_generation = next;
         Ok(Self {
+            runtime_owner,
             store,
             address,
             lease_generation: lease,
@@ -11194,7 +11346,8 @@ impl<'store> PeerWithdrawal<'store> {
             .body
             .as_ref()
             .expect("an armed peer withdrawal owns its body");
-        self.store.prevalidate_extracted(self.address, body)?;
+        self.store
+            .prevalidate_extracted_with_runtime(self.address, body, self.runtime_owner)?;
         let slot = &self.store.arena[self.address.slot.index()];
         if slot.membership
             != (Membership::Leased {
@@ -11213,7 +11366,7 @@ impl<'store> PeerWithdrawal<'store> {
             return;
         };
         self.store
-            .prevalidate_extracted(self.address, &body)
+            .prevalidate_extracted_with_runtime(self.address, &body, self.runtime_owner)
             .expect("a peer withdrawal retains exact lifecycle authority");
         let slot = &self.store.arena[self.address.slot.index()];
         assert_eq!(

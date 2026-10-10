@@ -1,5 +1,12 @@
 # dreamvm-process
 
+Runtime-owner-qualified directory reads use the original borrowed VM runtime
+owner only to qualify canonical local PID provenance. They share the ordinary
+fresh publication-directory generation and route reads, including death,
+movement and corruption refusals. Generic directory callers retain ordinary
+identity terminal checks. The borrowed capability is not a route observer or
+retained liveness proof.
+
 Owner-transfer preadmission stores one cold bounded cohort of original timer
 cancellation controls beside the original Process's armed receive, fiber and
 mailbox-await refs. Each distinct ref retains the original queue sender,

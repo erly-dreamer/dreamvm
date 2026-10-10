@@ -963,6 +963,7 @@ impl Default for RunningGcSnapshot {
 /// It is constructed immediately before one dequeue and cannot escape that
 /// lexical slot.
 struct BeamSlotDriver<'slot> {
+    identity_runtime_owner: &'slot dreamvm_term::VmIdentityRuntimeOwner,
     env: &'slot Arc<crate::Environment>,
     slot_context_cache: &'slot mut crate::SlotContextCache,
     io: &'slot mut crate::io::SchedulerIo,
@@ -3152,7 +3153,7 @@ impl Scheduler {
             async_bif_vm_state,
             pending_fiber_bootstraps,
             drive_ledger: _,
-            _identity_runtime_owner: _,
+            _identity_runtime_owner,
             on_load_terminal_effects: _,
             process_capacity_notifies: _,
             process_capacity_notified_epoch: _,
@@ -3160,6 +3161,7 @@ impl Scheduler {
         (
             kernel,
             BeamSlotDriver {
+                identity_runtime_owner: _identity_runtime_owner,
                 env,
                 slot_context_cache,
                 io,
@@ -5276,6 +5278,7 @@ impl Scheduler {
             let resuming_incident = same_slot_incident.is_some();
             let restore_origin = std::cell::Cell::new(false);
             let next_same_slot = std::cell::RefCell::new(None);
+            let identity_runtime_owner = slot.identity_runtime_owner;
             let slot = std::cell::RefCell::new(slot);
             let halt_cleanup =
                 |kernel: &mut crate::process_kernel::ProcessKernel,
@@ -10535,7 +10538,8 @@ impl Scheduler {
                 .load(Ordering::Relaxed)
                 .max(1);
             let driven = match &resuming_slot {
-                Some(state) => kernel.drive_same_beam_slot(
+                Some(state) => kernel.drive_same_beam_slot_in_runtime(
+                    identity_runtime_owner,
                     online_count,
                     &state.0,
                     state.1,
@@ -10545,15 +10549,18 @@ impl Scheduler {
                     run_slice,
                     halt_cleanup,
                 ),
-                None if trace_lifecycle_progress => kernel.drive_trace_lifecycle_beam_slot(
-                    online_count,
-                    &restore_origin,
-                    &query_environment.dist_buf_busy_limit,
-                    query_environment.native_executor.as_deref(),
-                    run_slice,
-                    halt_cleanup,
-                ),
-                None => kernel.drive_next_beam_slot(
+                None if trace_lifecycle_progress => kernel
+                    .drive_trace_lifecycle_beam_slot_in_runtime(
+                        identity_runtime_owner,
+                        online_count,
+                        &restore_origin,
+                        &query_environment.dist_buf_busy_limit,
+                        query_environment.native_executor.as_deref(),
+                        run_slice,
+                        halt_cleanup,
+                    ),
+                None => kernel.drive_next_beam_slot_in_runtime(
+                    identity_runtime_owner,
                     online_count,
                     &restore_origin,
                     &query_environment.dist_buf_busy_limit,
@@ -11702,7 +11709,7 @@ mod selected_hibernate_source_tests {
             !split.contains("_term_domain_lease"),
             "the scheduler split cannot name the retired lease field"
         );
-        assert!(split.contains("_identity_runtime_owner: _"));
+        assert!(split.contains("_identity_runtime_owner,"));
     }
 }
 

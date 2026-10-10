@@ -1,5 +1,14 @@
 # dreamvm-sched
 
+Ordinary BEAM slot entry lends the Scheduler's original VM runtime owner into
+the current resident scope and its stopped-peer operations. The capability is
+borrowed only for that lexical operation and is never cloned or stored in a
+resident. It discharges identity terminal checks while exact directory route,
+generation, seat geometry, peer withdrawal and restoration remain freshly
+validated. Generic standalone slot entry lacks this runtime-owner borrow and
+keeps ordinary identity lifecycle checks. This availability distinction changes
+neither backing identity nor execution policy.
+
 Fired receive, fiber and mailbox-await deadlines remain owned by the original
 arming wheel until one current-home control admission succeeds. The receiving owner compares and
 clears the exact retained timer Ref before recording the resume IP; duplicate

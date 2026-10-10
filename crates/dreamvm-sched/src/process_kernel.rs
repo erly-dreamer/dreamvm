@@ -60929,6 +60929,7 @@ impl ProcessKernel {
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            None,
             online_count,
             None,
             false,
@@ -61050,6 +61051,7 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     pub(crate) fn drive_next_beam_slot<R>(
         &mut self,
         online_count: usize,
@@ -61060,6 +61062,35 @@ impl ProcessKernel {
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            None,
+            online_count,
+            None,
+            false,
+            restore_origin,
+            dist_buf_busy_limit,
+            native_executor,
+            run,
+            halt_cleanup,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original runtime owner and slot lenders stay separate"
+    )]
+    pub(crate) fn drive_next_beam_slot_in_runtime<R>(
+        &mut self,
+        runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
+        online_count: usize,
+        restore_origin: &Cell<bool>,
+        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
+        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        self.drive_selected_beam(
+            Some(runtime_owner),
             online_count,
             None,
             false,
@@ -61073,6 +61104,7 @@ impl ProcessKernel {
 
     /// Progress only the original admitted publication at a lifecycle pause.
     #[cfg(feature = "beam")]
+    #[cfg(test)]
     pub(crate) fn drive_trace_lifecycle_beam_slot<R>(
         &mut self,
         online_count: usize,
@@ -61083,6 +61115,35 @@ impl ProcessKernel {
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            None,
+            online_count,
+            None,
+            true,
+            restore_origin,
+            dist_buf_busy_limit,
+            native_executor,
+            run,
+            halt_cleanup,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original runtime owner and slot lenders stay separate"
+    )]
+    pub(crate) fn drive_trace_lifecycle_beam_slot_in_runtime<R>(
+        &mut self,
+        runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
+        online_count: usize,
+        restore_origin: &Cell<bool>,
+        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
+        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        self.drive_selected_beam(
+            Some(runtime_owner),
             online_count,
             None,
             true,
@@ -61102,6 +61163,7 @@ impl ProcessKernel {
         clippy::too_many_arguments,
         reason = "exact slot identity and original accounting lenders remain separate from callbacks"
     )]
+    #[cfg(test)]
     pub(crate) fn drive_same_beam_slot<R>(
         &mut self,
         online_count: usize,
@@ -61114,6 +61176,37 @@ impl ProcessKernel {
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
         self.drive_selected_beam(
+            None,
+            online_count,
+            Some((pid, address)),
+            false,
+            restore_origin,
+            dist_buf_busy_limit,
+            native_executor,
+            run,
+            halt_cleanup,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "original runtime owner and slot lenders stay separate"
+    )]
+    pub(crate) fn drive_same_beam_slot_in_runtime<R>(
+        &mut self,
+        runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
+        online_count: usize,
+        pid: &DreamPid,
+        address: crate::resident_store::ResidentAddress,
+        restore_origin: &Cell<bool>,
+        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
+        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
+        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
+    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
+        self.drive_selected_beam(
+            Some(runtime_owner),
             online_count,
             Some((pid, address)),
             false,
@@ -61132,6 +61225,7 @@ impl ProcessKernel {
     )]
     fn drive_selected_beam<R>(
         &mut self,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         online_count: usize,
         exact: Option<(&DreamPid, crate::resident_store::ResidentAddress)>,
         trace_lifecycle_progress: bool,
@@ -61242,7 +61336,7 @@ impl ProcessKernel {
         let mut terminal = None;
         let mut arrival_retirement = None;
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lease.with_active_beam(|scope| {
+            lease.with_active_beam_owner(runtime_owner, |scope| {
                 let (task, heap_scope, store_roots, resident) = scope.into_parts();
 
                 let context = ResidentCallbackContext {

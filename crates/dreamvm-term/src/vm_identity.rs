@@ -2583,6 +2583,13 @@ impl Drop for VmIdentityRuntimeOwnerState {
 }
 
 impl VmIdentityRuntimeOwner {
+    /// Match the exact identity domain retained by this original runtime owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn belongs_to_vm(&self, domain: &VmIdentityDomain) -> bool {
+        self._state.domain.same_vm(domain)
+    }
+
     /// Start the active-runtime lifetime for `domain`.
     #[doc(hidden)]
     #[must_use]

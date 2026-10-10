@@ -785,6 +785,19 @@ impl ProcessPublication {
 
     fn generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {
         let key = self.local_key(pid)?;
+        self.generation_key(key)
+    }
+
+    fn generation_in_runtime(
+        &self,
+        pid: &Pid,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Option<DirectoryGeneration> {
+        let key = LocalLivePidKey::for_runtime(pid, &self.domain, owner)?;
+        self.generation_key(key)
+    }
+
+    fn generation_key(&self, key: LocalLivePidKey) -> Option<DirectoryGeneration> {
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -842,6 +855,23 @@ impl ProcessPublication {
 
     fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
         let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+        self.resolve_route_key(key)
+    }
+
+    fn resolve_route_in_runtime(
+        &self,
+        pid: &Pid,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Result<ResolvedRoute, RouteMigrationError> {
+        let key = LocalLivePidKey::for_runtime(pid, &self.domain, owner)
+            .ok_or(RouteMigrationError::ForeignPid)?;
+        self.resolve_route_key(key)
+    }
+
+    fn resolve_route_key(
+        &self,
+        key: LocalLivePidKey,
+    ) -> Result<ResolvedRoute, RouteMigrationError> {
         if !self.routes_enabled.load(Ordering::Acquire) {
             return Err(RouteMigrationError::RoutesDisabled);
         }
@@ -1921,6 +1951,15 @@ impl LocalLivePidKey {
         let _: &u32 = serial;
     }
 
+    fn for_runtime(
+        pid: &Pid,
+        domain: &VmIdentityDomain,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Option<Self> {
+        let (id, serial) = pid.local_parts_in_runtime(domain, owner)?;
+        Some(Self { id, serial })
+    }
+
     fn for_domain(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
         let (id, serial) = pid.local_parts(domain)?;
         Some(Self { id, serial })
@@ -2001,6 +2040,14 @@ impl LiveSet {
         pid: &Pid,
     ) -> Result<PreparedProcessPublication, PublicationReservationError> {
         self.publication.prepare_fresh(pid)
+    }
+
+    pub(crate) fn resolve_route_in_runtime(
+        &self,
+        pid: &Pid,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Result<ResolvedRoute, RouteMigrationError> {
+        self.publication.resolve_route_in_runtime(pid, owner)
     }
 
     pub(crate) fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
@@ -2104,6 +2151,14 @@ impl LiveSet {
             return false;
         };
         closing.publish_dead()
+    }
+
+    pub(crate) fn generation_in_runtime(
+        &self,
+        pid: &Pid,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Option<DirectoryGeneration> {
+        self.publication.generation_in_runtime(pid, owner)
     }
 
     pub(crate) fn generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {

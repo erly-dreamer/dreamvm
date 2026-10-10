@@ -297,6 +297,18 @@ impl PidDirectory {
         self.live_set.generation(pid)
     }
 
+    /// Read the original directory while borrowing its exact live runtime owner.
+    /// Identity terminalization is excluded, but PID liveness is read freshly.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn directory_generation_in_runtime(
+        &self,
+        pid: &Pid,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Option<DirectoryGeneration> {
+        self.live_set.generation_in_runtime(pid, owner)
+    }
+
     /// Prevalidate one exact already-live row for joined scheduler adoption.
     #[doc(hidden)]
     #[doc(hidden)]
@@ -351,6 +363,28 @@ impl PidDirectory {
         let result = self
             .live_set
             .resolve_route(pid)
+            .map(|route| ResolvedPidRoute::from_route(pid.clone(), route))
+            .map_err(Into::into);
+        #[cfg(feature = "test-observability")]
+        if matches!(result, Err(PidMigrationError::CorruptState)) {
+            self.migration_counters.mark_inconclusive();
+        }
+        result
+    }
+
+    /// Resolve the original route under the exact borrowed runtime lifetime.
+    /// The result remains observational and grants no arrival admission.
+    /// # Errors
+    /// Returns the same fresh directory, phase and generation refusals as ordinary resolution.
+    #[doc(hidden)]
+    pub fn resolve_route_in_runtime(
+        &self,
+        pid: &Pid,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Result<ResolvedPidRoute, PidMigrationError> {
+        let result = self
+            .live_set
+            .resolve_route_in_runtime(pid, owner)
             .map(|route| ResolvedPidRoute::from_route(pid.clone(), route))
             .map_err(Into::into);
         #[cfg(feature = "test-observability")]

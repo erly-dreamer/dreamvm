@@ -1,5 +1,12 @@
 # `dreamvm-term`
 
+Borrowing the original VM runtime owner permits exact same-VM local PID
+projection without rereading identity terminal state. The owner group can
+terminalize only after its last owner drops, which cannot occur during this
+borrow. This capability exposes the same canonical fields as ordinary local
+projection and retains no owner clone. Standalone projection still checks
+terminal state; directory liveness and term publication remain separate checks.
+
 An owner-checked pin transfer preserves the original weak publication receipt
 and captured word in move-only inert custody. It exposes no projection or
 publication API and retains no heap backing. Preparation and restoration use

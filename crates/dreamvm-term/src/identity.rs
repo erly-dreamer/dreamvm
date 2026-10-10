@@ -234,6 +234,21 @@ impl Pid {
         self.origin.local(domain).then_some((self.id, self.serial))
     }
 
+    /// Project local fields while borrowing this VM's original runtime owner.
+    /// The retained owner excludes identity terminalization for this borrow;
+    /// PID directory death and movement still require their ordinary checks.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn local_parts_in_runtime(
+        &self,
+        domain: &VmIdentityDomain,
+        owner: &crate::VmIdentityRuntimeOwner,
+    ) -> Option<(u32, u32)> {
+        (owner.belongs_to_vm(domain)
+            && matches!(&self.origin, IdentityOrigin::Internal(origin) if origin.same_vm(domain)))
+        .then_some((self.id, self.serial))
+    }
+
     /// Whether this External pid retains `lease`.
     #[doc(hidden)]
     #[must_use]
@@ -840,6 +855,22 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::hash::Hasher;
     use std::sync::Arc;
+
+    #[test]
+    fn runtime_owner_local_projection_requires_exact_domain_and_preserves_terminal_fallback() {
+        let domain = VmIdentityDomain::new();
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let foreign = VmIdentityDomain::new();
+        let foreign_owner = VmIdentityRuntimeOwner::new(foreign.clone());
+        let pid = domain.mint_pid(7, 2).unwrap();
+        assert_eq!(pid.local_parts_in_runtime(&domain, &owner), Some((7, 2)));
+        assert_eq!(pid.local_parts_in_runtime(&domain, &foreign_owner), None);
+        assert_eq!(pid.local_parts_in_runtime(&foreign, &foreign_owner), None);
+        assert_eq!(pid.local_parts(&domain), Some((7, 2)));
+        drop(owner);
+        assert_eq!(pid.local_parts(&domain), None);
+        assert_eq!(pid.local_parts_in_runtime(&domain, &foreign_owner), None);
+    }
 
     fn identity_hash(term: &impl std::hash::Hash) -> u64 {
         let mut hasher = DefaultHasher::new();
