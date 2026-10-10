@@ -676,6 +676,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         if !workspace.is_clear()
             || workspace.has_instruction_barrier()
             || !lease.belongs_to_vm(identity_domain)
+            || !core::ptr::eq(epoch, loan.original.code_epoch())
             || !loan
                 .original
                 .request
