@@ -2416,3 +2416,14 @@ semantic advancement. The existing overlay-order and flat-promotion/GC
 pinned-OTP laws also pass after this shared-driver change. Strict affected
 all-target clippy and formatting pass. Normal release measurement remains
 pending; these checks establish custody and semantics, not a CPU win.
+
+The shared-driver frozen normal release completes the maintained command
+rows with matching answers but no useful gain against the preceding frozen
+lookup control. Its Mix campaign fails on the first DREAM rebuild: Elixir's
+lexical tracker raises an unexpected case error, followed by a stale
+GetMapElements settlement in `beam_ssa_bsm`. No compiler timing is qualified
+for this candidate. The preceding qualified performance table remains in
+force. The new compiler failure blocks acceptance despite the narrow laws;
+trace the lexical producer and dispatch continuation before combining another
+change. External command and compiler records use
+`lexical-map-update-bounded-`.
