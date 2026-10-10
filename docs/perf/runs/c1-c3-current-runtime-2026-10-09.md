@@ -1423,7 +1423,7 @@ Corrected-build diagnostic profiles collect 799 parser and 786 gen_server
 cycle samples with the existing DWARF stack method. Parser no longer has
 the regressed build's dominant allocator/origin signature: Index removal
 and admission contribute 4.70 and 2.41 percent of self samples. Gen_server's
-largest individual symbol is ArcSwap local debt bookkeeping at 8.96
+largest individual symbol is ArcSwap `LocalNode::with` at 8.96
 percent; dispatch, identity projection, term lending, root admission and
 allocation remain distributed. Caller unwinding is still limited, and
 these short samples cannot assign an inclusive cost or prove a redesign
@@ -1439,3 +1439,13 @@ The associated external files are
 `native-entry-preflight-{parser,gen-server}-profile.data`,
 `native-entry-preflight-{parser,gen-server}-profile.log` and
 `native-entry-preflight-{parser,gen-server}-profile-callers.txt`.
+
+A bounded gen_server diagnostic increases the captured DWARF stack from
+8,192 to 65,528 bytes on the same frozen executable. It still fails to
+recover useful runtime callers. The run returns the expected 10,000 and
+records 375 samples with two lost chunks while the integrated test sweep
+is active. It supplies no timing comparison or inclusive attribution.
+Increasing stack capture again is not a justified next step; remaining
+boundary attribution needs a working unwind method. The raw record is
+`native-entry-preflight-gen-server-wide-stack.data` and its report and log
+remain outside Git.
