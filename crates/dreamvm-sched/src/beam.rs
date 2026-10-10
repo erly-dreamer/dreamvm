@@ -5831,6 +5831,13 @@ impl Scheduler {
         );
     }
 
+    pub(crate) fn install_online_transitions(
+        &mut self,
+        transitions: Arc<crate::offline_evacuation::SchedulerOnlineTransitions>,
+    ) {
+        self.kernel.install_online_transitions(transitions);
+    }
+
     pub(crate) fn install_selected_beam_birth_routes(
         &mut self,
         routes: Arc<[crate::spawn_child::SelectedBeamBirthRoute]>,

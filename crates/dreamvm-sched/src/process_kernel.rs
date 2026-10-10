@@ -3990,6 +3990,10 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
     LocalSpawn(crate::task::PendingResidentLocalSpawn),
     NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
+    SchedulerOnline {
+        pending: crate::offline_evacuation::PendingSchedulerOnline,
+        prepared: crate::offline_evacuation::PreparedSchedulerOnlineRequest,
+    },
     PostpublicationIncident(PreparedRunningProcessBifContainment),
     Trap {
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -17076,6 +17080,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     query_router: Option<&'scope SubstrateQueryRouter>,
     beam_birth_routes: Option<&'scope Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
     beam_birth_cursor: &'scope Cell<usize>,
+    online_transitions: Option<&'scope Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
 
     classic_datagram_home: Option<dreamvm_node_substrate::HostOpSender>,
     host_op_router: Option<&'scope HostOpRouter>,
@@ -17865,6 +17870,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             tracer_scheduler_id: _,
             beam_birth_routes: _,
             beam_birth_cursor: _,
+            #[cfg(feature = "beam")]
+            online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -18056,6 +18063,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             tracer_scheduler_id: _,
             beam_birth_routes: _,
             beam_birth_cursor: _,
+            #[cfg(feature = "beam")]
+            online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -45700,6 +45709,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         }
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        if let Flag::SchedulersOnline(target) = &flag
+            && *target != 0
+            && *target <= vm.total_schedulers.load(Ordering::Relaxed)
+            && let Some(transitions) = self.online_transitions
+        {
+            task.pending_resident_materialization
+                .try_admit()
+                .map_err(|_| Failure::HolderAllocation)?;
+            let (prepared, completion) = transitions
+                .prepare(*target, self.context.state, &task.pid)
+                .map_err(|_| Failure::HolderAllocation)?;
+            return Ok(RunningSelectedProcessBifSettlement::SchedulerOnline {
+                pending: crate::offline_evacuation::PendingSchedulerOnline::new(call, completion),
+                prepared,
+            });
+        }
         if matches!(flag, Flag::TimeOffset) {
             loop {
                 let update = vm
@@ -55383,6 +55408,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             tracer_scheduler_id: _,
             beam_birth_routes: _,
             beam_birth_cursor: _,
+            #[cfg(feature = "beam")]
+            online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -60427,6 +60454,8 @@ pub struct ProcessKernel {
     beam_birth_routes: Option<Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
     #[cfg(feature = "beam")]
     beam_birth_cursor: Cell<usize>,
+    #[cfg(feature = "beam")]
+    online_transitions: Option<Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -61393,6 +61422,8 @@ impl ProcessKernel {
             beam_birth_routes,
             #[cfg(feature = "beam")]
             beam_birth_cursor,
+            #[cfg(feature = "beam")]
+            online_transitions,
             spawn_child_tx: _,
             spawn_child_rx: _,
             host_attachments,
@@ -61476,6 +61507,7 @@ impl ProcessKernel {
                         query_router: query_router.as_ref(),
                         beam_birth_routes: beam_birth_routes.as_ref(),
                         beam_birth_cursor,
+                        online_transitions: online_transitions.as_ref(),
 
                         classic_datagram_home: Some(classic_datagram_home),
                         host_op_router: host_op_router.as_ref(),
@@ -62068,6 +62100,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
                 beam_birth_routes: _,
             beam_birth_cursor: _,
+            #[cfg(feature = "beam")]
+            online_transitions: _,
         } = self;
         #[cfg(test)]
         {
@@ -62176,6 +62210,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
                 beam_birth_routes: _,
             beam_birth_cursor: _,
+            #[cfg(feature = "beam")]
+            online_transitions: _,
         } = self;
         #[cfg(test)]
         {
@@ -70570,6 +70606,8 @@ impl ProcessKernel {
             beam_birth_routes: None,
             #[cfg(feature = "beam")]
             beam_birth_cursor: Cell::new(home),
+            #[cfg(feature = "beam")]
+            online_transitions: None,
             spawn_child_tx,
             spawn_child_rx,
             host_attachments: HostAttachmentStore::new(identity_domain.clone()),
@@ -71683,6 +71721,14 @@ impl ProcessKernel {
             vm.memory_accounting
                 .context(dreamvm_alloc::AllocationCategory::Processes)
         })
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_online_transitions(
+        &mut self,
+        transitions: Arc<crate::offline_evacuation::SchedulerOnlineTransitions>,
+    ) {
+        self.online_transitions = Some(transitions);
     }
 
     #[cfg(feature = "beam")]
@@ -92929,6 +92975,7 @@ impl ProcessKernel {
                 query_router,
                 beam_birth_routes: None,
                 beam_birth_cursor: &Cell::new(0),
+                online_transitions: None,
                 classic_datagram_home: None,
                 host_op_router: None,
                 query_sender,
@@ -92997,6 +93044,7 @@ impl ProcessKernel {
                 query_router,
                 beam_birth_routes: None,
                 beam_birth_cursor: &Cell::new(0),
+                online_transitions: None,
                 classic_datagram_home: None,
                 host_op_router: None,
                 query_sender,

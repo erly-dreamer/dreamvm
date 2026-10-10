@@ -8124,6 +8124,18 @@ impl Scheduler {
                             Arc::clone(slot.code_service),
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::SchedulerOnline {
+                                pending, prepared,
+                            }) => {
+                                task.pending_resident_materialization.set(Some(
+                                    PendingResidentMaterialization::SchedulerOnline(pending),
+                                ));
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                // Original call custody and stopped disposition precede
+                                // publishing the transition or waking any worker.
+                                prepared.publish();
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NativeSpawn(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NativeSpawn(pending)));
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;

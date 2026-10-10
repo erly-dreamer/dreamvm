@@ -5845,6 +5845,11 @@ reply slot before the original Task call changes. Activation publishes that
 same count and retains the exact previous value; concurrent requests activate
 in their original order. The issuing Task keeps its original call and reply
 through owner transfer and completes through the existing small-result sink.
+The original pending call and Waiting disposition are installed before request
+publication. Completion writes that original reply before committing its
+preadmitted PID control. The current owner's normal control drain compares the
+same operation and only then enqueues the original stopped Task. An active or
+Moving owner retains early control custody until the original holder is seated.
 A home acknowledgement requires its open slot to finish and its unbound owners
 to be transferred, with bound offline owners suspended. Transfer offers and
 queue acceptance are insufficient. This request join remains inactive until
