@@ -2350,3 +2350,26 @@ all-target clippy for interpreter, process and scheduler passes after
 documenting the intentionally inline move-only semantic admission. Workspace
 formatting passes. External records use `lexical-get-map-elements-`.
 This qualifies affected behavior, not release speed or final acceptance.
+
+### Lexical map-lookup release outcome
+
+The frozen ordinary executable has SHA-256
+`71ecbc1856146bd9335a868cda56cdbf5dac93b8c6665b018696677cffae4b74`,
+without diagnostic or PGO flags. The existing CPU-2 three-round interleaved
+command campaign compares it with the adjacent cold-home executable, pre-arc
+DREAM and pinned OTP. All answers match. Current/adjacent medians in ms are
+fib 220/221, mutual 154/153, tail 244/243, ring 1,009/990 and
+gen_server 1,254/1,248. These establish no useful gain.
+
+The existing three-round paired Mix harness records DREAM rebuild samples
+43.336/43.396/43.346 seconds and no-op samples 4.853/4.835/4.843. OTP
+records 0.373/0.356/0.358 and 0.228/0.226/0.230. All artifact-set and
+no-op preservation checks pass. Rebuild is slightly above the preceding
+43.066-second campaign, and no-op is effectively unchanged. No recovery
+row meets its ceiling; this result does not accept the performance change.
+
+The shared map-lookup settlement profiled earlier also serves map-query BIFs,
+whereas this lexical cut admits only GetMapElements opcodes. The function
+share alone does not establish coverage of compiler hot operations. Recheck
+the actual producer family before another fitting-operation switch. External
+records use `lexical-get-map-elements-` and row-specific command names.

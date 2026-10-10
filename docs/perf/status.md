@@ -16,12 +16,12 @@ The latest qualified command-time observations are:
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
 | Fib 35 | 0.220 s | 0.139 s | 1.58 |
-| Mutual recursion | 0.151 s | 0.100 s | 1.51 |
-| Tail chain | 0.240 s | 0.190 s | 1.26 |
-| Ring | 1.003 s | 0.160 s | 6.27 |
-| Gen_server | 1.247 s | 0.211 s | 5.91 |
-| Mix app rebuild | 43.066 s | 4.539 s | 9.49 |
-| Mix no-op | 4.832 s | 1.078 s | 4.48 |
+| Mutual recursion | 0.154 s | 0.100 s | 1.54 |
+| Tail chain | 0.244 s | 0.190 s | 1.28 |
+| Ring | 1.009 s | 0.160 s | 6.31 |
+| Gen_server | 1.254 s | 0.211 s | 5.94 |
+| Mix app rebuild | 43.346 s | 4.539 s | 9.55 |
+| Mix no-op | 4.843 s | 1.078 s | 4.49 |
 
 These candidate rows use the same frozen ordinary release in separate
 same-host command and Mix campaigns. Recovery ceilings retain the qualified
@@ -33,7 +33,12 @@ ordinary slot service. Paired ring and tail medians decrease by 2.6 and
 3.6 percent against the adjacent frozen normal control; gen_server is
 unchanged. Mix rebuild and no-op are slightly below the preceding qualified
 campaign, without an interleaved adjacent control for those two rows. These
-small gains do not establish compiler recovery or explain the remaining gap. The unchanged
+small gains do not establish compiler recovery or explain the remaining gap. The
+subsequent lexical opcode map-lookup cut establishes no useful command or
+Mix gain. Its original fitting and escape laws pass, but the measured shared
+map-settlement function also serves map-query BIFs outside that cut. The next
+operation choice must establish its actual compiler producer family before
+assuming that removing another opcode handoff covers the profile. The unchanged
 calendar fixture still times out during actual OTP compiler execution, before
 its first calendar result. Further structural work must address compiler
 execution and useful generated coverage rather than infer success from
