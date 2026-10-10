@@ -617,7 +617,7 @@ pub(crate) fn lower_term_control(
                     };
                     let equal = builder.ins().icmp_imm(IntCC::Equal, outcome, index as i64);
                     branches[index] = builder.ins().brif(equal, target, &[], next, &[]);
-                    if index != 6 {
+                    if index != 7 {
                         builder.switch_to_block(next);
                     }
                 }
