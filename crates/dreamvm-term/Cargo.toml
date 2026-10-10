@@ -7,6 +7,8 @@ license.workspace = true
 description = "BEAM value storage and VM-level identity types for DREAM"
 
 [features]
+# Temporary direct-crate diagnostic of the existing replacement decision.
+term-build-replacement-diagnostic = []
 # Root-free checkpoints for isolated collection allocation evidence.
 test-observability = []
 

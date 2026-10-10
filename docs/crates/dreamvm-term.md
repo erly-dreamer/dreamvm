@@ -1,5 +1,24 @@
 # `dreamvm-term`
 
+The temporary direct-crate `term-build-replacement-diagnostic` feature records
+only the existing prepared-build replacement fallback. It is default off and
+has no facade forwarding or runtime policy. One existing Mix rebuild and no-op
+campaign must distinguish unsupported TupleUpdate from other unsupported
+families and word, descriptor-slot or typed-byte exhaustion before selecting
+an implementation. Diagnostics are not performance timings and logs remain
+outside Git. Delete this diagnostic after that question is answered.
+
+The first fallback records report needed and available capacities. Exclusive
+reason counters are ordered as physically fitting unsupported TupleUpdate,
+physically fitting other unsupported,
+young words, cold slots, typed bytes, unexpected fitting, and unavailable
+diagnostic layout. Each reason also sums the original live Young and Old
+prefix words, which distinguishes frequent small replacements from rare
+large ones without estimating CPU cost. Overlapping family counters are ordered as TupleUpdate,
+NativeRecordUpdate, Float, Port or Resource, and active writable alias. Snapshot
+summaries print at powers of two across the run; concurrent snapshots are
+observations rather than a transaction. No publication or refusal is changed.
+
 Borrowing the original VM runtime owner permits exact same-VM local PID
 projection without rereading identity terminal state. The owner group can
 terminalize only after its last owner drops, which cannot occur during this
