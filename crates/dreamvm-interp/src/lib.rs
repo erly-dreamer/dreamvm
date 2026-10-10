@@ -88145,7 +88145,7 @@ mod tests {
             Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
             dreamvm_process::ProcessLimit::DEFAULT,
             domain.clone(),
-            activation.lease.clone(),
+            activation._term_owner.acquire_scheduler_lease().unwrap(),
         );
         let providers = ProcessBifTable::new();
         let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);

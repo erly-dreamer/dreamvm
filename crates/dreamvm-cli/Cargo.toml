@@ -51,9 +51,9 @@ dreamvm-logging = { path = "../dreamvm-logging" }
 # is about to be caught + isolated by a synchronous native dispatch catch_unwind.
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-interp = { path = "../dreamvm-interp" }
-# S7 leaf JIT (ADR 0009): the safe object-emission half is also consumed by
-# generated-project assembly. Actual execution and the interpreter hook remain
-# behind `unsafe-jit`; the layer-9 composition root owns both adapter uses.
+# Safe object emission serves generated-project assembly. The composition root
+# also installs the selected runtime native service when the owning crate's
+# execution-word-jit default is compiled.
 dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
 dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-ir = { path = "../dreamvm-ir" }
@@ -182,20 +182,15 @@ nix = { version = "0.31", default-features = false, features = [
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [features]
-# Ordinary execution uses the selected safe process heap and interpreter.
-# Generated native entry stays closed until its separate authority cutover.
+# Ordinary execution uses the selected process heap and interpreter, with the
+# bounded native default candidate selected by dreamvm-jit-cranelift.
 # The shipped executable embeds OTP, Elixir, and the assembly source bundle,
 # and uses jemalloc. The alloc-jemalloc and alloc-mimalloc features are
 # mutually exclusive; omitting both selects the system allocator.
 default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
-# The selected C1 heap, word, and root authority is the ordinary interpreter
-# composition. Generated native entry remains closed until its later authority
-# cutover.
-# S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
-# (optional dep, compiled only when enabled), turns on the interpreter's
-# `LeafJitHook` seam, and `main` registers the Cranelift factory at startup.
-# The wiring lives at this binary (the composition root) so the `dreamvm` VM
-# library (layer 7) does not depend on the JIT crate (layer 8).
+# Legacy feature forwarding remains for object-inspection consumers. Selected
+# native execution uses the owning crate's default and the runtime plan bound
+# by this composition root.
 unsafe-jit = [
     "dreamvm-jit-cranelift/unsafe-jit",
     "dreamvm-interp/unsafe-jit",
