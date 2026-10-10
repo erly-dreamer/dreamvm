@@ -17176,9 +17176,7 @@ impl ResidentBinaryMatchAnswer {
             ResidentBinaryMatchOperation::GetFloat { unit, flags } => {
                 let Some(bits) = Self::dynamic_bits(
                     arguments,
-                    scope
-                        .as_deref_mut()
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                    scope.ok_or(ResidentStatelessBifFailure::Dispatch)?,
                     *unit,
                 )?
                 else {
