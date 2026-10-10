@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.241 s | 0.138 s | 1.75 |
+| Fib 35 | 0.243 s | 0.138 s | 1.76 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 1.637 s | 0.158 s | 10.36 |
-| Gen_server | 1.338 s | 0.205 s | 6.53 |
+| Ring | 1.584 s | 0.158 s | 10.03 |
+| Gen_server | 1.296 s | 0.205 s | 6.32 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -267,8 +267,20 @@ original preparation and publication rules with stopped fallback. Success
 retains its already paid opcode debit; preparation refusal restores the exact
 original unpaid budget. Moving misses, suspension and effects retain the
 canonical owning boundary. Affected compilation, strict library clippy and
-real-BEAM construction, collection and delivery checks pass. Performance is
-not yet measured, so this cut earns no recovery claim.
+real-BEAM construction, collection and delivery checks pass. Matched normal-release medians improve gen_server by 2.99 percent and
+the one-pass parser by 1.04 percent against the adjacent control. Ring and
+fib samples overlap; no recovery row reaches its ceiling. This boundary
+removes repeated settlement but does not establish the required larger gain.
+
+The identity lifetime audit identifies a stronger discarded premise. The
+Scheduler retains its original VM identity runtime owner throughout execution;
+only final owner-group retirement can terminalize identity. Generic PID APIs
+receive a domain observer and repeat terminal-liveness reads because that
+observer alone can outlive runtime ownership. A scoped borrow of the existing
+runtime owner can qualify same-VM identity without those reads. A generic
+RunLease or heap scope is not sufficient proof, and directory movement, death
+and term-admission checks remain independent. This is a candidate API
+boundary correction, not evidence that all hot checks can disappear.
 
 Binary matching still reconstructs destination lists, old register arguments
 and an output cohort through owning settlement. Its immutable cursor and alias

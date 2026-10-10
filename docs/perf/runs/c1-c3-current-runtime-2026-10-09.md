@@ -1706,9 +1706,38 @@ No second heap, writer or root authority is introduced.
 
 The affected process and interpreter library check passes. Existing real-BEAM
 self-GC, root observation, list/tuple and destination differential checks pass,
-as does strict affected library clippy. The normal-release performance effect
-remains unmeasured. Capacity misses still attempt fitting preparation again
+as does strict affected library clippy. Capacity misses still attempt fitting preparation again
 at stopped settlement, a safe efficiency limitation. Raw logs are
 `dispatcher-fitting-construction-check.log`,
 `dispatcher-fitting-construction-real-beam.log`, and
 `structural-boundaries-affected-clippy.log`, outside Git.
+
+The normal-release SHA-256 is
+`2bf096e1f5746c7308e1f743207f04de98636b7b6d8d95d9ae8e35b4cd89a1f0`.
+Existing CPU-2 commands interleave it with the frozen native-refusal release,
+pre-arc release and OTP, without compilation or profiling. All answers match.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 1,584 | 1,619 | 159 | 111 |
+| Gen_server | 1,296 | 1,336 | 205 | 98 |
+| Fib 35 | 243 | 236 | 99 | 138 |
+| Parser, one pass | 1,426 | 1,441 | 216 | 89 |
+
+Current/preceding samples are ring 1,582/1,584/1,758 versus
+1,616/1,619/1,641 ms; gen_server 1,293/1,296/1,319 versus
+1,326/1,336/1,339 ms; fib 242/243/249 versus 229/236/244 ms; and parser
+1,418/1,426/1,431 versus 1,435/1,441/1,445 ms. Gen_server and parser
+medians improve by 2.99 and 1.04 percent. Ring and fib samples overlap.
+The small changes do not qualify any recovery row or accept the maintained
+full parser. Raw records use `dispatcher-fitting-` and command suffix
+`-dispatcher-fitting.log`, outside Git.
+
+The identity audit finds that actual ordinary Scheduler execution excludes
+identity terminalization: the original identity runtime owner outlives kernel,
+environment and I/O teardown. Generic term leases and heap scopes retain only
+the domain and do not prove that lifetime. A complete consumer cut must lend
+the original runtime owner into purpose-bound identity and directory projection,
+while retaining generic observer checks and independent fresh route, process
+death and term-publication validation. No global liveness flag or cached node
+snapshot supplies that proof.
