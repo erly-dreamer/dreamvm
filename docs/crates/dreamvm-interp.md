@@ -363,15 +363,15 @@ plan precedes its publication, and retained progress advances only afterward.
 The frozen directory retires through the existing postlease ETS cleanup seat.
 Keeping that step here avoids giving storage process-mailbox authority.
 
-## Generated object inspection boundary
+## Native execution and object inspection
 
-The interpreter has no generated executable hook, factory, invocation,
-recursion continuation, or per-slot JIT selector. Offline object inspection
-uses its canonical cost model without installing another execution authority.
-Ordinary calls execute through the selected interpreter dispatch path.
-The former native statepoint and parked-parent zero-root reservations are
-deleted with their runtime owners; the root inventory classifies only the
-remaining current execution boundaries.
+Accepted local calls can hand qualified small-integer recursion to the selected
+native consumer under the original scheduler execution loan. Unsupported
+regions continue through interpreter dispatch. Native suspension publishes
+current and parent terms into original interpreter banks and frames, which
+remain part of the canonical root inventory. The former owning-term hooks and
+parked-parent zero-root reservations are deleted. Offline object inspection
+uses the canonical cost model without granting binding or invocation authority.
 
 Selected call tracing prepares one argument list from the exact live register
 prefix in the process heap, then detaches that list through the bounded cohort

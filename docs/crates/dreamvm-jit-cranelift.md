@@ -409,11 +409,11 @@ program could overflow the scheduler thread's machine stack.
 
 ### Unsafe boundary and compiler failure
 
-The ordinary crate build forbids unsafe code and retains Cranelift IR
-lowering, object emission, and artifact inspection. It has no schedulerless
-owning-term entry, runtime helper address table, or callable native binding.
-Generated execution requires the later resident binding and execution-product
-cutover; object inspection does not activate it.
+The inspection-only build forbids unsafe code. The ordinary default candidate
+enables the narrow audited execution-word invocation bridge selected by
+ADR 0053. It has no schedulerless owning-term entry or runtime helper address
+table. Invocation requires the paired resident binding and original scheduler
+execution loan; object inspection does not activate it.
 
 The `unsafe-jit` feature remains only as forwarding for object-inspection
 consumers. It supplies no generated execution entry and does not select an

@@ -19,7 +19,7 @@
 //! The private text loader and seal evidence do not expose publication or
 //! invocation capability.
 
-// The default object-lowering build forbids unsafe code.
+// Object inspection without either execution feature forbids unsafe code.
 #![cfg_attr(
     not(any(feature = "unsafe-jit", feature = "execution-word-jit")),
     forbid(unsafe_code)
@@ -31,8 +31,8 @@ mod code_lifetime_tournament;
 #[cfg(feature = "test-observability")]
 mod code_observation;
 mod compiler;
-// The first real execution-word publication emitter is an inspectable compiler
-// draft. Runtime invocation waits for complete statepoint and lease joins.
+// Execution-word lowering seals reconstruction facts before object emission.
+// Runtime invocation joins the original statepoint and execution-lease owners.
 mod context;
 #[allow(dead_code)]
 mod execution_word_lowering;
