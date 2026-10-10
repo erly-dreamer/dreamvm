@@ -3011,13 +3011,13 @@ pub(crate) enum RunningResidentReceivePreparationFailure {
     Source(dreamvm_process::ResidentReceiveRemovalPreparationFailure),
 }
 
-/// Why the complete running inventory could not detach one send cohort.
+/// Why the exact running source could not detach one send cohort.
 pub(crate) enum RunningResidentSendPreparationFailure {
     Request(dreamvm_interp::SelectedSendFailure),
     Source(dreamvm_process::ResidentSendSourcePreparationFailure),
 }
 
-/// One bounded ordinary-send source step under the complete running holder.
+/// One bounded ordinary-send source step under the original running holder.
 // The ready source cohort stays inline so completing detachment cannot require
 // another allocation after the source ownership transfer.
 #[allow(clippy::large_enum_variant)]
@@ -3721,172 +3721,6 @@ impl<'roots> RunningRootInventory<'roots> {
         // Consume the lexical proofs before resuming access to their owners.
         let _ = (interp, zero, table);
         result
-    }
-
-    /// Advance one bounded BEAM-send source transaction without opcode replay.
-    pub(crate) fn advance_exact_resident_send_source_detach(
-        self,
-        term_context: &dreamvm_process::ProcessTermContext<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        request: &dreamvm_interp::SelectedSendRequest,
-        ordinary_trace_count: usize,
-        seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
-    ) -> Result<RunningResidentSendDetachOutcome, RunningResidentSendPreparationFailure> {
-        let Self { scope, plan } = self;
-        let RootScope {
-            process,
-            execution,
-            table,
-        } = scope;
-        let ProcessRootScope { process } = process;
-        let ExecutionRoots::Running {
-            interp,
-            x_extent,
-            y_extent,
-            zero,
-        } = execution
-        else {
-            unreachable!("a bounded selected send requires a running inventory")
-        };
-        assert_eq!(
-            plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
-            "a bounded selected send retains its complete running root plan"
-        );
-
-        if !interp
-            .selected_send_detach_installed(request)
-            .map_err(RunningResidentSendPreparationFailure::Request)?
-        {
-            let message = interp
-                .selected_send_message_word(request)
-                .map_err(RunningResidentSendPreparationFailure::Request)?;
-            let port_target = interp
-                .selected_send_targets_port(request)
-                .map_err(RunningResidentSendPreparationFailure::Request)?;
-            let detach = if port_target {
-                let project_command_data = interp
-                    .selected_port_send_projects_command_data(request)
-                    .map_err(RunningResidentSendPreparationFailure::Request)?;
-                let include_message_return = interp
-                    .selected_port_send_includes_message_return(request)
-                    .map_err(RunningResidentSendPreparationFailure::Request)?;
-                term_context.start_exact_resident_port_send_source_detach(
-                    process,
-                    term_lease,
-                    message,
-                    project_command_data,
-                    include_message_return,
-                    ordinary_trace_count,
-                    seq_trace_effect,
-                )
-            } else {
-                let authored_trace_target = interp
-                    .selected_send_authored_target_word(request)
-                    .map_err(RunningResidentSendPreparationFailure::Request)?
-                    .map(dreamvm_process::ResidentSendAuthoredTargetSource::from_inventoried_word);
-                term_context.start_exact_resident_send_source_detach(
-                    process,
-                    term_lease,
-                    message,
-                    ordinary_trace_count,
-                    seq_trace_effect,
-                    authored_trace_target,
-                )
-            }
-            .map_err(RunningResidentSendPreparationFailure::Source)?;
-            interp
-                .install_selected_send_detach(request, detach)
-                .map_err(RunningResidentSendPreparationFailure::Request)?;
-        }
-
-        let refresh_work = interp
-            .with_selected_send_detach_mut(request, |detach| {
-                term_context
-                    .refresh_exact_resident_send_source_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentSendPreparationFailure::Request)?
-            .map_err(RunningResidentSendPreparationFailure::Source)?;
-        let progress = interp
-            .with_selected_send_detach_mut(request, |detach| {
-                term_context.advance_exact_resident_send_source_detach(term_lease, detach)
-            })
-            .map_err(RunningResidentSendPreparationFailure::Request)?
-            .map_err(RunningResidentSendPreparationFailure::Source)?;
-        let outcome = match progress {
-            dreamvm_process::ResidentSendSourceDetachProgress::Pending { work_charged }
-            | dreamvm_process::ResidentSendSourceDetachProgress::NeedEntryAllocation {
-                work_charged,
-            } => RunningResidentSendDetachOutcome::Retry {
-                work_charged: refresh_work
-                    .checked_add(work_charged)
-                    .expect("bounded send detach refresh charge fits usize"),
-            },
-            dreamvm_process::ResidentSendSourceDetachProgress::NeedCapacity {
-                work_charged,
-                need,
-            } => {
-                interp
-                    .with_selected_send_detach_mut(request, |detach| {
-                        term_context
-                            .reserve_exact_resident_send_source_detach_capacity(detach, need)
-                    })
-                    .map_err(RunningResidentSendPreparationFailure::Request)?
-                    .map_err(RunningResidentSendPreparationFailure::Source)?;
-                RunningResidentSendDetachOutcome::Retry {
-                    work_charged: refresh_work
-                        .checked_add(work_charged)
-                        .expect("bounded send detach capacity charge fits usize"),
-                }
-            }
-            dreamvm_process::ResidentSendSourceDetachProgress::NeedResidentSemanticRoot {
-                work_charged,
-                need,
-                placeholder_prepared,
-            } => {
-                if placeholder_prepared {
-                    interp
-                        .with_selected_send_detach_mut(request, |detach| {
-                            term_context.fulfill_exact_resident_send_source_detach_semantic_root(
-                                term_lease, detach, &need,
-                            )
-                        })
-                        .map_err(RunningResidentSendPreparationFailure::Request)?
-                        .map_err(RunningResidentSendPreparationFailure::Source)?;
-                } else {
-                    interp
-                        .with_selected_send_detach_mut(request, |detach| {
-                            term_context.prepare_exact_resident_send_source_detach_semantic_root(
-                                detach, &need,
-                            )
-                        })
-                        .map_err(RunningResidentSendPreparationFailure::Request)?
-                        .map_err(RunningResidentSendPreparationFailure::Source)?;
-                }
-                RunningResidentSendDetachOutcome::Retry {
-                    work_charged: refresh_work
-                        .checked_add(work_charged)
-                        .expect("bounded send detach semantic charge fits usize"),
-                }
-            }
-            dreamvm_process::ResidentSendSourceDetachProgress::Ready { work_charged } => {
-                let detach = interp
-                    .take_selected_send_detach(request)
-                    .map_err(RunningResidentSendPreparationFailure::Request)?;
-                let sources = term_context
-                    .finish_exact_resident_send_source_detach(process, term_lease, detach)
-                    .map_err(RunningResidentSendPreparationFailure::Source)?;
-                RunningResidentSendDetachOutcome::Ready {
-                    work_charged: refresh_work
-                        .checked_add(work_charged)
-                        .expect("bounded send detach finish charge fits usize"),
-                    sources,
-                }
-            }
-        };
-        // Consume the lexical proofs before resuming access to their owners.
-        let _ = (zero, table);
-        Ok(outcome)
     }
 
     /// Advance one bounded Rustler load-info detach without opcode replay.

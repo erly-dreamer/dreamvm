@@ -11104,9 +11104,9 @@ mod migration_tests {
                     message,
                     2,
                     crate::ResidentSendSeqTraceEffect::SuppressBeforeDelivery,
-                    Some(crate::ResidentSendAuthoredTargetSource::from_inventoried_word(target)),
+                    Some(crate::ResidentSendAuthoredTargetSource::from_request_rooted_word(target)),
                 )
-                .expect("the inventoried target joins the bounded detach")
+                .expect("the rooted target joins the bounded detach")
         });
         for _ in 0..16 {
             let progress = admission.heap.with_term_scope(|mut scope| {

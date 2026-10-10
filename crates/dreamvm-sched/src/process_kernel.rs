@@ -24247,7 +24247,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[inline(never)]
     #[allow(
         clippy::type_complexity,
-        reason = "preserve the existing nested inventory, source refusal, and move-only detach outcome"
+        reason = "preserve original native-owner refusal and move-only detach outcomes"
     )]
     fn advance_running_selected_send_source_detach(
         &mut self,
@@ -24263,24 +24263,167 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         >,
         TasklessGcBlock,
     > {
-        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        use crate::root_inventory::{
+            RunningResidentSendDetachOutcome, RunningResidentSendPreparationFailure as Failure,
+        };
+
+        use dreamvm_process::{
+            ResidentSendAuthoredTargetSource as AuthoredSource,
+            ResidentSendSourceDetachProgress as Progress,
+        };
+
+        let pid = &self.process().pid;
+        if self.fibers.contains(pid) {
+            return Err(TasklessGcBlock::NativeFiber);
+        }
+        if self.hosts.contains(pid) {
+            return Err(TasklessGcBlock::RustHost);
+        }
+        let term_lease = self.context.state.term_domain_lease();
+        let ResidentAccess::Current(resident) = &mut self.context.residents else {
+            unreachable!("an active BEAM detach owns its current resident")
+        };
+        let process = resident.process_mut();
+        let interp = &mut task.interp;
         let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
-        self.with_running_root_inventory(
-            task,
-            x_extent,
-            y_extent,
-            root_plan,
-            |term_lease, inventory| {
-                inventory.advance_exact_resident_send_source_detach(
-                    &term_context,
-                    term_lease,
-                    request,
-                    ordinary_trace_count,
-                    seq_trace_effect,
-                )
-            },
-        )
+        // Detachment copies into new immutable backing and never collects or
+        // relocates this owner. The original request/session remain rooted in
+        // the same interpreter between steps; lower refresh qualifies every
+        // retained coordinate again after an intervening collection.
+        let mut advance = || -> Result<_, Failure> {
+            if !interp
+                .selected_send_detach_installed(request)
+                .map_err(Failure::Request)?
+            {
+                let message = interp
+                    .selected_send_message_word(request)
+                    .map_err(Failure::Request)?;
+                let port_target = interp
+                    .selected_send_targets_port(request)
+                    .map_err(Failure::Request)?;
+                let detach = if port_target {
+                    let project_command_data = interp
+                        .selected_port_send_projects_command_data(request)
+                        .map_err(Failure::Request)?;
+                    let include_message_return = interp
+                        .selected_port_send_includes_message_return(request)
+                        .map_err(Failure::Request)?;
+                    term_context.start_exact_resident_port_send_source_detach(
+                        process,
+                        term_lease,
+                        message,
+                        project_command_data,
+                        include_message_return,
+                        ordinary_trace_count,
+                        seq_trace_effect,
+                    )
+                } else {
+                    let authored_trace_target = interp
+                        .selected_send_authored_target_word(request)
+                        .map_err(Failure::Request)?
+                        .map(AuthoredSource::from_request_rooted_word);
+                    term_context.start_exact_resident_send_source_detach(
+                        process,
+                        term_lease,
+                        message,
+                        ordinary_trace_count,
+                        seq_trace_effect,
+                        authored_trace_target,
+                    )
+                }
+                .map_err(Failure::Source)?;
+                interp
+                    .install_selected_send_detach(request, detach)
+                    .map_err(Failure::Request)?;
+            }
+
+            let refresh_work = interp
+                .with_selected_send_detach_mut(request, |detach| {
+                    term_context.refresh_exact_resident_send_source_detach_after_collection(
+                        term_lease, detach,
+                    )
+                })
+                .map_err(Failure::Request)?
+                .map_err(Failure::Source)?;
+            let progress = interp
+                .with_selected_send_detach_mut(request, |detach| {
+                    term_context.advance_exact_resident_send_source_detach(term_lease, detach)
+                })
+                .map_err(Failure::Request)?
+                .map_err(Failure::Source)?;
+            let outcome = match progress {
+                Progress::Pending { work_charged }
+                | Progress::NeedEntryAllocation { work_charged } => {
+                    RunningResidentSendDetachOutcome::Retry {
+                        work_charged: refresh_work
+                            .checked_add(work_charged)
+                            .expect("bounded send detach refresh charge fits usize"),
+                    }
+                }
+                Progress::NeedCapacity { work_charged, need } => {
+                    interp
+                        .with_selected_send_detach_mut(request, |detach| {
+                            term_context
+                                .reserve_exact_resident_send_source_detach_capacity(detach, need)
+                        })
+                        .map_err(Failure::Request)?
+                        .map_err(Failure::Source)?;
+                    RunningResidentSendDetachOutcome::Retry {
+                        work_charged: refresh_work
+                            .checked_add(work_charged)
+                            .expect("bounded send detach capacity charge fits usize"),
+                    }
+                }
+                Progress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                    placeholder_prepared,
+                } => {
+                    if placeholder_prepared {
+                        interp
+                            .with_selected_send_detach_mut(request, |detach| {
+                                term_context
+                                    .fulfill_exact_resident_send_source_detach_semantic_root(
+                                        term_lease, detach, &need,
+                                    )
+                            })
+                            .map_err(Failure::Request)?
+                            .map_err(Failure::Source)?;
+                    } else {
+                        interp
+                            .with_selected_send_detach_mut(request, |detach| {
+                                term_context
+                                    .prepare_exact_resident_send_source_detach_semantic_root(
+                                        detach, &need,
+                                    )
+                            })
+                            .map_err(Failure::Request)?
+                            .map_err(Failure::Source)?;
+                    }
+                    RunningResidentSendDetachOutcome::Retry {
+                        work_charged: refresh_work
+                            .checked_add(work_charged)
+                            .expect("bounded send detach semantic charge fits usize"),
+                    }
+                }
+                Progress::Ready { work_charged } => {
+                    let detach = interp
+                        .take_selected_send_detach(request)
+                        .map_err(Failure::Request)?;
+                    let sources = term_context
+                        .finish_exact_resident_send_source_detach(process, term_lease, detach)
+                        .map_err(Failure::Source)?;
+                    RunningResidentSendDetachOutcome::Ready {
+                        work_charged: refresh_work
+                            .checked_add(work_charged)
+                            .expect("bounded send detach finish charge fits usize"),
+                        sources,
+                    }
+                }
+            };
+            Ok(outcome)
+        };
+        Ok(advance())
     }
 
     #[inline(never)]

@@ -2087,6 +2087,12 @@ installer remains the fallback. The same reserved inbox credit, payload and
 trace-label slots publish only after import commit. Contained backing retirement
 incidents propagate through the original postcommit holder.
 
+Authored send targets are selected from the original request-rooted argument
+under the exact active source-owner borrow. Before that borrow ends, canonical
+detach roots retain every target and message role required by ordinary tracing.
+The immutable export does not relocate the source heap; complete collection
+still traces the original request and installed detach holder between steps.
+
 Selected BEAM receive uses a separate purpose terminal. The inbox exposes an
 opaque lane, index, and generation candidate while the matched mailbox entry
 remains the canonical `InboxMessage` root. `loop_rec` may copy that payload into

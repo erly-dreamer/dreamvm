@@ -4140,13 +4140,15 @@ pub struct ResidentSendSourceDetachRequest {
     pub(crate) generation: core::num::NonZeroU64,
 }
 
-/// One named, already-inventoried authored send target source.
+/// One named authored send target retained by the original request root.
 ///
-/// The selected scheduler may construct this value only from the exact source
-/// role retained by its running root inventory. The lower detach transaction
-/// consumes the word together with the message roots, so an arbitrary invalid
-/// send target can be reported by ordinary tracing before `badarg` without
-/// retaining an untracked resident word.
+/// The selected scheduler may construct this value only from the original
+/// target-argument role under its exact active source-owner borrow. Before that
+/// borrow ends, the lower detach transaction retains the target together with
+/// the message in its canonical detach roots. The original request remains
+/// rooted between bounded steps. An arbitrary invalid send target can therefore
+/// be reported by ordinary tracing before `badarg` without retaining an
+/// untracked resident word.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub struct ResidentSendAuthoredTargetSource {
@@ -4154,10 +4156,10 @@ pub struct ResidentSendAuthoredTargetSource {
 }
 
 impl ResidentSendAuthoredTargetSource {
-    /// Bind the word selected by the scheduler's named target-argument role.
+    /// Bind the original request's target-argument word under its source-owner borrow.
     #[must_use]
     #[doc(hidden)]
-    pub fn from_inventoried_word(word: ExecutionWord) -> Self {
+    pub fn from_request_rooted_word(word: ExecutionWord) -> Self {
         Self { word }
     }
 }

@@ -6048,9 +6048,17 @@ leave nomination disabled. Readiness is only a tentative observation, while
 the existing actual RunLease consumer still qualifies binding and invocation.
 
 Selected ordinary sends install their original source detach holder and
-perform the first bounded advance within the same running root scope. Actual
-work, capacity, semantic-root, and entry-allocation needs retain the original
-retry paths and debit; preparation alone does not force a zero-work retry.
+perform the first bounded advance under the same active resident lender.
+Canonical cohort export copies and seals immutable backing without collecting
+or relocating the source owner, so this operation does not construct an unused
+complete execution-root census. The original request, detach roots and semantic
+placeholders remain in their canonical interpreter holder between steps.
+Existing collection still inventories that holder; every resumed detach
+refreshes its exact publication identity and source coordinates afterward.
+Source traversal, backing and writable-slot pin qualification remain unchanged.
+Actual work, capacity, semantic-root and entry-allocation needs retain the
+original retry paths and debit; preparation alone does not force a zero-work
+retry.
 
 An active BEAM projection validates its original lease once before
 classifying execution and performing the exhaustive detached-root authority
