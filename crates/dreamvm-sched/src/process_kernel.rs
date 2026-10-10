@@ -95824,7 +95824,65 @@ mod tests {
     #[cfg(feature = "beam")]
     #[test]
     fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() {
-        for target_accepts in [false, true] {
+        fn assert_multicall(
+            task: &mut crate::Task<crate::LatencyPolicy>,
+            retained_kind: u8,
+            original_pointer: Option<(usize, usize)>,
+        ) {
+            use crate::task::{
+                PendingNativeFiberSendSuccess, PendingResidentFiberMultiCall,
+                PendingResidentMaterialization, PendingResidentSend, PendingResidentSendOutcome,
+            };
+            if retained_kind == 0 {
+                return;
+            }
+            let pending = task
+                .pending_resident_materialization
+                .take()
+                .expect("same original retained phase");
+            let unprepared = match (retained_kind, pending) {
+                (
+                    1,
+                    PendingResidentMaterialization::FiberMultiCall(
+                        PendingResidentFiberMultiCall::Unprepared(value),
+                    ),
+                ) => value,
+                (
+                    2,
+                    PendingResidentMaterialization::Send(PendingResidentSend::Retired(
+                        PendingResidentSendOutcome::NativeFiber(
+                            PendingNativeFiberSendSuccess::ContinueMultiCall(
+                                PendingResidentFiberMultiCall::Unprepared(value),
+                            ),
+                        ),
+                    )),
+                ) => value,
+                _ => panic!("original direct or committed-send multicall phase"),
+            };
+            let (servers, request, deadline) = unprepared.into_parts();
+            assert_eq!(deadline, Some(4242));
+            assert_eq!(servers.len(), 2);
+            assert!(matches!(&servers[0], dreamvm_messaging::Dest::Global(_)));
+            assert!(
+                matches!(&servers[1], dreamvm_messaging::Dest::Via(module, _) if module == &erly_symbols::Atom::known("flight_registry"))
+            );
+            assert!(matches!(
+                request,
+                crate::selected_timer_arm::PendingNativeResidentSendSource::Build { .. }
+            ));
+            if let Some((original_pointer, original_capacity)) = original_pointer {
+                assert_eq!(servers.as_ptr() as usize, original_pointer);
+                assert_eq!(servers.capacity(), original_capacity);
+            }
+        }
+        for (target_accepts, retained_kind) in [
+            (false, 0_u8),
+            (true, 0),
+            (false, 1),
+            (true, 1),
+            (false, 2),
+            (true, 2),
+        ] {
             let mut bifs = dreamvm_bif_erlang::BifTable::new();
             bifs.extend_process_bif_resolver();
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
@@ -95852,37 +95910,84 @@ mod tests {
                 .unwrap();
             let original_address = retry.address();
             let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
-            let original_ip = lease
+            let (original_ip, original_servers) = lease
                 .with_active_beam(|scope| {
                     let (task, _, _, resident) = scope.into_parts();
-                    let terminal = prepare_active_resident_terminal(
-                        &resident,
-                        &kernel.host_attachments,
-                        &kernel.fibers,
-                    )
-                    .unwrap();
                     let ip = task.interp.ip;
-                    task.pending_resident_materialization.set(Some(
-                        crate::task::PendingResidentMaterialization::PortHome(
-                            crate::port_home_operation::PendingResidentPortHome {
-                                port: kernel.state.identity_domain().mint_port(1).unwrap(),
-                                home: 0,
-                                request: None,
-                                bang: Some(crate::port_home_operation::PortHomeBangCaller {
+                    if retained_kind == 0 {
+                        let terminal = prepare_active_resident_terminal(
+                            &resident,
+                            &kernel.host_attachments,
+                            &kernel.fibers,
+                        )
+                        .unwrap();
+                        let ip = task.interp.ip;
+                        task.pending_resident_materialization.set(Some(
+                            crate::task::PendingResidentMaterialization::PortHome(
+                                crate::port_home_operation::PendingResidentPortHome {
+                                    port: kernel.state.identity_domain().mint_port(1).unwrap(),
+                                    home: 0,
                                     request: None,
-                                    containment: Some(PreparedRunningProcessBifContainment {
-                                        retry,
-                                        terminal,
+                                    bang: Some(crate::port_home_operation::PortHomeBangCaller {
+                                        request: None,
+                                        containment: Some(PreparedRunningProcessBifContainment {
+                                            retry,
+                                            terminal,
+                                        }),
+                                        sources: [None, None],
+                                        resume_ip: ip,
                                     }),
-                                    sources: [None, None],
-                                    resume_ip: ip,
-                                }),
-                                phase: crate::port_home_operation::PortHomePhase::Withdrawn,
-                                demonitor_ack: None,
-                            },
-                        ),
-                    ));
-                    ip
+                                    phase: crate::port_home_operation::PortHomePhase::Withdrawn,
+                                    demonitor_ack: None,
+                                },
+                            ),
+                        ));
+
+                        (ip, None)
+                    } else {
+                        use crate::task::{
+                            PendingNativeFiberSendSuccess, PendingResidentFiberMultiCall,
+                            PendingResidentFiberMultiCallUnprepared,
+                            PendingResidentMaterialization, PendingResidentSend,
+                            PendingResidentSendOutcome,
+                        };
+                        let mut servers = Vec::with_capacity(7);
+                        servers.push(dreamvm_messaging::Dest::global(17_i64).unwrap());
+                        servers.push(
+                            dreamvm_messaging::Dest::via(
+                                erly_symbols::Atom::known("flight_registry"),
+                                23_i64,
+                            )
+                            .unwrap(),
+                        );
+                        let pointer = (servers.as_ptr() as usize, servers.capacity());
+                        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                            let value = builder.small(31)?;
+                            builder.select_result(value)
+                        })
+                        .unwrap();
+                        let pending = PendingResidentFiberMultiCall::Unprepared(
+                            PendingResidentFiberMultiCallUnprepared::new(
+                                servers,
+                                crate::selected_timer_arm::PendingNativeResidentSendSource::Build {
+                                    owned: Vec::new(),
+                                    plan,
+                                },
+                                Some(4242),
+                            ),
+                        );
+                        let pending = if retained_kind == 1 {
+                            PendingResidentMaterialization::FiberMultiCall(pending)
+                        } else {
+                            PendingResidentMaterialization::Send(PendingResidentSend::Retired(
+                                PendingResidentSendOutcome::NativeFiber(
+                                    PendingNativeFiberSendSuccess::ContinueMultiCall(pending),
+                                ),
+                            ))
+                        };
+                        task.pending_resident_materialization.set(Some(pending));
+                        (ip, Some(pointer))
+                    }
                 })
                 .unwrap();
             lease.finish_parked();
@@ -95962,8 +96067,13 @@ mod tests {
                         task.apply_pending_reservations(&mut |ticket| {
                             tickets.push(ticket.address())
                         });
-                        assert_eq!(tickets, vec![address]);
-                        assert_ne!(address, original_address);
+                        if retained_kind == 0 {
+                            assert_eq!(tickets, vec![address]);
+                            assert_ne!(address, original_address);
+                        } else {
+                            assert!(tickets.is_empty());
+                        }
+                        assert_multicall(task, retained_kind, None);
                     })
                     .unwrap();
                 lease.finish_parked();
@@ -96003,7 +96113,12 @@ mod tests {
                             task.apply_pending_reservations(&mut |ticket| {
                                 tickets.push(ticket.address())
                             });
-                            assert_eq!(tickets, vec![original_address]);
+                            if retained_kind == 0 {
+                                assert_eq!(tickets, vec![original_address]);
+                            } else {
+                                assert!(tickets.is_empty());
+                            }
+                            assert_multicall(task, retained_kind, original_servers);
                         })
                         .unwrap();
                     lease.finish_parked();

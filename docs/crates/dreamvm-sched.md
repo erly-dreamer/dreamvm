@@ -5955,3 +5955,11 @@ their Task transfers. The outcome custody reuses the existing unprepared
 source and scatter/request transfers, including retained deadlines, monitor
 progress, replies and timer state. Restoration rejoins the same outcome phase
 before ordinary terminal settlement consumes it; it does not replay a send.
+
+Unprepared multicall destinations use the original messaging destination
+cohort in both direct multicall and committed-send continuation holders.
+Source conversion preadmits aligned cohort storage while the entire Task
+remains intact and retains the original servers vector in its inverse.
+Destination preadmission occurs before the heap receipt is consumed; capacity
+refusal returns the original whole flight. `Global` and `Via` retain their
+original recipes without destination reclassification or eligibility filters.

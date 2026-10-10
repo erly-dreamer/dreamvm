@@ -94,3 +94,14 @@ part of the selected test target. Pinned OTP comparisons elsewhere cover the
 gen-call and pg wire forms; a direct selected transcript classifier check
 remains useful if those integration checks leave a specific wire shape
 uncovered.
+
+## Destination transfer custody
+
+The hidden destination cohort boundary transports original destination order
+and every original variant, including `Global` and `Via` recipes. It reuses
+the NIF recipe transfer boundary and exposes no root or recipe projection.
+Source preadmission retains the original emptied destination vector as local
+inverse storage; allocation-free rollback refills that same allocation.
+Destination restoration preadmits a matching vector before the owning
+scheduler consumes its heap installation receipt. This custody grants no
+resolver execution or mailbox authority.

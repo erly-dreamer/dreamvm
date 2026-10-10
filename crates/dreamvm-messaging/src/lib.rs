@@ -105,7 +105,7 @@ pub use delivery::{
     OpenGenServerDelivery, OpenGenServerDeliveryProgress, OpenGenServerDeliverySession,
     SelectedDeliveryProgress, SelectedDeliverySession, classify_open_gen_server,
 };
-pub use dest::{Dest, IntoDest};
+pub use dest::{Dest, DestCohortForward, DestCohortInverse, DestCohortTransfer, IntoDest};
 pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use lifecycle::{ProcessEffectError, ProcessMonitor};
 pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};

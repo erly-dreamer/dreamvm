@@ -5271,16 +5271,19 @@ impl PendingResidentMaterialization {
         self,
         recipe_forward: Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>,
         mut containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
+        mut destination_forward: Option<dreamvm_messaging::DestCohortForward>,
     ) -> (
         PendingResidentMaterializationFlight,
         Option<MailboxAwaitBoxInverse>,
         Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
         Option<crate::process_kernel::MaterializationContainmentInverse>,
+        Option<dreamvm_messaging::DestCohortInverse>,
     ) {
         let mut mailbox = None;
         let mut recipe_forward = recipe_forward;
         let mut recipes = None;
         let mut containment_inverse = None;
+        let mut destination_inverse = None;
         let flight = match self {
             Self::Operand(value) => PendingResidentMaterializationFlight::Operand(value),
             Self::ListDeconstruction(value) => {
@@ -5369,15 +5372,19 @@ impl PendingResidentMaterialization {
             Self::FiberGenCall(value) => {
                 PendingResidentMaterializationFlight::FiberGenCall(value.into_owner_transfer())
             }
-            Self::FiberMultiCall(value) => {
-                PendingResidentMaterializationFlight::FiberMultiCall(value.into_owner_transfer())
-            }
+            Self::FiberMultiCall(value) => PendingResidentMaterializationFlight::FiberMultiCall(
+                value.into_owner_transfer(destination_forward.take(), &mut destination_inverse),
+            ),
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterializationFlight::MailboxAwaitStart(value.into_owner_transfer())
             }
             Self::Send(value) => {
-                let (value, inverse) =
-                    value.into_owner_transfer(containment_forward.take(), &mut containment_inverse);
+                let (value, inverse) = value.into_owner_transfer(
+                    containment_forward.take(),
+                    &mut containment_inverse,
+                    destination_forward.take(),
+                    &mut destination_inverse,
+                );
                 mailbox = inverse;
                 PendingResidentMaterializationFlight::Send(value)
             }
@@ -5391,7 +5398,14 @@ impl PendingResidentMaterialization {
         };
         assert!(recipe_forward.is_none());
         assert!(containment_forward.is_none());
-        (flight, mailbox, recipes, containment_inverse)
+        assert!(destination_forward.is_none());
+        (
+            flight,
+            mailbox,
+            recipes,
+            containment_inverse,
+            destination_inverse,
+        )
     }
 }
 
@@ -5401,6 +5415,7 @@ impl PendingResidentMaterializationFlight {
         mut mailbox: Option<MailboxAwaitBoxInverse>,
         mut recipes: Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
         mut containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+        mut destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
     ) -> PendingResidentMaterialization {
         let restored = match self {
             Self::Operand(value) => PendingResidentMaterialization::Operand(value),
@@ -5472,15 +5487,17 @@ impl PendingResidentMaterializationFlight {
             Self::FiberGenCall(value) => {
                 PendingResidentMaterialization::FiberGenCall(value.restore())
             }
-            Self::FiberMultiCall(value) => {
-                PendingResidentMaterialization::FiberMultiCall(value.restore())
-            }
+            Self::FiberMultiCall(value) => PendingResidentMaterialization::FiberMultiCall(
+                value.restore(destination_inverse.take()),
+            ),
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterialization::MailboxAwaitStart(value.restore())
             }
-            Self::Send(value) => PendingResidentMaterialization::Send(
-                value.restore(mailbox.take(), containment_inverse.take()),
-            ),
+            Self::Send(value) => PendingResidentMaterialization::Send(value.restore(
+                mailbox.take(),
+                containment_inverse.take(),
+                destination_inverse.take(),
+            )),
             Self::InetControl(value) => PendingResidentMaterialization::InetControl(value),
             Self::ReceiveRemoval(value) => PendingResidentMaterialization::ReceiveRemoval(value),
             Self::ExceptionFrom(value) => PendingResidentMaterialization::ExceptionFrom(value),
@@ -5488,6 +5505,7 @@ impl PendingResidentMaterializationFlight {
         assert!(mailbox.is_none());
         assert!(recipes.is_none());
         assert!(containment_inverse.is_none());
+        assert!(destination_inverse.is_none());
         restored
     }
 }
@@ -5507,6 +5525,8 @@ pub(crate) struct ResidentMaterializationSeatFlight(
     Vec<Option<PendingResidentMaterializationFlight>>,
 );
 pub(crate) struct ResidentMaterializationSeatForward {
+    forward_destinations: Vec<Option<dreamvm_messaging::DestCohortForward>>,
+    inverse_destinations: Vec<Option<dreamvm_messaging::DestCohortInverse>>,
     forward_containments: Vec<Option<crate::process_kernel::MaterializationContainmentForward>>,
     inverse_containments: Vec<Option<crate::process_kernel::MaterializationContainmentInverse>>,
     forward_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>>,
@@ -5515,6 +5535,7 @@ pub(crate) struct ResidentMaterializationSeatForward {
     inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
 }
 pub(crate) struct ResidentMaterializationSeatInverse {
+    inverse_destinations: Vec<Option<dreamvm_messaging::DestCohortInverse>>,
     inverse_containments: Vec<Option<crate::process_kernel::MaterializationContainmentInverse>>,
     values: Vec<Option<PendingResidentMaterialization>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
@@ -5568,7 +5589,26 @@ impl ResidentMaterializationSeat {
                     .flatten(),
             );
         }
+        let mut forward_destinations = Vec::new();
+        forward_destinations
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        let mut inverse_destinations = Vec::new();
+        inverse_destinations
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        for value in &self.0 {
+            forward_destinations.push(
+                value
+                    .as_ref()
+                    .map(PendingResidentMaterialization::prepare_destination_forward)
+                    .transpose()?
+                    .flatten(),
+            );
+        }
         Ok(ResidentMaterializationSeatForward {
+            forward_destinations,
+            inverse_destinations,
             forward_containments,
             inverse_containments,
             forward_recipes,
@@ -5586,6 +5626,8 @@ impl ResidentMaterializationSeat {
     ) {
         let Self(mut original) = self;
         let ResidentMaterializationSeatForward {
+            forward_destinations,
+            mut inverse_destinations,
             forward_containments,
             mut inverse_containments,
             mut values,
@@ -5597,34 +5639,55 @@ impl ResidentMaterializationSeat {
         assert!(values.capacity() >= original.len() && inverse_boxes.capacity() >= original.len());
         assert_eq!(forward_recipes.len(), original.len());
         assert_eq!(forward_containments.len(), original.len());
+        assert_eq!(forward_destinations.len(), original.len());
+        assert!(
+            inverse_destinations.is_empty() && inverse_destinations.capacity() >= original.len()
+        );
         assert!(
             inverse_containments.is_empty() && inverse_containments.capacity() >= original.len()
         );
         assert!(inverse_recipes.is_empty() && inverse_recipes.capacity() >= original.len());
-        for ((value, forward), containment) in original
+        for (((value, forward), containment), destinations) in original
             .drain(..)
             .zip(forward_recipes)
             .zip(forward_containments)
+            .zip(forward_destinations)
         {
-            let (value, inverse, recipe_inverse, containment_inverse) = match value {
-                Some(value) => {
-                    let (value, inverse, recipe_inverse, containment_inverse) =
-                        value.into_owner_transfer(forward, containment);
-                    (Some(value), inverse, recipe_inverse, containment_inverse)
-                }
-                None => {
-                    assert!(forward.is_none() && containment.is_none());
-                    (None, None, None, None)
-                }
-            };
+            let (value, inverse, recipe_inverse, containment_inverse, destination_inverse) =
+                match value {
+                    Some(value) => {
+                        let (
+                            value,
+                            inverse,
+                            recipe_inverse,
+                            containment_inverse,
+                            destination_inverse,
+                        ) = value.into_owner_transfer(forward, containment, destinations);
+                        (
+                            Some(value),
+                            inverse,
+                            recipe_inverse,
+                            containment_inverse,
+                            destination_inverse,
+                        )
+                    }
+                    None => {
+                        assert!(
+                            forward.is_none() && containment.is_none() && destinations.is_none()
+                        );
+                        (None, None, None, None, None)
+                    }
+                };
             values.push(value);
             inverse_boxes.push(inverse);
             inverse_recipes.push(recipe_inverse);
             inverse_containments.push(containment_inverse);
+            inverse_destinations.push(destination_inverse);
         }
         (
             ResidentMaterializationSeatFlight(values),
             ResidentMaterializationSeatInverse {
+                inverse_destinations,
                 inverse_containments,
                 values: original,
                 inverse_boxes,
@@ -5681,7 +5744,21 @@ impl ResidentMaterializationSeatFlight {
                     .flatten(),
             );
         }
+        let mut inverse_destinations = Vec::new();
+        inverse_destinations
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        for value in &self.0 {
+            inverse_destinations.push(
+                value
+                    .as_ref()
+                    .map(PendingResidentMaterializationFlight::prepare_destination_inverse)
+                    .transpose()?
+                    .flatten(),
+            );
+        }
         Ok(ResidentMaterializationSeatInverse {
+            inverse_destinations,
             inverse_containments,
             inverse_recipes,
             values,
@@ -5693,6 +5770,7 @@ impl ResidentMaterializationSeatFlight {
         storage: ResidentMaterializationSeatInverse,
     ) -> ResidentMaterializationSeat {
         let ResidentMaterializationSeatInverse {
+            inverse_destinations,
             inverse_containments,
             mut values,
             inverse_boxes,
@@ -5703,17 +5781,24 @@ impl ResidentMaterializationSeatFlight {
         assert_eq!(inverse_boxes.len(), self.0.len());
         assert_eq!(inverse_recipes.len(), self.0.len());
         assert_eq!(inverse_containments.len(), self.0.len());
-        for (((value, inverse), recipes), containment) in self
+        assert_eq!(inverse_destinations.len(), self.0.len());
+        for ((((value, inverse), recipes), containment), destinations) in self
             .0
             .into_iter()
             .zip(inverse_boxes)
             .zip(inverse_recipes)
             .zip(inverse_containments)
+            .zip(inverse_destinations)
         {
             let value = match value {
-                Some(value) => Some(value.restore(inverse, recipes, containment)),
+                Some(value) => Some(value.restore(inverse, recipes, containment, destinations)),
                 None => {
-                    assert!(inverse.is_none() && recipes.is_none() && containment.is_none());
+                    assert!(
+                        inverse.is_none()
+                            && recipes.is_none()
+                            && containment.is_none()
+                            && destinations.is_none()
+                    );
                     None
                 }
             };
@@ -6732,6 +6817,8 @@ impl PendingResidentSend {
         self,
         mut containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
         containment_inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
+        mut destination_forward: Option<dreamvm_messaging::DestCohortForward>,
+        destination_inverse: &mut Option<dreamvm_messaging::DestCohortInverse>,
     ) -> (PendingResidentSendFlight, Option<MailboxAwaitBoxInverse>) {
         match self {
             Self::ClassicDatagram(value) => {
@@ -6886,7 +6973,9 @@ impl PendingResidentSend {
             Self::Retired(value) => {
                 let inverse = None;
                 (
-                    PendingResidentSendFlight::Retired(value.into_owner_transfer()),
+                    PendingResidentSendFlight::Retired(
+                        value.into_owner_transfer(destination_forward.take(), destination_inverse),
+                    ),
                     inverse,
                 )
             }
@@ -6924,6 +7013,7 @@ impl PendingResidentSendFlight {
         self,
         inverse: Option<MailboxAwaitBoxInverse>,
         mut containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+        destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
     ) -> PendingResidentSend {
         match self {
             Self::ClassicDatagram(value) => {
@@ -7052,7 +7142,7 @@ impl PendingResidentSendFlight {
             }
             Self::Retired(value) => {
                 assert!(inverse.is_none());
-                PendingResidentSend::Retired(value.restore())
+                PendingResidentSend::Retired(value.restore(destination_inverse))
             }
             Self::Prepared {
                 admission,
@@ -7246,10 +7336,14 @@ pub(crate) enum PendingResidentFiberMultiCallFlight {
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberMultiCall {
-    fn into_owner_transfer(self) -> PendingResidentFiberMultiCallFlight {
+    fn into_owner_transfer(
+        self,
+        destination_forward: Option<dreamvm_messaging::DestCohortForward>,
+        destination_inverse: &mut Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingResidentFiberMultiCallFlight {
         match self {
             Self::Unprepared(value) => {
-                let value = value.into_owner_transfer();
+                let value = value.into_owner_transfer(destination_forward, destination_inverse);
                 PendingResidentFiberMultiCallFlight::Unprepared(value)
             }
             Self::Scatter(value) => {
@@ -7261,10 +7355,13 @@ impl PendingResidentFiberMultiCall {
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberMultiCallFlight {
-    fn restore(self) -> PendingResidentFiberMultiCall {
+    fn restore(
+        self,
+        destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingResidentFiberMultiCall {
         match self {
             Self::Unprepared(value) => {
-                let value = value.restore();
+                let value = value.restore(destination_inverse);
                 PendingResidentFiberMultiCall::Unprepared(value)
             }
             Self::Scatter(value) => {
@@ -7757,14 +7854,26 @@ impl PendingResidentFiberGenCallFlight {
 }
 #[cfg(feature = "beam")]
 pub(crate) struct PendingResidentFiberMultiCallUnpreparedFlight {
-    servers: Option<Vec<dreamvm_messaging::Dest>>,
+    servers: Option<dreamvm_messaging::DestCohortTransfer>,
     request: Option<PendingNativeResidentSendSourceFlight>,
     deadline_abs: Option<u64>,
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberMultiCallUnprepared {
-    fn into_owner_transfer(mut self) -> PendingResidentFiberMultiCallUnpreparedFlight {
-        let servers = self.servers.take();
+    fn into_owner_transfer(
+        mut self,
+        forward: Option<dreamvm_messaging::DestCohortForward>,
+        inverse: &mut Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingResidentFiberMultiCallUnpreparedFlight {
+        let servers = match (self.servers.take(), forward) {
+            (Some(servers), Some(forward)) => {
+                let (flight, original_inverse) = forward.withdraw(servers);
+                *inverse = Some(original_inverse);
+                Some(flight)
+            }
+            (None, None) => None,
+            _ => panic!("original multicall destination forward shape"),
+        };
         let request = self.request.take();
         let deadline_abs = self.deadline_abs.take();
         let request = request.map(PendingNativeResidentSendSource::into_owner_transfer);
@@ -7777,8 +7886,15 @@ impl PendingResidentFiberMultiCallUnprepared {
 }
 #[cfg(feature = "beam")]
 impl PendingResidentFiberMultiCallUnpreparedFlight {
-    fn restore(mut self) -> PendingResidentFiberMultiCallUnprepared {
-        let servers = self.servers.take();
+    fn restore(
+        mut self,
+        inverse: Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingResidentFiberMultiCallUnprepared {
+        let servers = match (self.servers.take(), inverse) {
+            (Some(flight), Some(inverse)) => Some(flight.restore(inverse)),
+            (None, None) => None,
+            _ => panic!("original multicall destination inverse shape"),
+        };
         let request = self.request.take();
         let deadline_abs = self.deadline_abs.take();
         let request = request.map(PendingNativeResidentSendSourceFlight::restore);
@@ -8369,7 +8485,11 @@ pub(crate) enum PendingNativeFiberSendSuccessFlight {
     },
 }
 impl PendingNativeFiberSendSuccess {
-    pub(crate) fn into_owner_transfer(self) -> PendingNativeFiberSendSuccessFlight {
+    pub(crate) fn into_owner_transfer(
+        self,
+        destination_forward: Option<dreamvm_messaging::DestCohortForward>,
+        destination_inverse: &mut Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingNativeFiberSendSuccessFlight {
         match self {
             Self::DistPending { receipt } => {
                 PendingNativeFiberSendSuccessFlight::DistPending { receipt }
@@ -8378,7 +8498,7 @@ impl PendingNativeFiberSendSuccess {
             Self::Deliver(deliver) => PendingNativeFiberSendSuccessFlight::Deliver(deliver),
             Self::ContinueMultiCall(pending) => {
                 PendingNativeFiberSendSuccessFlight::ContinueMultiCall(
-                    pending.into_owner_transfer(),
+                    pending.into_owner_transfer(destination_forward, destination_inverse),
                 )
             }
             Self::Wait { wait, park } => PendingNativeFiberSendSuccessFlight::Wait { wait, park },
@@ -8386,14 +8506,17 @@ impl PendingNativeFiberSendSuccess {
     }
 }
 impl PendingNativeFiberSendSuccessFlight {
-    pub(crate) fn restore(self) -> PendingNativeFiberSendSuccess {
+    pub(crate) fn restore(
+        self,
+        destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingNativeFiberSendSuccess {
         match self {
             Self::DistPending { receipt } => PendingNativeFiberSendSuccess::DistPending { receipt },
             Self::EffectDone => PendingNativeFiberSendSuccess::EffectDone,
             Self::Deliver(deliver) => PendingNativeFiberSendSuccess::Deliver(deliver),
-            Self::ContinueMultiCall(pending) => {
-                PendingNativeFiberSendSuccess::ContinueMultiCall(pending.restore())
-            }
+            Self::ContinueMultiCall(pending) => PendingNativeFiberSendSuccess::ContinueMultiCall(
+                pending.restore(destination_inverse),
+            ),
             Self::Wait { wait, park } => PendingNativeFiberSendSuccess::Wait { wait, park },
         }
     }
@@ -8411,7 +8534,11 @@ pub(crate) enum PendingResidentSendOutcomeFlight {
     InetControl(Box<PendingResidentInetControl>),
 }
 impl PendingResidentSendOutcome {
-    fn into_owner_transfer(self) -> PendingResidentSendOutcomeFlight {
+    fn into_owner_transfer(
+        self,
+        destination_forward: Option<dreamvm_messaging::DestCohortForward>,
+        destination_inverse: &mut Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingResidentSendOutcomeFlight {
         match self {
             Self::BeamContinue => PendingResidentSendOutcomeFlight::BeamContinue,
             Self::MailboxAwaitStarted => PendingResidentSendOutcomeFlight::MailboxAwaitStarted,
@@ -8419,9 +8546,9 @@ impl PendingResidentSendOutcome {
             Self::RuntimeDebuggerContinue => {
                 PendingResidentSendOutcomeFlight::RuntimeDebuggerContinue
             }
-            Self::NativeFiber(outcome) => {
-                PendingResidentSendOutcomeFlight::NativeFiber(outcome.into_owner_transfer())
-            }
+            Self::NativeFiber(outcome) => PendingResidentSendOutcomeFlight::NativeFiber(
+                outcome.into_owner_transfer(destination_forward, destination_inverse),
+            ),
             Self::RustHostComplete => PendingResidentSendOutcomeFlight::RustHostComplete,
             Self::RustlerNifComplete => PendingResidentSendOutcomeFlight::RustlerNifComplete,
             Self::NifInitContinue(request) => {
@@ -8432,19 +8559,81 @@ impl PendingResidentSendOutcome {
     }
 }
 impl PendingResidentSendOutcomeFlight {
-    fn restore(self) -> PendingResidentSendOutcome {
+    fn restore(
+        self,
+        destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
+    ) -> PendingResidentSendOutcome {
         match self {
             Self::BeamContinue => PendingResidentSendOutcome::BeamContinue,
             Self::MailboxAwaitStarted => PendingResidentSendOutcome::MailboxAwaitStarted,
             Self::BeamYield => PendingResidentSendOutcome::BeamYield,
             Self::RuntimeDebuggerContinue => PendingResidentSendOutcome::RuntimeDebuggerContinue,
             Self::NativeFiber(outcome) => {
-                PendingResidentSendOutcome::NativeFiber(outcome.restore())
+                PendingResidentSendOutcome::NativeFiber(outcome.restore(destination_inverse))
             }
             Self::RustHostComplete => PendingResidentSendOutcome::RustHostComplete,
             Self::RustlerNifComplete => PendingResidentSendOutcome::RustlerNifComplete,
             Self::NifInitContinue(request) => PendingResidentSendOutcome::NifInitContinue(request),
             Self::InetControl(pending) => PendingResidentSendOutcome::InetControl(pending),
+        }
+    }
+}
+
+impl PendingResidentFiberMultiCall {
+    fn prepare_destination_forward(
+        &self,
+    ) -> Result<Option<dreamvm_messaging::DestCohortForward>, TaskHolderRefusal> {
+        match self {
+            Self::Unprepared(value) => value
+                .servers
+                .as_ref()
+                .map(dreamvm_messaging::DestCohortForward::prepare)
+                .transpose()
+                .map_err(|_| TaskHolderRefusal::Allocation),
+            Self::Scatter(_) => Ok(None),
+        }
+    }
+}
+impl PendingResidentFiberMultiCallFlight {
+    fn prepare_destination_inverse(
+        &self,
+    ) -> Result<Option<dreamvm_messaging::DestCohortInverse>, TaskHolderRefusal> {
+        match self {
+            Self::Unprepared(value) => value
+                .servers
+                .as_ref()
+                .map(dreamvm_messaging::DestCohortTransfer::prepare_restore)
+                .transpose()
+                .map_err(|_| TaskHolderRefusal::Allocation),
+            Self::Scatter(_) => Ok(None),
+        }
+    }
+}
+impl PendingResidentMaterialization {
+    fn prepare_destination_forward(
+        &self,
+    ) -> Result<Option<dreamvm_messaging::DestCohortForward>, TaskHolderRefusal> {
+        match self {
+            Self::FiberMultiCall(value)
+            | Self::Send(PendingResidentSend::Retired(PendingResidentSendOutcome::NativeFiber(
+                PendingNativeFiberSendSuccess::ContinueMultiCall(value),
+            ))) => value.prepare_destination_forward(),
+            _ => Ok(None),
+        }
+    }
+}
+impl PendingResidentMaterializationFlight {
+    fn prepare_destination_inverse(
+        &self,
+    ) -> Result<Option<dreamvm_messaging::DestCohortInverse>, TaskHolderRefusal> {
+        match self {
+            Self::FiberMultiCall(value)
+            | Self::Send(PendingResidentSendFlight::Retired(
+                PendingResidentSendOutcomeFlight::NativeFiber(
+                    PendingNativeFiberSendSuccessFlight::ContinueMultiCall(value),
+                ),
+            )) => value.prepare_destination_inverse(),
+            _ => Ok(None),
         }
     }
 }
