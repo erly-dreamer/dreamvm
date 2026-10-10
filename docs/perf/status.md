@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.243 s | 0.140 s | 1.74 |
+| Fib 35 | 0.241 s | 0.138 s | 1.75 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 2.088 s | 0.159 s | 13.13 |
-| Gen_server | 1.457 s | 0.205 s | 7.11 |
+| Ring | 2.041 s | 0.158 s | 12.92 |
+| Gen_server | 1.416 s | 0.205 s | 6.91 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -49,7 +49,8 @@ diagnostic by 4.05 percent, but ring and gen_server show no meaningful gain.
 Exact unsigned interval checks then reduce mutual instructions by 1.13 percent
 with little cycle change; tail command time decreases by 2.14 percent while its
 boot-subtracted instructions remain unchanged. These changes still qualify no
-recovery row.
+recovery row. The subsequent lexical tuple cut reduces ring and gen_server
+medians by 2.39 and 2.07 percent, while parser and fib show no meaningful gain.
 Passive observation cleanup reduces the earlier selected Mix rebuild and no-op
 times by 29.09 and 10.73 percent, but selected execution still adds 6.86 and
 8.72 percent against its same-source interpreter control. Subsequent indexed

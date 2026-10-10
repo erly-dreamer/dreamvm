@@ -1288,3 +1288,39 @@ External records are `unsigned-interval-source-identity.txt`,
 `unsigned-interval-focused.log`, `unsigned-interval-clippy.log`,
 `*-unsigned-interval-wall.log`, `unsigned-interval-{current,previous}-counters.log`,
 their replay files, and `single-cons-mutual-native-body.log`.
+
+## Lexical fitting tuple construction
+
+The next ordinary release constructs fitting `PutTuple` values through one
+source loan and one final header/field buffer. The original prepared-plan
+consumer shares the canonical single-tuple preflight and writer. Existing
+writer paths retain their explicit starts; only the validated tuple stage
+derives its Boxed/Interior geometry. The preceding cons shortcut also regains
+the original literal resolver's atom identity, generation and reserved checks.
+The executable SHA-256 is
+`62c36365ce000444789981cb8f4f694bb4b21d719f29dbe8e70b9e2d40a2d68b`.
+Focused tuple, cons, original writer fault, heap/stack, deep accumulator and
+pinned-OTP list-edge checks pass, as does affected all-target clippy.
+
+Three quiet CPU-2 interleaved rounds retain matched answers and compare the
+adjacent exact-interval executable with both references.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 2,041 | 2,091 | 158 | 112 |
+| Gen_server | 1,416 | 1,446 | 205 | 98 |
+| Fib 35 | 241 | 243 | 99 | 138 |
+| Parser, one pass | 1,614 | 1,610 | 216 | 88 |
+
+Current/preceding samples are ring 2,029/2,041/2,167 versus
+2,063/2,091/2,095 ms, gen_server 1,391/1,416/1,427 versus
+1,441/1,446/1,451 ms, fib 228/241/243 versus 238/243/243 ms, and parser
+1,606/1,614/1,619 versus 1,608/1,610/1,612 ms. Ring and gen_server medians
+decrease by 2.39 and 2.07 percent. Ring's samples overlap; parser and fib
+establish no meaningful gain. These modest observations do not close the
+message or compiler gaps, and no recovery row qualifies.
+
+External records are `tuple-fitting-source-identity.txt`,
+`tuple-fitting-focused.log`, `tuple-fitting-clippy.log`,
+`{ring,gen_server,fib}-tuple-fitting.log`, `parser-one-pass-tuple-fitting.log`,
+`cons-literal-identity-focused-corrected.log` and their replay files.
