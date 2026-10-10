@@ -19043,7 +19043,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The scheduler calls this only when the trace target is the running
     /// process. Other processes receive their flag cache at slot entry.
     pub fn refresh_selected_current_trace_flags(&mut self, flags: u32) {
+        let changed_calls = (self.trace_flags ^ flags) & dreamvm_trace::flags::TRACE_CALLS != 0;
         self.trace_flags = flags;
+        // Publish the target's canonical flag refresh before invalidating native
+        // regions. Other tracees receive this refresh before their next slot.
+        if changed_calls && let Some(epoch) = self.code_load_epoch.as_ref() {
+            epoch.bump();
+        }
     }
 
     fn resident_bif_argument_count(&self, holder: &ResidentStatelessBifCohort) -> usize {
@@ -95979,6 +95985,95 @@ impl ResidentCodeMutationRetirementTransfer {
         storage: ResidentCodeMutationRetirementInverse,
     ) -> ResidentCodeMutationRetirement {
         <ResidentCodeMutationRetirement as crate::resident_owner_transfer::Custody>::restore(
+            self.inner,
+            storage.inner,
+        )
+    }
+}
+
+
+/// Inert custody of the original original ETS clear cancellation owners.
+/// This carrier exposes no roots or retirement authority. Whole resident
+/// admission and the original heap install remain required before restoration.
+#[doc(hidden)]
+pub struct ResidentEtsClearRetirementOwnerTransfer {
+    inner: crate::resident_owner_transfer::Flight<ResidentEtsClearRetirementOwner>,
+}
+/// Preadmitted empty forward storage for original retirement custody.
+#[doc(hidden)]
+pub struct ResidentEtsClearRetirementOwnerForward {
+    inner: crate::resident_owner_transfer::Forward<ResidentEtsClearRetirementOwner>,
+}
+/// Original empty inverse storage retained on the source worker until ACK.
+#[doc(hidden)]
+pub struct ResidentEtsClearRetirementOwnerInverse {
+    inner: crate::resident_owner_transfer::Inverse<ResidentEtsClearRetirementOwner>,
+}
+impl ResidentEtsClearRetirementOwner {
+    /// Qualify every retained holder and admit both directions before withdrawal.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (
+            ResidentEtsClearRetirementOwnerForward,
+            ResidentEtsClearRetirementOwnerInverse,
+        ),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        <Self as crate::resident_owner_transfer::Custody>::prepare(self, scope, lease).map(
+            |(forward, inverse)| {
+                (
+                    ResidentEtsClearRetirementOwnerForward { inner: forward },
+                    ResidentEtsClearRetirementOwnerInverse { inner: inverse },
+                )
+            },
+        )
+    }
+    /// Consume the original owner with its preadmitted forward storage.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: ResidentEtsClearRetirementOwnerForward,
+    ) -> ResidentEtsClearRetirementOwnerTransfer {
+        ResidentEtsClearRetirementOwnerTransfer {
+            inner: <Self as crate::resident_owner_transfer::Custody>::withdraw(self, storage.inner),
+        }
+    }
+}
+impl ResidentEtsClearRetirementOwnerTransfer {
+    /// Qualify all original holders and admit destination inverse storage.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentEtsClearRetirementOwnerInverse,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        <ResidentEtsClearRetirementOwner as crate::resident_owner_transfer::Custody>::prepare_restore(&self.inner, scope, lease).map(|inner| ResidentEtsClearRetirementOwnerInverse { inner })
+    }
+    /// Revalidate source inverse restoration without allocating.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <ResidentEtsClearRetirementOwner as crate::resident_owner_transfer::Custody>::validate_restore(&self.inner, scope, lease)
+    }
+    /// Rejoin original retirement ownership after complete holder qualification.
+    /// The caller must consume this storage in the same uncollected heap install
+    /// transaction that admitted or validated it, before BEAM execution resumes.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: ResidentEtsClearRetirementOwnerInverse,
+    ) -> ResidentEtsClearRetirementOwner {
+        <ResidentEtsClearRetirementOwner as crate::resident_owner_transfer::Custody>::restore(
             self.inner,
             storage.inner,
         )

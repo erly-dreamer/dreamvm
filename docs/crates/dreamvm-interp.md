@@ -2900,3 +2900,17 @@ The loan borrows the VM's existing code epoch atomic. Code publication and the
 existing trace-pattern barrier invalidate that epoch; ordinary signals retain
 the interpreter's bounded slot and reduction boundaries. It introduces no
 replacement purge lifecycle or independent interrupt owner.
+
+ETS clear cancellation retirement exports opaque whole-holder custody using its
+existing exhaustive owner, state and counter-source transfers. Nested prepared
+build plans retain their original recipe payload; the original retirement
+vector remains in source inverse storage. These exports grant neither ETS
+execution nor cancellation permission.
+
+New native entries read the existing code epoch before the canonical trace
+session rows. Active call routes, meta patterns or call profiling decline the
+native entry. A later pattern publication invalidates that observed epoch.
+The original interpreter flag refresh also bumps the same epoch after a
+TRACE_CALLS transition, before the target's next execution slot. Native
+interrupt exits publish their exact unexecuted bytecode state and paid debit;
+they do not refresh the epoch and continue under changed tracing policy.

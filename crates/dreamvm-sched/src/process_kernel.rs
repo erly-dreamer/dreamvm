@@ -12510,7 +12510,7 @@ struct PreparedTerminalCleanupFlight {
     live_panic_retirement: Option<LivePanicOwnerExitPayload>,
     nif_init_retirement: Option<dreamvm_interp::ResidentCodeMutationRetirementTransfer>,
     birth_plan_retirement: Option<crate::resident_store::ColdPendingPlan>,
-    ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwner>,
+    ets_clear_retirement: Option<dreamvm_interp::ResidentEtsClearRetirementOwnerTransfer>,
     ets_fixation_exit: Vec<PreparedEtsFixationExit>,
     trace_callback_retirement: Option<crate::task::ResidentMaterializationSeatFlight>,
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletionFlight>,
@@ -12523,11 +12523,13 @@ struct PreparedTerminalCleanupFlight {
 #[cfg(feature = "beam")]
 struct PreparedTerminalStateForward {
     code: Option<dreamvm_interp::ResidentCodeMutationRetirementForward>,
+    ets: Option<dreamvm_interp::ResidentEtsClearRetirementOwnerForward>,
     materialization: Option<crate::task::ResidentMaterializationSeatForward>,
 }
 #[cfg(feature = "beam")]
 struct PreparedTerminalStateInverse {
     code: Option<dreamvm_interp::ResidentCodeMutationRetirementInverse>,
+    ets: Option<dreamvm_interp::ResidentEtsClearRetirementOwnerInverse>,
     materialization: Option<crate::task::ResidentMaterializationSeatInverse>,
 }
 #[cfg(feature = "beam")]
@@ -12577,6 +12579,12 @@ impl PreparedResidentTerminalCleanupOwner {
                 Some((forward, inverse)) => (Some(forward), Some(inverse)),
                 None => (None, None),
             };
+            let ets = value.ets_clear_retirement.as_ref()
+                .map(|owner| owner.prepare_owner_transfer_storage(scope, lease)).transpose()?;
+            let (ets, ets_inverse) = match ets {
+                Some((forward, inverse)) => (Some(forward), Some(inverse)),
+                None => (None, None),
+            };
             let materialization = value
                 .trace_callback_retirement
                 .as_ref()
@@ -12584,10 +12592,12 @@ impl PreparedResidentTerminalCleanupOwner {
                 .transpose()?;
             forward.push(PreparedTerminalStateForward {
                 code,
+                ets,
                 materialization,
             });
             inverse.push(PreparedTerminalStateInverse {
                 code: code_inverse,
+                ets: ets_inverse,
                 materialization: None,
             });
         }
@@ -12654,12 +12664,18 @@ impl PreparedResidentTerminalCleanup {
         } = self;
         let PreparedTerminalStateForward {
             code,
+            ets,
             materialization,
         } = storage;
         let nif_init_retirement = match (nif_init_retirement, code) {
             (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_transfer(storage)),
             (None, None) => None,
             _ => panic!("original code retirement and admitted forward must match"),
+        };
+        let ets_clear_retirement = match (ets_clear_retirement, ets) {
+            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_transfer(storage)),
+            (None, None) => None,
+            _ => panic!("original ETS retirement and admitted forward must match"),
         };
         let trace_callback_retirement = match (trace_callback_retirement, materialization) {
             (Some(owner), Some(storage)) => {
@@ -12706,6 +12722,8 @@ impl PreparedTerminalCleanupFlight {
             .as_ref()
             .map(|owner| owner.prepare_owner_restore_storage(scope, lease))
             .transpose()?;
+        let ets = self.ets_clear_retirement.as_ref()
+            .map(|owner| owner.prepare_owner_restore_storage(scope, lease)).transpose()?;
         let materialization = self
             .trace_callback_retirement
             .as_ref()
@@ -12713,6 +12731,7 @@ impl PreparedTerminalCleanupFlight {
             .transpose()?;
         Ok(PreparedTerminalStateInverse {
             code,
+            ets,
             materialization,
         })
     }
@@ -12722,6 +12741,9 @@ impl PreparedTerminalCleanupFlight {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), TerminalTransferRefusal> {
         if let Some(owner) = &self.nif_init_retirement {
+            owner.validate_owner_restore(scope, lease)?;
+        }
+        if let Some(owner) = &self.ets_clear_retirement {
             owner.validate_owner_restore(scope, lease)?;
         }
         if let Some(owner) = &self.trace_callback_retirement {
@@ -12754,12 +12776,18 @@ impl PreparedTerminalCleanupFlight {
         } = self;
         let PreparedTerminalStateInverse {
             code,
+            ets,
             materialization,
         } = storage;
         let nif_init_retirement = match (nif_init_retirement, code) {
             (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
             (None, None) => None,
             _ => panic!("original code retirement and admitted inverse must match"),
+        };
+        let ets_clear_retirement = match (ets_clear_retirement, ets) {
+            (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),
+            (None, None) => None,
+            _ => panic!("original ETS retirement and admitted inverse must match"),
         };
         let trace_callback_retirement = match (trace_callback_retirement, materialization) {
             (Some(owner), Some(storage)) => Some(owner.into_prepared_owner_restore(storage)),

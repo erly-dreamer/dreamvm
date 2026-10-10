@@ -4244,6 +4244,9 @@ pub struct Task<P: SchedulingPolicy> {
     /// stamps and activated qualification capabilities revalidate every
     /// bounded continuation before any row can become ready.
     lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
+
+    /// Term-free native control; published words live in ordinary interp roots.
+    pub(crate) pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
 }
 
 const _: [(); core::mem::size_of::<usize>()] =
@@ -4306,6 +4309,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_mailbox_await_trace: None,
 
             lexical_semantic_workspace: None,
+            pending_native_execution: None,
         }
     }
 
@@ -4336,7 +4340,9 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_mailbox_await_trace,
 
             lexical_semantic_workspace,
+            pending_native_execution,
         } = self;
+        let _: &Option<Box<dyn crate::SelectedNativeContinuation>> = pending_native_execution;
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
@@ -5829,6 +5835,7 @@ pub(crate) struct TaskOwnerMetadata {
     pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
     pending_fiber_receive: Option<PendingResidentFiberReceive>,
     pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
+    pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
 }
 
 pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
@@ -5949,6 +5956,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_fiber_relationship,
             pending_fiber_receive,
             pending_mailbox_await_trace,
+            pending_native_execution,
         } = self;
         let (interp, inverse_interp) = interp.into_prepared_owner_transfer(storage.interp);
         let (workspace, inverse_workspace) = match (lexical_semantic_workspace, storage.workspace) {
@@ -5989,6 +5997,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_fiber_relationship,
             pending_fiber_receive,
             pending_mailbox_await_trace,
+            pending_native_execution,
         };
         (
             TaskOwnerTransfer {
@@ -6030,6 +6039,7 @@ impl TaskOwnerMetadata {
             pending_fiber_relationship,
             pending_fiber_receive,
             pending_mailbox_await_trace,
+            pending_native_execution,
         } = self;
         let pending_resident_materialization =
             pending_resident_materialization.into_prepared_owner_restore(materialization);
@@ -6055,6 +6065,7 @@ impl TaskOwnerMetadata {
             pending_fiber_relationship,
             pending_fiber_receive,
             pending_mailbox_await_trace,
+            pending_native_execution,
         }
     }
 }

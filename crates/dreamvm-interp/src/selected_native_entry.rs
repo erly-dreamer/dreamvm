@@ -210,6 +210,42 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         {
             return Ok(DispatchStep::Continue);
         }
+        // Observe the epoch before the canonical rows. A later publication
+        // either appears under this read guard or invalidates the observed epoch.
+        let observed = self.process.code_load_epoch().load();
+        let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
+            return Ok(DispatchStep::Continue);
+        };
+        let sessions = vm
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let call_routes = sessions.0.values().any(|registry| {
+            !registry.meta_patterns.is_empty()
+                || registry
+                    .selected_tracees
+                    .get(&self.process.pid)
+                    .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
+        });
+        let profiles = vm
+            .sessions_with_call_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+            || vm
+                .sessions_with_call_time
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+            || vm
+                .sessions_with_call_memory
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0;
+        drop(sessions);
+        if call_routes
+            || profiles
+            || self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS != 0
+        {
+            return Ok(DispatchStep::Continue);
+        }
         let owner = self.cur_module.owner().dispatch_borrow();
         let Some(function) = owner.function_at_ip(target_ip) else {
             return Ok(DispatchStep::Continue);
@@ -248,7 +284,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             frame_words: 0,
             resume: 0,
             source,
-            observed: self.process.code_load_epoch().load(),
+            observed,
             paid: None,
         });
         Err(InterpError::NativeLocalCallEntryRequested(
@@ -598,6 +634,9 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .x_regs
             .resize(self.process.x_regs.len().max(1), self.process.nil_word);
         self.process.x_regs[0] = word;
+        for word in self.process.x_regs.iter_mut().skip(1) {
+            *word = self.process.nil_word;
+        }
         for word in self.process.y_stack.iter_mut().skip(base_y) {
             *word = self.process.nil_word;
         }

@@ -5972,3 +5972,10 @@ remains intact and retains the original servers vector in its inverse.
 Destination preadmission occurs before the heap receipt is consumed; capacity
 refusal returns the original whole flight. `Global` and `Via` retain their
 original recipes without destination reclassification or eligibility filters.
+
+Prepared terminal cleanup transfers its original ETS clear retirement through
+the interpreter owning custody. Source preparation retains the exact original
+retirement storage, and target preparation qualifies every nested holder before
+Task consumes the heap installation receipt. Source rollback validates and
+refills that original storage without allocation; canonical Closing claims and
+retirement progress remain unchanged.
