@@ -5895,3 +5895,10 @@ original materialization ordinal. Revoked local-spawn custody similarly
 preserves the original relationship trace, retirement sources and containment
 receipt without replaying their effects. Destination seat rebinding remains
 the responsibility of the complete Store handoff.
+
+Native build custody carries the exact owned build plan through the existing
+inert plan transfer, including failed builds, Eval arguments, resolver
+payloads, exit signals, timer stages, gen-call requests and multi-call scatter
+progress. Contained holders retain their original destruction order in flight
+and after restoration. A failed native send retains its mailbox completion
+allocation through the same materialization ordinal inverse.

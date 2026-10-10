@@ -775,6 +775,10 @@ pub(crate) enum PendingResidentFiberExitPayload {
     },
 }
 
+#[cfg(feature = "beam")]
+use crate::selected_timer_arm::{
+    PendingNativeResidentSendSourceFlight, PendingResidentFiberTimerArmFlight,
+};
 pub(crate) use crate::selected_timer_arm::{
     PendingResidentFiberTimerArm, PendingResidentFiberTimerSource,
 };
@@ -5241,13 +5245,13 @@ pub(crate) enum PendingResidentMaterializationFlight {
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistryFlight),
     RootlessTrace(crate::process_kernel::PendingSelectedRootlessTraceFlight),
-    FailedNativeBuild(PendingNativeBuildRetirement),
-    FiberEval(PendingResidentFiberEval),
-    FiberResolver(PendingResidentFiberResolver),
-    FiberExit(PendingResidentFiberExit),
-    FiberTimerArm(PendingResidentFiberTimerArm),
-    FiberGenCall(PendingResidentFiberGenCall),
-    FiberMultiCall(PendingResidentFiberMultiCall),
+    FailedNativeBuild(PendingNativeBuildRetirementFlight),
+    FiberEval(PendingResidentFiberEvalFlight),
+    FiberResolver(PendingResidentFiberResolverFlight),
+    FiberExit(PendingResidentFiberExitFlight),
+    FiberTimerArm(PendingResidentFiberTimerArmFlight),
+    FiberGenCall(PendingResidentFiberGenCallFlight),
+    FiberMultiCall(PendingResidentFiberMultiCallFlight),
     MailboxAwaitStart(PendingResidentMailboxAwaitSeedFlight),
     Send(PendingResidentSendFlight),
     InetControl(PendingResidentInetControl),
@@ -5326,19 +5330,29 @@ impl PendingResidentMaterialization {
                 PendingResidentMaterializationFlight::RootlessTrace(value.into_owner_transfer())
             }
             Self::FailedNativeBuild(value) => {
-                PendingResidentMaterializationFlight::FailedNativeBuild(value)
+                PendingResidentMaterializationFlight::FailedNativeBuild({
+                    let (value, inverse) = value.into_owner_transfer();
+                    mailbox = inverse;
+                    value
+                })
             }
-            Self::FiberEval(value) => PendingResidentMaterializationFlight::FiberEval(value),
+            Self::FiberEval(value) => {
+                PendingResidentMaterializationFlight::FiberEval(value.into_owner_transfer())
+            }
             Self::FiberResolver(value) => {
-                PendingResidentMaterializationFlight::FiberResolver(value)
+                PendingResidentMaterializationFlight::FiberResolver(value.into_owner_transfer())
             }
-            Self::FiberExit(value) => PendingResidentMaterializationFlight::FiberExit(value),
+            Self::FiberExit(value) => {
+                PendingResidentMaterializationFlight::FiberExit(value.into_owner_transfer())
+            }
             Self::FiberTimerArm(value) => {
-                PendingResidentMaterializationFlight::FiberTimerArm(value)
+                PendingResidentMaterializationFlight::FiberTimerArm(value.into_owner_transfer())
             }
-            Self::FiberGenCall(value) => PendingResidentMaterializationFlight::FiberGenCall(value),
+            Self::FiberGenCall(value) => {
+                PendingResidentMaterializationFlight::FiberGenCall(value.into_owner_transfer())
+            }
             Self::FiberMultiCall(value) => {
-                PendingResidentMaterializationFlight::FiberMultiCall(value)
+                PendingResidentMaterializationFlight::FiberMultiCall(value.into_owner_transfer())
             }
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterializationFlight::MailboxAwaitStart(value.into_owner_transfer())
@@ -5414,14 +5428,22 @@ impl PendingResidentMaterializationFlight {
                 PendingResidentMaterialization::RootlessTrace(value.restore())
             }
             Self::FailedNativeBuild(value) => {
-                PendingResidentMaterialization::FailedNativeBuild(value)
+                PendingResidentMaterialization::FailedNativeBuild(value.restore(mailbox.take()))
             }
-            Self::FiberEval(value) => PendingResidentMaterialization::FiberEval(value),
-            Self::FiberResolver(value) => PendingResidentMaterialization::FiberResolver(value),
-            Self::FiberExit(value) => PendingResidentMaterialization::FiberExit(value),
-            Self::FiberTimerArm(value) => PendingResidentMaterialization::FiberTimerArm(value),
-            Self::FiberGenCall(value) => PendingResidentMaterialization::FiberGenCall(value),
-            Self::FiberMultiCall(value) => PendingResidentMaterialization::FiberMultiCall(value),
+            Self::FiberEval(value) => PendingResidentMaterialization::FiberEval(value.restore()),
+            Self::FiberResolver(value) => {
+                PendingResidentMaterialization::FiberResolver(value.restore())
+            }
+            Self::FiberExit(value) => PendingResidentMaterialization::FiberExit(value.restore()),
+            Self::FiberTimerArm(value) => {
+                PendingResidentMaterialization::FiberTimerArm(value.restore())
+            }
+            Self::FiberGenCall(value) => {
+                PendingResidentMaterialization::FiberGenCall(value.restore())
+            }
+            Self::FiberMultiCall(value) => {
+                PendingResidentMaterialization::FiberMultiCall(value.restore())
+            }
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterialization::MailboxAwaitStart(value.restore())
             }
@@ -5443,6 +5465,7 @@ impl PendingResidentMaterializationFlight {
     ) -> Result<Option<MailboxAwaitBoxInverse>, TaskHolderRefusal> {
         match self {
             Self::Send(value) => value.prepare_owner_restore_storage(),
+            Self::FailedNativeBuild(value) => value.prepare_owner_restore_storage(),
             _ => Ok(None),
         }
     }
@@ -6439,7 +6462,7 @@ impl PendingResidentSendCompletionFlight {
         &self,
     ) -> Result<Option<MailboxAwaitBoxInverse>, TaskHolderRefusal> {
         match self {
-            Self::MailboxAwait(value) => MailboxAwaitBoxInverse::try_new().map(Some),
+            Self::MailboxAwait(_) => MailboxAwaitBoxInverse::try_new().map(Some),
             _ => Ok(None),
         }
     }
@@ -6473,7 +6496,7 @@ pub(crate) enum PendingResidentSendFlight {
     },
     NativeUnprepared {
         target: PendingResidentSendTarget,
-        source: PendingNativeResidentSendSource,
+        source: crate::selected_timer_arm::PendingNativeResidentSendSourceFlight,
         completion: PendingResidentSendCompletionFlight,
     },
     NativePreparing {
@@ -6483,7 +6506,7 @@ pub(crate) enum PendingResidentSendFlight {
         operation: dreamvm_process::ResidentSendTraceOperation,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
-        source: PendingNativeResidentSendSource,
+        source: crate::selected_timer_arm::PendingNativeResidentSendSourceFlight,
         completion: PendingResidentSendCompletionFlight,
     },
     SourcesPrepared {
@@ -6581,6 +6604,7 @@ impl PendingResidentSend {
                 source,
                 completion,
             } => {
+                let source = source.into_owner_transfer();
                 let (completion, inverse) = completion.into_owner_transfer();
                 (
                     PendingResidentSendFlight::NativeUnprepared {
@@ -6601,6 +6625,7 @@ impl PendingResidentSend {
                 source,
                 completion,
             } => {
+                let source = source.into_owner_transfer();
                 let (completion, inverse) = completion.into_owner_transfer();
                 (
                     PendingResidentSendFlight::NativePreparing {
@@ -6738,6 +6763,7 @@ impl PendingResidentSendFlight {
                 source,
                 completion,
             } => {
+                let source = source.restore();
                 let completion = completion.restore(inverse);
                 PendingResidentSend::NativeUnprepared {
                     target,
@@ -6755,6 +6781,7 @@ impl PendingResidentSendFlight {
                 source,
                 completion,
             } => {
+                let source = source.restore();
                 let completion = completion.restore(inverse);
                 PendingResidentSend::NativePreparing {
                     destination,
@@ -6828,6 +6855,848 @@ impl PendingResidentSendFlight {
             Self::SourcesPrepared { preflight, .. } => preflight.prepare_owner_restore_storage(),
             Self::Prepared { completion, .. } => completion.prepare_owner_restore_storage(),
             _ => Ok(None),
+        }
+    }
+}
+
+// Exact native source progress in whole resident owner-transfer custody.
+#[cfg(feature = "beam")]
+pub(crate) enum PendingResidentFiberResolverOperationFlight {
+    Send {
+        message: PendingNativeResidentSendSourceFlight,
+    },
+    Call {
+        request: PendingNativeResidentSendSourceFlight,
+        deadline_ms: Option<u64>,
+    },
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberResolverOperation {
+    fn into_owner_transfer(self) -> PendingResidentFiberResolverOperationFlight {
+        match self {
+            Self::Send { message } => {
+                let message = message.into_owner_transfer();
+                PendingResidentFiberResolverOperationFlight::Send { message }
+            }
+            Self::Call {
+                request,
+                deadline_ms,
+            } => {
+                let request = request.into_owner_transfer();
+                PendingResidentFiberResolverOperationFlight::Call {
+                    request,
+                    deadline_ms,
+                }
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberResolverOperationFlight {
+    fn restore(self) -> PendingResidentFiberResolverOperation {
+        match self {
+            Self::Send { message } => {
+                let message = message.restore();
+                PendingResidentFiberResolverOperation::Send { message }
+            }
+            Self::Call {
+                request,
+                deadline_ms,
+            } => {
+                let request = request.restore();
+                PendingResidentFiberResolverOperation::Call {
+                    request,
+                    deadline_ms,
+                }
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) enum PendingResidentFiberExitFlight {
+    Unprepared {
+        target: Pid,
+        source: PendingNativeResidentSendSourceFlight,
+    },
+    SourcesPrepared {
+        destination: PendingResidentFiberExitDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        sources: dreamvm_process::ResidentSendSources,
+    },
+    Prepared {
+        seq_trace: Option<PendingResidentSeqTraceSend>,
+        payload: PendingResidentFiberExitPayload,
+    },
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberExit {
+    fn into_owner_transfer(self) -> PendingResidentFiberExitFlight {
+        match self {
+            Self::Unprepared { target, source } => {
+                let source = source.into_owner_transfer();
+                PendingResidentFiberExitFlight::Unprepared { target, source }
+            }
+            Self::SourcesPrepared {
+                destination,
+                trace_target,
+                sources,
+            } => PendingResidentFiberExitFlight::SourcesPrepared {
+                destination,
+                trace_target,
+                sources,
+            },
+            Self::Prepared { seq_trace, payload } => {
+                PendingResidentFiberExitFlight::Prepared { seq_trace, payload }
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberExitFlight {
+    fn restore(self) -> PendingResidentFiberExit {
+        match self {
+            Self::Unprepared { target, source } => {
+                let source = source.restore();
+                PendingResidentFiberExit::Unprepared { target, source }
+            }
+            Self::SourcesPrepared {
+                destination,
+                trace_target,
+                sources,
+            } => PendingResidentFiberExit::SourcesPrepared {
+                destination,
+                trace_target,
+                sources,
+            },
+            Self::Prepared { seq_trace, payload } => {
+                PendingResidentFiberExit::Prepared { seq_trace, payload }
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) enum PendingResidentFiberGenCallSourceFlight {
+    Request(PendingNativeResidentSendSourceFlight),
+    Envelope(dreamvm_nif::SelectedEncodeRecipe),
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberGenCallSource {
+    fn into_owner_transfer(self) -> PendingResidentFiberGenCallSourceFlight {
+        match self {
+            Self::Request(value) => {
+                let value = value.into_owner_transfer();
+                PendingResidentFiberGenCallSourceFlight::Request(value)
+            }
+            Self::Envelope(value) => PendingResidentFiberGenCallSourceFlight::Envelope(value),
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberGenCallSourceFlight {
+    fn restore(self) -> PendingResidentFiberGenCallSource {
+        match self {
+            Self::Request(value) => {
+                let value = value.restore();
+                PendingResidentFiberGenCallSource::Request(value)
+            }
+            Self::Envelope(value) => PendingResidentFiberGenCallSource::Envelope(value),
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) enum PendingResidentFiberMultiCallFlight {
+    Unprepared(PendingResidentFiberMultiCallUnpreparedFlight),
+    Scatter(PendingResidentFiberMultiCallScatterFlight),
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCall {
+    fn into_owner_transfer(self) -> PendingResidentFiberMultiCallFlight {
+        match self {
+            Self::Unprepared(value) => {
+                let value = value.into_owner_transfer();
+                PendingResidentFiberMultiCallFlight::Unprepared(value)
+            }
+            Self::Scatter(value) => {
+                let value = value.into_owner_transfer();
+                PendingResidentFiberMultiCallFlight::Scatter(value)
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCallFlight {
+    fn restore(self) -> PendingResidentFiberMultiCall {
+        match self {
+            Self::Unprepared(value) => {
+                let value = value.restore();
+                PendingResidentFiberMultiCall::Unprepared(value)
+            }
+            Self::Scatter(value) => {
+                let value = value.restore();
+                PendingResidentFiberMultiCall::Scatter(value)
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) enum PendingNativeBuildPurposeFlight {
+    Eval {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        deadline_ms: u64,
+        remaining: Vec<dreamvm_nif::SelectedEncodeRecipe>,
+        arguments: Vec<dreamvm_term::OwnedTerm>,
+    },
+    ResolverName {
+        module: erly_symbols::Atom,
+        built_name: Option<dreamvm_term::OwnedTerm>,
+        operation: PendingResidentFiberResolverOperationFlight,
+    },
+    ResolverPayload {
+        module: erly_symbols::Atom,
+        name: dreamvm_term::OwnedTerm,
+        call_deadline: Option<Option<u64>>,
+    },
+    Exit {
+        destination: PendingResidentFiberExitDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+    },
+    Timer {
+        destination: dreamvm_timer::SelectedTimerDestination,
+        deadline: u64,
+        timer_ref: dreamvm_term::Ref,
+        kind: dreamvm_timer::DeliveryKind,
+        final_payload: bool,
+    },
+    GenCall {
+        target: PendingResidentFiberGenCallTarget,
+        reply_ref: dreamvm_term::Ref,
+        deadline_abs: Option<u64>,
+    },
+    MultiCall(PendingResidentFiberMultiCallScatterFlight),
+    Send {
+        destination: PendingResidentSendDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
+        operation: dreamvm_process::ResidentSendTraceOperation,
+        routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        completion: PendingResidentSendCompletionFlight,
+    },
+}
+#[cfg(feature = "beam")]
+impl PendingNativeBuildPurpose {
+    fn into_owner_transfer(
+        self,
+    ) -> (
+        PendingNativeBuildPurposeFlight,
+        Option<MailboxAwaitBoxInverse>,
+    ) {
+        match self {
+            Self::Eval {
+                module,
+                function,
+                deadline_ms,
+                remaining,
+                arguments,
+            } => {
+                let inverse = None;
+                (
+                    PendingNativeBuildPurposeFlight::Eval {
+                        module,
+                        function,
+                        deadline_ms,
+                        remaining,
+                        arguments,
+                    },
+                    inverse,
+                )
+            }
+            Self::ResolverName {
+                module,
+                built_name,
+                operation,
+            } => {
+                let operation = operation.into_owner_transfer();
+                let inverse = None;
+                (
+                    PendingNativeBuildPurposeFlight::ResolverName {
+                        module,
+                        built_name,
+                        operation,
+                    },
+                    inverse,
+                )
+            }
+            Self::ResolverPayload {
+                module,
+                name,
+                call_deadline,
+            } => {
+                let inverse = None;
+                (
+                    PendingNativeBuildPurposeFlight::ResolverPayload {
+                        module,
+                        name,
+                        call_deadline,
+                    },
+                    inverse,
+                )
+            }
+            Self::Exit {
+                destination,
+                trace_target,
+            } => {
+                let inverse = None;
+                (
+                    PendingNativeBuildPurposeFlight::Exit {
+                        destination,
+                        trace_target,
+                    },
+                    inverse,
+                )
+            }
+            Self::Timer {
+                destination,
+                deadline,
+                timer_ref,
+                kind,
+                final_payload,
+            } => {
+                let inverse = None;
+                (
+                    PendingNativeBuildPurposeFlight::Timer {
+                        destination,
+                        deadline,
+                        timer_ref,
+                        kind,
+                        final_payload,
+                    },
+                    inverse,
+                )
+            }
+            Self::GenCall {
+                target,
+                reply_ref,
+                deadline_abs,
+            } => {
+                let inverse = None;
+                (
+                    PendingNativeBuildPurposeFlight::GenCall {
+                        target,
+                        reply_ref,
+                        deadline_abs,
+                    },
+                    inverse,
+                )
+            }
+            Self::MultiCall(value) => {
+                let value = value.into_owner_transfer();
+                let inverse = None;
+                (PendingNativeBuildPurposeFlight::MultiCall(value), inverse)
+            }
+            Self::Send {
+                destination,
+                trace_target,
+                seq_trace_receiver,
+                operation,
+                routes,
+                ordinary,
+                completion,
+            } => {
+                let (completion, inverse) = completion.into_owner_transfer();
+                (
+                    PendingNativeBuildPurposeFlight::Send {
+                        destination,
+                        trace_target,
+                        seq_trace_receiver,
+                        operation,
+                        routes,
+                        ordinary,
+                        completion,
+                    },
+                    inverse,
+                )
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingNativeBuildPurposeFlight {
+    fn restore(
+        self,
+        inverse: Option<MailboxAwaitBoxInverse>,
+    ) -> PendingNativeBuildPurpose {
+        match self {
+            Self::Eval {
+                module,
+                function,
+                deadline_ms,
+                remaining,
+                arguments,
+            } => {
+                assert!(inverse.is_none());
+                PendingNativeBuildPurpose::Eval {
+                    module,
+                    function,
+                    deadline_ms,
+                    remaining,
+                    arguments,
+                }
+            }
+            Self::ResolverName {
+                module,
+                built_name,
+                operation,
+            } => {
+                let operation = operation.restore();
+                assert!(inverse.is_none());
+                PendingNativeBuildPurpose::ResolverName {
+                    module,
+                    built_name,
+                    operation,
+                }
+            }
+            Self::ResolverPayload {
+                module,
+                name,
+                call_deadline,
+            } => {
+                assert!(inverse.is_none());
+                PendingNativeBuildPurpose::ResolverPayload {
+                    module,
+                    name,
+                    call_deadline,
+                }
+            }
+            Self::Exit {
+                destination,
+                trace_target,
+            } => {
+                assert!(inverse.is_none());
+                PendingNativeBuildPurpose::Exit {
+                    destination,
+                    trace_target,
+                }
+            }
+            Self::Timer {
+                destination,
+                deadline,
+                timer_ref,
+                kind,
+                final_payload,
+            } => {
+                assert!(inverse.is_none());
+                PendingNativeBuildPurpose::Timer {
+                    destination,
+                    deadline,
+                    timer_ref,
+                    kind,
+                    final_payload,
+                }
+            }
+            Self::GenCall {
+                target,
+                reply_ref,
+                deadline_abs,
+            } => {
+                assert!(inverse.is_none());
+                PendingNativeBuildPurpose::GenCall {
+                    target,
+                    reply_ref,
+                    deadline_abs,
+                }
+            }
+            Self::MultiCall(value) => {
+                let value = value.restore();
+                assert!(inverse.is_none());
+                PendingNativeBuildPurpose::MultiCall(value)
+            }
+            Self::Send {
+                destination,
+                trace_target,
+                seq_trace_receiver,
+                operation,
+                routes,
+                ordinary,
+                completion,
+            } => {
+                let completion = completion.restore(inverse);
+                PendingNativeBuildPurpose::Send {
+                    destination,
+                    trace_target,
+                    seq_trace_receiver,
+                    operation,
+                    routes,
+                    ordinary,
+                    completion,
+                }
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingNativeBuildPurposeFlight {
+    fn prepare_owner_restore_storage(
+        &self,
+    ) -> Result<Option<MailboxAwaitBoxInverse>, TaskHolderRefusal> {
+        match self {
+            Self::Send { completion, .. } => completion.prepare_owner_restore_storage(),
+            _ => Ok(None),
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PendingResidentFiberEvalFlight {
+    module: Option<erly_symbols::Atom>,
+    function: Option<erly_symbols::Atom>,
+    deadline_ms: u64,
+    remaining: Option<Vec<dreamvm_nif::SelectedEncodeRecipe>>,
+    current: Option<PendingNativeResidentSendSourceFlight>,
+    arguments: Option<Vec<dreamvm_term::OwnedTerm>>,
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberEval {
+    fn into_owner_transfer(mut self) -> PendingResidentFiberEvalFlight {
+        let module = self.module.take();
+        let function = self.function.take();
+        let deadline_ms = self.deadline_ms;
+        let remaining = self.remaining.take();
+        let current = self.current.take();
+        let arguments = self.arguments.take();
+        let current = current.map(PendingNativeResidentSendSource::into_owner_transfer);
+        PendingResidentFiberEvalFlight {
+            module,
+            function,
+            deadline_ms,
+            remaining,
+            current,
+            arguments,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberEvalFlight {
+    fn restore(mut self) -> PendingResidentFiberEval {
+        let module = self.module.take();
+        let function = self.function.take();
+        let deadline_ms = self.deadline_ms;
+        let remaining = self.remaining.take();
+        let current = self.current.take();
+        let arguments = self.arguments.take();
+        let current = current.map(PendingNativeResidentSendSourceFlight::restore);
+        PendingResidentFiberEval {
+            module,
+            function,
+            deadline_ms,
+            remaining,
+            current,
+            arguments,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PendingResidentFiberResolverFlight {
+    module: Option<erly_symbols::Atom>,
+    name: Option<PendingNativeResidentSendSourceFlight>,
+    built_name: Option<dreamvm_term::OwnedTerm>,
+    operation: Option<PendingResidentFiberResolverOperationFlight>,
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberResolver {
+    fn into_owner_transfer(mut self) -> PendingResidentFiberResolverFlight {
+        let module = self.module.take();
+        let name = self.name.take();
+        let built_name = self.built_name.take();
+        let operation = self.operation.take();
+        let name = name.map(PendingNativeResidentSendSource::into_owner_transfer);
+        let operation = operation.map(PendingResidentFiberResolverOperation::into_owner_transfer);
+        PendingResidentFiberResolverFlight {
+            module,
+            name,
+            built_name,
+            operation,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberResolverFlight {
+    fn restore(mut self) -> PendingResidentFiberResolver {
+        let module = self.module.take();
+        let name = self.name.take();
+        let built_name = self.built_name.take();
+        let operation = self.operation.take();
+        let name = name.map(PendingNativeResidentSendSourceFlight::restore);
+        let operation = operation.map(PendingResidentFiberResolverOperationFlight::restore);
+        PendingResidentFiberResolver {
+            module,
+            name,
+            built_name,
+            operation,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PendingResidentFiberGenCallFlight {
+    target: Option<PendingResidentFiberGenCallTarget>,
+    source: Option<PendingResidentFiberGenCallSourceFlight>,
+    reply_ref: Option<dreamvm_term::Ref>,
+    deadline_abs: Option<u64>,
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberGenCall {
+    fn into_owner_transfer(mut self) -> PendingResidentFiberGenCallFlight {
+        let target = self.target.take();
+        let source = self.source.take();
+        let reply_ref = self.reply_ref.take();
+        let deadline_abs = self.deadline_abs.take();
+        let source = source.map(PendingResidentFiberGenCallSource::into_owner_transfer);
+        PendingResidentFiberGenCallFlight {
+            target,
+            source,
+            reply_ref,
+            deadline_abs,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberGenCallFlight {
+    fn restore(mut self) -> PendingResidentFiberGenCall {
+        let target = self.target.take();
+        let source = self.source.take();
+        let reply_ref = self.reply_ref.take();
+        let deadline_abs = self.deadline_abs.take();
+        let source = source.map(PendingResidentFiberGenCallSourceFlight::restore);
+        PendingResidentFiberGenCall {
+            target,
+            source,
+            reply_ref,
+            deadline_abs,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PendingResidentFiberMultiCallUnpreparedFlight {
+    servers: Option<Vec<dreamvm_messaging::Dest>>,
+    request: Option<PendingNativeResidentSendSourceFlight>,
+    deadline_abs: Option<u64>,
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCallUnprepared {
+    fn into_owner_transfer(mut self) -> PendingResidentFiberMultiCallUnpreparedFlight {
+        let servers = self.servers.take();
+        let request = self.request.take();
+        let deadline_abs = self.deadline_abs.take();
+        let request = request.map(PendingNativeResidentSendSource::into_owner_transfer);
+        PendingResidentFiberMultiCallUnpreparedFlight {
+            servers,
+            request,
+            deadline_abs,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCallUnpreparedFlight {
+    fn restore(mut self) -> PendingResidentFiberMultiCallUnprepared {
+        let servers = self.servers.take();
+        let request = self.request.take();
+        let deadline_abs = self.deadline_abs.take();
+        let request = request.map(PendingNativeResidentSendSourceFlight::restore);
+        PendingResidentFiberMultiCallUnprepared {
+            servers,
+            request,
+            deadline_abs,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PendingResidentFiberMultiCallScatterFlight {
+    request: PendingResidentFiberMultiCallRequestFlight,
+    reply_refs: Vec<dreamvm_term::Ref>,
+    refs: Vec<dreamvm_term::Ref>,
+    monitors: PendingResidentFiberMultiCallMonitors,
+    outcomes: PendingResidentFiberMultiCallOutcomes,
+    next_index: usize,
+    deadline_abs: Option<u64>,
+    timer_armed: bool,
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCallScatter {
+    fn into_owner_transfer(self) -> PendingResidentFiberMultiCallScatterFlight {
+        let Self {
+            request,
+            reply_refs,
+            refs,
+            monitors,
+            outcomes,
+            next_index,
+            deadline_abs,
+            timer_armed,
+        } = self;
+        let request = request.into_owner_transfer();
+        PendingResidentFiberMultiCallScatterFlight {
+            request,
+            reply_refs,
+            refs,
+            monitors,
+            outcomes,
+            next_index,
+            deadline_abs,
+            timer_armed,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCallScatterFlight {
+    fn restore(self) -> PendingResidentFiberMultiCallScatter {
+        let Self {
+            request,
+            reply_refs,
+            refs,
+            monitors,
+            outcomes,
+            next_index,
+            deadline_abs,
+            timer_armed,
+        } = self;
+        let request = request.restore();
+        PendingResidentFiberMultiCallScatter {
+            request,
+            reply_refs,
+            refs,
+            monitors,
+            outcomes,
+            next_index,
+            deadline_abs,
+            timer_armed,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PendingNativeBuildRetirementFlight {
+    source: Option<PendingNativeResidentSendSourceFlight>,
+    purpose: PendingNativeBuildPurposeFlight,
+}
+#[cfg(feature = "beam")]
+impl PendingNativeBuildRetirement {
+    fn into_owner_transfer(
+        self,
+    ) -> (
+        PendingNativeBuildRetirementFlight,
+        Option<MailboxAwaitBoxInverse>,
+    ) {
+        let Self { source, purpose } = self;
+        let source = source.map(PendingNativeResidentSendSource::into_owner_transfer);
+        let (purpose, inverse) = purpose.into_owner_transfer();
+        (
+            PendingNativeBuildRetirementFlight { source, purpose },
+            inverse,
+        )
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingNativeBuildRetirementFlight {
+    fn restore(
+        self,
+        inverse: Option<MailboxAwaitBoxInverse>,
+    ) -> PendingNativeBuildRetirement {
+        let Self { source, purpose } = self;
+        let source = source.map(PendingNativeResidentSendSourceFlight::restore);
+        let purpose = purpose.restore(inverse);
+        PendingNativeBuildRetirement { source, purpose }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingNativeBuildRetirementFlight {
+    fn prepare_owner_restore_storage(
+        &self,
+    ) -> Result<Option<MailboxAwaitBoxInverse>, TaskHolderRefusal> {
+        self.purpose.prepare_owner_restore_storage()
+    }
+}
+#[cfg(feature = "beam")]
+pub(crate) struct PendingResidentFiberMultiCallRequestFlight(
+    Option<PendingNativeResidentSendSourceFlight>,
+);
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCallRequest {
+    fn into_owner_transfer(mut self) -> PendingResidentFiberMultiCallRequestFlight {
+        PendingResidentFiberMultiCallRequestFlight(
+            self.0
+                .take()
+                .map(PendingNativeResidentSendSource::into_owner_transfer),
+        )
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingResidentFiberMultiCallRequestFlight {
+    fn restore(mut self) -> PendingResidentFiberMultiCallRequest {
+        PendingResidentFiberMultiCallRequest(
+            self.0
+                .take()
+                .map(PendingNativeResidentSendSourceFlight::restore),
+        )
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for PendingResidentFiberEvalFlight {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.remaining.take());
+            drop(self.current.take());
+            drop(self.arguments.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for PendingResidentFiberResolverFlight {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.name.take());
+            drop(self.built_name.take());
+            drop(self.operation.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for PendingResidentFiberGenCallFlight {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.source.take());
+            drop(self.target.take());
+            drop(self.reply_ref.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for PendingResidentFiberMultiCallUnpreparedFlight {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.request.take());
+            drop(self.servers.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for PendingResidentFiberMultiCallRequestFlight {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.0.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
         }
     }
 }

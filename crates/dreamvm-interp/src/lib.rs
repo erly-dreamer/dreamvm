@@ -95870,3 +95870,91 @@ impl ArmedResidentPortSettlementRequestTransfer {
         }
     }
 }
+
+/// Inert custody of the original displaced code-mutation owners.
+/// This carrier exposes no roots or retirement authority. Whole resident
+/// admission and the original heap install remain required before restoration.
+#[doc(hidden)]
+pub struct ResidentCodeMutationRetirementTransfer {
+    inner: crate::resident_owner_transfer::Flight<ResidentCodeMutationRetirement>,
+}
+/// Preadmitted empty forward storage for original retirement custody.
+#[doc(hidden)]
+pub struct ResidentCodeMutationRetirementForward {
+    inner: crate::resident_owner_transfer::Forward<ResidentCodeMutationRetirement>,
+}
+/// Original empty inverse storage retained on the source worker until ACK.
+#[doc(hidden)]
+pub struct ResidentCodeMutationRetirementInverse {
+    inner: crate::resident_owner_transfer::Inverse<ResidentCodeMutationRetirement>,
+}
+impl ResidentCodeMutationRetirement {
+    /// Qualify every retained holder and admit both directions before withdrawal.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (
+            ResidentCodeMutationRetirementForward,
+            ResidentCodeMutationRetirementInverse,
+        ),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        <Self as crate::resident_owner_transfer::Custody>::prepare(self, scope, lease).map(
+            |(forward, inverse)| {
+                (
+                    ResidentCodeMutationRetirementForward { inner: forward },
+                    ResidentCodeMutationRetirementInverse { inner: inverse },
+                )
+            },
+        )
+    }
+    /// Consume the original owner with its preadmitted forward storage.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: ResidentCodeMutationRetirementForward,
+    ) -> ResidentCodeMutationRetirementTransfer {
+        ResidentCodeMutationRetirementTransfer {
+            inner: <Self as crate::resident_owner_transfer::Custody>::withdraw(self, storage.inner),
+        }
+    }
+}
+impl ResidentCodeMutationRetirementTransfer {
+    /// Qualify all original holders and admit destination inverse storage.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentCodeMutationRetirementInverse,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        <ResidentCodeMutationRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(&self.inner, scope, lease).map(|inner| ResidentCodeMutationRetirementInverse { inner })
+    }
+    /// Revalidate source inverse restoration without allocating.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <ResidentCodeMutationRetirement as crate::resident_owner_transfer::Custody>::validate_restore(&self.inner, scope, lease)
+    }
+    /// Rejoin original retirement ownership after complete holder qualification.
+    /// The caller must consume this storage in the same uncollected heap install
+    /// transaction that admitted or validated it, before BEAM execution resumes.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: ResidentCodeMutationRetirementInverse,
+    ) -> ResidentCodeMutationRetirement {
+        <ResidentCodeMutationRetirement as crate::resident_owner_transfer::Custody>::restore(
+            self.inner,
+            storage.inner,
+        )
+    }
+}

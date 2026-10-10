@@ -2861,3 +2861,11 @@ Subsequent `$inet` module-socket handles retain their backend wrapper dispatch,
 including local and tail calls. Native Resource sockets retain their existing
 selected consumers. The wrapper owns argument validation and backend selection;
 this routing adds no socket owner or provider registry.
+
+The scheduler can transfer displaced code-mutation retirement owners through
+opaque forward, flight and inverse wrappers over the interpreter's existing
+whole-holder custody implementation. Preparation and restore validation
+qualify the original publication and lease; these wrappers create no root
+inventory or retirement permission. Source inverse storage remains local,
+and all resident holders must qualify before the original heap install
+receipt is consumed.
