@@ -5880,6 +5880,13 @@ existing exact source placeholders and target installation acknowledgements
 continue to govern membership. The complete production handoff additionally
 requires the existing root inventory admission and whole Task restore join.
 
+The Store's active-task production transfer consumes the complete Task and
+post-dispatch GC retry carriers. Their source and target preflight, inverse
+storage and original reservation traversal use the same custody as the
+roundtrip laws; promotion does not introduce a second inventory or execution
+permission. Pending BEAM transfer has no Task and therefore skips these Task
+cohorts while retaining Process and terminal cohorts.
+
 The complete Task carrier moves every original scheduling and parked-operation
 field with the interpreter carrier. Its optional lexical workspace enters the
 same exact heap-qualified inert custody. Target restoration preadmits and

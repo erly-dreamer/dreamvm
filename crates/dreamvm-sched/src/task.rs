@@ -5994,17 +5994,12 @@ impl ResidentMaterializationSeatFlight {
 }
 
 // Complete task custody. Original ResidentBody inventory remains Store-owned.
-#[cfg(test)]
 type TaskWorkspaceTransfer = dreamvm_term::PreparedLexicalSemanticWorkspaceTransfer;
-#[cfg(test)]
 type TaskWorkspaceForward = dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerTransferStorage;
-#[cfg(test)]
 type TaskWorkspaceInverse = dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerRestoreStorage;
-#[cfg(test)]
 type TaskTransferRefusal = dreamvm_interp::ProcessImplOwnerRestoreRejection;
 type TaskHolderRefusal = dreamvm_term::RegionSetSemanticWorkspaceTransferRejection;
 
-#[cfg(test)]
 pub(crate) struct TaskOwnerMetadata {
     pid: Pid,
     module: Arc<ActivatedExecutionModule>,
@@ -6023,14 +6018,12 @@ pub(crate) struct TaskOwnerMetadata {
     parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
 }
 
-#[cfg(test)]
 pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
     interp: dreamvm_interp::ProcessImplOwnerTransfer<P>,
     metadata: TaskOwnerMetadata,
     workspace: Option<TaskWorkspaceTransfer>,
 }
 
-#[cfg(test)]
 pub(crate) struct TaskOwnerTransferStorage<P: SchedulingPolicy> {
     gc: Option<crate::run_loop::GcRetrySeatForward>,
     materialization: ResidentMaterializationSeatForward,
@@ -6038,7 +6031,6 @@ pub(crate) struct TaskOwnerTransferStorage<P: SchedulingPolicy> {
     workspace: Option<(TaskWorkspaceForward, TaskWorkspaceInverse)>,
 }
 
-#[cfg(test)]
 pub(crate) struct TaskOwnerRollbackStorage<P: SchedulingPolicy> {
     receive: ReceiveRemovalCustodyInverse,
     gc: Option<crate::run_loop::GcRetrySeatInverse>,
@@ -6051,7 +6043,6 @@ pub(crate) struct TaskOwnerRollbackStorage<P: SchedulingPolicy> {
     )>,
 }
 
-#[cfg(test)]
 fn prepare_task_workspace_box()
 -> Result<Box<[PreparedLexicalSemanticWorkspace; 1]>, TaskHolderRefusal> {
     let mut storage = Vec::new();
@@ -6068,7 +6059,6 @@ fn prepare_task_workspace_box()
         .map_err(|_| TaskHolderRefusal::Allocation)
 }
 
-#[cfg(test)]
 fn restore_task_workspace(
     workspace: Option<TaskWorkspaceTransfer>,
     storage: Option<(
@@ -6087,7 +6077,6 @@ fn restore_task_workspace(
     }
 }
 
-#[cfg(test)]
 impl<P: SchedulingPolicy> Task<P> {
     pub(crate) fn prepare_owner_transfer_storage(
         &self,
@@ -6212,7 +6201,6 @@ impl<P: SchedulingPolicy> Task<P> {
     }
 }
 
-#[cfg(test)]
 impl TaskOwnerMetadata {
     fn restore<P: SchedulingPolicy>(
         self,
@@ -6272,7 +6260,6 @@ impl TaskOwnerMetadata {
     }
 }
 
-#[cfg(test)]
 impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     #[allow(
         clippy::result_large_err,
@@ -6555,7 +6542,6 @@ impl PendingResidentLocalSpawnPhaseFlight {
     }
 }
 
-#[cfg(test)]
 pub(crate) enum TaskOwnerTransferRootPlan {
     Running {
         x_extent: usize,
@@ -6568,7 +6554,6 @@ pub(crate) enum TaskOwnerTransferRootPlan {
     },
 }
 
-#[cfg(test)]
 impl Task<crate::LatencyPolicy> {
     /// Reuse the original stopped task's existing collection lifecycle contract.
     /// This selects counts only; the Store still supplies the original resident
@@ -8405,7 +8390,6 @@ impl Drop for PendingResidentFiberMultiCallRequestFlight {
 
 // Original scalar Store reservations remain distinct from heap/root custody.
 impl ResidentMaterializationSeatFlight {
-    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -8446,7 +8430,6 @@ impl ResidentMaterializationSeatFlight {
     }
 }
 impl ResidentMaterializationSeat {
-    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -8483,7 +8466,6 @@ impl ResidentMaterializationSeat {
         }
     }
 }
-#[cfg(test)]
 impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     pub(crate) fn visit_pending_reservations(
         &self,
@@ -8497,7 +8479,6 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     }
 }
 impl<P: SchedulingPolicy> Task<P> {
-    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -8543,7 +8524,6 @@ impl PendingResidentMaterializationFlight {
             .map_err(|_| TaskHolderRefusal::Allocation)
     }
 }
-#[cfg(test)]
 impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     pub(crate) fn matches_resident_pid(&self, pid: &Pid) -> bool {
         &self.metadata.pid == pid
@@ -8696,7 +8676,6 @@ impl ResidentMaterializationSeatFlight {
 }
 
 impl ResidentMaterializationSeatFlight {
-    #[cfg(test)]
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -8738,7 +8717,6 @@ impl ResidentMaterializationSeatFlight {
     }
 }
 impl ResidentMaterializationSeat {
-    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -8776,7 +8754,6 @@ impl ResidentMaterializationSeat {
     }
 }
 
-#[cfg(test)]
 impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
@@ -8791,7 +8768,6 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     }
 }
 impl<P: SchedulingPolicy> Task<P> {
-    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
