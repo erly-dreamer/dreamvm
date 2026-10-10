@@ -1677,13 +1677,22 @@ synchronization.
 
 Exact generated composition may also install one move-only opaque
 `NativeCodeServiceOwner` in that environment. It is the sole native-text
-lifetime field and retains the finalized `VmNativeTextPlan`; the environment
-does not keep a parallel plan or backend handle. Scheduler siblings therefore
-share one service owner, while equal plans in separate VMs construct separate
-owners. The environment exposes only cloned immutable plan facts for internal
-diagnostics. No scheduler dispatch, compilation, loading, lookup, or native
-entry can reach the concrete store. Generic or inexact composition installs no
-owner and remains interpreter-only at this boundary.
+lifetime field and retains the finalized `VmNativeTextPlan`. Paired construction
+may supply an execution consumer that borrows that same service weakly; it
+cannot retain another lifecycle owner. Scheduler siblings share the pair,
+while equal plans in separate VMs construct separate owners. Lifecycle-only
+construction has no execution consumer. Generic or inexact composition installs
+no owner and remains interpreter-only at this boundary.
+
+The selected native execution capsule owns the actual withdrawn `RunLease`.
+It lends typed integer state through the original Task interpreter and process
+heap scope, without exposing mutable Task or resident projections. Binding
+preparation borrows the original environment code server and BIF table; that
+guard ends before execution state is lent. Each native result returns the same
+lease once. Suspended native control is term-free; published current and parent
+words remain in the original interpreter banks and root inventory. The actual
+run-loop consumer and invocation qualification remain required before entry is
+nominated. This construction boundary alone does not enable native execution.
 
 When that owner is present, `Environment` consumes its one-shot construction
 grant before storing the owner and gives the resulting opaque witness to its

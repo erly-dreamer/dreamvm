@@ -652,6 +652,9 @@ pub struct Environment {
     /// therefore completes before any caller may begin closing the term domain.
     native_code_service: NativeCodeServiceShutdown,
 
+    /// Execution consumer paired with the sole lifecycle owner at construction.
+    pub(crate) native_executor: Option<Arc<dyn crate::SelectedNativeExecutor>>,
+
     // -----------------------------------------------------------------------
     // Atom table
     // -----------------------------------------------------------------------
@@ -1141,7 +1144,7 @@ impl Environment {
     // would only obscure their ownership and add another assembly type.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        mut native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         modules: ModuleRegistry,
@@ -1173,6 +1176,14 @@ impl Environment {
             .install_logging(Arc::clone(&logging_backend))
             .unwrap_or_else(|_| panic!("logging backend installed twice during VM construction"));
 
+        let (mut native_code_service, native_executor) = match native_code_service {
+            Some(construction) => {
+                let (owner, executor) = construction.into_parts();
+                (Some(owner), executor)
+            }
+            None => (None, None),
+        };
+
         let code_server = match native_code_service.as_mut() {
             Some(owner) => {
                 let grant = owner.take_code_server_grant().expect(
@@ -1199,6 +1210,7 @@ impl Environment {
         resident_ets_registry.bind_reference_recovery();
         Self {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
+            native_executor,
             compiled_native_child_factories: OnceLock::new(),
             atom_table,
             bifs,

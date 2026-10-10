@@ -1974,7 +1974,7 @@ impl Scheduler {
             bif_table,
             None,
             Some(environment),
-            Some(native_code_service),
+            Some(native_code_service.into()),
             SchedulerRuntimeLimits::default(),
         )
     }
@@ -2012,7 +2012,7 @@ impl Scheduler {
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         runtime_limits: SchedulerRuntimeLimits,
     ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
@@ -2059,7 +2059,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         runtime_limits: SchedulerRuntimeLimits,
     ) -> Result<Self, dreamvm_timer::ClockError> {
         Self::build(
@@ -2086,7 +2086,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         runtime_limits: SchedulerRuntimeLimits,
         accounting: dreamvm_alloc::VmAccounting,
     ) -> Result<Self, dreamvm_timer::ClockError> {
@@ -2112,7 +2112,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         runtime_limits: SchedulerRuntimeLimits,
     ) -> Result<Self, dreamvm_timer::ClockError> {
         let accounting = dreamvm_alloc::VmAccounting::new();
@@ -2139,7 +2139,7 @@ impl Scheduler {
         atom_table: AtomTable,
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         clock: Arc<dreamvm_timer::VmClock>,
     ) -> Self {
         Self::with_environment_clock_native_code_service_and_accounting(
@@ -2159,7 +2159,7 @@ impl Scheduler {
         atom_table: AtomTable,
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         clock: Arc<dreamvm_timer::VmClock>,
         accounting: dreamvm_alloc::VmAccounting,
     ) -> Self {
@@ -2184,7 +2184,7 @@ impl Scheduler {
         mut bif_table: BifTable,
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        native_code_service: Option<crate::SelectedNativeServiceConstruction>,
         runtime_limits: SchedulerRuntimeLimits,
         clock_and_accounting: (Arc<dreamvm_timer::VmClock>, dreamvm_alloc::VmAccounting),
     ) -> Self {

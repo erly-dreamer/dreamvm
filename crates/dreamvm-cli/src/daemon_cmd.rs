@@ -4231,7 +4231,7 @@ async fn run_node(
                 dreamvm_native_code::Fingerprint::new(*bif_abi.as_bytes()),
             )
             .ok()?;
-        Some(dreamvm_jit_cranelift::native_code_service_factory().build(plan))
+        Some(dreamvm_jit_cranelift::native_code_service_factory().build(plan).into())
     });
     let clock = prepare_vm_clock(&args, effective_vm_args)?;
     let mut scheduler = Scheduler::with_environment_clock_native_code_service_and_accounting(

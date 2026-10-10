@@ -411,7 +411,7 @@ pub struct SchedulerSeed {
     native_code_service: Accounted<
         Option<(
             dreamvm_native_code::VmNativeTextPlanInput,
-            dreamvm_native_code::NativeCodeServiceFactory,
+            dreamvm_sched::SelectedNativeServiceFactory,
         )>,
     >,
     /// Exact process and retained-work policies installed before the first
@@ -527,13 +527,13 @@ impl SchedulerSeed {
     pub fn configure_native_code_service(
         &mut self,
         input: dreamvm_native_code::VmNativeTextPlanInput,
-        factory: dreamvm_native_code::NativeCodeServiceFactory,
+        factory: impl Into<dreamvm_sched::SelectedNativeServiceFactory>,
     ) {
         let _scope = self
             .accounting
             .context(dreamvm_alloc::AllocationCategory::System)
             .enter();
-        *self.native_code_service = Some((input, factory));
+        *self.native_code_service = Some((input, factory.into()));
     }
 
     /// The full construction-time capability set that builds this seed's BIF
@@ -823,7 +823,7 @@ impl Vm {
     pub fn configure_native_code_service(
         &mut self,
         input: dreamvm_native_code::VmNativeTextPlanInput,
-        factory: dreamvm_native_code::NativeCodeServiceFactory,
+        factory: impl Into<dreamvm_sched::SelectedNativeServiceFactory>,
     ) {
         self.seed.configure_native_code_service(input, factory);
     }

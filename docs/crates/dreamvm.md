@@ -113,11 +113,14 @@ native-text identity input and stateless backend factory. Its profile, archive
 identities, and independently observed feature set are already live facts,
 while capabilities and ABI facts remain pending. The seed waits for its actual
 capability-gated BIF table, finalizes the identity with the canonical helper
-and BIF ABI producers, and asks the factory for one opaque move-only service
-owner. That owner becomes the shared environment's sole native-text lifetime
-field; sibling schedulers do not construct another service. Separate seed
-builds create separate VM stores even for equal plans. An absent or inexact
-expectation leaves no owner and does not change execution.
+and BIF ABI producers, and asks the factory for one move-only construction
+pair. Its opaque owner becomes the shared environment's sole native-text
+lifetime field. An optional execution consumer borrows that same service
+weakly; sibling schedulers do not construct another service. Lifecycle-only
+factories produce no execution consumer. Separate seed builds create separate
+VM stores even for equal plans. An absent or inexact expectation leaves no
+owner and does not change execution. This paired construction does not itself
+enable generated entry.
 
 This facade can configure and carry the opaque owner without naming its
 backend or exposing a store. The current private service request has no
