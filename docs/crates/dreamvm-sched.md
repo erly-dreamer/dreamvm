@@ -6403,7 +6403,10 @@ handoff and Task materialization consumers. A generated pending request enters
 the original per-iteration settlement match without another Dispatcher call;
 it does not skip directly to the final slot error match. The exact same-slot
 receipt stays
-live until that handoff, and runtime control retirement still follows owner
+live until that handoff. Once canonical settlement advances the IP and no
+native continuation remains, the original paid source control retires at
+the next iteration boundary. Same-IP service and retry retain it. Runtime
+control retirement still follows owner
 restoration. A paid native Return carries only its original source and owner;
 Task validates it and arms the existing ordinary return continuation. X0 and
 all other roots remain in their canonical banks. No term error bank or queue

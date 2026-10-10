@@ -6189,6 +6189,9 @@ impl Scheduler {
                     )
                 } else {
                     let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = loop {
+                        if task.pending_native_execution.is_none() {
+                            task.interp.reconcile_completed_native_pending_source();
+                        }
                         if task.pending_hibernate_collection.is_some()
                             && active_kernel.process().has_pending_signals()
                         {
