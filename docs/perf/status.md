@@ -6,25 +6,31 @@ divided by DREAM.
 
 ## Current C1/C3 product
 
-Selected native execution joins original callable admission on the CLI
-boot-driver path. Qualifying ABI fingerprints only after successful lowering
-and restoring the historical cold-call threshold reduce matched fib 35 time
-from 1.245 to 0.255 seconds, still 1.85 times above the 0.138-second recovery
-ceiling. Startup falls to 0.141 seconds, above its 0.121-second ceiling.
-Actual native execution, yield/resume, deoptimization, reload, purge, trace
-interruption and collection with ordinary ancestor roots pass. An integrated
-send and external-call cut lowers matched ring time from 3.119 to 2.638
-seconds, but regresses gen_server from 1.857 to 3.998 seconds. Newly admitted
-external calls expose repeated unsupported native preparation; the profile
-shows allocation and hash work alongside compiler SCC preparation. The
-current fib command takes 0.283 seconds. Its startup samples are noisy and
-do not qualify a new startup result. Neither message row meets its
-recovery ceiling. These results do not accept recovery or default JIT
-activation. The [current evidence](runs/c1-c3-current-runtime-2026-10-09.md)
-retains the matched comparison and qualification.
+Selected native execution retains original callable admission across CLI
+boot-driver and current external calls. Historical eighth-call warmup and
+compile-once treatment of definitely unsupported heads avoid repeated
+preparation, while transient refusals remain retryable. The latest quiet
+comparison records:
+
+| Command | Selected candidate | Recovery ceiling | Remaining ratio |
+| --- | ---: | ---: | ---: |
+| Fib 35 | 0.256 s | 0.139 s | 1.84 |
+| Fib 0 startup | 0.144 s | 0.120 s | 1.20 |
+| Ring | 2.581 s | 0.161 s | 16.03 |
+| Gen_server | 1.710 s | 0.200 s | 8.55 |
+
+The integrated send and unsupported-preparation cuts improve matched ring
+and gen_server command time by about 17% and 8%. They repair the intermediate
+gen_server regression. Actual native execution, yield/resume, deoptimization,
+reload, purge, trace interruption and collection with ordinary ancestor roots
+pass. No measured row meets its ceiling; recovery and default JIT activation
+remain unaccepted. An execution-dominated fib profile points to runtime
+custody and PID qualification alongside generated code. The
+[current evidence](runs/c1-c3-current-runtime-2026-10-09.md) retains matched
+references, source decisions and qualification.
 
 The [current-runtime measurement](runs/c1-c3-current-runtime-2026-10-09.md)
-uses the ordinary interpreter-only release defaults and pinned OTP 29.0.5 on
+records the original accepted interpreter-only release defaults and pinned OTP 29.0.5 on
 a quiet host. It is a focused baseline, not a refresh of every historical row.
 
 | Workload | Instruction ratio | Cycle ratio |
@@ -42,7 +48,7 @@ startup-sensitive OTP net; the report preserves its qualified values.
 The C1 authority and deletion boundary is closed. The C1/C3 performance
 objective remains open: these results do not demonstrate removal of the
 structural performance ceilings or improvement over the pre-arc product.
-The same-host reconstructed pre-arc comparison finds the current product
+The same-host reconstructed pre-arc comparison finds that original interpreter product
 19.04 times slower on ring, 8.98 times slower on gen_server and 171.93 times
 slower on fib command time. Fib is also 5.90 times slower than the old
 interpreter. Mix rebuild time grows from 4.539 to 68.801 seconds. These

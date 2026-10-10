@@ -474,3 +474,50 @@ The executable SHA-256 is
 `6aa7da9b893ca827e589377c985bea26e0a59301c6a7991c4181065e2a696ec2`.
 Raw commands, samples and profile remain outside Git under `send-detach-cut`
 names.
+
+## Definite unsupported preparation on original generations
+
+The existing weak cold-call row retains definite unsupported status for its
+original callable generation. Ready owned artifacts still take precedence.
+Pending work remains pending, and transient allocation, lowering, sealing or
+worker refusals remain retryable. A delayed transient observation cannot erase
+the definite unsupported result. Canonical preparation now distinguishes a
+structurally unsupported body from typed resource and preparation failures.
+Focused cold-call, reservation and real native execution laws pass.
+
+| Command time | Previous warmup candidate | Integrated candidate | Pre-arc | OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ring, processes 1000, hops 100000 | 3.104 s | 2.581 s | 0.161 s | 0.111 s | 0.161 s |
+| Gen_server, requests 10000 | 1.863 s | 1.710 s | 0.200 s | 0.097 s | 0.200 s |
+| Fib 35 | Not paired | 0.256 s | 0.097 s | 0.139 s | 0.139 s |
+| Fib 0 startup control | Not paired | 0.144 s | 0.052 s | 0.120 s | 0.120 s |
+
+The existing harness interleaves three rounds on CPU 2 with pinned OTP
+29.0.5 using `+S 1:1 +sbwt none`. All answers match. Ring candidate samples
+are 2.569, 2.581 and 2.604 seconds; preceding warmup samples are 3.076,
+3.104 and 3.126 seconds. Gen_server candidate samples are 1.708, 1.710 and
+1.715 seconds; preceding warmup samples are 1.844, 1.863 and 1.876 seconds.
+These matched comparisons include the integrated send, detach, callable and
+unsupported-preparation cuts, with gains of about 17% and 8%. The preceding
+bad gen_server candidate is not interleaved in this run; its earlier 3.998
+seconds remains evidence of the repaired regression, not an independent
+measurement of this cut's gain.
+
+Fib samples are 0.244, 0.256 and 0.268 seconds; startup samples are 0.141,
+0.144 and 0.144 seconds. Remaining ceiling ratios are 1.84 for fib, 1.20
+for startup, 16.03 for ring and 8.55 for gen_server. No row meets its ceiling.
+
+A fresh user-cycle profile uses the same real fib fixture with argument 40
+to reduce startup's share. It records 849 samples with none lost. ArcSwap
+LocalNode access accounts for 12.98%, PID local-part qualification 3.51%,
+and LiveSet generation 2.66%. Native loan publication and parent access
+account for 2.82% and 2.23%; generated code is also visible. This leaf profile
+identifies runtime custody and identity qualification as the next source
+investigation. It does not attribute all those samples to a specific caller,
+qualify a new maintained benchmark, or justify removing lifecycle checks.
+
+The executable SHA-256 is
+`b3274356e8882257c9a1af5fbd8c7b19c90c10a0bdce29b2cef4b22805d63b5d`.
+Raw commands, samples and profile remain outside Git under `terminal-policy`
+names. Ordinary product defaults remain interpreter-only; performance recovery
+and native default qualification remain open.
