@@ -2654,3 +2654,8 @@ selection through the canonical nonmoving GC installer. The returned cohort
 remains opaque until the interpreter publishes its preadmitted destination;
 miss and refusal retain the exact selection. This delegation grants no moving
 heap access, replacement root inventory or additional source ownership.
+
+The lexical term context delegates fitting map-point installation to its
+original heap backend. The original holder lends the exact current-result,
+key and value roles; a miss returns the existing prepared point with its
+publication observation and promotion, without another heap authority.

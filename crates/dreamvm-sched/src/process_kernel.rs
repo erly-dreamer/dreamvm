@@ -31209,11 +31209,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let mut local_semantic_steps = 0usize;
         let action = loop {
-            let action = {
-                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
-                let lease = self.context.state.term_domain_lease();
-                task.interp
-                    .start_or_resume_map_update_settlement(&request, &term_context, lease)
+            let action = match task.interp.take_prepared_map_update_action(&request) {
+                Ok(Some(action)) => action,
+                Ok(None) => {
+                    let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                    let lease = self.context.state.term_domain_lease();
+                    task.interp.start_or_resume_map_update_settlement(
+                        &request,
+                        &term_context,
+                        lease,
+                    )
+                }
+                Err(failure) => Err(failure),
             };
             match action {
                 Ok(Action::Service {
@@ -31472,29 +31479,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 let mut promotion_slot = Some(promotion);
                 let lease = self.context.state.term_domain_lease();
-                let local = task.interp.with_map_update_point_install_slots(
-                    &request,
-                    selection,
-                    current_map_role,
-                    key_role,
-                    value_role,
-                    hash,
-                    route,
-                    |current_map, key, value| {
-                        heap_scope.try_install_nonmoving_map_update_point(
-                            lease,
-                            request.update_generation(),
-                            current_map,
-                            key,
-                            value,
+                let pending = task.interp.take_prepared_map_update_point(&request);
+                let local = match pending {
+                    Err(failure) => Err(failure),
+                    Ok(Some(pending)) if pending.matches_publication(heap_scope, lease) => Ok(Ok(
+                        dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending),
+                    )),
+                    Ok(pending) => {
+                        if let Some(mut pending) = pending {
+                            // Collection or another publication invalidates only
+                            // this point receipt. Recover its original promotion;
+                            // do not repeat the already charged semantic work.
+                            promotion_slot = Some(pending.take_flat_promotion());
+                        }
+                        task.interp.with_map_update_point_install_slots(
+                            &request,
+                            selection,
+                            current_map_role,
+                            key_role,
+                            value_role,
                             hash,
                             route,
-                            promotion_slot
-                                .take()
-                                .expect("one point attempt consumes its promotion once"),
+                            |current_map, key, value| {
+                                heap_scope.try_install_nonmoving_map_update_point(
+                                    lease,
+                                    request.update_generation(),
+                                    current_map,
+                                    key,
+                                    value,
+                                    hash,
+                                    route,
+                                    promotion_slot
+                                        .take()
+                                        .expect("one point attempt consumes its promotion once"),
+                                )
+                            },
                         )
-                    },
-                );
+                    }
+                };
                 let attempt = match local {
                     Err(failure) => PointAttempt::Fatal(
                         failure,

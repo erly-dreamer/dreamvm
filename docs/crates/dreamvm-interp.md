@@ -3048,3 +3048,13 @@ whole-owner flight moves that same boxed allocation and receipt unchanged.
 The receipt's weak publication observation grants no installation authority.
 Collection rewrites its inventoried roots; the consumer must freshly qualify
 the original publication or recover the original promotion before retry.
+
+Ordinary associative and exact map-update opcodes can drive one original
+bounded semantic slice and fitting point installation under the dispatcher
+heap borrower. A committed point uses the original cursor finish, and only
+complete updates publish the final destination and instruction pointer. The
+dispatch loop reloads both instruction position and reductions. An escaping
+produced action stays in the original holder, including its activated literal
+batch; no action is recomputed to reach the scheduler. Nonfitting point roots
+stay inventoried with their original receipt. Other map BIF completion modes
+retain their original settlement.

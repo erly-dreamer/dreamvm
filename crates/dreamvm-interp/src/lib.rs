@@ -10899,6 +10899,7 @@ struct ResidentMapUpdateHolder {
     flat_promotion_order: Vec<usize>,
     current_result_semantic_ordinal: Option<usize>,
     pending_point: Option<dreamvm_gc::PreparedProcessRegionMapUpdatePoint>,
+    prepared_action: Option<Result<MapUpdateSettlementAction, MapUpdateSettlementFailure>>,
     stage: ResidentMapUpdateStage,
 }
 
@@ -33513,6 +33514,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             flat_promotion_order: Vec::new(),
             current_result_semantic_ordinal: None,
             pending_point: None,
+            prepared_action: None,
             stage: ResidentMapUpdateStage::ClassifySource,
         });
         self.next_map_update_generation = generation
@@ -35612,6 +35614,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             flat_promotion_order: Vec::new(),
             current_result_semantic_ordinal: None,
             pending_point: None,
+            prepared_action: None,
             stage: ResidentMapUpdateStage::ClassifySource,
         });
         self.next_map_update_generation = generation
@@ -38744,6 +38747,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 || holder.y_extent != request.y_extent
                 || !holder.owner.same_dispatch_owner(&request.owner)
                 || self.ip != request.resume_ip
+                || holder.prepared_action.is_some()
+                || holder.pending_point.is_some()
                 || holder.semantic_root_admission.is_some()
                 || matches!(
                     holder.completion,
@@ -40301,6 +40306,61 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.direct_tail_return_pending = true;
         }
         Ok(())
+    }
+
+    /// Consume the action already produced under the original dispatcher loan.
+    ///
+    /// # Errors
+    /// Rejects a request that no longer names the original map holder.
+    #[doc(hidden)]
+    pub fn take_prepared_map_update_action(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+    ) -> Result<
+        Option<Result<MapUpdateSettlementAction, MapUpdateSettlementFailure>>,
+        MapUpdateSettlementFailure,
+    > {
+        let holder = self
+            .resident_map_update
+            .as_mut()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || holder.y_extent != request.y_extent
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || self.ip != request.resume_ip
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        Ok(holder.prepared_action.take())
+    }
+
+    /// Take the original unpublished point before its canonical install attempt.
+    ///
+    /// # Errors
+    /// Rejects a request or point stage that no longer names the original holder.
+    #[doc(hidden)]
+    pub fn take_prepared_map_update_point(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+    ) -> Result<Option<dreamvm_gc::PreparedProcessRegionMapUpdatePoint>, MapUpdateSettlementFailure>
+    {
+        let holder = self
+            .resident_map_update
+            .as_mut()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || holder.y_extent != request.y_extent
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || self.ip != request.resume_ip
+            || !matches!(holder.stage, ResidentMapUpdateStage::PointReady { .. })
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        Ok(holder.pending_point.take())
     }
 
     /// Restore one move-only Flat promotion after a stopped allocation reject.
@@ -56951,6 +57011,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
 
+                Err(DispatchStop::Error(InterpError::MapUpdateSettlementRequested { request })) => {
+                    self.process.fcalls = fcalls;
+                    match self.try_settle_lexical_map_update(request) {
+                        Ok(Ok(())) => {
+                            ip = self.process.ip;
+                            fcalls = self.process.fcalls;
+                            continue;
+                        }
+                        Ok(Err(failure)) => {
+                            self.save_dispatch_module();
+                            return Err(InterpError::MapUpdateSettlementFailed(failure));
+                        }
+                        Err(request) => {
+                            self.save_dispatch_module();
+                            return Err(InterpError::MapUpdateSettlementRequested { request });
+                        }
+                    }
+                }
+
                 Err(DispatchStop::Error(InterpError::GetMapElementsSettlementRequested {
                     request,
                 })) => {
@@ -60270,6 +60349,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 flat_promotion_order: Vec::new(),
                 current_result_semantic_ordinal: None,
                 pending_point: None,
+                prepared_action: None,
                 stage: ResidentMapUpdateStage::ClassifySource,
             });
             self.process.next_map_update_generation = generation
@@ -79006,6 +79086,187 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// emit_i_get_map_elements (line 422): binary-search key lookup.
     #[allow(
         clippy::result_large_err,
+        reason = "escape preserves the original request without allocating"
+    )]
+    fn try_settle_lexical_map_update(
+        &mut self,
+        request: MapUpdateSettlementRequest,
+    ) -> Result<Result<(), MapUpdateSettlementFailure>, MapUpdateSettlementRequest> {
+        use MapUpdateSettlementAction as Action;
+        use MapUpdateSettlementFailure as Failure;
+        use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
+        use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
+
+        if !self
+            .process
+            .resident_map_update
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.completion == ResidentMapUpdateCompletion::Opcode
+                    && matches!(
+                        holder.operation,
+                        ResidentMapUpdateOperation::Assoc | ResidentMapUpdateOperation::Exact
+                    )
+                    && holder.prepared_action.is_none()
+                    && holder.pending_point.is_none()
+            })
+            || self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.lexical_semantics.as_ref())
+                .is_none_or(|semantic| {
+                    !semantic.workspace.is_clear() || semantic.workspace.has_instruction_barrier()
+                })
+        {
+            return Err(request);
+        }
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return Err(request);
+        };
+        let Some(terms) = ctx.term_context else {
+            return Err(request);
+        };
+        let result = ctx.resident_ops.with_term_domain_lease(|lease| {
+            let action = match self
+                .process
+                .start_or_resume_map_update_settlement(&request, terms, lease)
+            {
+                Ok(action) => action,
+                Err(failure) => return Err(Err(failure)),
+            };
+            let Action::NeedPointInstall {
+                selection,
+                current_map_role,
+                key_role,
+                value_role,
+                hash,
+                route,
+                promotion,
+            } = action
+            else {
+                return Err(Ok(action));
+            };
+            let mut promotion_slot = Some(promotion);
+            let local = self.process.with_map_update_point_install_slots(
+                &request,
+                selection,
+                current_map_role,
+                key_role,
+                value_role,
+                hash,
+                route,
+                |current_map, key, value| {
+                    terms.try_install_nonmoving_map_update_point(
+                        lease,
+                        request.update_generation(),
+                        current_map,
+                        key,
+                        value,
+                        hash,
+                        route,
+                        promotion_slot
+                            .take()
+                            .expect("one lexical point consumes its promotion once"),
+                    )
+                },
+            );
+            let (failure, promotion) = match local {
+                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit))) => {
+                    if commit.retirement_incident {
+                        return Err(Err(Failure::InvalidInstruction));
+                    }
+                    return Ok(self
+                        .process
+                        .finish_map_update_point_install(&request, selection));
+                }
+                Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending))) => {
+                    self.process
+                        .resident_map_update
+                        .as_mut()
+                        .expect("validated original map holder")
+                        .pending_point = Some(pending);
+                    return Err(Ok(Action::NeedPointInstall {
+                        selection,
+                        current_map_role,
+                        key_role,
+                        value_role,
+                        hash,
+                        route,
+                        promotion: None,
+                    }));
+                }
+                Err(failure) => (
+                    failure,
+                    promotion_slot
+                        .take()
+                        .expect("refused point lender retains promotion"),
+                ),
+                Ok(Err(PointFailure::RootScratchAllocationFailure { promotion }))
+                | Ok(Err(PointFailure::Prepare {
+                    rejection: PointRejection::Allocation,
+                    promotion,
+                })) => (Failure::Allocation, promotion),
+                Ok(Err(PointFailure::Install(mut failure)))
+                    if failure.rejection == PointRejection::Allocation =>
+                {
+                    (Failure::Allocation, failure.receipt.take_flat_promotion())
+                }
+                Ok(Err(PointFailure::Prepare { promotion, .. }))
+                | Ok(Err(PointFailure::TermDomain { promotion, .. })) => {
+                    (Failure::StaleRequest, promotion)
+                }
+                Ok(Err(PointFailure::Install(mut failure))) => {
+                    (Failure::StaleRequest, failure.receipt.take_flat_promotion())
+                }
+                Ok(Err(PointFailure::Inventory { promotion, .. }))
+                | Ok(Err(PointFailure::CommitInvariant { promotion })) => {
+                    (Failure::RootInventory, promotion)
+                }
+            };
+            if let Some(promotion) = promotion {
+                if let Err(failure) = self
+                    .process
+                    .restore_map_update_flat_promotion(&request, selection, promotion)
+                {
+                    return Err(Err(failure));
+                }
+            }
+            Err(Err(failure))
+        });
+        match result {
+            Ok(Ok(false)) => Ok(Ok(())),
+            Ok(Ok(true)) => match self.process.finish_map_update_settlement(&request) {
+                Ok(()) => Ok(Ok(())),
+                Err(failure) => {
+                    let failure = self
+                        .process
+                        .abort_map_update_settlement(request)
+                        .err()
+                        .unwrap_or(failure);
+                    Ok(Err(failure))
+                }
+            },
+            Ok(Err(failure)) => {
+                let failure = self
+                    .process
+                    .abort_map_update_settlement(request)
+                    .err()
+                    .unwrap_or(failure);
+                Ok(Err(failure))
+            }
+            Err(action) => {
+                self.process
+                    .resident_map_update
+                    .as_mut()
+                    .expect("original map holder survives its action")
+                    .prepared_action = Some(action);
+                Err(request)
+            }
+        }
+    }
+
+    #[allow(
+        clippy::result_large_err,
         reason = "escape retains the original request and source-free semantic admission without allocating"
     )]
     fn try_settle_lexical_get_map_elements(
@@ -86053,6 +86314,7 @@ mod tests {
             flat_promotion_order: Vec::new(),
             current_result_semantic_ordinal: None,
             pending_point: None,
+            prepared_action: None,
             stage,
         });
         let request = MapUpdateSettlementRequest {
@@ -91512,6 +91774,7 @@ pub(crate) struct ResidentMapUpdateHolderOwnerFlight {
     flat_promotion_order: Vec<usize>,
     current_result_semantic_ordinal: Option<usize>,
     pending_point: Option<dreamvm_gc::PreparedProcessRegionMapUpdatePoint>,
+    prepared_action: Option<Result<MapUpdateSettlementAction, MapUpdateSettlementFailure>>,
     stage: ResidentMapUpdateStage,
 }
 impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
@@ -91591,9 +91854,10 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             flat_promotion_order,
             current_result_semantic_ordinal,
             pending_point,
+            prepared_action,
             stage,
         } = self;
-        ResidentMapUpdateHolderOwnerFlight { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, stage }
+        ResidentMapUpdateHolderOwnerFlight { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, prepared_action, stage }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (candidate_semantics_storage,) = storage;
@@ -91636,9 +91900,10 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             flat_promotion_order,
             current_result_semantic_ordinal,
             pending_point,
+            prepared_action,
             stage,
         } = source;
-        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, stage }
+        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, prepared_action, stage }
     }
 }
 

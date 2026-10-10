@@ -7841,6 +7841,24 @@ pub struct PreparedProcessRegionMapUpdatePoint {
 }
 
 impl PreparedProcessRegionMapUpdatePoint {
+    /// Observe whether this receipt still names the original heap publication.
+    ///
+    /// A false observation grants no access. The caller must recover the
+    /// original promotion and prepare again against its current rooted slots.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn matches_publication(
+        &self,
+        scope: &ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> bool {
+        scope
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .is_ok_and(|identity| identity.same_publication(&self.identity))
+    }
+
     /// Count the original local roots retained by this unpublished point.
     #[doc(hidden)]
     #[must_use]

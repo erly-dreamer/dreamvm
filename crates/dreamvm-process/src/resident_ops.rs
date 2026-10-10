@@ -1453,6 +1453,26 @@ trait CurrentProcessHeapBackend {
         ),
     >;
 
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "the original point and promotion remain owned on refusal"
+    )]
+    fn try_install_nonmoving_map_update_point(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        current_map: &mut ExecutionWord,
+        key: ExecutionWord,
+        value: ExecutionWord,
+        hash: u64,
+        route: dreamvm_term::PreparedMapUpdatePointRoute,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionMapUpdatePointAttempt,
+        dreamvm_gc::ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
+    >;
+
     fn nil(&self) -> ExecutionWord;
     fn small_word(&self, value: i64) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError>;
     fn atom_word(
@@ -1914,6 +1934,38 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
     > {
         dreamvm_gc::ProcessTermScope::try_install_resident_get_map_elements_selection(
             self, lease, selection, capability,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "the original point and promotion remain owned on refusal"
+    )]
+    fn try_install_nonmoving_map_update_point(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        current_map: &mut ExecutionWord,
+        key: ExecutionWord,
+        value: ExecutionWord,
+        hash: u64,
+        route: dreamvm_term::PreparedMapUpdatePointRoute,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionMapUpdatePointAttempt,
+        dreamvm_gc::ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
+    > {
+        dreamvm_gc::ProcessTermScope::try_install_nonmoving_map_update_point(
+            self,
+            lease,
+            update_generation,
+            current_map,
+            key,
+            value,
+            hash,
+            route,
+            promotion,
         )
     }
 
@@ -2795,6 +2847,44 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap
             .borrow_mut()
             .try_install_resident_get_map_elements_selection(lease, selection, capability)
+    }
+
+    /// Try one original map-update point under this lexical heap borrower.
+    ///
+    /// # Errors
+    /// Returns the canonical refusal with original promotion custody.
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "the original point and promotion remain owned on refusal"
+    )]
+    pub fn try_install_nonmoving_map_update_point(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        current_map: &mut ExecutionWord,
+        key: ExecutionWord,
+        value: ExecutionWord,
+        hash: u64,
+        route: dreamvm_term::PreparedMapUpdatePointRoute,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionMapUpdatePointAttempt,
+        dreamvm_gc::ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
+    > {
+        self.heap
+            .borrow_mut()
+            .try_install_nonmoving_map_update_point(
+                lease,
+                update_generation,
+                current_map,
+                key,
+                value,
+                hash,
+                route,
+                promotion,
+            )
     }
 
     /// Bind one exact process term scope for this run slice.

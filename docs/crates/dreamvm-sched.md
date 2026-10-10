@@ -6389,3 +6389,11 @@ original Dispatcher lender when present. It resumes neither the semantic slice
 nor its work charge twice. Selection pins remain in the original interpreter
 holder until the canonical resident or complete-root moving installer consumes
 them; semantic child admission retains its original source-free receipt.
+
+Map-update settlement consumes any action already produced under the original
+dispatcher borrower before advancing again. A retained Service action counts
+toward the same bounded continuation limit. A fitting point miss enters the
+original complete-inventory installer using its prepared receipt. If an
+intervening collection changes publication, the consumer recovers the original
+promotion and prepares only that point again from current inventoried words;
+it does not repeat semantic comparison or reduction charges.
