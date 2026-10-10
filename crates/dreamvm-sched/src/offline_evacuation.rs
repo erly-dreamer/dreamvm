@@ -399,6 +399,7 @@ pub(crate) enum SourceReseatProof {
 /// A refused installed heap remains on its actual destination thread until
 /// exact undo succeeds. Neither this custody nor a restored body is transport.
 pub(crate) enum TargetMigration {
+    Offer(MigrationOffer),
     Reply(MigrationReply),
     Undo {
         custody: crate::resident_store::ResidentBodyOwnerRefusedCustody,
@@ -408,12 +409,6 @@ pub(crate) enum TargetMigration {
     FinishArrival {
         installation: crate::resident_store::ResidentMigrationArrivalInstallation,
         migration: dreamvm_process::PidMigration,
-        reply: MigrationReply,
-    },
-    Publish {
-        body: crate::resident_store::ResidentBodyOwner,
-        migration: dreamvm_process::PidMigration,
-        membership: crate::resident_store::ResidentMigrationMembership,
         reply: MigrationReply,
     },
 }

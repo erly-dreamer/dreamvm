@@ -1430,6 +1430,23 @@ impl SpawnChildRequest {
         )
     }
 
+    /// Original ordinary BEAM startup controls follow the current resident.
+    #[cfg(feature = "beam")]
+    pub(crate) fn beam_owner_target(&self) -> Option<(&Pid, DirectoryGeneration)> {
+        match &self.0 {
+            SpawnChildRequestKind::BeamBirthRelease {
+                pid, generation, ..
+            }
+            | SpawnChildRequestKind::Close {
+                pid,
+                generation,
+                kind: ChildExecutionKind::BeamIntent,
+                ..
+            } => Some((pid, *generation)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn into_kind(self) -> SpawnChildRequestKind {
         self.0
     }

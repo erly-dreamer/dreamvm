@@ -5871,6 +5871,13 @@ acknowledgement retires the original source placeholder before its empty inverse
 storage is dropped. These consumers remain inactive until the worker join is
 complete.
 
+Ordinary BEAM startup release and close requests retain their original receiver
+front while the exact route is Moving or the canonical arrival gate is closed.
+After route publication they forward the original request through the existing
+shared birth sender for the current physical home. The drive gate, cleanup
+ticket and acknowledgement move unchanged; a stale generation retains its
+original terminal disposition rather than addressing a replacement child.
+
 ### Original resident body allocation during owner transfer
 
 The Store migration carrier preserves either the original active BEAM Task or

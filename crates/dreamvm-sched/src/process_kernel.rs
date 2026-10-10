@@ -60467,6 +60467,8 @@ pub struct ProcessKernel {
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
+    #[cfg(feature = "beam")]
+    retained_spawn_child_request: Option<SpawnChildRequest>,
     host_attachments: HostAttachmentStore,
     /// The one scheduler-owned file-device bridge, never a resident owner.
     #[cfg(feature = "beam")]
@@ -61436,6 +61438,8 @@ impl ProcessKernel {
             migration_home: _,
             spawn_child_tx: _,
             spawn_child_rx: _,
+            #[cfg(feature = "beam")]
+            retained_spawn_child_request: _,
             host_attachments,
             #[cfg(feature = "beam")]
                 file_device_service: _,
@@ -70622,6 +70626,8 @@ impl ProcessKernel {
             migration_home: None,
             spawn_child_tx,
             spawn_child_rx,
+            #[cfg(feature = "beam")]
+            retained_spawn_child_request: None,
             host_attachments: HostAttachmentStore::new(identity_domain.clone()),
             #[cfg(feature = "beam")]
             file_device_service: None,
@@ -72020,6 +72026,190 @@ impl ProcessKernel {
                         false
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn drain_offline_migration_lane(
+        &mut self,
+        home: &mut crate::offline_evacuation::MigrationHome,
+    ) -> bool {
+        use crate::offline_evacuation::{
+            MigrationEnvelope, SourceMigration, SourceMigrationPhase, SourceReseatProof,
+            TargetMigration,
+        };
+        let mut progressed = false;
+        for _ in 0..64 {
+            let Some(entry) = home.receiver.take_front() else {
+                break;
+            };
+            match entry {
+                MigrationEnvelope::Offer(offer) => {
+                    if home.target.is_some() {
+                        home.receiver.restore_front(MigrationEnvelope::Offer(offer));
+                        break;
+                    }
+                    home.target = Some(TargetMigration::Offer(offer));
+                    progressed = true;
+                }
+                entry => {
+                    let Some(source) = home.source.take() else {
+                        home.receiver.restore_front(entry);
+                        break;
+                    };
+                    let SourceMigrationPhase::Awaiting(inverse) = source.phase else {
+                        home.source = Some(source);
+                        home.receiver.restore_front(entry);
+                        break;
+                    };
+                    let phase = match entry {
+                        MigrationEnvelope::Installed(ack) => {
+                            SourceMigrationPhase::CommitAck { ack, inverse }
+                        }
+                        MigrationEnvelope::Refused { flight, migration } => {
+                            SourceMigrationPhase::Restore {
+                                custody:
+                                    crate::resident_store::ResidentBodyOwnerRefusedCustody::Transfer(
+                                        flight,
+                                    ),
+                                inverse,
+                                proof: SourceReseatProof::Moving(migration),
+                            }
+                        }
+                        MigrationEnvelope::Offer(_) => {
+                            unreachable!("offers retain their target custody")
+                        }
+                    };
+                    home.source = Some(SourceMigration {
+                        seat: source.seat,
+                        phase,
+                    });
+                    progressed = true;
+                }
+            }
+        }
+        progressed
+    }
+
+    #[cfg(feature = "beam")]
+    fn advance_offline_target_transfer(
+        &mut self,
+        home: &mut crate::offline_evacuation::MigrationHome,
+    ) -> bool {
+        use crate::offline_evacuation::{MigrationEnvelope, TargetMigration};
+        let Some(target) = home.target.take() else {
+            return false;
+        };
+        match target {
+            TargetMigration::Reply(reply) => match reply.retry() {
+                Ok(()) => true,
+                Err(reply) => {
+                    home.target = Some(TargetMigration::Reply(reply));
+                    false
+                }
+            },
+            TargetMigration::Undo {
+                custody,
+                migration,
+                reply,
+            } => match custody.into_original_transfer(self.state.term_domain_lease()) {
+                Ok(flight) => {
+                    match reply.complete(MigrationEnvelope::Refused { flight, migration }) {
+                        Ok(()) => true,
+                        Err(reply) => {
+                            home.target = Some(TargetMigration::Reply(reply));
+                            false
+                        }
+                    }
+                }
+                Err((_error, custody)) => {
+                    home.target = Some(TargetMigration::Undo {
+                        custody,
+                        migration,
+                        reply,
+                    });
+                    false
+                }
+            },
+            TargetMigration::FinishArrival {
+                installation,
+                mut migration,
+                reply,
+            } => {
+                match self
+                    .residents
+                    .finish_migration_installation(installation, &mut migration)
+                {
+                    Ok(ack) => match reply.complete(MigrationEnvelope::Installed(ack)) {
+                        Ok(()) => true,
+                        Err(reply) => {
+                            home.target = Some(TargetMigration::Reply(reply));
+                            false
+                        }
+                    },
+                    Err((_error, installation)) => {
+                        home.target = Some(TargetMigration::FinishArrival {
+                            installation,
+                            migration,
+                            reply,
+                        });
+                        false
+                    }
+                }
+            }
+            TargetMigration::Offer(offer) => {
+                let crate::offline_evacuation::MigrationOffer {
+                    flight,
+                    mut migration,
+                    membership,
+                    origin,
+                    reply,
+                } = offer;
+                let installed = match migration.prepare_activation() {
+                    Ok(activation) => {
+                        match self.residents.prepare_migration_flight_seat(
+                            &activation,
+                            &flight,
+                            membership,
+                        ) {
+                            Ok(seat) => {
+                                match seat.restore_and_install(
+                                    flight,
+                                    self.state.term_domain_lease(),
+                                    &origin,
+                                    activation,
+                                ) {
+                                    Ok(installation) => Ok(installation),
+                                    Err((_error, custody, activation)) => {
+                                        drop(activation);
+                                        Err(custody)
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                drop(activation);
+                                Err(crate::resident_store::ResidentBodyOwnerRefusedCustody::Transfer(flight))
+                            }
+                        }
+                    }
+                    Err(_) => Err(
+                        crate::resident_store::ResidentBodyOwnerRefusedCustody::Transfer(flight),
+                    ),
+                };
+                home.target = Some(match installed {
+                    Ok(installation) => TargetMigration::FinishArrival {
+                        installation,
+                        migration,
+                        reply,
+                    },
+                    Err(custody) => TargetMigration::Undo {
+                        custody,
+                        migration,
+                        reply,
+                    },
+                });
+                true
             }
         }
     }
@@ -85123,8 +85313,59 @@ impl ProcessKernel {
     }
 
     pub(crate) fn take_one_spawn_child_request(&mut self) -> Option<SpawnChildRequest> {
-        self.spawn_child_rx.try_recv().ok()
+        #[cfg(not(feature = "beam"))]
+        {
+            self.spawn_child_rx.try_recv().ok()
+        }
+        #[cfg(feature = "beam")]
+        {
+            loop {
+                let request = self
+                    .retained_spawn_child_request
+                    .take()
+                    .or_else(|| self.spawn_child_rx.try_recv().ok())?;
+                let Some((pid, generation)) = request.beam_owner_target() else {
+                    return Some(request);
+                };
+                let route = match self.state.pid_directory_handle().resolve_route(pid) {
+                    Ok(route) if route.key().directory_generation() == generation => route,
+                    _ => return Some(request),
+                };
+                let home = match route.state() {
+                    dreamvm_process::ResolvedPidRouteState::Active { home }
+                    | dreamvm_process::ResolvedPidRouteState::PendingSpawn { home } => home,
+                    dreamvm_process::ResolvedPidRouteState::Moving { .. } => {
+                        self.retained_spawn_child_request = Some(request);
+                        return None;
+                    }
+                    _ => return Some(request),
+                };
+                if home == self.residents.home() {
+                    if self.contains_resident(pid) {
+                        return Some(request);
+                    }
+                    self.retained_spawn_child_request = Some(request);
+                    return None;
+                }
+                let Some(route) = self
+                    .beam_birth_routes
+                    .as_ref()
+                    .and_then(|routes| routes.get(home))
+                else {
+                    self.retained_spawn_child_request = Some(request);
+                    return None;
+                };
+                match route.sender.send(request) {
+                    Ok(()) => route.wake.notify_one(),
+                    Err(error) => {
+                        self.retained_spawn_child_request = Some(error.into_request());
+                        return None;
+                    }
+                }
+            }
+        }
     }
+
 
     /// Consume one exact owner-claimed startup close on the native scheduler.
     /// The selected terminal retains the ticket until the resident seat is
