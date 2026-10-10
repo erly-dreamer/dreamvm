@@ -639,6 +639,7 @@ pub(super) mod observation {
     #[derive(Clone, Copy, Debug)]
     pub(in crate::native_code_service) struct Counts {
         pub calls: u64,
+        pub term_calls: u64,
         pub resumes: u64,
         pub scoped_resumes: u64,
         pub exits: [u64; 5],
@@ -647,24 +648,53 @@ pub(super) mod observation {
     struct Watch {
         source: Option<RawBeamSha256>,
         capacity: usize,
+        term_head: Option<(usize, u32)>,
         counts: Counts,
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,counts:Counts{calls:0,resumes:0,scoped_resumes:0,exits:[0;5]}
+            source:None,capacity:256,term_head:None,counts:Counts{calls:0,term_calls:0,resumes:0,scoped_resumes:0,exits:[0;5]}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
         WATCH.set(Watch {
             source: Some(source),
             capacity,
+            term_head: None,
             counts: Counts {
                 calls: 0,
+                term_calls: 0,
                 resumes: 0,
                 scoped_resumes: 0,
                 exits: [0; 5],
             },
         });
+    }
+    pub(in crate::native_code_service) fn begin_term(
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) {
+        begin(source, 256);
+        let mut watch = WATCH.get();
+        watch.term_head = Some((entry_ip, arity));
+        WATCH.set(watch);
+    }
+    pub(super) fn record_term(
+        source: BeamSourceIdentity,
+        entry_ip: usize,
+        arity: u32,
+        resumed: bool,
+        status: u32,
+    ) {
+        record(source, resumed, status);
+        let mut watch = WATCH.get();
+        if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
+            && watch.term_head == Some((entry_ip, arity))
+        {
+            watch.counts.term_calls += 1;
+            WATCH.set(watch);
+        }
     }
     pub(in crate::native_code_service) fn snapshot() -> Counts {
         WATCH.get().counts

@@ -3249,8 +3249,28 @@ mod tests {
             let (construction, provider) =
                 execution_word_invocation::build_selected((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
-            let waiter =
-                pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+            let head = module
+                .functions
+                .iter()
+                .find(|head| {
+                    head.arity == 2
+                        && module
+                            .atom_image
+                            .get(head.name)
+                            .is_some_and(|name| name.as_str() == "term_control")
+                })
+                .expect("original term-control head");
+            let entry_ip = *module
+                .label_offsets
+                .get(&head.entry)
+                .expect("original head entry");
+            let waiter = pending(service.request_term_head(
+                &module,
+                entry_ip,
+                head.arity,
+                &bifs,
+                declaration(plan.limits()),
+            ));
             assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
             drop(waiter);
             drop(service);
@@ -3277,7 +3297,7 @@ mod tests {
             let pid = scheduler
                 .try_spawn_activated_boot_driver(activated, entry)
                 .expect("ordinary boot entry");
-            execution_word_invocation::observation::begin(source, 256);
+            execution_word_invocation::observation::begin_term(source, entry_ip, 2);
             let mut finished = false;
             for _ in 0..10000 {
                 match scheduler.run_one() {
@@ -3322,7 +3342,7 @@ mod tests {
             assert!(finished, "original scheduler step bound");
             let counts = execution_word_invocation::observation::snapshot();
             assert!(
-                counts.calls > 0,
+                counts.term_calls > 0,
                 "actual generated term invocation: {counts:?}"
             );
         }
