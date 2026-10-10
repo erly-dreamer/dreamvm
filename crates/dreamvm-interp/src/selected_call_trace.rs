@@ -8,7 +8,8 @@ mod literal;
 #[path = "selected_call_trace_expression.rs"]
 mod expression;
 pub(super) use expression::{
-    Context as ExpressionContext, OwnedBuild as ExpressionBuild, Primitive as ExpressionPrimitive,
+    Context as ExpressionContext, OwnedBuild as ExpressionBuild,
+    OwnedBuildTransfer as ExpressionBuildTransfer, Primitive as ExpressionPrimitive,
 };
 
 use dreamvm_ets::{
@@ -118,6 +119,41 @@ enum LiteralSource {
     Ready(OwnedTerm),
 }
 
+#[allow(clippy::large_enum_variant)]
+enum LiteralSourceTransfer {
+    Building(Option<literal::LiteralBuildTransfer>),
+    Prepared(Option<dreamvm_term::PreparedTermBuildPlanTransfer>),
+    Ready(OwnedTerm),
+}
+
+impl LiteralSource {
+    fn into_transfer(self) -> LiteralSourceTransfer {
+        match self {
+            Self::Building(build) => {
+                LiteralSourceTransfer::Building(build.map(literal::LiteralBuild::into_transfer))
+            }
+            Self::Prepared(plan) => LiteralSourceTransfer::Prepared(
+                plan.map(dreamvm_term::PreparedTermBuildPlan::into_transfer),
+            ),
+            Self::Ready(source) => LiteralSourceTransfer::Ready(source),
+        }
+    }
+}
+
+impl LiteralSourceTransfer {
+    fn restore(self) -> LiteralSource {
+        match self {
+            Self::Building(build) => {
+                LiteralSource::Building(build.map(literal::LiteralBuildTransfer::restore))
+            }
+            Self::Prepared(plan) => LiteralSource::Prepared(
+                plan.map(dreamvm_term::PreparedTermBuildPlanTransfer::restore),
+            ),
+            Self::Ready(source) => LiteralSource::Ready(source),
+        }
+    }
+}
+
 /// The match evaluator owns the request and all pattern decisions. This host
 /// continuation resolves only its exact source paths and existing term pair.
 pub(super) struct SourceRequest {
@@ -133,6 +169,92 @@ pub(super) struct SourceRequest {
     lookup_done: bool,
     lookup_value: Option<Option<OwnedTerm>>,
 }
+
+/// Inert exact custody of evaluator source paths and completed host work.
+pub(super) struct SourceRequestTransfer {
+    request: Option<SelectedTraceSemanticRequest>,
+    source: Option<OwnedTerm>,
+    left: Option<SourcePath>,
+    right: Option<SourcePath>,
+    expression: Option<expression::ExpressionTransfer>,
+    body_result: Option<OwnedTerm>,
+    pair: Option<OwnedTermExactCompareWorkspace>,
+    literal_node: Option<SelectedTraceProgramNode>,
+    literal_source: Option<LiteralSourceTransfer>,
+    lookup_done: bool,
+    lookup_value: Option<Option<OwnedTerm>>,
+}
+
+impl SourceRequest {
+    pub(super) fn into_transfer(self) -> SourceRequestTransfer {
+        let Self {
+            request,
+            source,
+            left,
+            right,
+            expression,
+            body_result,
+            pair,
+            literal_node,
+            literal_source,
+            lookup_done,
+            lookup_value,
+        } = self;
+        let expression = expression.map(expression::Expression::into_transfer);
+        let literal_source = literal_source.map(LiteralSource::into_transfer);
+        SourceRequestTransfer {
+            request,
+            source,
+            left,
+            right,
+            expression,
+            body_result,
+            pair,
+            literal_node,
+            literal_source,
+            lookup_done,
+            lookup_value,
+        }
+    }
+}
+
+impl SourceRequestTransfer {
+    pub(super) fn restore(self) -> SourceRequest {
+        let Self {
+            request,
+            source,
+            left,
+            right,
+            expression,
+            body_result,
+            pair,
+            literal_node,
+            literal_source,
+            lookup_done,
+            lookup_value,
+        } = self;
+        let expression = expression.map(expression::ExpressionTransfer::restore);
+        let literal_source = literal_source.map(LiteralSourceTransfer::restore);
+        SourceRequest {
+            request,
+            source,
+            left,
+            right,
+            expression,
+            body_result,
+            pair,
+            literal_node,
+            literal_source,
+            lookup_done,
+            lookup_value,
+        }
+    }
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<SourceRequestTransfer>();
+};
 
 impl SourceRequest {
     pub(super) fn new(

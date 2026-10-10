@@ -2175,3 +2175,791 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 }
+
+use crate::resident_owner_transfer::Custody as _;
+
+pub(crate) struct MatchSpecDiagnosticRenderOwnerFlight {
+    index: usize,
+    list_next: usize,
+    built: Vec<OwnedTerm>,
+    list_tail: OwnedTerm,
+    phase: crate::resident_owner_transfer::Flight<MatchSpecDiagnosticPhase>,
+}
+impl crate::resident_owner_transfer::Custody for MatchSpecDiagnosticRender {
+    type Flight = MatchSpecDiagnosticRenderOwnerFlight;
+    type Forward = (crate::resident_owner_transfer::Forward<MatchSpecDiagnosticPhase>,);
+    type Inverse = (crate::resident_owner_transfer::Inverse<MatchSpecDiagnosticPhase>,);
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (phase__forward, phase__inverse) = self.phase.prepare(scope, lease)?;
+        Ok(((phase__forward,), (phase__inverse,)))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let phase__storage =
+            <MatchSpecDiagnosticPhase as crate::resident_owner_transfer::Custody>::prepare_restore(
+                &source.phase,
+                scope,
+                lease,
+            )?;
+        Ok((phase__storage,))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <MatchSpecDiagnosticPhase as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.phase,
+            scope,
+            lease,
+        )?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (phase__storage,) = storage;
+        let MatchSpecDiagnosticRender {
+            index,
+            list_next,
+            built,
+            list_tail,
+            phase,
+        } = self;
+        MatchSpecDiagnosticRenderOwnerFlight {
+            index,
+            list_next,
+            built,
+            list_tail,
+            phase: phase.withdraw(phase__storage),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (phase__storage,) = storage;
+        let MatchSpecDiagnosticRenderOwnerFlight {
+            index,
+            list_next,
+            built,
+            list_tail,
+            phase,
+        } = source;
+        MatchSpecDiagnosticRender {
+            index,
+            list_next,
+            built,
+            list_tail,
+            phase: <MatchSpecDiagnosticPhase as crate::resident_owner_transfer::Custody>::restore(
+                phase,
+                phase__storage,
+            ),
+        }
+    }
+}
+
+pub(crate) struct SelectedMatchSpecHolderOwnerFlight {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    dispatch: ModuleInfoDispatchSite,
+    owner: ExecutionModuleDispatchBorrow,
+    dialect: SelectedMatchSpecLintDialect,
+    stage: crate::resident_owner_transfer::Flight<SelectedMatchSpecStage>,
+}
+impl crate::resident_owner_transfer::Custody for SelectedMatchSpecHolder {
+    type Flight = SelectedMatchSpecHolderOwnerFlight;
+    type Forward = (crate::resident_owner_transfer::Forward<SelectedMatchSpecStage>,);
+    type Inverse = (crate::resident_owner_transfer::Inverse<SelectedMatchSpecStage>,);
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (stage__forward, stage__inverse) = self.stage.prepare(scope, lease)?;
+        Ok(((stage__forward,), (stage__inverse,)))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let stage__storage =
+            <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::prepare_restore(
+                &source.stage,
+                scope,
+                lease,
+            )?;
+        Ok((stage__storage,))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.stage,
+            scope,
+            lease,
+        )?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (stage__storage,) = storage;
+        let SelectedMatchSpecHolder {
+            generation,
+            resume_ip,
+            dispatch,
+            owner,
+            dialect,
+            stage,
+        } = self;
+        SelectedMatchSpecHolderOwnerFlight {
+            generation,
+            resume_ip,
+            dispatch,
+            owner,
+            dialect,
+            stage: stage.withdraw(stage__storage),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (stage__storage,) = storage;
+        let SelectedMatchSpecHolderOwnerFlight {
+            generation,
+            resume_ip,
+            dispatch,
+            owner,
+            dialect,
+            stage,
+        } = source;
+        SelectedMatchSpecHolder {
+            generation,
+            resume_ip,
+            dispatch,
+            owner,
+            dialect,
+            stage: <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::restore(
+                stage,
+                stage__storage,
+            ),
+        }
+    }
+}
+
+pub(crate) struct SelectedMatchSpecOwnerOwnerFlight(
+    crate::resident_owner_transfer::Flight<Box<[SelectedMatchSpecHolder; 1]>>,
+);
+impl crate::resident_owner_transfer::Custody for SelectedMatchSpecOwner {
+    type Flight = SelectedMatchSpecOwnerOwnerFlight;
+    type Forward = (crate::resident_owner_transfer::Forward<Box<[SelectedMatchSpecHolder; 1]>>,);
+    type Inverse = (crate::resident_owner_transfer::Inverse<Box<[SelectedMatchSpecHolder; 1]>>,);
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
+        Ok(((f0__forward,), (f0__inverse,)))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let f0__storage = <Box<[SelectedMatchSpecHolder; 1]> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.0, scope, lease)?;
+        Ok((f0__storage,))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Box<[SelectedMatchSpecHolder; 1]> as crate::resident_owner_transfer::Custody>::validate_restore(&source.0, scope, lease)?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (f0__storage,) = storage;
+        let SelectedMatchSpecOwner(f0) = self;
+        SelectedMatchSpecOwnerOwnerFlight(f0.withdraw(f0__storage))
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (f0__storage,) = storage;
+        let SelectedMatchSpecOwnerOwnerFlight(f0) = source;
+        SelectedMatchSpecOwner(
+            <Box<[SelectedMatchSpecHolder; 1]> as crate::resident_owner_transfer::Custody>::restore(
+                f0,
+                f0__storage,
+            ),
+        )
+    }
+}
+
+pub(crate) enum MatchSpecDiagnosticPhaseOwnerFlight {
+    Next,
+    Scanning(SelectedMatchSpecDiagnosticNodeCursor),
+    Source(dreamvm_term::OwnedTermNodeSource),
+    SourceWord(ProcessWord),
+    Printing,
+    PrintedTerm(dreamvm_bif_erlang::MatchSpecDiagnosticBytes),
+    MessageBytes(dreamvm_bif_erlang::MatchSpecDiagnosticBytes),
+    Building {
+        owned: Option<Vec<OwnedTerm>>,
+        plan: crate::resident_owner_transfer::Flight<Option<PreparedTermBuildPlan>>,
+    },
+    List {
+        owned: Option<Vec<OwnedTerm>>,
+        plan: crate::resident_owner_transfer::Flight<Option<PreparedTermBuildPlan>>,
+    },
+    Final {
+        owned: Option<Vec<OwnedTerm>>,
+        plan: crate::resident_owner_transfer::Flight<Option<PreparedTermBuildPlan>>,
+    },
+    Installed,
+}
+pub(crate) enum MatchSpecDiagnosticPhaseOwnerForwardStorage {
+    Next {},
+    Scanning {},
+    Source {},
+    SourceWord {},
+    Printing {},
+    PrintedTerm {},
+    MessageBytes {},
+    Building {
+        plan: crate::resident_owner_transfer::Forward<Option<PreparedTermBuildPlan>>,
+    },
+    List {
+        plan: crate::resident_owner_transfer::Forward<Option<PreparedTermBuildPlan>>,
+    },
+    Final {
+        plan: crate::resident_owner_transfer::Forward<Option<PreparedTermBuildPlan>>,
+    },
+    Installed {},
+}
+pub(crate) enum MatchSpecDiagnosticPhaseOwnerInverseStorage {
+    Next {},
+    Scanning {},
+    Source {},
+    SourceWord {},
+    Printing {},
+    PrintedTerm {},
+    MessageBytes {},
+    Building {
+        plan: crate::resident_owner_transfer::Inverse<Option<PreparedTermBuildPlan>>,
+    },
+    List {
+        plan: crate::resident_owner_transfer::Inverse<Option<PreparedTermBuildPlan>>,
+    },
+    Final {
+        plan: crate::resident_owner_transfer::Inverse<Option<PreparedTermBuildPlan>>,
+    },
+    Installed {},
+}
+impl crate::resident_owner_transfer::Custody for MatchSpecDiagnosticPhase {
+    type Flight = MatchSpecDiagnosticPhaseOwnerFlight;
+    type Forward = MatchSpecDiagnosticPhaseOwnerForwardStorage;
+    type Inverse = MatchSpecDiagnosticPhaseOwnerInverseStorage;
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        match self {
+            MatchSpecDiagnosticPhase::Next => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Next {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::Next {},
+            )),
+            MatchSpecDiagnosticPhase::Scanning(_) => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Scanning {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::Scanning {},
+            )),
+            MatchSpecDiagnosticPhase::Source(_) => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Source {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::Source {},
+            )),
+            MatchSpecDiagnosticPhase::SourceWord(_) => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::SourceWord {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::SourceWord {},
+            )),
+            MatchSpecDiagnosticPhase::Printing => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Printing {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::Printing {},
+            )),
+            MatchSpecDiagnosticPhase::PrintedTerm(_) => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::PrintedTerm {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::PrintedTerm {},
+            )),
+            MatchSpecDiagnosticPhase::MessageBytes(_) => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::MessageBytes {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::MessageBytes {},
+            )),
+            MatchSpecDiagnosticPhase::Building { plan, .. } => {
+                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                Ok((
+                    MatchSpecDiagnosticPhaseOwnerForwardStorage::Building {
+                        plan: plan__forward,
+                    },
+                    MatchSpecDiagnosticPhaseOwnerInverseStorage::Building {
+                        plan: plan__inverse,
+                    },
+                ))
+            }
+            MatchSpecDiagnosticPhase::List { plan, .. } => {
+                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                Ok((
+                    MatchSpecDiagnosticPhaseOwnerForwardStorage::List {
+                        plan: plan__forward,
+                    },
+                    MatchSpecDiagnosticPhaseOwnerInverseStorage::List {
+                        plan: plan__inverse,
+                    },
+                ))
+            }
+            MatchSpecDiagnosticPhase::Final { plan, .. } => {
+                let (plan__forward, plan__inverse) = plan.prepare(scope, lease)?;
+                Ok((
+                    MatchSpecDiagnosticPhaseOwnerForwardStorage::Final {
+                        plan: plan__forward,
+                    },
+                    MatchSpecDiagnosticPhaseOwnerInverseStorage::Final {
+                        plan: plan__inverse,
+                    },
+                ))
+            }
+            MatchSpecDiagnosticPhase::Installed => Ok((
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Installed {},
+                MatchSpecDiagnosticPhaseOwnerInverseStorage::Installed {},
+            )),
+        }
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            MatchSpecDiagnosticPhaseOwnerFlight::Next => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::Next {})
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Scanning(_) => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::Scanning {})
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Source(_) => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::Source {})
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::SourceWord(_) => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::SourceWord {})
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Printing => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::Printing {})
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::PrintedTerm(_) => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::PrintedTerm {})
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::MessageBytes(_) => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::MessageBytes {})
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Building { plan, .. } => {
+                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::Building {
+                    plan: plan__storage,
+                })
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::List { plan, .. } => {
+                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::List {
+                    plan: plan__storage,
+                })
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Final { plan, .. } => {
+                let plan__storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::Final {
+                    plan: plan__storage,
+                })
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Installed => {
+                Ok(MatchSpecDiagnosticPhaseOwnerInverseStorage::Installed {})
+            }
+        }
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            MatchSpecDiagnosticPhaseOwnerFlight::Next => Ok(()),
+            MatchSpecDiagnosticPhaseOwnerFlight::Scanning(_) => Ok(()),
+            MatchSpecDiagnosticPhaseOwnerFlight::Source(_) => Ok(()),
+            MatchSpecDiagnosticPhaseOwnerFlight::SourceWord(_) => Ok(()),
+            MatchSpecDiagnosticPhaseOwnerFlight::Printing => Ok(()),
+            MatchSpecDiagnosticPhaseOwnerFlight::PrintedTerm(_) => Ok(()),
+            MatchSpecDiagnosticPhaseOwnerFlight::MessageBytes(_) => Ok(()),
+            MatchSpecDiagnosticPhaseOwnerFlight::Building { plan, .. } => {
+                <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::validate_restore(plan, scope, lease)?;
+                Ok(())
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::List { plan, .. } => {
+                <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::validate_restore(plan, scope, lease)?;
+                Ok(())
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Final { plan, .. } => {
+                <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::validate_restore(plan, scope, lease)?;
+                Ok(())
+            }
+            MatchSpecDiagnosticPhaseOwnerFlight::Installed => Ok(()),
+        }
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        match (self, storage) {
+            (
+                MatchSpecDiagnosticPhase::Next,
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Next {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::Next,
+            (
+                MatchSpecDiagnosticPhase::Scanning(f0),
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Scanning {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::Scanning(f0),
+            (
+                MatchSpecDiagnosticPhase::Source(f0),
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Source {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::Source(f0),
+            (
+                MatchSpecDiagnosticPhase::SourceWord(f0),
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::SourceWord {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::SourceWord(f0),
+            (
+                MatchSpecDiagnosticPhase::Printing,
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Printing {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::Printing,
+            (
+                MatchSpecDiagnosticPhase::PrintedTerm(f0),
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::PrintedTerm {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::PrintedTerm(f0),
+            (
+                MatchSpecDiagnosticPhase::MessageBytes(f0),
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::MessageBytes {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::MessageBytes(f0),
+            (
+                MatchSpecDiagnosticPhase::Building { owned, plan },
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Building {
+                    plan: plan__storage,
+                },
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::Building {
+                owned,
+                plan: plan.withdraw(plan__storage),
+            },
+            (
+                MatchSpecDiagnosticPhase::List { owned, plan },
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::List {
+                    plan: plan__storage,
+                },
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::List {
+                owned,
+                plan: plan.withdraw(plan__storage),
+            },
+            (
+                MatchSpecDiagnosticPhase::Final { owned, plan },
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Final {
+                    plan: plan__storage,
+                },
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::Final {
+                owned,
+                plan: plan.withdraw(plan__storage),
+            },
+            (
+                MatchSpecDiagnosticPhase::Installed,
+                MatchSpecDiagnosticPhaseOwnerForwardStorage::Installed {},
+            ) => MatchSpecDiagnosticPhaseOwnerFlight::Installed,
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        match (source, storage) {
+            (MatchSpecDiagnosticPhaseOwnerFlight::Next, MatchSpecDiagnosticPhaseOwnerInverseStorage::Next {  }) => {
+                MatchSpecDiagnosticPhase::Next
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::Scanning(f0), MatchSpecDiagnosticPhaseOwnerInverseStorage::Scanning {  }) => {
+                MatchSpecDiagnosticPhase::Scanning(f0)
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::Source(f0), MatchSpecDiagnosticPhaseOwnerInverseStorage::Source {  }) => {
+                MatchSpecDiagnosticPhase::Source(f0)
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::SourceWord(f0), MatchSpecDiagnosticPhaseOwnerInverseStorage::SourceWord {  }) => {
+                MatchSpecDiagnosticPhase::SourceWord(f0)
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::Printing, MatchSpecDiagnosticPhaseOwnerInverseStorage::Printing {  }) => {
+                MatchSpecDiagnosticPhase::Printing
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::PrintedTerm(f0), MatchSpecDiagnosticPhaseOwnerInverseStorage::PrintedTerm {  }) => {
+                MatchSpecDiagnosticPhase::PrintedTerm(f0)
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::MessageBytes(f0), MatchSpecDiagnosticPhaseOwnerInverseStorage::MessageBytes {  }) => {
+                MatchSpecDiagnosticPhase::MessageBytes(f0)
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::Building { owned, plan }, MatchSpecDiagnosticPhaseOwnerInverseStorage::Building { plan: plan__storage }) => {
+                MatchSpecDiagnosticPhase::Building { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::List { owned, plan }, MatchSpecDiagnosticPhaseOwnerInverseStorage::List { plan: plan__storage }) => {
+                MatchSpecDiagnosticPhase::List { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::Final { owned, plan }, MatchSpecDiagnosticPhaseOwnerInverseStorage::Final { plan: plan__storage }) => {
+                MatchSpecDiagnosticPhase::Final { owned, plan: <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(plan, plan__storage) }
+            }
+            (MatchSpecDiagnosticPhaseOwnerFlight::Installed, MatchSpecDiagnosticPhaseOwnerInverseStorage::Installed {  }) => {
+                MatchSpecDiagnosticPhase::Installed
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+}
+
+pub(crate) enum SelectedMatchSpecStageOwnerFlight {
+    AwaitingDetach,
+    Detaching(
+        crate::resident_owner_transfer::Flight<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    ),
+    Evaluating {
+        against: OwnedTerm,
+        workspace: SelectedMatchSpecTestWorkspace,
+        semantic:
+            crate::resident_owner_transfer::Flight<Option<selected_call_trace::SourceRequest>>,
+        primitive: crate::resident_owner_transfer::Flight<Option<SelectedCallTracePrimitive>>,
+        source_cache: selected_call_trace::SourceCache,
+        result: Option<OwnedTerm>,
+    },
+    Terminal {
+        outcome: Option<SelectedTraceBodyOutcome>,
+        report: SelectedMatchSpecLintReport,
+        result: Option<OwnedTerm>,
+        render: crate::resident_owner_transfer::Flight<MatchSpecDiagnosticRender>,
+    },
+}
+pub(crate) enum SelectedMatchSpecStageOwnerForwardStorage {
+    AwaitingDetach {},
+    Detaching {
+        f0: crate::resident_owner_transfer::Forward<
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        >,
+    },
+    Evaluating {
+        semantic:
+            crate::resident_owner_transfer::Forward<Option<selected_call_trace::SourceRequest>>,
+        primitive: crate::resident_owner_transfer::Forward<Option<SelectedCallTracePrimitive>>,
+    },
+    Terminal {
+        render: crate::resident_owner_transfer::Forward<MatchSpecDiagnosticRender>,
+    },
+}
+pub(crate) enum SelectedMatchSpecStageOwnerInverseStorage {
+    AwaitingDetach {},
+    Detaching {
+        f0: crate::resident_owner_transfer::Inverse<
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        >,
+    },
+    Evaluating {
+        semantic:
+            crate::resident_owner_transfer::Inverse<Option<selected_call_trace::SourceRequest>>,
+        primitive: crate::resident_owner_transfer::Inverse<Option<SelectedCallTracePrimitive>>,
+    },
+    Terminal {
+        render: crate::resident_owner_transfer::Inverse<MatchSpecDiagnosticRender>,
+    },
+}
+impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
+    type Flight = SelectedMatchSpecStageOwnerFlight;
+    type Forward = SelectedMatchSpecStageOwnerForwardStorage;
+    type Inverse = SelectedMatchSpecStageOwnerInverseStorage;
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        match self {
+            SelectedMatchSpecStage::AwaitingDetach => Ok((
+                SelectedMatchSpecStageOwnerForwardStorage::AwaitingDetach {},
+                SelectedMatchSpecStageOwnerInverseStorage::AwaitingDetach {},
+            )),
+            SelectedMatchSpecStage::Detaching(f0) => {
+                let (f0__forward, f0__inverse) = f0.prepare(scope, lease)?;
+                Ok((
+                    SelectedMatchSpecStageOwnerForwardStorage::Detaching { f0: f0__forward },
+                    SelectedMatchSpecStageOwnerInverseStorage::Detaching { f0: f0__inverse },
+                ))
+            }
+            SelectedMatchSpecStage::Evaluating {
+                semantic,
+                primitive,
+                ..
+            } => {
+                let (semantic__forward, semantic__inverse) = semantic.prepare(scope, lease)?;
+                let (primitive__forward, primitive__inverse) = primitive.prepare(scope, lease)?;
+                Ok((
+                    SelectedMatchSpecStageOwnerForwardStorage::Evaluating {
+                        semantic: semantic__forward,
+                        primitive: primitive__forward,
+                    },
+                    SelectedMatchSpecStageOwnerInverseStorage::Evaluating {
+                        semantic: semantic__inverse,
+                        primitive: primitive__inverse,
+                    },
+                ))
+            }
+            SelectedMatchSpecStage::Terminal { render, .. } => {
+                let (render__forward, render__inverse) = render.prepare(scope, lease)?;
+                Ok((
+                    SelectedMatchSpecStageOwnerForwardStorage::Terminal {
+                        render: render__forward,
+                    },
+                    SelectedMatchSpecStageOwnerInverseStorage::Terminal {
+                        render: render__inverse,
+                    },
+                ))
+            }
+        }
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            SelectedMatchSpecStageOwnerFlight::AwaitingDetach => {
+                Ok(SelectedMatchSpecStageOwnerInverseStorage::AwaitingDetach {})
+            }
+            SelectedMatchSpecStageOwnerFlight::Detaching(f0) => {
+                let f0__storage = <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(SelectedMatchSpecStageOwnerInverseStorage::Detaching { f0: f0__storage })
+            }
+            SelectedMatchSpecStageOwnerFlight::Evaluating {
+                semantic,
+                primitive,
+                ..
+            } => {
+                let semantic__storage = <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::prepare_restore(semantic, scope, lease)?;
+                let primitive__storage = <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::prepare_restore(primitive, scope, lease)?;
+                Ok(SelectedMatchSpecStageOwnerInverseStorage::Evaluating {
+                    semantic: semantic__storage,
+                    primitive: primitive__storage,
+                })
+            }
+            SelectedMatchSpecStageOwnerFlight::Terminal { render, .. } => {
+                let render__storage = <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::prepare_restore(render, scope, lease)?;
+                Ok(SelectedMatchSpecStageOwnerInverseStorage::Terminal {
+                    render: render__storage,
+                })
+            }
+        }
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            SelectedMatchSpecStageOwnerFlight::AwaitingDetach => Ok(()),
+            SelectedMatchSpecStageOwnerFlight::Detaching(f0) => {
+                <dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::validate_restore(f0, scope, lease)?;
+                Ok(())
+            }
+            SelectedMatchSpecStageOwnerFlight::Evaluating {
+                semantic,
+                primitive,
+                ..
+            } => {
+                <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::validate_restore(semantic, scope, lease)?;
+                <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::validate_restore(primitive, scope, lease)?;
+                Ok(())
+            }
+            SelectedMatchSpecStageOwnerFlight::Terminal { render, .. } => {
+                <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::validate_restore(render, scope, lease)?;
+                Ok(())
+            }
+        }
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        match (self, storage) {
+            (
+                SelectedMatchSpecStage::AwaitingDetach,
+                SelectedMatchSpecStageOwnerForwardStorage::AwaitingDetach {},
+            ) => SelectedMatchSpecStageOwnerFlight::AwaitingDetach,
+            (
+                SelectedMatchSpecStage::Detaching(f0),
+                SelectedMatchSpecStageOwnerForwardStorage::Detaching { f0: f0__storage },
+            ) => SelectedMatchSpecStageOwnerFlight::Detaching(f0.withdraw(f0__storage)),
+            (
+                SelectedMatchSpecStage::Evaluating {
+                    against,
+                    workspace,
+                    semantic,
+                    primitive,
+                    source_cache,
+                    result,
+                },
+                SelectedMatchSpecStageOwnerForwardStorage::Evaluating {
+                    semantic: semantic__storage,
+                    primitive: primitive__storage,
+                },
+            ) => SelectedMatchSpecStageOwnerFlight::Evaluating {
+                against,
+                workspace,
+                semantic: semantic.withdraw(semantic__storage),
+                primitive: primitive.withdraw(primitive__storage),
+                source_cache,
+                result,
+            },
+            (
+                SelectedMatchSpecStage::Terminal {
+                    outcome,
+                    report,
+                    result,
+                    render,
+                },
+                SelectedMatchSpecStageOwnerForwardStorage::Terminal {
+                    render: render__storage,
+                },
+            ) => SelectedMatchSpecStageOwnerFlight::Terminal {
+                outcome,
+                report,
+                result,
+                render: render.withdraw(render__storage),
+            },
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        match (source, storage) {
+            (SelectedMatchSpecStageOwnerFlight::AwaitingDetach, SelectedMatchSpecStageOwnerInverseStorage::AwaitingDetach {  }) => {
+                SelectedMatchSpecStage::AwaitingDetach
+            }
+            (SelectedMatchSpecStageOwnerFlight::Detaching(f0), SelectedMatchSpecStageOwnerInverseStorage::Detaching { f0: f0__storage }) => {
+                SelectedMatchSpecStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0__storage))
+            }
+            (SelectedMatchSpecStageOwnerFlight::Evaluating { against, workspace, semantic, primitive, source_cache, result }, SelectedMatchSpecStageOwnerInverseStorage::Evaluating { semantic: semantic__storage, primitive: primitive__storage }) => {
+                SelectedMatchSpecStage::Evaluating { against, workspace, semantic: <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::restore(semantic, semantic__storage), primitive: <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::restore(primitive, primitive__storage), source_cache, result }
+            }
+            (SelectedMatchSpecStageOwnerFlight::Terminal { outcome, report, result, render }, SelectedMatchSpecStageOwnerInverseStorage::Terminal { render: render__storage }) => {
+                SelectedMatchSpecStage::Terminal { outcome, report, result, render: <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::restore(render, render__storage) }
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+}

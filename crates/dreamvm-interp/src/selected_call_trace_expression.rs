@@ -63,9 +63,117 @@ enum Leaf {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
+enum LeafTransfer {
+    Literal {
+        node: dreamvm_ets::SelectedTraceProgramNode,
+        build: literal::LiteralBuildTransfer,
+    },
+    Projection(Projection),
+    Compound {
+        session: dreamvm_term::SelectedTermBuildSessionTransfer,
+        opcode: Op,
+        sources: Vec<OwnedTerm>,
+        next: usize,
+        closed: bool,
+        tail: bool,
+        map_keys: Vec<dreamvm_ets::SelectedTraceProgramNode>,
+        key_build: Option<literal::LiteralBuildTransfer>,
+        key_ready: bool,
+    },
+}
+
+impl Leaf {
+    fn into_transfer(self) -> LeafTransfer {
+        match self {
+            Self::Literal { node, build } => LeafTransfer::Literal {
+                node,
+                build: build.into_transfer(),
+            },
+            Self::Projection(projection) => LeafTransfer::Projection(projection),
+            Self::Compound {
+                session,
+                opcode,
+                sources,
+                next,
+                closed,
+                tail,
+                map_keys,
+                key_build,
+                key_ready,
+            } => LeafTransfer::Compound {
+                session: session.into_transfer(),
+                opcode,
+                sources,
+                next,
+                closed,
+                tail,
+                map_keys,
+                key_build: key_build.map(literal::LiteralBuild::into_transfer),
+                key_ready,
+            },
+        }
+    }
+}
+
+impl LeafTransfer {
+    fn restore(self) -> Leaf {
+        match self {
+            Self::Literal { node, build } => Leaf::Literal {
+                node,
+                build: build.restore(),
+            },
+            Self::Projection(projection) => Leaf::Projection(projection),
+            Self::Compound {
+                session,
+                opcode,
+                sources,
+                next,
+                closed,
+                tail,
+                map_keys,
+                key_build,
+                key_ready,
+            } => Leaf::Compound {
+                session: session.restore(),
+                opcode,
+                sources,
+                next,
+                closed,
+                tail,
+                map_keys,
+                key_build: key_build.map(literal::LiteralBuildTransfer::restore),
+                key_ready,
+            },
+        }
+    }
+}
+
 pub(crate) struct OwnedBuild {
     pub sources: Vec<OwnedTerm>,
     pub plan: PreparedTermBuildPlan,
+}
+
+/// Inert exact custody of source-free expression progress.
+pub(crate) struct OwnedBuildTransfer {
+    pub sources: Vec<OwnedTerm>,
+    pub plan: dreamvm_term::PreparedTermBuildPlanTransfer,
+}
+
+impl OwnedBuild {
+    pub(crate) fn into_transfer(self) -> OwnedBuildTransfer {
+        let Self { sources, plan } = self;
+        let plan = plan.into_transfer();
+        OwnedBuildTransfer { sources, plan }
+    }
+}
+
+impl OwnedBuildTransfer {
+    pub(crate) fn restore(self) -> OwnedBuild {
+        let Self { sources, plan } = self;
+        let plan = plan.restore();
+        OwnedBuild { sources, plan }
+    }
 }
 
 pub(crate) struct Primitive {
@@ -104,6 +212,102 @@ pub(super) struct Expression {
     message: Option<OwnedTerm>,
     return_trace: bool,
     exception_trace: bool,
+}
+
+/// Inert exact custody of source-free expression progress.
+pub(super) struct ExpressionTransfer {
+    body: bool,
+    next: Option<Recipe>,
+    frames: Vec<Frame>,
+    returned: Option<OwnedTerm>,
+    leaf: Option<LeafTransfer>,
+    build: Option<OwnedBuildTransfer>,
+    build_taken: bool,
+    virtual_projection: Option<SourcePath>,
+    primitive: Option<Primitive>,
+    primitive_taken: bool,
+    failed_guard: bool,
+    message: Option<OwnedTerm>,
+    return_trace: bool,
+    exception_trace: bool,
+}
+
+impl Expression {
+    pub(super) fn into_transfer(self) -> ExpressionTransfer {
+        let Self {
+            body,
+            next,
+            frames,
+            returned,
+            leaf,
+            build,
+            build_taken,
+            virtual_projection,
+            primitive,
+            primitive_taken,
+            failed_guard,
+            message,
+            return_trace,
+            exception_trace,
+        } = self;
+        let leaf = leaf.map(Leaf::into_transfer);
+        let build = build.map(OwnedBuild::into_transfer);
+        ExpressionTransfer {
+            body,
+            next,
+            frames,
+            returned,
+            leaf,
+            build,
+            build_taken,
+            virtual_projection,
+            primitive,
+            primitive_taken,
+            failed_guard,
+            message,
+            return_trace,
+            exception_trace,
+        }
+    }
+}
+
+impl ExpressionTransfer {
+    pub(super) fn restore(self) -> Expression {
+        let Self {
+            body,
+            next,
+            frames,
+            returned,
+            leaf,
+            build,
+            build_taken,
+            virtual_projection,
+            primitive,
+            primitive_taken,
+            failed_guard,
+            message,
+            return_trace,
+            exception_trace,
+        } = self;
+        let leaf = leaf.map(LeafTransfer::restore);
+        let build = build.map(OwnedBuildTransfer::restore);
+        Expression {
+            body,
+            next,
+            frames,
+            returned,
+            leaf,
+            build,
+            build_taken,
+            virtual_projection,
+            primitive,
+            primitive_taken,
+            failed_guard,
+            message,
+            return_trace,
+            exception_trace,
+        }
+    }
 }
 
 impl Expression {

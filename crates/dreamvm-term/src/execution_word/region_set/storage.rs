@@ -4576,6 +4576,188 @@ pub struct PreparedLexicalSemanticWorkspace {
     get_map_elements: Option<PreparedGetMapElementsSelectionState>,
 }
 
+/// Allocation-only scratch for complete interpreter custody conversion.
+/// This buffer grants no projection, publication or owner identity authority.
+#[doc(hidden)]
+#[must_use = "prepared custody storage must convert its unchanged source or retire"]
+pub struct PreparedLexicalSemanticWorkspaceOwnerTransferStorage(
+    Vec<PreparedGetMapElementsValueTransfer>,
+);
+
+impl PreparedLexicalSemanticWorkspace {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedLexicalSemanticWorkspaceOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.transfer_storage(owner, lease)
+            .map(PreparedLexicalSemanticWorkspaceOwnerTransferStorage)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: PreparedLexicalSemanticWorkspaceOwnerTransferStorage,
+    ) -> PreparedLexicalSemanticWorkspaceTransfer {
+        assert!(
+            storage.0.capacity() >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
+        );
+        self.into_prepared_transfer(storage.0)
+    }
+}
+
+/// Allocation-only scratch for complete interpreter custody conversion.
+/// This buffer grants no projection, publication or owner identity authority.
+#[doc(hidden)]
+#[must_use = "prepared custody storage must convert its unchanged source or retire"]
+pub struct PreparedLexicalSemanticWorkspaceOwnerRestoreStorage(
+    Vec<PreparedGetMapElementsValueSelection>,
+);
+
+impl PreparedLexicalSemanticWorkspaceTransfer {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.transfer_storage(owner, lease)
+            .map(PreparedLexicalSemanticWorkspaceOwnerRestoreStorage)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
+    ) -> PreparedLexicalSemanticWorkspace {
+        assert!(
+            storage.0.capacity() >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
+        );
+        self.into_prepared_transfer(storage.0)
+    }
+}
+
+/// Allocation-only scratch for complete interpreter custody conversion.
+/// This buffer grants no projection, publication or owner identity authority.
+#[doc(hidden)]
+#[must_use = "prepared custody storage must convert its unchanged source or retire"]
+pub struct PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage(
+    CandidateSemanticTransferScratch<
+        PreparedGetMapElementsValueTransfer,
+        PreparedMapUpdateHybridScheduleTransfer,
+    >,
+);
+
+impl PreparedMapUpdateCandidateSemanticWorkspace {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.transfer_storage(owner, lease)
+            .map(PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+    ) -> PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
+        assert_eq!(
+            storage.0.hybrid_semantics.len(),
+            self.hybrid_schedules.len()
+        );
+        assert!(storage.0.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
+        self.into_prepared_transfer(storage.0)
+    }
+}
+
+/// Allocation-only scratch for complete interpreter custody conversion.
+/// This buffer grants no projection, publication or owner identity authority.
+#[doc(hidden)]
+#[must_use = "prepared custody storage must convert its unchanged source or retire"]
+pub struct PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage(
+    CandidateSemanticTransferScratch<
+        PreparedGetMapElementsValueSelection,
+        PreparedMapUpdateHybridSchedule,
+    >,
+);
+
+impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.transfer_storage(owner, lease)
+            .map(PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+    ) -> PreparedMapUpdateCandidateSemanticWorkspace {
+        assert_eq!(
+            storage.0.hybrid_semantics.len(),
+            self.hybrid_schedules.len()
+        );
+        assert!(storage.0.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
+        self.into_prepared_transfer(storage.0)
+    }
+}
+
 /// Inert custody of exact lexical semantic progress and selected value pins.
 /// Moving this carrier grants no root projection or destination authority.
 /// Rejoining checks the original owner publication before recovering pins.
@@ -4681,41 +4863,63 @@ impl PreparedLexicalSemanticWorkspace {
         lease: &SchedulerTermLease,
     ) -> Result<Vec<PreparedGetMapElementsValueTransfer>, RegionSetSemanticWorkspaceTransferRejection>
     {
-        let mut transferred_values = Vec::new();
-        let preparation = (|| {
-            validate_semantic_transfer_identity(
-                owner,
-                lease,
-                self.operation.as_ref().map(|operation| &operation.identity),
-            )?;
-            let selection = self.get_map_elements.as_ref();
-            validate_semantic_transfer_identity(
-                owner,
-                lease,
-                selection.and_then(|s| s.identity.as_ref()),
-            )?;
-            if let Some(selection) = selection {
-                transferred_values
-                    .try_reserve_exact(selection.values.capacity())
-                    .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-                for value in &selection.values {
-                    if let PreparedGetMapElementsValueSelection::Resident(pin) = value {
-                        owner
-                            .validate_pin_transfer(lease, pin)
-                            .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-                    }
+        self.transfer_storage_for(owner, lease)
+    }
+
+    fn transfer_storage_for<V>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(
+                self.get_map_elements
+                    .as_ref()
+                    .map_or(0, |s| s.values.capacity()),
+            )
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        Ok(values)
+    }
+
+    fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            self.operation.as_ref().map(|operation| &operation.identity),
+        )?;
+        let selection = self.get_map_elements.as_ref();
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            selection.and_then(|s| s.identity.as_ref()),
+        )?;
+        if let Some(selection) = selection {
+            for value in &selection.values {
+                if let PreparedGetMapElementsValueSelection::Resident(pin) = value {
+                    owner
+                        .validate_pin_transfer(lease, pin)
+                        .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
                 }
             }
-            Ok(())
-        })();
-        preparation?;
-        Ok(transferred_values)
+        }
+        Ok(())
     }
 
     fn into_prepared_transfer(
         self,
         mut transferred_values: Vec<PreparedGetMapElementsValueTransfer>,
     ) -> PreparedLexicalSemanticWorkspaceTransfer {
+        assert!(transferred_values.is_empty());
+        assert!(
+            transferred_values.capacity()
+                >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
+        );
         let Self {
             instruction_barrier,
             operand_sequence,
@@ -4812,47 +5016,68 @@ impl PreparedLexicalSemanticWorkspaceTransfer {
         Vec<PreparedGetMapElementsValueSelection>,
         RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let mut restored_values = Vec::new();
-        let preparation = (|| {
-            validate_semantic_transfer_identity(
-                owner,
-                lease,
-                self.operation.as_ref().map(|operation| &operation.identity),
-            )?;
-            let selection = self.get_map_elements.as_ref();
-            validate_semantic_transfer_identity(
-                owner,
-                lease,
-                selection.and_then(|s| s.identity.as_ref()),
-            )?;
-            if let Some(selection) = selection {
-                restored_values
-                    .try_reserve_exact(selection.values.capacity())
-                    .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-                for value in &selection.values {
-                    if let PreparedGetMapElementsValueTransfer::Resident(transfer) = value {
-                        // This lexical validation pin cannot escape or mint a new receipt.
-                        let pin = RegionSetPinnedTerm {
-                            stamp: transfer.stamp.clone(),
-                            word: transfer.word,
-                            _thread_bound: PhantomData,
-                        };
-                        owner
-                            .validate_pin_transfer(lease, &pin)
-                            .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-                    }
+        self.transfer_storage_for(owner, lease)
+    }
+
+    fn transfer_storage_for<V>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(
+                self.get_map_elements
+                    .as_ref()
+                    .map_or(0, |s| s.values.capacity()),
+            )
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        Ok(values)
+    }
+
+    fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            self.operation.as_ref().map(|operation| &operation.identity),
+        )?;
+        let selection = self.get_map_elements.as_ref();
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            selection.and_then(|s| s.identity.as_ref()),
+        )?;
+        if let Some(selection) = selection {
+            for value in &selection.values {
+                if let PreparedGetMapElementsValueTransfer::Resident(transfer) = value {
+                    let pin = RegionSetPinnedTerm {
+                        stamp: transfer.stamp.clone(),
+                        word: transfer.word,
+                        _thread_bound: PhantomData,
+                    };
+                    owner
+                        .validate_pin_transfer(lease, &pin)
+                        .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
                 }
             }
-            Ok(())
-        })();
-        preparation?;
-        Ok(restored_values)
+        }
+        Ok(())
     }
 
     fn into_prepared_transfer(
         self,
         mut restored_values: Vec<PreparedGetMapElementsValueSelection>,
     ) -> PreparedLexicalSemanticWorkspace {
+        assert!(restored_values.is_empty());
+        assert!(
+            restored_values.capacity()
+                >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
+        );
         let Self {
             instruction_barrier,
             operand_sequence,
@@ -4947,7 +5172,7 @@ struct PreparedGetMapElementsMatchedValue {
 pub struct PreparedGetMapElementsSelectionBatch {
     identity: RegionRootScanIdentity,
     qualification: Arc<()>,
-    values: Box<[PreparedGetMapElementsValueSelection]>,
+    values: Vec<PreparedGetMapElementsValueSelection>,
 }
 
 /// Inert custody of a completed selected-value cohort and its exact receipts.
@@ -4957,7 +5182,7 @@ pub struct PreparedGetMapElementsSelectionBatch {
 pub struct PreparedGetMapElementsSelectionBatchTransfer {
     identity: RegionRootScanIdentity,
     qualification: Arc<()>,
-    values: Box<[PreparedGetMapElementsValueTransfer]>,
+    values: Vec<PreparedGetMapElementsValueTransfer>,
 }
 
 const _: () = {
@@ -4980,52 +5205,11 @@ impl PreparedGetMapElementsSelectionBatch {
         PreparedGetMapElementsSelectionBatchTransfer,
         (RegionSetSemanticWorkspaceTransferRejection, Self),
     > {
-        let mut values: Vec<PreparedGetMapElementsValueTransfer> = Vec::new();
-        let preparation = (|| {
-            validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-            values
-                .try_reserve_exact(self.values.len())
-                .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-            for value in &self.values {
-                if let PreparedGetMapElementsValueSelection::Resident(pin) = value {
-                    owner
-                        .validate_pin_transfer(lease, pin)
-                        .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(rejection) = preparation {
-            return Err((rejection, self));
-        }
-        let Self {
-            identity,
-            qualification,
-            values: original_values,
-        } = self;
-        for value in original_values.into_vec() {
-            values.push(match value {
-                PreparedGetMapElementsValueSelection::Resident(pin) => {
-                    let RegionSetPinnedTerm {
-                        stamp,
-                        word,
-                        _thread_bound: _,
-                    } = pin;
-                    PreparedGetMapElementsValueTransfer::Resident(RegionSetPinnedTermTransfer {
-                        stamp,
-                        word,
-                    })
-                }
-                PreparedGetMapElementsValueSelection::Imported(root) => {
-                    PreparedGetMapElementsValueTransfer::Imported(root)
-                }
-            });
-        }
-        Ok(PreparedGetMapElementsSelectionBatchTransfer {
-            identity,
-            qualification,
-            values: values.into_boxed_slice(),
-        })
+        let storage = match self.prepare_owner_transfer_storage(owner, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
+        };
+        Ok(self.into_prepared_owner_transfer(storage))
     }
 }
 
@@ -5044,56 +5228,11 @@ impl PreparedGetMapElementsSelectionBatchTransfer {
         PreparedGetMapElementsSelectionBatch,
         (RegionSetSemanticWorkspaceTransferRejection, Self),
     > {
-        let mut values: Vec<PreparedGetMapElementsValueSelection> = Vec::new();
-        let preparation = (|| {
-            validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-            values
-                .try_reserve_exact(self.values.len())
-                .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-            for value in &self.values {
-                if let PreparedGetMapElementsValueTransfer::Resident(pin) = value {
-                    owner
-                        .validate_pin_transfer(
-                            lease,
-                            &RegionSetPinnedTerm {
-                                stamp: pin.stamp.clone(),
-                                word: pin.word,
-                                _thread_bound: PhantomData,
-                            },
-                        )
-                        .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(rejection) = preparation {
-            return Err((rejection, self));
-        }
-        let Self {
-            identity,
-            qualification,
-            values: original_values,
-        } = self;
-        for value in original_values.into_vec() {
-            values.push(match value {
-                PreparedGetMapElementsValueTransfer::Resident(pin) => {
-                    let RegionSetPinnedTermTransfer { stamp, word } = pin;
-                    PreparedGetMapElementsValueSelection::Resident(RegionSetPinnedTerm {
-                        stamp,
-                        word,
-                        _thread_bound: PhantomData,
-                    })
-                }
-                PreparedGetMapElementsValueTransfer::Imported(root) => {
-                    PreparedGetMapElementsValueSelection::Imported(root)
-                }
-            });
-        }
-        Ok(PreparedGetMapElementsSelectionBatch {
-            identity,
-            qualification,
-            values: values.into_boxed_slice(),
-        })
+        let storage = match self.prepare_owner_restore_storage(owner, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
+        };
+        Ok(self.into_prepared_owner_restore(storage))
     }
 }
 
@@ -5557,8 +5696,17 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         >,
         RegionSetSemanticWorkspaceTransferRejection,
     > {
+        self.transfer_storage_for(owner, lease)
+    }
+
+    fn transfer_storage_for<V, S>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<CandidateSemanticTransferScratch<V, S>, RegionSetSemanticWorkspaceTransferRejection>
+    {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        let semantic = self.semantic.transfer_storage(owner, lease)?;
+        let semantic = self.semantic.transfer_storage_for(owner, lease)?;
         let mut hybrid_semantics = Vec::new();
         let mut hybrid_schedules = Vec::new();
         hybrid_semantics
@@ -5568,13 +5716,26 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .try_reserve_exact(self.hybrid_schedules.capacity())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         for schedule in &self.hybrid_schedules {
-            hybrid_semantics.push(schedule.order_semantic.transfer_storage(owner, lease)?);
+            hybrid_semantics.push(schedule.order_semantic.transfer_storage_for(owner, lease)?);
         }
         Ok(CandidateSemanticTransferScratch {
             semantic,
             hybrid_semantics,
             hybrid_schedules,
         })
+    }
+
+    fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
+        self.semantic.validate_custody(owner, lease)?;
+        for schedule in &self.hybrid_schedules {
+            schedule.order_semantic.validate_custody(owner, lease)?;
+        }
+        Ok(())
     }
 
     fn into_prepared_transfer(
@@ -5584,6 +5745,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             PreparedMapUpdateHybridScheduleTransfer,
         >,
     ) -> PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
+        assert_eq!(scratch.hybrid_semantics.len(), self.hybrid_schedules.len());
+        assert!(scratch.hybrid_schedules.is_empty());
+        assert!(scratch.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
         let Self {
             receipt_update_generation,
             routed_lookup,
@@ -5692,8 +5856,17 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
         >,
         RegionSetSemanticWorkspaceTransferRejection,
     > {
+        self.transfer_storage_for(owner, lease)
+    }
+
+    fn transfer_storage_for<V, S>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<CandidateSemanticTransferScratch<V, S>, RegionSetSemanticWorkspaceTransferRejection>
+    {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        let semantic = self.semantic.transfer_storage(owner, lease)?;
+        let semantic = self.semantic.transfer_storage_for(owner, lease)?;
         let mut hybrid_semantics = Vec::new();
         let mut hybrid_schedules = Vec::new();
         hybrid_semantics
@@ -5703,13 +5876,26 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
             .try_reserve_exact(self.hybrid_schedules.capacity())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         for schedule in &self.hybrid_schedules {
-            hybrid_semantics.push(schedule.order_semantic.transfer_storage(owner, lease)?);
+            hybrid_semantics.push(schedule.order_semantic.transfer_storage_for(owner, lease)?);
         }
         Ok(CandidateSemanticTransferScratch {
             semantic,
             hybrid_semantics,
             hybrid_schedules,
         })
+    }
+
+    fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
+        self.semantic.validate_custody(owner, lease)?;
+        for schedule in &self.hybrid_schedules {
+            schedule.order_semantic.validate_custody(owner, lease)?;
+        }
+        Ok(())
     }
 
     fn into_prepared_transfer(
@@ -5719,6 +5905,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
             PreparedMapUpdateHybridSchedule,
         >,
     ) -> PreparedMapUpdateCandidateSemanticWorkspace {
+        assert_eq!(scratch.hybrid_semantics.len(), self.hybrid_schedules.len());
+        assert!(scratch.hybrid_schedules.is_empty());
+        assert!(scratch.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
         let Self {
             receipt_update_generation,
             routed_lookup,
@@ -6276,48 +6465,11 @@ impl RegionSetPortableHashSession {
         RegionSetPortableHashSessionTransfer,
         (RegionSetSemanticWorkspaceTransferRejection, Self),
     > {
-        let mut frames: Vec<RegionSetPortableHashMapFrameTransfer> = Vec::new();
-        let mut workspaces = Vec::new();
-        let preparation = (|| {
-            validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-            frames
-                .try_reserve_exact(self.maps.capacity())
-                .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-            workspaces
-                .try_reserve_exact(self.maps.len())
-                .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-            for frame in &self.maps {
-                workspaces.push(frame.workspace.transfer_storage(owner, lease)?);
-            }
-            Ok(())
-        })();
-        if let Err(rejection) = preparation {
-            return Err((rejection, self));
-        }
-        let Self {
-            identity,
-            source,
-            descendants,
-            work,
-            maps,
-            hash,
-            started,
-            terminal,
-        } = self;
-        for (frame, scratch) in maps.into_iter().zip(workspaces) {
-            frames.push(frame.into_prepared_transfer(scratch));
-        }
-        let maps = frames;
-        Ok(RegionSetPortableHashSessionTransfer {
-            identity,
-            source,
-            descendants,
-            work,
-            maps,
-            hash,
-            started,
-            terminal,
-        })
+        let storage = match self.prepare_owner_transfer_storage(owner, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
+        };
+        Ok(self.into_prepared_owner_transfer(storage))
     }
 }
 
@@ -6334,48 +6486,11 @@ impl RegionSetPortableHashSessionTransfer {
         lease: &SchedulerTermLease,
     ) -> Result<RegionSetPortableHashSession, (RegionSetSemanticWorkspaceTransferRejection, Self)>
     {
-        let mut frames: Vec<RegionSetPortableHashMapFrame> = Vec::new();
-        let mut workspaces = Vec::new();
-        let preparation = (|| {
-            validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-            frames
-                .try_reserve_exact(self.maps.capacity())
-                .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-            workspaces
-                .try_reserve_exact(self.maps.len())
-                .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-            for frame in &self.maps {
-                workspaces.push(frame.workspace.transfer_storage(owner, lease)?);
-            }
-            Ok(())
-        })();
-        if let Err(rejection) = preparation {
-            return Err((rejection, self));
-        }
-        let Self {
-            identity,
-            source,
-            descendants,
-            work,
-            maps,
-            hash,
-            started,
-            terminal,
-        } = self;
-        for (frame, scratch) in maps.into_iter().zip(workspaces) {
-            frames.push(frame.into_prepared_transfer(scratch));
-        }
-        let maps = frames;
-        Ok(RegionSetPortableHashSession {
-            identity,
-            source,
-            descendants,
-            work,
-            maps,
-            hash,
-            started,
-            terminal,
-        })
+        let storage = match self.prepare_owner_restore_storage(owner, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
+        };
+        Ok(self.into_prepared_owner_restore(storage))
     }
 }
 
@@ -12368,7 +12483,7 @@ impl PreparedLexicalSemanticWorkspace {
         Ok(PreparedGetMapElementsSelectionBatch {
             identity,
             qualification,
-            values: state.values.into_boxed_slice(),
+            values: state.values,
         })
     }
 
@@ -30462,7 +30577,7 @@ impl RegionSetOwner {
         if !has_exact_capacity(&imported, selected_count) {
             return Err(fail(RegionSetPersistentMapPairRejection::Allocation));
         }
-        for value in selection.values.into_vec() {
+        for value in selection.values {
             match value {
                 PreparedGetMapElementsValueSelection::Resident(pin) => {
                     let pin_ordinal = pins.len();
@@ -41543,7 +41658,7 @@ impl RegionSetOwner {
             qualification: state
                 .qualification
                 .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?,
-            values: state.values.into_boxed_slice(),
+            values: state.values,
         };
         workspace.clear();
         Ok(selection)
@@ -56313,118 +56428,6 @@ struct RegionSetDetachHybridCurrentTransfer {
     entry: Option<RegionSetDetachHybridEntry>,
 }
 
-impl RegionSetDetachHybridCurrent {
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete detach transaction"
-    )]
-    fn prepare_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetDetachHybridCurrentTransfer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let Self {
-            hybrid_ordinal,
-            node_ordinal,
-            position,
-            store,
-            lineage,
-            workspace,
-            semantic_roots,
-            pending_need,
-            entry,
-        } = self;
-        let workspace = match workspace.prepare_owner_transfer(owner, lease) {
-            Ok(workspace) => workspace,
-            Err((rejection, workspace)) => {
-                return Err((
-                    rejection,
-                    Self {
-                        hybrid_ordinal,
-                        node_ordinal,
-                        position,
-                        store,
-                        lineage,
-                        workspace,
-                        semantic_roots,
-                        pending_need,
-                        entry,
-                    },
-                ));
-            }
-        };
-        Ok(RegionSetDetachHybridCurrentTransfer {
-            hybrid_ordinal,
-            node_ordinal,
-            position,
-            store,
-            lineage,
-            workspace,
-            semantic_roots,
-            pending_need,
-            entry,
-        })
-    }
-}
-
-impl RegionSetDetachHybridCurrentTransfer {
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete detach transaction"
-    )]
-    fn restore_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<RegionSetDetachHybridCurrent, (RegionSetSemanticWorkspaceTransferRejection, Self)>
-    {
-        let Self {
-            hybrid_ordinal,
-            node_ordinal,
-            position,
-            store,
-            lineage,
-            workspace,
-            semantic_roots,
-            pending_need,
-            entry,
-        } = self;
-        let workspace = match workspace.restore_owner_transfer(owner, lease) {
-            Ok(workspace) => workspace,
-            Err((rejection, workspace)) => {
-                return Err((
-                    rejection,
-                    Self {
-                        hybrid_ordinal,
-                        node_ordinal,
-                        position,
-                        store,
-                        lineage,
-                        workspace,
-                        semantic_roots,
-                        pending_need,
-                        entry,
-                    },
-                ));
-            }
-        };
-        Ok(RegionSetDetachHybridCurrent {
-            hybrid_ordinal,
-            node_ordinal,
-            position,
-            store,
-            lineage,
-            workspace,
-            semantic_roots,
-            pending_need,
-            entry,
-        })
-    }
-}
-
 struct RegionSetDetachHybridMaterializer {
     order: BuildVec<usize>,
     cursor: usize,
@@ -56445,114 +56448,6 @@ struct RegionSetDetachHybridMaterializerTransfer {
     detached_roots: DetachMap<usize, PersistentRoot>,
     active_writable_slots: BuildVec<usize>,
     replacements_applied: bool,
-}
-
-impl RegionSetDetachHybridMaterializer {
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete detach transaction"
-    )]
-    fn prepare_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetDetachHybridMaterializerTransfer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let Self {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        } = self;
-        let current = match current {
-            None => None,
-            Some(current) => match current.prepare_owner_transfer(owner, lease) {
-                Ok(current) => Some(current),
-                Err((rejection, current)) => {
-                    return Err((
-                        rejection,
-                        Self {
-                            order,
-                            cursor,
-                            current: Some(current),
-                            replacements,
-                            detached_roots,
-                            active_writable_slots,
-                            replacements_applied,
-                        },
-                    ));
-                }
-            },
-        };
-        Ok(RegionSetDetachHybridMaterializerTransfer {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        })
-    }
-}
-
-impl RegionSetDetachHybridMaterializerTransfer {
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete detach transaction"
-    )]
-    fn restore_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetDetachHybridMaterializer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let Self {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        } = self;
-        let current = match current {
-            None => None,
-            Some(current) => match current.restore_owner_transfer(owner, lease) {
-                Ok(current) => Some(current),
-                Err((rejection, current)) => {
-                    return Err((
-                        rejection,
-                        Self {
-                            order,
-                            cursor,
-                            current: Some(current),
-                            replacements,
-                            detached_roots,
-                            active_writable_slots,
-                            replacements_applied,
-                        },
-                    ));
-                }
-            },
-        };
-        Ok(RegionSetDetachHybridMaterializer {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        })
-    }
 }
 
 /// Move-only detach transaction retained between bounded Hybrid merge steps.
@@ -56603,40 +56498,11 @@ impl RegionSetFragmentDetachSession {
         RegionSetFragmentDetachSessionTransfer,
         (RegionSetSemanticWorkspaceTransferRejection, Self),
     > {
-        if let Err(rejection) =
-            validate_semantic_transfer_identity(owner, lease, Some(&self.identity))
-        {
-            return Err((rejection, self));
-        }
-        let Self {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        } = self;
-        let hybrid = match hybrid.prepare_owner_transfer(owner, lease) {
-            Ok(hybrid) => hybrid,
-            Err((rejection, hybrid)) => {
-                return Err((
-                    rejection,
-                    Self {
-                        identity,
-                        roots,
-                        traversal,
-                        hybrid,
-                        cancellation_maps,
-                    },
-                ));
-            }
+        let storage = match self.prepare_owner_transfer_storage(owner, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
         };
-        Ok(RegionSetFragmentDetachSessionTransfer {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        })
+        Ok(self.into_prepared_owner_transfer(storage))
     }
 }
 
@@ -56654,40 +56520,11 @@ impl RegionSetFragmentDetachSessionTransfer {
         lease: &SchedulerTermLease,
     ) -> Result<RegionSetFragmentDetachSession, (RegionSetSemanticWorkspaceTransferRejection, Self)>
     {
-        if let Err(rejection) =
-            validate_semantic_transfer_identity(owner, lease, Some(&self.identity))
-        {
-            return Err((rejection, self));
-        }
-        let Self {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        } = self;
-        let hybrid = match hybrid.restore_owner_transfer(owner, lease) {
-            Ok(hybrid) => hybrid,
-            Err((rejection, hybrid)) => {
-                return Err((
-                    rejection,
-                    Self {
-                        identity,
-                        roots,
-                        traversal,
-                        hybrid,
-                        cancellation_maps,
-                    },
-                ));
-            }
+        let storage = match self.prepare_owner_restore_storage(owner, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
         };
-        Ok(RegionSetFragmentDetachSession {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        })
+        Ok(self.into_prepared_owner_restore(storage))
     }
 }
 
@@ -87668,9 +87505,14 @@ mod tests {
             matches: Vec::new(),
             values: vec![PreparedGetMapElementsValueSelection::Resident(pin)],
         });
-        let transfer = workspace
-            .prepare_owner_transfer(&owner, &domain.lease)
-            .unwrap_or_else(|(rejection, _)| panic!("semantic transfer: {rejection:?}"));
+        let forward = workspace
+            .prepare_owner_transfer_storage(&owner, &domain.lease)
+            .unwrap();
+        let inverse = workspace
+            .prepare_owner_rollback_storage(&owner, &domain.lease)
+            .unwrap();
+        let inverse_values = inverse.0.as_ptr();
+        let transfer = workspace.into_prepared_owner_transfer(forward);
         let (rejection, transfer) = match transfer.restore_owner_transfer(&sibling, &domain.lease) {
             Err(failure) => failure,
             Ok(_) => panic!("foreign owner cannot restore semantic custody"),
@@ -87681,6 +87523,21 @@ mod tests {
                 RegionRootValidationRejection::OwnerGenerationMismatch { .. }
             )
         ));
+        // Destination refusal leaves source-local inverse storage untouched.
+        transfer
+            .validate_owner_restore(&owner, &domain.lease)
+            .unwrap();
+        let workspace = transfer.into_prepared_owner_restore(inverse);
+        assert_eq!(
+            workspace.get_map_elements.as_ref().unwrap().values.as_ptr(),
+            inverse_values
+        );
+        assert_eq!(workspace.hash_returned, Some(71));
+        let transfer = workspace
+            .prepare_owner_transfer(&owner, &domain.lease)
+            .unwrap_or_else(|(rejection, _)| {
+                panic!("semantic transfer after rollback: {rejection:?}")
+            });
         sibling.close();
         let lease = domain.owner.acquire_scheduler_lease().unwrap();
         let owner = std::thread::spawn(move || {
@@ -101794,5 +101651,775 @@ mod tests {
         assert!(backing_probe.upgrade().is_some());
         assert_eq!(session.into_source(), source);
         owner.close();
+    }
+}
+
+impl PreparedLexicalSemanticWorkspace {
+    /// Admit empty inverse buffers before withdrawing this unchanged source.
+    /// The storage stays on the source worker and owns no roots or owner receipt.
+    ///
+    /// # Errors
+    /// Returns allocation, publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.transfer_storage_for(owner, lease)
+            .map(PreparedLexicalSemanticWorkspaceOwnerRestoreStorage)
+    }
+}
+
+impl PreparedLexicalSemanticWorkspaceTransfer {
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)
+    }
+}
+
+impl PreparedMapUpdateCandidateSemanticWorkspace {
+    /// Admit empty inverse buffers before withdrawing this unchanged source.
+    /// The storage stays on the source worker and owns no roots or owner receipt.
+    ///
+    /// # Errors
+    /// Returns allocation, publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.transfer_storage_for(owner, lease)
+            .map(PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage)
+    }
+}
+
+impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)
+    }
+}
+
+struct PortableHashTransferStorage<F, V, S> {
+    frames: Vec<F>,
+    workspaces: Vec<CandidateSemanticTransferScratch<V, S>>,
+}
+
+/// Empty conversion buffers. This grants no root or heap authority.
+#[doc(hidden)]
+pub struct RegionSetPortableHashSessionOwnerTransferStorage(
+    PortableHashTransferStorage<
+        RegionSetPortableHashMapFrameTransfer,
+        PreparedGetMapElementsValueTransfer,
+        PreparedMapUpdateHybridScheduleTransfer,
+    >,
+);
+
+/// Empty source-local inverse buffers. This grants no root or heap authority.
+#[doc(hidden)]
+pub struct RegionSetPortableHashSessionOwnerRestoreStorage(
+    PortableHashTransferStorage<
+        RegionSetPortableHashMapFrame,
+        PreparedGetMapElementsValueSelection,
+        PreparedMapUpdateHybridSchedule,
+    >,
+);
+
+impl RegionSetPortableHashSession {
+    fn prepare_hash_storage<F, V, S>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<PortableHashTransferStorage<F, V, S>, RegionSetSemanticWorkspaceTransferRejection>
+    {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        let mut frames = Vec::new();
+        let mut workspaces = Vec::new();
+        frames
+            .try_reserve_exact(self.maps.capacity())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        workspaces
+            .try_reserve_exact(self.maps.len())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        for frame in &self.maps {
+            workspaces.push(frame.workspace.transfer_storage_for(owner, lease)?);
+        }
+        Ok(PortableHashTransferStorage { frames, workspaces })
+    }
+
+    /// Admit all conversion storage before consuming any original state.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetPortableHashSessionOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.prepare_hash_storage(owner, lease)
+            .map(RegionSetPortableHashSessionOwnerTransferStorage)
+    }
+
+    /// Convert the unchanged source using all its preadmitted storage.
+    ///
+    /// # Panics
+    /// Panics if the storage has incompatible shape or capacity.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: RegionSetPortableHashSessionOwnerTransferStorage,
+    ) -> RegionSetPortableHashSessionTransfer {
+        let PortableHashTransferStorage {
+            mut frames,
+            workspaces,
+        } = storage.0;
+        assert!(frames.is_empty());
+        assert!(frames.capacity() >= self.maps.len());
+        assert_eq!(workspaces.len(), self.maps.len());
+        let Self {
+            identity,
+            source,
+            descendants,
+            work,
+            maps,
+            hash,
+            started,
+            terminal,
+        } = self;
+        for (frame, scratch) in maps.into_iter().zip(workspaces) {
+            frames.push(frame.into_prepared_transfer(scratch));
+        }
+        RegionSetPortableHashSessionTransfer {
+            identity,
+            source,
+            descendants,
+            work,
+            maps: frames,
+            hash,
+            started,
+            terminal,
+        }
+    }
+}
+
+impl RegionSetPortableHashSessionTransfer {
+    fn prepare_hash_storage<F, V, S>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<PortableHashTransferStorage<F, V, S>, RegionSetSemanticWorkspaceTransferRejection>
+    {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        let mut frames = Vec::new();
+        let mut workspaces = Vec::new();
+        frames
+            .try_reserve_exact(self.maps.capacity())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        workspaces
+            .try_reserve_exact(self.maps.len())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        for frame in &self.maps {
+            workspaces.push(frame.workspace.transfer_storage_for(owner, lease)?);
+        }
+        Ok(PortableHashTransferStorage { frames, workspaces })
+    }
+
+    /// Admit all conversion storage before consuming any original state.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetPortableHashSessionOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.prepare_hash_storage(owner, lease)
+            .map(RegionSetPortableHashSessionOwnerRestoreStorage)
+    }
+
+    /// Convert the unchanged source using all its preadmitted storage.
+    ///
+    /// # Panics
+    /// Panics if the storage has incompatible shape or capacity.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: RegionSetPortableHashSessionOwnerRestoreStorage,
+    ) -> RegionSetPortableHashSession {
+        let PortableHashTransferStorage {
+            mut frames,
+            workspaces,
+        } = storage.0;
+        assert!(frames.is_empty());
+        assert!(frames.capacity() >= self.maps.len());
+        assert_eq!(workspaces.len(), self.maps.len());
+        let Self {
+            identity,
+            source,
+            descendants,
+            work,
+            maps,
+            hash,
+            started,
+            terminal,
+        } = self;
+        for (frame, scratch) in maps.into_iter().zip(workspaces) {
+            frames.push(frame.into_prepared_transfer(scratch));
+        }
+        RegionSetPortableHashSession {
+            identity,
+            source,
+            descendants,
+            work,
+            maps: frames,
+            hash,
+            started,
+            terminal,
+        }
+    }
+}
+
+impl RegionSetPortableHashSession {
+    /// Admit empty inverse buffers while the complete source remains intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetPortableHashSessionOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.prepare_hash_storage(owner, lease)
+            .map(RegionSetPortableHashSessionOwnerRestoreStorage)
+    }
+}
+
+impl RegionSetPortableHashSessionTransfer {
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        for frame in &self.maps {
+            frame.workspace.validate_custody(owner, lease)?;
+        }
+        Ok(())
+    }
+}
+
+/// Empty detach conversion buffers. This grants no root or heap authority.
+#[doc(hidden)]
+pub struct RegionSetFragmentDetachSessionOwnerTransferStorage(
+    Option<PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage>,
+);
+/// Empty source-local detach inverse buffers. This grants no root authority.
+#[doc(hidden)]
+pub struct RegionSetFragmentDetachSessionOwnerRestoreStorage(
+    Option<PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage>,
+);
+
+impl RegionSetFragmentDetachSession {
+    /// Admit all conversion storage before consuming any original state.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetFragmentDetachSessionOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        self.hybrid
+            .current
+            .as_ref()
+            .map(|current| {
+                current
+                    .workspace
+                    .prepare_owner_transfer_storage(owner, lease)
+            })
+            .transpose()
+            .map(RegionSetFragmentDetachSessionOwnerTransferStorage)
+    }
+
+    /// Convert the unchanged source with its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if source shape differs from the prepared buffers.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: RegionSetFragmentDetachSessionOwnerTransferStorage,
+    ) -> RegionSetFragmentDetachSessionTransfer {
+        let Self {
+            identity,
+            roots,
+            traversal,
+            hybrid,
+            cancellation_maps,
+        } = self;
+        let RegionSetDetachHybridMaterializer {
+            order,
+            cursor,
+            current,
+            replacements,
+            detached_roots,
+            active_writable_slots,
+            replacements_applied,
+        } = hybrid;
+        let current = match (current, storage.0) {
+            (None, None) => None,
+            (Some(current), Some(storage)) => {
+                let RegionSetDetachHybridCurrent {
+                    hybrid_ordinal,
+                    node_ordinal,
+                    position,
+                    store,
+                    lineage,
+                    workspace,
+                    semantic_roots,
+                    pending_need,
+                    entry,
+                } = current;
+                Some(RegionSetDetachHybridCurrentTransfer {
+                    hybrid_ordinal,
+                    node_ordinal,
+                    position,
+                    store,
+                    lineage,
+                    workspace: workspace.into_prepared_owner_transfer(storage),
+                    semantic_roots,
+                    pending_need,
+                    entry,
+                })
+            }
+            _ => panic!("detach custody storage must match its unchanged source"),
+        };
+        let hybrid = RegionSetDetachHybridMaterializerTransfer {
+            order,
+            cursor,
+            current,
+            replacements,
+            detached_roots,
+            active_writable_slots,
+            replacements_applied,
+        };
+        RegionSetFragmentDetachSessionTransfer {
+            identity,
+            roots,
+            traversal,
+            hybrid,
+            cancellation_maps,
+        }
+    }
+}
+
+impl RegionSetFragmentDetachSessionTransfer {
+    /// Admit all conversion storage before consuming any original state.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetFragmentDetachSessionOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        self.hybrid
+            .current
+            .as_ref()
+            .map(|current| {
+                current
+                    .workspace
+                    .prepare_owner_restore_storage(owner, lease)
+            })
+            .transpose()
+            .map(RegionSetFragmentDetachSessionOwnerRestoreStorage)
+    }
+
+    /// Convert the unchanged source with its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if source shape differs from the prepared buffers.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: RegionSetFragmentDetachSessionOwnerRestoreStorage,
+    ) -> RegionSetFragmentDetachSession {
+        let Self {
+            identity,
+            roots,
+            traversal,
+            hybrid,
+            cancellation_maps,
+        } = self;
+        let RegionSetDetachHybridMaterializerTransfer {
+            order,
+            cursor,
+            current,
+            replacements,
+            detached_roots,
+            active_writable_slots,
+            replacements_applied,
+        } = hybrid;
+        let current = match (current, storage.0) {
+            (None, None) => None,
+            (Some(current), Some(storage)) => {
+                let RegionSetDetachHybridCurrentTransfer {
+                    hybrid_ordinal,
+                    node_ordinal,
+                    position,
+                    store,
+                    lineage,
+                    workspace,
+                    semantic_roots,
+                    pending_need,
+                    entry,
+                } = current;
+                Some(RegionSetDetachHybridCurrent {
+                    hybrid_ordinal,
+                    node_ordinal,
+                    position,
+                    store,
+                    lineage,
+                    workspace: workspace.into_prepared_owner_restore(storage),
+                    semantic_roots,
+                    pending_need,
+                    entry,
+                })
+            }
+            _ => panic!("detach custody storage must match its unchanged source"),
+        };
+        let hybrid = RegionSetDetachHybridMaterializer {
+            order,
+            cursor,
+            current,
+            replacements,
+            detached_roots,
+            active_writable_slots,
+            replacements_applied,
+        };
+        RegionSetFragmentDetachSession {
+            identity,
+            roots,
+            traversal,
+            hybrid,
+            cancellation_maps,
+        }
+    }
+}
+
+impl RegionSetFragmentDetachSession {
+    /// Admit empty inverse buffers while the complete source remains intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetFragmentDetachSessionOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        self.hybrid
+            .current
+            .as_ref()
+            .map(|current| {
+                current
+                    .workspace
+                    .prepare_owner_rollback_storage(owner, lease)
+            })
+            .transpose()
+            .map(RegionSetFragmentDetachSessionOwnerRestoreStorage)
+    }
+}
+impl RegionSetFragmentDetachSessionTransfer {
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        if let Some(current) = &self.hybrid.current {
+            current.workspace.validate_custody(owner, lease)?;
+        }
+        Ok(())
+    }
+}
+
+/// Empty selection conversion buffers. This grants no pin or root authority.
+#[doc(hidden)]
+pub struct PreparedGetMapElementsSelectionBatchOwnerTransferStorage(
+    Vec<PreparedGetMapElementsValueTransfer>,
+);
+/// Empty source-local selection inverse buffers. This grants no root authority.
+#[doc(hidden)]
+pub struct PreparedGetMapElementsSelectionBatchOwnerRestoreStorage(
+    Vec<PreparedGetMapElementsValueSelection>,
+);
+
+impl PreparedGetMapElementsSelectionBatch {
+    fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        for value in &self.values {
+            if let PreparedGetMapElementsValueSelection::Resident(pin) = value {
+                owner
+                    .validate_pin_transfer(lease, pin)
+                    .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
+            }
+        }
+        Ok(())
+    }
+    fn selection_storage<V>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.values.capacity())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        Ok(values)
+    }
+    /// Admit all buffers before consuming the unchanged selected cohort.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.selection_storage(owner, lease)
+            .map(PreparedGetMapElementsSelectionBatchOwnerTransferStorage)
+    }
+    /// Convert the unchanged cohort using its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if storage is populated or cannot contain the selected values.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
+    ) -> PreparedGetMapElementsSelectionBatchTransfer {
+        let mut values = storage.0;
+        assert!(values.is_empty());
+        assert!(values.capacity() >= self.values.len());
+        let Self {
+            identity,
+            qualification,
+            values: original_values,
+        } = self;
+        for value in original_values {
+            values.push(match value {
+                PreparedGetMapElementsValueSelection::Resident(pin) => {
+                    let RegionSetPinnedTerm {
+                        stamp,
+                        word,
+                        _thread_bound: _,
+                    } = pin;
+                    PreparedGetMapElementsValueTransfer::Resident(RegionSetPinnedTermTransfer {
+                        stamp,
+                        word,
+                    })
+                }
+                PreparedGetMapElementsValueSelection::Imported(root) => {
+                    PreparedGetMapElementsValueTransfer::Imported(root)
+                }
+            });
+        }
+        PreparedGetMapElementsSelectionBatchTransfer {
+            identity,
+            qualification,
+            values,
+        }
+    }
+}
+
+impl PreparedGetMapElementsSelectionBatchTransfer {
+    fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        for value in &self.values {
+            if let PreparedGetMapElementsValueTransfer::Resident(pin) = value {
+                let pin = RegionSetPinnedTerm {
+                    stamp: pin.stamp.clone(),
+                    word: pin.word,
+                    _thread_bound: PhantomData,
+                };
+                owner
+                    .validate_pin_transfer(lease, &pin)
+                    .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
+            }
+        }
+        Ok(())
+    }
+    fn selection_storage<V>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.values.capacity())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        Ok(values)
+    }
+    /// Admit all buffers before consuming the unchanged selected cohort.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.selection_storage(owner, lease)
+            .map(PreparedGetMapElementsSelectionBatchOwnerRestoreStorage)
+    }
+    /// Convert the unchanged cohort using its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if storage is populated or cannot contain the selected values.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    ) -> PreparedGetMapElementsSelectionBatch {
+        let mut values = storage.0;
+        assert!(values.is_empty());
+        assert!(values.capacity() >= self.values.len());
+        let Self {
+            identity,
+            qualification,
+            values: original_values,
+        } = self;
+        for value in original_values {
+            values.push(match value {
+                PreparedGetMapElementsValueTransfer::Resident(pin) => {
+                    let RegionSetPinnedTermTransfer { stamp, word } = pin;
+                    PreparedGetMapElementsValueSelection::Resident(RegionSetPinnedTerm {
+                        stamp,
+                        word,
+                        _thread_bound: PhantomData,
+                    })
+                }
+                PreparedGetMapElementsValueTransfer::Imported(root) => {
+                    PreparedGetMapElementsValueSelection::Imported(root)
+                }
+            });
+        }
+        PreparedGetMapElementsSelectionBatch {
+            identity,
+            qualification,
+            values,
+        }
+    }
+}
+
+impl PreparedGetMapElementsSelectionBatch {
+    /// Admit empty inverse buffers while the complete source remains intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.selection_storage(owner, lease)
+            .map(PreparedGetMapElementsSelectionBatchOwnerRestoreStorage)
+    }
+}
+impl PreparedGetMapElementsSelectionBatchTransfer {
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)
     }
 }

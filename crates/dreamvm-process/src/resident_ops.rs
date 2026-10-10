@@ -4193,44 +4193,11 @@ impl ResidentSendSourceDetachSession {
             Self,
         ),
     > {
-        let Self {
-            detach,
-            payload,
-            prepared_token,
-            ordinary_trace_messages,
-            ordinary_trace_count,
-            authored_trace_target_count,
-            authored_trace_targets,
-        } = self;
-        let detach = match detach {
-            None => None,
-            Some(detach) => match detach.prepare_owner_transfer(scope, lease) {
-                Ok(detach) => Some(detach),
-                Err((rejection, detach)) => {
-                    return Err((
-                        rejection,
-                        Self {
-                            detach: Some(detach),
-                            payload,
-                            prepared_token,
-                            ordinary_trace_messages,
-                            ordinary_trace_count,
-                            authored_trace_target_count,
-                            authored_trace_targets,
-                        },
-                    ));
-                }
-            },
+        let storage = match self.prepare_owner_transfer_storage(scope, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
         };
-        Ok(ResidentSendSourceDetachSessionTransfer {
-            detach,
-            payload,
-            prepared_token,
-            ordinary_trace_messages,
-            ordinary_trace_count,
-            authored_trace_target_count,
-            authored_trace_targets,
-        })
+        Ok(self.into_prepared_owner_transfer(storage))
     }
 }
 
@@ -4255,44 +4222,11 @@ impl ResidentSendSourceDetachSessionTransfer {
             Self,
         ),
     > {
-        let Self {
-            detach,
-            payload,
-            prepared_token,
-            ordinary_trace_messages,
-            ordinary_trace_count,
-            authored_trace_target_count,
-            authored_trace_targets,
-        } = self;
-        let detach = match detach {
-            None => None,
-            Some(detach) => match detach.restore_owner_transfer(scope, lease) {
-                Ok(detach) => Some(detach),
-                Err((rejection, detach)) => {
-                    return Err((
-                        rejection,
-                        Self {
-                            detach: Some(detach),
-                            payload,
-                            prepared_token,
-                            ordinary_trace_messages,
-                            ordinary_trace_count,
-                            authored_trace_target_count,
-                            authored_trace_targets,
-                        },
-                    ));
-                }
-            },
+        let storage = match self.prepare_owner_restore_storage(scope, lease) {
+            Ok(storage) => storage,
+            Err(rejection) => return Err((rejection, self)),
         };
-        Ok(ResidentSendSourceDetachSession {
-            detach,
-            payload,
-            prepared_token,
-            ordinary_trace_messages,
-            ordinary_trace_count,
-            authored_trace_target_count,
-            authored_trace_targets,
-        })
+        Ok(self.into_prepared_owner_restore(storage))
     }
 }
 
@@ -11434,5 +11368,166 @@ mod native_mailbox_tests {
             .expect("current resident remains seated");
         assert_eq!(process.inbox.removals(), before_removals.wrapping_add(1));
         assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+    }
+}
+
+/// Empty nested custody storage, with no roots or heap ownership.
+#[doc(hidden)]
+pub struct ResidentSendSourceDetachSessionOwnerTransferStorage(
+    Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerTransferStorage>,
+);
+
+/// Empty nested custody storage, with no roots or heap ownership.
+#[doc(hidden)]
+pub struct ResidentSendSourceDetachSessionOwnerRestoreStorage(
+    Option<dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage>,
+);
+
+impl ResidentSendSourceDetachSession {
+    /// Admit conversion buffers before consuming the unchanged transaction.
+    ///
+    /// # Errors
+    /// Returns canonical allocation or source qualification refusal.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentSendSourceDetachSessionOwnerTransferStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.detach
+            .as_ref()
+            .map(|detach| detach.prepare_owner_transfer_storage(scope, lease))
+            .transpose()
+            .map(ResidentSendSourceDetachSessionOwnerTransferStorage)
+    }
+    /// Convert the unchanged transaction using its admitted buffers.
+    ///
+    /// # Panics
+    /// Panics if the storage does not match the unchanged transaction shape.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: ResidentSendSourceDetachSessionOwnerTransferStorage,
+    ) -> ResidentSendSourceDetachSessionTransfer {
+        let Self {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        } = self;
+        let detach = match (detach, storage.0) {
+            (None, None) => None,
+            (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_transfer(storage)),
+            _ => panic!("custody storage must match its unchanged source"),
+        };
+        ResidentSendSourceDetachSessionTransfer {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        }
+    }
+}
+
+impl ResidentSendSourceDetachSessionTransfer {
+    /// Admit conversion buffers before consuming the unchanged transaction.
+    ///
+    /// # Errors
+    /// Returns canonical allocation or source qualification refusal.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentSendSourceDetachSessionOwnerRestoreStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.detach
+            .as_ref()
+            .map(|detach| detach.prepare_owner_restore_storage(scope, lease))
+            .transpose()
+            .map(ResidentSendSourceDetachSessionOwnerRestoreStorage)
+    }
+    /// Convert the unchanged transaction using its admitted buffers.
+    ///
+    /// # Panics
+    /// Panics if the storage does not match the unchanged transaction shape.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: ResidentSendSourceDetachSessionOwnerRestoreStorage,
+    ) -> ResidentSendSourceDetachSession {
+        let Self {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        } = self;
+        let detach = match (detach, storage.0) {
+            (None, None) => None,
+            (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_restore(storage)),
+            _ => panic!("custody storage must match its unchanged source"),
+        };
+        ResidentSendSourceDetachSession {
+            detach,
+            payload,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        }
+    }
+}
+
+impl ResidentSendSourceDetachSession {
+    /// Admit empty inverse buffers while the complete source remains intact.
+    ///
+    /// # Errors
+    /// Returns canonical allocation or source qualification refusal.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentSendSourceDetachSessionOwnerRestoreStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.detach
+            .as_ref()
+            .map(|detach| detach.prepare_owner_rollback_storage(scope, lease))
+            .transpose()
+            .map(ResidentSendSourceDetachSessionOwnerRestoreStorage)
+    }
+}
+impl ResidentSendSourceDetachSessionTransfer {
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns canonical source qualification refusal.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        if let Some(detach) = &self.detach {
+            detach.validate_owner_restore(scope, lease)?;
+        }
+        Ok(())
     }
 }

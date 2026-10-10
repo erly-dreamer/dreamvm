@@ -1,5 +1,14 @@
 # dreamvm-interp
 
+Whole stopped-owner transfer preadmits forward and source-local inverse
+storage while the complete original interpreter inventory remains visitable.
+Withdrawal preserves every original field, operation nonce and progress stage.
+The inert carrier exposes no projection or resume authority. Restoration
+qualifies all holders against the original installed heap before consuming its
+unique receipt. Source rollback reuses its original inverse buffers. Scheduler
+seating, complete inventory and RunLease remain separate required authorities;
+this candidate does not enable production movement.
+
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
 bytes and absolute filename through complete-root result publication. Missing

@@ -91,6 +91,65 @@ pub(super) struct LiteralBuild {
     session: SelectedTermBuildSession,
 }
 
+/// Inert exact custody of the current immutable literal build.
+pub(super) struct LiteralBuildTransfer {
+    cursor: SelectedTraceProgramLiteralCursor,
+    event: EventSlot,
+    source_ready: bool,
+    capacity: Option<SelectedTraceProgramLiteralCapacity>,
+    frames: Vec<Frame>,
+    close: Option<Frame>,
+    session: dreamvm_term::SelectedTermBuildSessionTransfer,
+}
+
+impl LiteralBuild {
+    pub(super) fn into_transfer(self) -> LiteralBuildTransfer {
+        let Self {
+            cursor,
+            event,
+            source_ready,
+            capacity,
+            frames,
+            close,
+            session,
+        } = self;
+        let session = session.into_transfer();
+        LiteralBuildTransfer {
+            cursor,
+            event,
+            source_ready,
+            capacity,
+            frames,
+            close,
+            session,
+        }
+    }
+}
+
+impl LiteralBuildTransfer {
+    pub(super) fn restore(self) -> LiteralBuild {
+        let Self {
+            cursor,
+            event,
+            source_ready,
+            capacity,
+            frames,
+            close,
+            session,
+        } = self;
+        let session = session.restore();
+        LiteralBuild {
+            cursor,
+            event,
+            source_ready,
+            capacity,
+            frames,
+            close,
+            session,
+        }
+    }
+}
+
 impl LiteralBuild {
     pub(super) fn new(cursor: SelectedTraceProgramLiteralCursor) -> Self {
         Self {

@@ -612,3 +612,271 @@ impl AtomicLoadCancellation {
         first.map_or(Ok(()), Err)
     }
 }
+
+use crate::resident_owner_transfer::Custody as _;
+
+pub(crate) struct AtomicLoadCallOwnerFlight {
+    code: std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    frame_ip: Option<usize>,
+    service: CodeServiceHandle,
+    caller: dreamvm_term::Pid,
+    inputs: AtomicLoadInputs,
+    cursor: dreamvm_term::ExecutionWord,
+    head: dreamvm_term::ExecutionWord,
+    tail_path: OwnedTermRolePath,
+    depth: usize,
+    head_pending: bool,
+    pending_part: Option<AtomicLoadPart>,
+    scan_done: bool,
+    detach: crate::resident_owner_transfer::Flight<
+        Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    >,
+    source: Option<OwnedTerm>,
+    error_build:
+        crate::resident_owner_transfer::Flight<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>>,
+}
+impl crate::resident_owner_transfer::Custody for AtomicLoadCall {
+    type Flight = AtomicLoadCallOwnerFlight;
+    type Forward = (
+        crate::resident_owner_transfer::Forward<
+            Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+        >,
+        crate::resident_owner_transfer::Forward<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>>,
+    );
+    type Inverse = (
+        crate::resident_owner_transfer::Inverse<
+            Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+        >,
+        crate::resident_owner_transfer::Inverse<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>>,
+    );
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (detach__forward, detach__inverse) = self.detach.prepare(scope, lease)?;
+        let (error_build__forward, error_build__inverse) =
+            self.error_build.prepare(scope, lease)?;
+        Ok((
+            (detach__forward, error_build__forward),
+            (detach__inverse, error_build__inverse),
+        ))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let detach__storage = <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.detach, scope, lease)?;
+        let error_build__storage = <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.error_build, scope, lease)?;
+        Ok((detach__storage, error_build__storage))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::validate_restore(&source.detach, scope, lease)?;
+        <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::validate_restore(&source.error_build, scope, lease)?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (detach__storage, error_build__storage) = storage;
+        let AtomicLoadCall {
+            code,
+            frame_ip,
+            service,
+            caller,
+            inputs,
+            cursor,
+            head,
+            tail_path,
+            depth,
+            head_pending,
+            pending_part,
+            scan_done,
+            detach,
+            source,
+            error_build,
+        } = self;
+        AtomicLoadCallOwnerFlight {
+            code,
+            frame_ip,
+            service,
+            caller,
+            inputs,
+            cursor,
+            head,
+            tail_path,
+            depth,
+            head_pending,
+            pending_part,
+            scan_done,
+            detach: detach.withdraw(detach__storage),
+            source,
+            error_build: error_build.withdraw(error_build__storage),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (detach__storage, error_build__storage) = storage;
+        let AtomicLoadCallOwnerFlight {
+            code,
+            frame_ip,
+            service,
+            caller,
+            inputs,
+            cursor,
+            head,
+            tail_path,
+            depth,
+            head_pending,
+            pending_part,
+            scan_done,
+            detach,
+            source,
+            error_build,
+        } = source;
+        AtomicLoadCall { code, frame_ip, service, caller, inputs, cursor, head, tail_path, depth, head_pending, pending_part, scan_done, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach__storage), source, error_build: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(error_build, error_build__storage) }
+    }
+}
+
+pub(crate) struct AtomicLoadCallOwnerOwnerFlight(
+    crate::resident_owner_transfer::Flight<Box<[AtomicLoadCall; 1]>>,
+);
+impl crate::resident_owner_transfer::Custody for AtomicLoadCallOwner {
+    type Flight = AtomicLoadCallOwnerOwnerFlight;
+    type Forward = (crate::resident_owner_transfer::Forward<Box<[AtomicLoadCall; 1]>>,);
+    type Inverse = (crate::resident_owner_transfer::Inverse<Box<[AtomicLoadCall; 1]>>,);
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (f0__forward, f0__inverse) = self.0.prepare(scope, lease)?;
+        Ok(((f0__forward,), (f0__inverse,)))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let f0__storage =
+            <Box<[AtomicLoadCall; 1]> as crate::resident_owner_transfer::Custody>::prepare_restore(
+                &source.0, scope, lease,
+            )?;
+        Ok((f0__storage,))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Box<[AtomicLoadCall; 1]> as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.0, scope, lease,
+        )?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (f0__storage,) = storage;
+        let AtomicLoadCallOwner(f0) = self;
+        AtomicLoadCallOwnerOwnerFlight(f0.withdraw(f0__storage))
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (f0__storage,) = storage;
+        let AtomicLoadCallOwnerOwnerFlight(f0) = source;
+        AtomicLoadCallOwner(
+            <Box<[AtomicLoadCall; 1]> as crate::resident_owner_transfer::Custody>::restore(
+                f0,
+                f0__storage,
+            ),
+        )
+    }
+}
+
+pub(crate) struct AtomicLoadCancellationOwnerFlight {
+    code: std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    service: CodeServiceHandle,
+    inputs: AtomicLoadInputs,
+    pending_part: Option<AtomicLoadPart>,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    source: Option<OwnedTerm>,
+    error_build:
+        crate::resident_owner_transfer::Flight<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>>,
+}
+impl crate::resident_owner_transfer::Custody for AtomicLoadCancellation {
+    type Flight = AtomicLoadCancellationOwnerFlight;
+    type Forward = (
+        crate::resident_owner_transfer::Forward<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>>,
+    );
+    type Inverse = (
+        crate::resident_owner_transfer::Inverse<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>>,
+    );
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (error_build__forward, error_build__inverse) =
+            self.error_build.prepare(scope, lease)?;
+        Ok(((error_build__forward,), (error_build__inverse,)))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let error_build__storage = <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.error_build, scope, lease)?;
+        Ok((error_build__storage,))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::validate_restore(&source.error_build, scope, lease)?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (error_build__storage,) = storage;
+        let AtomicLoadCancellation {
+            code,
+            service,
+            inputs,
+            pending_part,
+            detach,
+            source,
+            error_build,
+        } = self;
+        AtomicLoadCancellationOwnerFlight {
+            code,
+            service,
+            inputs,
+            pending_part,
+            detach,
+            source,
+            error_build: error_build.withdraw(error_build__storage),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (error_build__storage,) = storage;
+        let AtomicLoadCancellationOwnerFlight {
+            code,
+            service,
+            inputs,
+            pending_part,
+            detach,
+            source,
+            error_build,
+        } = source;
+        AtomicLoadCancellation { code, service, inputs, pending_part, detach, source, error_build: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(error_build, error_build__storage) }
+    }
+}
