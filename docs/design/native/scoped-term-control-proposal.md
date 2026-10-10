@@ -49,9 +49,11 @@ The runtime context contains the original interrupt word and one scoped
 canonical operation function pointer. The function pointer is installed only
 by the owning runtime bridge, not read from bytecode or supplied by a caller.
 The code context binds the original packet and activated generation. The
-frame context lends the actual current X bank, actual current Y frame, their
-preadmitted extents, source selector and reduction count. It contains no
-private duplicate term bank or native parent stack.
+frame context contains the original scoped lender handle, qualified register
+extents, source selector and reduction count. It exports no ExecutionWord
+bank to generated code. The existing NativeIntegerSlot and integer scratch
+remain Small/Nil/NonValue only. There is no private duplicate term bank or
+native parent stack.
 
 The helper receives no raw argument words or destination addresses. Its site
 ordinal selects a sealed operation obligation: original instruction,
@@ -84,19 +86,18 @@ layout authority and separate evidence; it is not a prerequisite for the
 first complete boundary. Literal reads use the original activated module's
 literal qualification, not a private native literal owner.
 
-The canonical X/Y slots remain the sole term storage. A helper temporarily
-reborrows those slots through the original owner. Fitting, nonmoving operations
-return before generated execution resumes. They cannot move the bank storage
-or collect under borrowed generated pointers. A capacity or semantic-work
-miss exits generated code with the original holder still inventoried. Only
-then may the existing kernel admit complete roots, collect or suspend.
+The canonical X/Y slots remain the sole term storage. Every general-word read,
+move, tuple projection and publication runs through operand loci under the
+original Rust lender. Generated code receives only scalar operation outcomes,
+such as a type-test result or sealed successor, never compound words. Helpers
+can consume an exact ordered straight-line move obligation before a tuple or
+map operation; they cannot infer a new liveness or instruction boundary.
 
-The bridge must prove that its canonical-bank pointer loan survives a scoped
-Rust reborrow and resumes only after that reborrow ends. Existing integer
-scratch does not prove this. The lender must not keep an overlapping Rust
-slice or ProcessImpl reference active while the helper mutates those banks.
-If the original lender cannot express that separation, this is a blocking
-representation prerequisite, not permission to manufacture a second bank.
+Fitting, nonmoving operations return before generated execution resumes.
+A capacity or semantic-work miss exits generated code with the original
+holder still inventoried. Only then may the existing kernel admit complete
+roots, collect or suspend. The opaque lender handle cannot outlive the
+callback scope, grant another mutable owner or be retained by generated text.
 
 Normal and tail calls initially leave the region through original call
 dispatch. Existing ReturnFrames, catch state, Y roots and external-caller
@@ -112,6 +113,13 @@ observations as their bytecode counterparts. Each operation obligation binds
 its debit phase. A helper is entered only after the packet-prescribed debit;
 it receives the actual remaining reductions through the frame context.
 Its canonical semantic driver charges additional work once.
+
+Compound map keys use the original resumable equality, ordering and hashing
+workspace. A comparison-work slice or required resident semantic-root
+admission is a pending original operation even when physical capacity fits.
+It preserves that exact workspace, selected operands, cursor and receipt in
+the inventoried holder. Native control cannot substitute identity comparison,
+restart the key operation, or turn semantic suspension into an allocation miss.
 
 On fitting completion the helper publishes destination and successor once,
 then returns that sealed successor to generated control. On a miss it retains
