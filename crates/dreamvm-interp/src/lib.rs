@@ -89516,7 +89516,8 @@ mod tests {
         }
 
         let atoms = Arc::new(make_atom_table());
-        let bifs = BifTable::new();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
         let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
         let portable =
             lower_test_module(dreamvm_test_fixtures::fixture_bytes("map_ops_test"), &bifs);
@@ -89644,7 +89645,7 @@ mod tests {
                     allocation_retry: false,
                 } => {}
                 MapUpdateSettlementAction::NeedResidentSemanticRoot { mut admission } => {
-                    heap.with_term_scope(|mut scope| {
+                    heap.with_term_scope(|scope| {
                         process
                             .with_resident_map_update_semantic_root_slots(
                                 &request,
