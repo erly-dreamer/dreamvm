@@ -14,6 +14,8 @@ stateless cohort. Command metadata is borrowed from that cohort's exact
 immutable execution-module owner after validating the stopped instruction
 coordinate and opcode. Replay retains the same owner; destination snapshots,
 alias ordering and fresh match-context publication remain unchanged.
+Bounded ephemeral value and result scratch uses inline storage; wider command
+groups retain fallible spill admission before extraction or construction.
 
 Writable settlement and initialization requests keep their ordinary lexical
 markers. Their inert transfer custody retains only the original scalar

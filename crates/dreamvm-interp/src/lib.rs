@@ -17006,7 +17006,7 @@ impl ResidentBinaryMatchAnswer {
                 Err(ResidentStatelessBifFailure::Dispatch)
             };
         };
-        let mut values = Vec::new();
+        let mut values = smallvec::SmallVec::<[PreparedResidentBinaryMatchValue; 4]>::new();
         values
             .try_reserve_exact(self.destinations.len())
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
@@ -17220,7 +17220,7 @@ impl ResidentBinaryMatchAnswer {
             if roots.len() != 1 {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            let mut fields = Vec::new();
+            let mut fields = smallvec::SmallVec::<[BuiltTerm<'_>; 4]>::new();
             fields
                 .try_reserve_exact(self.destinations.len())
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
