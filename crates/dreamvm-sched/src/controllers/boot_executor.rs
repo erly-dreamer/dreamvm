@@ -1056,6 +1056,14 @@ fn drive_until_exit(
                 // queues/stages before a distant receive timeout, and give an
                 // allocation refusal the same bounded notify-aware retry as
                 // selected host continuations.
+                if scheduler.owner_transfer_pending() {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::SelectedContinuation);
+                    }
+                    scheduler.park_for_io_public(10);
+                    retry_sleep_ms_total += 10;
+                    continue;
+                }
                 if scheduler.selected_native_continuation_pending() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
                         return wedged(scheduler.scheduler_mut(), BootWaiter::SelectedContinuation);

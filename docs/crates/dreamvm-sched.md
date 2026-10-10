@@ -5854,6 +5854,14 @@ to be transferred, with bound offline owners suspended. Transfer offers and
 queue acceptance are insufficient. The original production worker drain
 consumes this acknowledgement before completing the request.
 
+An initial owner-transfer storage refusal leaves the original offline resident
+and transition pending without reopening ordinary dispatch. Public run loops
+and the boot driver observe that original custody before sleeping to a distant
+timer or declaring a drain. They reuse the original notify-aware park capped
+at 10 ms and retry admission, including an original pending spawn intent with
+no active Task. The boot driver retains its existing bounded retry budget.
+No allocator wake authority, timer or reply is added.
+
 The fixed topology gives each physical scheduler one movement receiver and
 shared routes to those original receivers. The persistent ProcessKernel owns
 its source inverse and target-local refusal custody between control turns.

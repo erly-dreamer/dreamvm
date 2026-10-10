@@ -11025,6 +11025,12 @@ impl Scheduler {
                 .selected_rust_host_receive_continuation_pending()
     }
 
+    /// Observe the original transition and complete resident custody.
+    /// An offline candidate remains pending when admission storage refuses.
+    pub(crate) fn owner_transfer_pending(&self) -> bool {
+        self.kernel.has_pending_owner_transfer()
+    }
+
     /// Arm the bounded retry wake for selected native callback work.
     fn arm_selected_native_continuation_retry(&self) {
         self.schedule_timer_wake(SELECTED_NATIVE_APPLY_RETRY_DELAY_MS);
@@ -11423,6 +11429,13 @@ impl Scheduler {
                         self.park_for_selected_native_continuation();
                         continue;
                     }
+                    if self.owner_transfer_pending() {
+                        // Retry the same retained owner admission before a
+                        // distant timer. The original notifier wakes early;
+                        // its bounded park prevents lost-wake starvation.
+                        self.park_for_io(10);
+                        continue;
+                    }
                     // Run queue empty: park on the next timer if one is pending,
                     // otherwise the system is genuinely idle.
                     if node_termination.is_none() && self.park_until_next_timer() {
@@ -11555,6 +11568,13 @@ impl Scheduler {
                 RunResult::Drained => {
                     if self.selected_native_continuation_pending() {
                         self.park_for_selected_native_continuation();
+                        continue;
+                    }
+                    if self.owner_transfer_pending() {
+                        // Retry the same retained owner admission before a
+                        // distant timer. The original notifier wakes early;
+                        // its bounded park prevents lost-wake starvation.
+                        self.park_for_io(10);
                         continue;
                     }
                     // Run queue empty. If a timer is still pending (e.g. the

@@ -72314,6 +72314,14 @@ impl ProcessKernel {
                 .online_transitions
                 .as_ref()
                 .is_some_and(|owner| owner.has_pending_request())
+            || (self.online_transitions.is_some()
+                && self.vm_registries.as_ref().is_some_and(|vm| {
+                    self.residents.home() >= vm.online_schedulers.load(Ordering::Acquire)
+                })
+                && matches!(
+                    self.residents.migration_candidate(),
+                    Ok(Some(_)) | Err(crate::resident_store::ResidentSeatError::RecoveryPending)
+                ))
     }
 
     #[cfg(feature = "beam")]
