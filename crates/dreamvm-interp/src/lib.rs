@@ -56484,6 +56484,623 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn selected_map_update_locus_matches(
+        holder: &ResidentMapUpdateHolder,
+        operand: &Operand,
+        locus: ResidentMapUpdateOperandLocus,
+    ) -> bool {
+        match (operand, locus) {
+            (Operand::Register(expected), ResidentMapUpdateOperandLocus::Resident(ordinal)) => {
+                holder.resident_coordinates.get(ordinal) == Some(expected)
+            }
+            (Operand::Literal(expected), ResidentMapUpdateOperandLocus::Activated(ordinal)) => {
+                holder.activated_values.get(ordinal) == Some(expected.as_ref())
+            }
+            _ => false,
+        }
+    }
+
+    fn selected_get_map_elements_locus_matches(
+        holder: &ResidentGetMapElementsHolder,
+        operand: &Operand,
+        locus: ResidentMapUpdateOperandLocus,
+    ) -> bool {
+        match (operand, locus) {
+            (Operand::Register(expected), ResidentMapUpdateOperandLocus::Resident(ordinal)) => {
+                holder.resident_coordinates.get(ordinal) == Some(expected)
+            }
+            (Operand::Literal(expected), ResidentMapUpdateOperandLocus::Activated(ordinal)) => {
+                holder.activated_values.get(ordinal) == Some(expected.as_ref())
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_selected_map_update(
+        &self,
+        operation: ResidentMapUpdateOperation,
+        fail: Label,
+        fail_ip: Option<usize>,
+        next_ip: usize,
+        bif_tail: bool,
+        live: usize,
+        source: &Operand,
+        destination: Register,
+        pairs: &[(Operand, Operand)],
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<(), MapUpdateSettlementFailure> {
+        let holder = self
+            .resident_map_update
+            .as_ref()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        let point_stage = matches!(
+            holder.stage,
+            ResidentMapUpdateStage::PointStart { .. }
+                | ResidentMapUpdateStage::PointFlatQuery { .. }
+                | ResidentMapUpdateStage::PointFlatInsertion { .. }
+                | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
+                | ResidentMapUpdateStage::PointFlatPromotionOrder { .. }
+                | ResidentMapUpdateStage::PointQuery { .. }
+                | ResidentMapUpdateStage::PointInsertion { .. }
+                | ResidentMapUpdateStage::PointReady { .. }
+        );
+        let complete_stage = matches!(holder.stage, ResidentMapUpdateStage::PointsComplete);
+        let prepoint_semantic_stage = matches!(
+            holder.stage,
+            ResidentMapUpdateStage::Ordering(_)
+                | ResidentMapUpdateStage::Grouping { .. }
+                | ResidentMapUpdateStage::Hash { .. }
+                | ResidentMapUpdateStage::Query { .. }
+        );
+        let invalid_result_state = match (
+            holder.result_initialized,
+            point_stage,
+            complete_stage,
+            holder.current_result_semantic_ordinal,
+        ) {
+            (false, false, false, None) => {
+                holder.result != self.nil_word
+                    || holder.semantic_roots.len() < holder.semantic_root_prefix
+                    || if prepoint_semantic_stage {
+                        holder.semantic_roots.len() > holder.semantic_root_prefix
+                            && holder.candidate_semantics.is_clear()
+                    } else {
+                        holder.semantic_roots.len() != holder.semantic_root_prefix
+                            || !holder.candidate_semantics.is_clear()
+                    }
+            }
+            (true, true, false, Some(ordinal)) => {
+                holder.result != self.nil_word
+                    || ordinal != holder.semantic_root_prefix
+                    || holder.semantic_roots.len() <= ordinal
+                    || holder.semantic_roots.get(ordinal) == Some(&self.nil_word)
+            }
+            (true, false, true, None) => {
+                holder.result == self.nil_word
+                    || holder.semantic_roots.len() != holder.semantic_root_prefix
+            }
+            _ => true,
+        };
+        if self.ip != holder.resume_ip
+            || holder.operation != operation
+            || holder.fail != fail
+            || holder.fail_ip != fail_ip
+            || holder.next_ip != next_ip
+            || holder.bif_tail != bif_tail
+            || holder.live != live
+            || holder.y_extent != self.y_top
+            || holder.destination != destination
+            || !self.prepared_operand_destination_matches(destination, holder.dst)
+            || !holder.owner.same_dispatch_owner(owner)
+            || holder.roots.len() != holder.resident_coordinates.len()
+            || invalid_result_state
+            || holder.resolved_activated_roles.len() != holder.activated_values.len()
+            || holder.pairs.len() != pairs.len()
+            || holder.pair_order.len() != pairs.len()
+            || holder.pair_scratch.len() != pairs.len()
+            || holder.selections.len() > pairs.len()
+            || holder.selections.capacity() != pairs.len()
+            || !Self::selected_map_update_locus_matches(holder, source, holder.source)
+            || holder.pairs.iter().zip(pairs).any(
+                |((key, value), (expected_key, expected_value))| {
+                    !Self::selected_map_update_locus_matches(holder, expected_key, *key)
+                        || !Self::selected_map_update_locus_matches(holder, expected_value, *value)
+                },
+            )
+            || holder
+                .resident_coordinates
+                .iter()
+                .enumerate()
+                .any(|(index, coordinate)| {
+                    holder.resident_coordinates[..index].contains(coordinate)
+                })
+            || holder
+                .activated_values
+                .iter()
+                .enumerate()
+                .any(|(index, value)| holder.activated_values[..index].contains(value))
+            || holder
+                .activated_values
+                .iter()
+                .any(|value| owner.activated_module().operand(value).is_err())
+            || holder.pair_order.iter().any(|index| *index >= pairs.len())
+            || holder.destination_root_ordinal >= holder.roots.len()
+            || holder
+                .resident_coordinates
+                .get(holder.destination_root_ordinal)
+                != Some(&destination)
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Admit the original map operands under their executing module owner.
+    ///
+    /// The caller supplies the actual dispatch owner and preserves the original
+    /// opcode debit and authoritative process IP. Register aliases are captured
+    /// before publication; literal roles retain that owner's activated provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original settlement request or original typed admission
+    /// failure without invoking a second producer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an admitted original holder disappears during this exclusive
+    /// process borrow.
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "original admission preserves bytecode coordinates and move-only request custody"
+    )]
+    pub fn admit_selected_map_update(
+        &mut self,
+        operation: ResidentMapUpdateOperation,
+        fail: Label,
+        live: u32,
+        source: &Operand,
+        destination: Register,
+        pairs: &[(Operand, Operand)],
+        bif_tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<DispatchStep, InterpError> {
+        if pairs.is_empty()
+            || (bif_tail && (fail != Label::NO_FAIL || destination != Register::X(0)))
+            || (pairs.len() > 1
+                && pairs
+                    .iter()
+                    .any(|(key, _)| !matches!(key, Operand::Literal(_))))
+        {
+            return Err(MapUpdateSettlementFailure::InvalidInstruction.into());
+        }
+        let live = usize::try_from(live).map_err(|_| MapUpdateSettlementFailure::RootInventory)?;
+        if live > self.x_regs.len() {
+            return Err(MapUpdateSettlementFailure::RootInventory.into());
+        }
+        let resume_ip = self.ip;
+        let next_ip = resume_ip
+            .checked_add(1)
+            .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
+        let fail_ip = if fail == Label::NO_FAIL {
+            None
+        } else {
+            Some(
+                resolve_label(owner.module(), fail)
+                    .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?,
+            )
+        };
+        if self.resident_map_update.is_none() {
+            let destination_slot = match self.reserve_operand_destination(destination) {
+                Ok(destination) => destination,
+                Err(InterpError::OperandMaterializationFailed(
+                    OperandMaterializationFailure::DestinationReservation,
+                )) => return Err(MapUpdateSettlementFailure::Allocation.into()),
+                Err(InterpError::RegisterOutOfBounds { .. }) => {
+                    return Err(MapUpdateSettlementFailure::InvalidInstruction.into());
+                }
+                Err(_) => return Err(MapUpdateSettlementFailure::InvalidInstruction.into()),
+            };
+            let role_count = pairs
+                .len()
+                .checked_mul(2)
+                .and_then(|count| count.checked_add(2))
+                .ok_or(MapUpdateSettlementFailure::Allocation)?;
+            let mut resident_coordinates = Vec::new();
+            resident_coordinates
+                .try_reserve_exact(role_count)
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            let mut activated_values = Vec::new();
+            activated_values
+                .try_reserve_exact(role_count)
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            let mut admit_operand = |operand: &Operand| -> Result<(), InterpError> {
+                match operand {
+                    Operand::Register(register) => {
+                        self.resident_process_word(*register)?;
+                        if !resident_coordinates.contains(register) {
+                            resident_coordinates.push(*register);
+                        }
+                    }
+                    Operand::Literal(value) => {
+                        if owner.activated_module().operand(value).is_err() {
+                            return Err(MapUpdateSettlementFailure::InvalidInstruction.into());
+                        }
+                        if !activated_values.contains(value.as_ref()) {
+                            activated_values.push(**value);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            admit_operand(source)?;
+            for (key, value) in pairs {
+                admit_operand(key)?;
+                admit_operand(value)?;
+            }
+            admit_operand(&Operand::Register(destination))?;
+
+            let mut retained_coordinates = Vec::new();
+            retained_coordinates
+                .try_reserve_exact(resident_coordinates.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if retained_coordinates.capacity() != resident_coordinates.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            retained_coordinates.extend_from_slice(&resident_coordinates);
+            let mut retained_values = Vec::new();
+            retained_values
+                .try_reserve_exact(activated_values.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if retained_values.capacity() != activated_values.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            retained_values.extend_from_slice(&activated_values);
+
+            let locus = |operand: &Operand| -> Result<ResidentMapUpdateOperandLocus, InterpError> {
+                match operand {
+                    Operand::Register(register) => resident_coordinates
+                        .iter()
+                        .position(|coordinate| coordinate == register)
+                        .map(ResidentMapUpdateOperandLocus::Resident)
+                        .ok_or_else(|| MapUpdateSettlementFailure::InvalidInstruction.into()),
+                    Operand::Literal(value) => activated_values
+                        .iter()
+                        .position(|candidate| candidate == value.as_ref())
+                        .map(ResidentMapUpdateOperandLocus::Activated)
+                        .ok_or_else(|| MapUpdateSettlementFailure::InvalidInstruction.into()),
+                }
+            };
+            let source_locus = locus(source)?;
+            let mut pair_loci = Vec::new();
+            pair_loci
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if pair_loci.capacity() != pairs.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            for (key, value) in pairs {
+                pair_loci.push((locus(key)?, locus(value)?));
+            }
+            let destination_root_ordinal = resident_coordinates
+                .iter()
+                .position(|coordinate| *coordinate == destination)
+                .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
+            let mut roots = Vec::new();
+            roots
+                .try_reserve_exact(resident_coordinates.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if roots.capacity() != resident_coordinates.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            for coordinate in &resident_coordinates {
+                roots.push(self.resident_process_word(*coordinate)?);
+            }
+            let mut pair_order = Vec::new();
+            pair_order
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if pair_order.capacity() != pairs.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            pair_order.extend(0..pairs.len());
+            let mut pair_scratch = Vec::new();
+            pair_scratch
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if pair_scratch.capacity() != pairs.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            pair_scratch.resize(pairs.len(), 0);
+            let mut selections = Vec::new();
+            selections
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if selections.capacity() != pairs.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            let mut resolved_activated_roles = Vec::new();
+            resolved_activated_roles
+                .try_reserve_exact(activated_values.len())
+                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if resolved_activated_roles.capacity() != activated_values.len() {
+                return Err(MapUpdateSettlementFailure::Allocation.into());
+            }
+            resolved_activated_roles.resize(activated_values.len(), None);
+            let generation = self
+                .next_map_update_generation
+                .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
+            self.resident_map_update = Some(ResidentMapUpdateHolder {
+                completion: ResidentMapUpdateCompletion::Opcode,
+                generation,
+                resume_ip,
+                next_ip,
+                bif_tail,
+                owner: owner.shared_dispatch_borrow(),
+                operation,
+                fail,
+                fail_ip,
+                destination,
+                dst: destination_slot,
+                live,
+                y_extent: self.y_top,
+                source: source_locus,
+                resolved_source_role: match source_locus {
+                    ResidentMapUpdateOperandLocus::Resident(role) => Some(role),
+                    ResidentMapUpdateOperandLocus::Activated(_) => None,
+                },
+                pairs: pair_loci.into_boxed_slice(),
+                resident_coordinates: retained_coordinates.into_boxed_slice(),
+                activated_values: retained_values.into_boxed_slice(),
+                resolved_activated_roles: resolved_activated_roles.into_boxed_slice(),
+                destination_root_ordinal,
+                roots: roots.into_boxed_slice(),
+                semantic_roots: Vec::new(),
+                semantic_root_prefix: 0,
+                semantic_root_admission: None,
+                result: self.nil_word,
+                result_initialized: false,
+                pair_order: pair_order.into_boxed_slice(),
+                pair_scratch: pair_scratch.into_boxed_slice(),
+                selections,
+                semantic_plan: None,
+                source_kind: None,
+                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                resident_candidate_root: None,
+                flat_promotion_hashes: Vec::new(),
+                flat_promotion_roles: Vec::new(),
+                flat_promotion_order: Vec::new(),
+                current_result_semantic_ordinal: None,
+                pending_point: None,
+                prepared_action: None,
+                stage: ResidentMapUpdateStage::ClassifySource,
+            });
+            self.next_map_update_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+        }
+
+        self.validate_selected_map_update(
+            operation,
+            fail,
+            fail_ip,
+            next_ip,
+            bif_tail,
+            live,
+            source,
+            destination,
+            pairs,
+            owner,
+        )?;
+        let holder = self
+            .resident_map_update
+            .as_ref()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        Err(InterpError::MapUpdateSettlementRequested {
+            request: MapUpdateSettlementRequest {
+                generation: holder.generation,
+                resume_ip,
+                live,
+                y_extent: holder.y_extent,
+                owner: owner.shared_dispatch_borrow(),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+
+    /// Admit the original map operands under their executing module owner.
+    ///
+    /// The caller supplies the actual dispatch owner and preserves the original
+    /// opcode debit and authoritative process IP. Register aliases are captured
+    /// before publication; literal roles retain that owner's activated provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original settlement request or original typed admission
+    /// failure without invoking a second producer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an admitted original holder disappears during this exclusive
+    /// process borrow.
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "original admission preserves bytecode coordinates and move-only request custody"
+    )]
+    pub fn selected_get_map_elements(
+        &mut self,
+        fail: Label,
+        source: &Operand,
+        pairs: &[(Operand, Register)],
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        if pairs.is_empty() {
+            self.ip += 1;
+            return Ok(());
+        }
+        let ip = self.ip;
+        let fail_ip = if fail == Label::NO_FAIL {
+            None
+        } else {
+            Some(
+                resolve_label(owner.module(), fail)
+                    .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?,
+            )
+        };
+        if self.resident_get_map_elements.is_none() {
+            let role_count = pairs
+                .len()
+                .checked_add(1)
+                .ok_or(GetMapElementsSettlementFailure::Allocation)?;
+            let mut resident_coordinates = Vec::new();
+            resident_coordinates
+                .try_reserve_exact(role_count)
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            let mut activated_values = Vec::new();
+            activated_values
+                .try_reserve_exact(role_count)
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            let mut admit_operand = |operand: &Operand| -> Result<(), InterpError> {
+                match operand {
+                    Operand::Register(register) => {
+                        self.resident_process_word(*register)?;
+                        if !resident_coordinates.contains(register) {
+                            resident_coordinates.push(*register);
+                        }
+                    }
+                    Operand::Literal(value) => {
+                        if owner.activated_module().operand(value).is_err() {
+                            return Err(GetMapElementsSettlementFailure::StaleRequest.into());
+                        }
+                        if !activated_values.contains(value.as_ref()) {
+                            activated_values.push(**value);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            admit_operand(source)?;
+            for (key, _) in pairs {
+                admit_operand(key)?;
+            }
+            let locus = |operand: &Operand| -> Result<ResidentMapUpdateOperandLocus, InterpError> {
+                match operand {
+                    Operand::Register(register) => resident_coordinates
+                        .iter()
+                        .position(|candidate| candidate == register)
+                        .map(ResidentMapUpdateOperandLocus::Resident)
+                        .ok_or_else(|| GetMapElementsSettlementFailure::StaleRequest.into()),
+                    Operand::Literal(value) => activated_values
+                        .iter()
+                        .position(|candidate| candidate == value.as_ref())
+                        .map(ResidentMapUpdateOperandLocus::Activated)
+                        .ok_or_else(|| GetMapElementsSettlementFailure::StaleRequest.into()),
+                }
+            };
+            let source_locus = locus(source)?;
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(pairs.len())
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            for (key, _) in pairs {
+                keys.push(locus(key)?);
+            }
+            let mut roots = Vec::new();
+            roots
+                .try_reserve_exact(resident_coordinates.len())
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            for coordinate in &resident_coordinates {
+                roots.push(self.resident_process_word(*coordinate)?);
+            }
+            let mut destinations = Vec::new();
+            destinations
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+            if destinations.capacity() != pairs.len() {
+                return Err(GetMapElementsSettlementFailure::Allocation.into());
+            }
+            for (_, register) in pairs {
+                destinations.push((*register, self.reserve_operand_destination(*register)?));
+            }
+            let generation = self
+                .next_get_map_elements_generation
+                .ok_or(GetMapElementsSettlementFailure::Allocation)?;
+            self.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+                generation,
+                resume_ip: ip,
+                owner: owner.shared_dispatch_borrow(),
+                kind: ResidentMapQueryKind::GetMapElements,
+                fail,
+                fail_ip,
+                source: source_locus,
+                keys: keys.into_boxed_slice(),
+                default: None,
+                resident_coordinates: resident_coordinates.into_boxed_slice(),
+                activated_values: activated_values.into_boxed_slice(),
+                roots: roots.into_boxed_slice(),
+                semantic_roots: Vec::new(),
+                semantic_root_admission: None,
+                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                destinations: destinations.into_boxed_slice(),
+                next_pair: 0,
+                selection: None,
+                missing: false,
+                result: self.nil_word,
+                result_initialized: false,
+                result_complete: false,
+            });
+            self.next_get_map_elements_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+        }
+        let holder = self
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if holder.resume_ip != ip
+            || holder.kind != ResidentMapQueryKind::GetMapElements
+            || holder.fail != fail
+            || holder.fail_ip != fail_ip
+            || !holder.owner.same_dispatch_owner(&owner)
+            || holder.destinations.len() != pairs.len()
+            || holder.keys.len() != pairs.len()
+            || holder.next_pair >= pairs.len()
+            || holder.roots.len() != holder.resident_coordinates.len()
+            || !Self::selected_get_map_elements_locus_matches(holder, source, holder.source)
+            || holder.keys.iter().zip(pairs).any(|(locus, (key, _))| {
+                !Self::selected_get_map_elements_locus_matches(holder, key, *locus)
+            })
+            || holder
+                .destinations
+                .iter()
+                .zip(pairs)
+                .any(|((register, prepared), (_, expected))| {
+                    register != expected
+                        || !self.prepared_operand_destination_matches(*register, *prepared)
+                })
+            || holder.selection.is_some()
+        {
+            return Err(GetMapElementsSettlementFailure::StaleRequest.into());
+        }
+        Err(InterpError::GetMapElementsSettlementRequested {
+            request: GetMapElementsSettlementRequest {
+                prepared_progress: None,
+                generation: holder.generation,
+                resume_ip: ip,
+                owner: holder.owner.shared_dispatch_borrow(),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+}
+
 // Dispatch returns move-only scheduler handoffs through InterpError; preserve
 // those inline after effects and when allocation admission is refused.
 #[allow(clippy::result_large_err)]
@@ -60312,15 +60929,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         operand: &Operand,
         locus: ResidentMapUpdateOperandLocus,
     ) -> bool {
-        match (operand, locus) {
-            (Operand::Register(expected), ResidentMapUpdateOperandLocus::Resident(ordinal)) => {
-                holder.resident_coordinates.get(ordinal) == Some(expected)
-            }
-            (Operand::Literal(expected), ResidentMapUpdateOperandLocus::Activated(ordinal)) => {
-                holder.activated_values.get(ordinal) == Some(expected.as_ref())
-            }
-            _ => false,
-        }
+        ProcessImpl::<P>::selected_map_update_locus_matches(holder, operand, locus)
     }
 
     fn selected_get_map_elements_locus_matches(
@@ -60328,138 +60937,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         operand: &Operand,
         locus: ResidentMapUpdateOperandLocus,
     ) -> bool {
-        match (operand, locus) {
-            (Operand::Register(expected), ResidentMapUpdateOperandLocus::Resident(ordinal)) => {
-                holder.resident_coordinates.get(ordinal) == Some(expected)
-            }
-            (Operand::Literal(expected), ResidentMapUpdateOperandLocus::Activated(ordinal)) => {
-                holder.activated_values.get(ordinal) == Some(expected.as_ref())
-            }
-            _ => false,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn validate_selected_map_update(
-        &self,
-        operation: ResidentMapUpdateOperation,
-        fail: Label,
-        fail_ip: Option<usize>,
-        next_ip: usize,
-        bif_tail: bool,
-        live: usize,
-        source: &Operand,
-        destination: Register,
-        pairs: &[(Operand, Operand)],
-        owner: &ExecutionModuleDispatchBorrow,
-    ) -> Result<(), MapUpdateSettlementFailure> {
-        let holder = self
-            .process
-            .resident_map_update
-            .as_ref()
-            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-        let point_stage = matches!(
-            holder.stage,
-            ResidentMapUpdateStage::PointStart { .. }
-                | ResidentMapUpdateStage::PointFlatQuery { .. }
-                | ResidentMapUpdateStage::PointFlatInsertion { .. }
-                | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
-                | ResidentMapUpdateStage::PointFlatPromotionOrder { .. }
-                | ResidentMapUpdateStage::PointQuery { .. }
-                | ResidentMapUpdateStage::PointInsertion { .. }
-                | ResidentMapUpdateStage::PointReady { .. }
-        );
-        let complete_stage = matches!(holder.stage, ResidentMapUpdateStage::PointsComplete);
-        let prepoint_semantic_stage = matches!(
-            holder.stage,
-            ResidentMapUpdateStage::Ordering(_)
-                | ResidentMapUpdateStage::Grouping { .. }
-                | ResidentMapUpdateStage::Hash { .. }
-                | ResidentMapUpdateStage::Query { .. }
-        );
-        let invalid_result_state = match (
-            holder.result_initialized,
-            point_stage,
-            complete_stage,
-            holder.current_result_semantic_ordinal,
-        ) {
-            (false, false, false, None) => {
-                holder.result != self.process.nil_word
-                    || holder.semantic_roots.len() < holder.semantic_root_prefix
-                    || if prepoint_semantic_stage {
-                        holder.semantic_roots.len() > holder.semantic_root_prefix
-                            && holder.candidate_semantics.is_clear()
-                    } else {
-                        holder.semantic_roots.len() != holder.semantic_root_prefix
-                            || !holder.candidate_semantics.is_clear()
-                    }
-            }
-            (true, true, false, Some(ordinal)) => {
-                holder.result != self.process.nil_word
-                    || ordinal != holder.semantic_root_prefix
-                    || holder.semantic_roots.len() <= ordinal
-                    || holder.semantic_roots.get(ordinal) == Some(&self.process.nil_word)
-            }
-            (true, false, true, None) => {
-                holder.result == self.process.nil_word
-                    || holder.semantic_roots.len() != holder.semantic_root_prefix
-            }
-            _ => true,
-        };
-        if self.process.ip != holder.resume_ip
-            || holder.operation != operation
-            || holder.fail != fail
-            || holder.fail_ip != fail_ip
-            || holder.next_ip != next_ip
-            || holder.bif_tail != bif_tail
-            || holder.live != live
-            || holder.y_extent != self.process.y_top
-            || holder.destination != destination
-            || !self
-                .process
-                .prepared_operand_destination_matches(destination, holder.dst)
-            || !holder.owner.same_dispatch_owner(owner)
-            || holder.roots.len() != holder.resident_coordinates.len()
-            || invalid_result_state
-            || holder.resolved_activated_roles.len() != holder.activated_values.len()
-            || holder.pairs.len() != pairs.len()
-            || holder.pair_order.len() != pairs.len()
-            || holder.pair_scratch.len() != pairs.len()
-            || holder.selections.len() > pairs.len()
-            || holder.selections.capacity() != pairs.len()
-            || !Self::selected_map_update_locus_matches(holder, source, holder.source)
-            || holder.pairs.iter().zip(pairs).any(
-                |((key, value), (expected_key, expected_value))| {
-                    !Self::selected_map_update_locus_matches(holder, expected_key, *key)
-                        || !Self::selected_map_update_locus_matches(holder, expected_value, *value)
-                },
-            )
-            || holder
-                .resident_coordinates
-                .iter()
-                .enumerate()
-                .any(|(index, coordinate)| {
-                    holder.resident_coordinates[..index].contains(coordinate)
-                })
-            || holder
-                .activated_values
-                .iter()
-                .enumerate()
-                .any(|(index, value)| holder.activated_values[..index].contains(value))
-            || holder
-                .activated_values
-                .iter()
-                .any(|value| owner.activated_module().operand(value).is_err())
-            || holder.pair_order.iter().any(|index| *index >= pairs.len())
-            || holder.destination_root_ordinal >= holder.roots.len()
-            || holder
-                .resident_coordinates
-                .get(holder.destination_root_ordinal)
-                != Some(&destination)
-        {
-            return Err(MapUpdateSettlementFailure::StaleRequest);
-        }
-        Ok(())
+        ProcessImpl::<P>::selected_get_map_elements_locus_matches(holder, operand, locus)
     }
 
     // Preserve the bytecode and BIF call coordinates at their shared admission.
@@ -60474,251 +60952,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         pairs: &[(Operand, Operand)],
         bif_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
-        if pairs.is_empty()
-            || (bif_tail && (fail != Label::NO_FAIL || destination != Register::X(0)))
-            || (pairs.len() > 1
-                && pairs
-                    .iter()
-                    .any(|(key, _)| !matches!(key, Operand::Literal(_))))
-        {
-            return Err(MapUpdateSettlementFailure::InvalidInstruction.into());
-        }
-        let live = usize::try_from(live).map_err(|_| MapUpdateSettlementFailure::RootInventory)?;
-        if live > self.process.x_regs.len() {
-            return Err(MapUpdateSettlementFailure::RootInventory.into());
-        }
-        let resume_ip = self.process.ip;
-        let next_ip = resume_ip
-            .checked_add(1)
-            .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
-        let fail_ip = if fail == Label::NO_FAIL {
-            None
-        } else {
-            Some(
-                resolve_label(&self.cur_module, fail)
-                    .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?,
-            )
-        };
         let owner = self.cur_module.owner().dispatch_borrow();
-        if self.process.resident_map_update.is_none() {
-            let destination_slot = match self.process.reserve_operand_destination(destination) {
-                Ok(destination) => destination,
-                Err(InterpError::OperandMaterializationFailed(
-                    OperandMaterializationFailure::DestinationReservation,
-                )) => return Err(MapUpdateSettlementFailure::Allocation.into()),
-                Err(InterpError::RegisterOutOfBounds { .. }) => {
-                    return Err(MapUpdateSettlementFailure::InvalidInstruction.into());
-                }
-                Err(_) => return Err(MapUpdateSettlementFailure::InvalidInstruction.into()),
-            };
-            let role_count = pairs
-                .len()
-                .checked_mul(2)
-                .and_then(|count| count.checked_add(2))
-                .ok_or(MapUpdateSettlementFailure::Allocation)?;
-            let mut resident_coordinates = Vec::new();
-            resident_coordinates
-                .try_reserve_exact(role_count)
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            let mut activated_values = Vec::new();
-            activated_values
-                .try_reserve_exact(role_count)
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            let mut admit_operand = |operand: &Operand| -> Result<(), InterpError> {
-                match operand {
-                    Operand::Register(register) => {
-                        self.process.resident_process_word(*register)?;
-                        if !resident_coordinates.contains(register) {
-                            resident_coordinates.push(*register);
-                        }
-                    }
-                    Operand::Literal(value) => {
-                        if owner.activated_module().operand(value).is_err() {
-                            return Err(MapUpdateSettlementFailure::InvalidInstruction.into());
-                        }
-                        if !activated_values.contains(value.as_ref()) {
-                            activated_values.push(**value);
-                        }
-                    }
-                }
-                Ok(())
-            };
-            admit_operand(source)?;
-            for (key, value) in pairs {
-                admit_operand(key)?;
-                admit_operand(value)?;
-            }
-            admit_operand(&Operand::Register(destination))?;
-
-            let mut retained_coordinates = Vec::new();
-            retained_coordinates
-                .try_reserve_exact(resident_coordinates.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if retained_coordinates.capacity() != resident_coordinates.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            retained_coordinates.extend_from_slice(&resident_coordinates);
-            let mut retained_values = Vec::new();
-            retained_values
-                .try_reserve_exact(activated_values.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if retained_values.capacity() != activated_values.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            retained_values.extend_from_slice(&activated_values);
-
-            let locus = |operand: &Operand| -> Result<ResidentMapUpdateOperandLocus, InterpError> {
-                match operand {
-                    Operand::Register(register) => resident_coordinates
-                        .iter()
-                        .position(|coordinate| coordinate == register)
-                        .map(ResidentMapUpdateOperandLocus::Resident)
-                        .ok_or_else(|| MapUpdateSettlementFailure::InvalidInstruction.into()),
-                    Operand::Literal(value) => activated_values
-                        .iter()
-                        .position(|candidate| candidate == value.as_ref())
-                        .map(ResidentMapUpdateOperandLocus::Activated)
-                        .ok_or_else(|| MapUpdateSettlementFailure::InvalidInstruction.into()),
-                }
-            };
-            let source_locus = locus(source)?;
-            let mut pair_loci = Vec::new();
-            pair_loci
-                .try_reserve_exact(pairs.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if pair_loci.capacity() != pairs.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            for (key, value) in pairs {
-                pair_loci.push((locus(key)?, locus(value)?));
-            }
-            let destination_root_ordinal = resident_coordinates
-                .iter()
-                .position(|coordinate| *coordinate == destination)
-                .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
-            let mut roots = Vec::new();
-            roots
-                .try_reserve_exact(resident_coordinates.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if roots.capacity() != resident_coordinates.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            for coordinate in &resident_coordinates {
-                roots.push(self.process.resident_process_word(*coordinate)?);
-            }
-            let mut pair_order = Vec::new();
-            pair_order
-                .try_reserve_exact(pairs.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if pair_order.capacity() != pairs.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            pair_order.extend(0..pairs.len());
-            let mut pair_scratch = Vec::new();
-            pair_scratch
-                .try_reserve_exact(pairs.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if pair_scratch.capacity() != pairs.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            pair_scratch.resize(pairs.len(), 0);
-            let mut selections = Vec::new();
-            selections
-                .try_reserve_exact(pairs.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if selections.capacity() != pairs.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            let mut resolved_activated_roles = Vec::new();
-            resolved_activated_roles
-                .try_reserve_exact(activated_values.len())
-                .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
-            if resolved_activated_roles.capacity() != activated_values.len() {
-                return Err(MapUpdateSettlementFailure::Allocation.into());
-            }
-            resolved_activated_roles.resize(activated_values.len(), None);
-            let generation = self
-                .process
-                .next_map_update_generation
-                .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
-            self.process.resident_map_update = Some(ResidentMapUpdateHolder {
-                completion: ResidentMapUpdateCompletion::Opcode,
-                generation,
-                resume_ip,
-                next_ip,
-                bif_tail,
-                owner: owner.shared_dispatch_borrow(),
-                operation,
-                fail,
-                fail_ip,
-                destination,
-                dst: destination_slot,
-                live,
-                y_extent: self.process.y_top,
-                source: source_locus,
-                resolved_source_role: match source_locus {
-                    ResidentMapUpdateOperandLocus::Resident(role) => Some(role),
-                    ResidentMapUpdateOperandLocus::Activated(_) => None,
-                },
-                pairs: pair_loci.into_boxed_slice(),
-                resident_coordinates: retained_coordinates.into_boxed_slice(),
-                activated_values: retained_values.into_boxed_slice(),
-                resolved_activated_roles: resolved_activated_roles.into_boxed_slice(),
-                destination_root_ordinal,
-                roots: roots.into_boxed_slice(),
-                semantic_roots: Vec::new(),
-                semantic_root_prefix: 0,
-                semantic_root_admission: None,
-                result: self.process.nil_word,
-                result_initialized: false,
-                pair_order: pair_order.into_boxed_slice(),
-                pair_scratch: pair_scratch.into_boxed_slice(),
-                selections,
-                semantic_plan: None,
-                source_kind: None,
-                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                resident_candidate_root: None,
-                flat_promotion_hashes: Vec::new(),
-                flat_promotion_roles: Vec::new(),
-                flat_promotion_order: Vec::new(),
-                current_result_semantic_ordinal: None,
-                pending_point: None,
-                prepared_action: None,
-                stage: ResidentMapUpdateStage::ClassifySource,
-            });
-            self.process.next_map_update_generation = generation
-                .get()
-                .checked_add(1)
-                .and_then(core::num::NonZeroU64::new);
-        }
-
-        self.validate_selected_map_update(
+        self.process.admit_selected_map_update(
             operation,
             fail,
-            fail_ip,
-            next_ip,
-            bif_tail,
             live,
             source,
             destination,
             pairs,
+            bif_tail,
             &owner,
-        )?;
-        let holder = self
-            .process
-            .resident_map_update
-            .as_ref()
-            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-        Err(InterpError::MapUpdateSettlementRequested {
-            request: MapUpdateSettlementRequest {
-                generation: holder.generation,
-                resume_ip,
-                live,
-                y_extent: holder.y_extent,
-                owner: owner.shared_dispatch_borrow(),
-                _thread_bound: core::marker::PhantomData,
-            },
-        })
+        )
     }
 
     fn selected_get_map_elements(
@@ -60727,171 +60971,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         source: &Operand,
         pairs: &[(Operand, Register)],
     ) -> Result<(), InterpError> {
-        if pairs.is_empty() {
-            self.process.ip += 1;
-            return Ok(());
-        }
-        let ip = self.process.ip;
         let owner = self.cur_module.owner().dispatch_borrow();
-        let fail_ip = if fail == Label::NO_FAIL {
-            None
-        } else {
-            Some(
-                resolve_label(&self.cur_module, fail)
-                    .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?,
-            )
-        };
-        if self.process.resident_get_map_elements.is_none() {
-            let role_count = pairs
-                .len()
-                .checked_add(1)
-                .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            let mut resident_coordinates = Vec::new();
-            resident_coordinates
-                .try_reserve_exact(role_count)
-                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            let mut activated_values = Vec::new();
-            activated_values
-                .try_reserve_exact(role_count)
-                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            let mut admit_operand = |operand: &Operand| -> Result<(), InterpError> {
-                match operand {
-                    Operand::Register(register) => {
-                        self.process.resident_process_word(*register)?;
-                        if !resident_coordinates.contains(register) {
-                            resident_coordinates.push(*register);
-                        }
-                    }
-                    Operand::Literal(value) => {
-                        if owner.activated_module().operand(value).is_err() {
-                            return Err(GetMapElementsSettlementFailure::StaleRequest.into());
-                        }
-                        if !activated_values.contains(value.as_ref()) {
-                            activated_values.push(**value);
-                        }
-                    }
-                }
-                Ok(())
-            };
-            admit_operand(source)?;
-            for (key, _) in pairs {
-                admit_operand(key)?;
-            }
-            let locus = |operand: &Operand| -> Result<ResidentMapUpdateOperandLocus, InterpError> {
-                match operand {
-                    Operand::Register(register) => resident_coordinates
-                        .iter()
-                        .position(|candidate| candidate == register)
-                        .map(ResidentMapUpdateOperandLocus::Resident)
-                        .ok_or_else(|| GetMapElementsSettlementFailure::StaleRequest.into()),
-                    Operand::Literal(value) => activated_values
-                        .iter()
-                        .position(|candidate| candidate == value.as_ref())
-                        .map(ResidentMapUpdateOperandLocus::Activated)
-                        .ok_or_else(|| GetMapElementsSettlementFailure::StaleRequest.into()),
-                }
-            };
-            let source_locus = locus(source)?;
-            let mut keys = Vec::new();
-            keys.try_reserve_exact(pairs.len())
-                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            for (key, _) in pairs {
-                keys.push(locus(key)?);
-            }
-            let mut roots = Vec::new();
-            roots
-                .try_reserve_exact(resident_coordinates.len())
-                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            for coordinate in &resident_coordinates {
-                roots.push(self.process.resident_process_word(*coordinate)?);
-            }
-            let mut destinations = Vec::new();
-            destinations
-                .try_reserve_exact(pairs.len())
-                .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
-            if destinations.capacity() != pairs.len() {
-                return Err(GetMapElementsSettlementFailure::Allocation.into());
-            }
-            for (_, register) in pairs {
-                destinations.push((
-                    *register,
-                    self.process.reserve_operand_destination(*register)?,
-                ));
-            }
-            let generation = self
-                .process
-                .next_get_map_elements_generation
-                .ok_or(GetMapElementsSettlementFailure::Allocation)?;
-            self.process.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
-                generation,
-                resume_ip: ip,
-                owner: owner.shared_dispatch_borrow(),
-                kind: ResidentMapQueryKind::GetMapElements,
-                fail,
-                fail_ip,
-                source: source_locus,
-                keys: keys.into_boxed_slice(),
-                default: None,
-                resident_coordinates: resident_coordinates.into_boxed_slice(),
-                activated_values: activated_values.into_boxed_slice(),
-                roots: roots.into_boxed_slice(),
-                semantic_roots: Vec::new(),
-                semantic_root_admission: None,
-                candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                destinations: destinations.into_boxed_slice(),
-                next_pair: 0,
-                selection: None,
-                missing: false,
-                result: self.process.nil_word,
-                result_initialized: false,
-                result_complete: false,
-            });
-            self.process.next_get_map_elements_generation = generation
-                .get()
-                .checked_add(1)
-                .and_then(core::num::NonZeroU64::new);
-        }
-        let holder = self
-            .process
-            .resident_get_map_elements
-            .as_ref()
-            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-        if holder.resume_ip != ip
-            || holder.kind != ResidentMapQueryKind::GetMapElements
-            || holder.fail != fail
-            || holder.fail_ip != fail_ip
-            || !holder.owner.same_dispatch_owner(&owner)
-            || holder.destinations.len() != pairs.len()
-            || holder.keys.len() != pairs.len()
-            || holder.next_pair >= pairs.len()
-            || holder.roots.len() != holder.resident_coordinates.len()
-            || !Self::selected_get_map_elements_locus_matches(holder, source, holder.source)
-            || holder.keys.iter().zip(pairs).any(|(locus, (key, _))| {
-                !Self::selected_get_map_elements_locus_matches(holder, key, *locus)
-            })
-            || holder
-                .destinations
-                .iter()
-                .zip(pairs)
-                .any(|((register, prepared), (_, expected))| {
-                    register != expected
-                        || !self
-                            .process
-                            .prepared_operand_destination_matches(*register, *prepared)
-                })
-            || holder.selection.is_some()
-        {
-            return Err(GetMapElementsSettlementFailure::StaleRequest.into());
-        }
-        Err(InterpError::GetMapElementsSettlementRequested {
-            request: GetMapElementsSettlementRequest {
-                prepared_progress: None,
-                generation: holder.generation,
-                resume_ip: ip,
-                owner: holder.owner.shared_dispatch_borrow(),
-                _thread_bound: core::marker::PhantomData,
-            },
-        })
+        self.process
+            .selected_get_map_elements(fail, source, pairs, &owner)
     }
 
     #[inline(always)]

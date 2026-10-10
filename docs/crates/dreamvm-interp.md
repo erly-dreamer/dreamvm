@@ -1638,6 +1638,11 @@ instruction barrier. Update eligibility still names actual assoc/exact
 opcodes, excluding tail BIF completion. Escapes keep produced progress and
 prepared point custody in the original request and holder; no advancement or
 debit is replayed to transfer settlement.
+Map opcode admission likewise belongs to the original ProcessImpl. Dispatcher
+passes the same executing module borrow and canonical operands; that owner
+supplies activated literal qualification and label resolution. Admission keeps
+source and destination alias ordering, original IP and generation, and BIF
+tail-completion coordinates. The caller owns the existing opcode debit.
 An emitted representation-order scalar key keeps a prepared tail-role
 retirement proof through the heap commit. The postcommit snapshot partition
 forgets that semantic role and releases its holder root together with result
