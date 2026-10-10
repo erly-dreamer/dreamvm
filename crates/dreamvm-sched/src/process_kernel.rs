@@ -31205,50 +31205,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> RunningMapUpdateSettlement {
         use dreamvm_interp::{
             MapUpdateSettlementAction as Action, MapUpdateSettlementFailure as Failure,
+            MapUpdateSettlementProgress as Progress,
         };
 
-        let mut local_semantic_steps = 0usize;
-        let action = loop {
-            let action = match task.interp.take_prepared_map_update_action(&request) {
-                Ok(Some(action)) => action,
-                Ok(None) => {
-                    let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
-                    let lease = self.context.state.term_domain_lease();
-                    task.interp.start_or_resume_map_update_settlement(
-                        &request,
-                        &term_context,
-                        lease,
-                    )
-                }
-                Err(failure) => Err(failure),
-            };
-            match action {
-                Ok(Action::Service {
-                    allocation_retry: false,
-                }) if task.interp.fcalls > 0 => {
-                    // The interpreter already charged this semantic step and
-                    // retained the same holder, generation, and instruction.
-                    // Continue under the current withdrawn slot instead of
-                    // dispatching the same IP again just to request the next
-                    // owner action. Bound uncharged stage transitions too;
-                    // the old same-slot replay remains the safe overflow path.
-                    local_semantic_steps += 1;
-                    if local_semantic_steps == 128 {
-                        return RunningMapUpdateSettlement::Continue;
-                    }
-                }
-                Ok(action) => break action,
-                Err(Failure::Allocation) => {
-                    return RunningMapUpdateSettlement::Retry {
-                        allocation_retry: true,
-                    };
-                }
-                Err(failure) => {
-                    return match task.interp.abort_map_update_settlement(request) {
-                        Ok(()) => RunningMapUpdateSettlement::Fatal(failure),
-                        Err(abort) => RunningMapUpdateSettlement::Fatal(abort),
-                    };
-                }
+        let progress = {
+            let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+            let lease = self.context.state.term_domain_lease();
+            task.interp
+                .drive_map_update_settlement(&request, &term_context, lease)
+        };
+        let action = match progress {
+            Ok(Progress::Action(action)) => action,
+            Ok(Progress::BoundReached) => return RunningMapUpdateSettlement::Continue,
+            Err(Failure::Allocation) => {
+                return RunningMapUpdateSettlement::Retry {
+                    allocation_retry: true,
+                };
+            }
+            Err(failure) => {
+                return match task.interp.abort_map_update_settlement(request) {
+                    Ok(()) => RunningMapUpdateSettlement::Fatal(failure),
+                    Err(abort) => RunningMapUpdateSettlement::Fatal(abort),
+                };
             }
         };
         match action {

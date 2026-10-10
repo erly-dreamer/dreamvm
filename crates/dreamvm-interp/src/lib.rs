@@ -10899,7 +10899,7 @@ struct ResidentMapUpdateHolder {
     flat_promotion_order: Vec<usize>,
     current_result_semantic_ordinal: Option<usize>,
     pending_point: Option<dreamvm_gc::PreparedProcessRegionMapUpdatePoint>,
-    prepared_action: Option<Result<MapUpdateSettlementAction, MapUpdateSettlementFailure>>,
+    prepared_action: Option<Result<MapUpdateSettlementProgress, MapUpdateSettlementFailure>>,
     stage: ResidentMapUpdateStage,
 }
 
@@ -11429,6 +11429,20 @@ pub enum MapUpdateSettlementAction {
     BadKey,
     /// The retained original source is not a map.
     BadMap,
+}
+
+/// One original bounded map-update drive under the current term lender.
+#[doc(hidden)]
+#[must_use = "map progress must settle or retain its original stop"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the original move-only action must escape without allocating"
+)]
+pub enum MapUpdateSettlementProgress {
+    /// One original action needs publication or canonical service.
+    Action(MapUpdateSettlementAction),
+    /// Uncharged stage transitions reach the original bounded drive limit.
+    BoundReached,
 }
 
 /// One terminal disposition for a retained map-update failure.
@@ -40317,7 +40331,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: &MapUpdateSettlementRequest,
     ) -> Result<
-        Option<Result<MapUpdateSettlementAction, MapUpdateSettlementFailure>>,
+        Option<Result<MapUpdateSettlementProgress, MapUpdateSettlementFailure>>,
         MapUpdateSettlementFailure,
     > {
         let holder = self
@@ -40334,6 +40348,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
         Ok(holder.prepared_action.take())
+    }
+
+    /// Advance the original semantic driver to its next action or stop.
+    ///
+    /// This is the same bounded drive for lexical fitting work and stopped
+    /// settlement. Each primitive charges its own work exactly once. Already
+    /// produced progress is consumed without another primitive or debit.
+    ///
+    /// # Errors
+    /// Returns the original driver's allocation or qualification refusal.
+    #[doc(hidden)]
+    pub fn drive_map_update_settlement(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<MapUpdateSettlementProgress, MapUpdateSettlementFailure> {
+        if let Some(progress) = self.take_prepared_map_update_action(request)? {
+            return progress;
+        }
+        for _ in 0..128 {
+            let action = self.start_or_resume_map_update_settlement(request, terms, lease)?;
+            match action {
+                MapUpdateSettlementAction::Service {
+                    allocation_retry: false,
+                } if self.fcalls > 0 => {}
+                action => return Ok(MapUpdateSettlementProgress::Action(action)),
+            }
+        }
+        Ok(MapUpdateSettlementProgress::BoundReached)
     }
 
     /// Take the original unpublished point before its canonical install attempt.
@@ -79098,6 +79142,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<Result<(), MapUpdateSettlementFailure>, MapUpdateSettlementRequest> {
         use MapUpdateSettlementAction as Action;
         use MapUpdateSettlementFailure as Failure;
+        use MapUpdateSettlementProgress as Progress;
         use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
         use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
 
@@ -79131,14 +79176,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(request);
         };
         let result = ctx.resident_ops.with_term_domain_lease(|lease| {
-            let action = match self
+            let progress = match self
                 .process
-                .start_or_resume_map_update_settlement(&request, terms, lease)
+                .drive_map_update_settlement(&request, terms, lease)
             {
-                Ok(action) => action,
+                Ok(progress) => progress,
                 Err(failure) => return Err(Err(failure)),
             };
-            let Action::NeedPointInstall {
+            let Progress::Action(Action::NeedPointInstall {
                 selection,
                 current_map_role,
                 key_role,
@@ -79146,9 +79191,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 hash,
                 route,
                 promotion,
-            } = action
+            }) = progress
             else {
-                return Err(Ok(action));
+                return Err(Ok(progress));
             };
             let mut promotion_slot = Some(promotion);
             let local = self.process.with_map_update_point_install_slots(
@@ -79189,7 +79234,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .as_mut()
                         .expect("validated original map holder")
                         .pending_point = Some(pending);
-                    return Err(Ok(Action::NeedPointInstall {
+                    return Err(Ok(Progress::Action(Action::NeedPointInstall {
                         selection,
                         current_map_role,
                         key_role,
@@ -79197,7 +79242,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         hash,
                         route,
                         promotion: None,
-                    }));
+                    })));
                 }
                 Err(failure) => (
                     failure,
@@ -89675,15 +89720,17 @@ mod tests {
         });
         let holder = process.resident_map_update.as_mut().unwrap();
         holder.pending_point = Some(pending);
-        holder.prepared_action = Some(Ok(MapUpdateSettlementAction::NeedPointInstall {
-            selection,
-            current_map_role,
-            key_role,
-            value_role,
-            hash,
-            route,
-            promotion: None,
-        }));
+        holder.prepared_action = Some(Ok(MapUpdateSettlementProgress::Action(
+            MapUpdateSettlementAction::NeedPointInstall {
+                selection,
+                current_map_role,
+                key_role,
+                value_role,
+                hash,
+                route,
+                promotion: None,
+            },
+        )));
         let original_allocation = allocation(holder.pending_point.as_mut().unwrap());
         let before = (process.ip, process.fcalls);
         let holder = process.resident_map_update.take().unwrap();
@@ -89755,7 +89802,9 @@ mod tests {
         assert_eq!((process.ip, process.fcalls), before);
         assert!(matches!(
             process.take_prepared_map_update_action(&request).unwrap(),
-            Some(Ok(MapUpdateSettlementAction::NeedPointInstall { .. }))
+            Some(Ok(MapUpdateSettlementProgress::Action(
+                MapUpdateSettlementAction::NeedPointInstall { .. }
+            )))
         ));
         let mut point = process
             .take_prepared_map_update_point(&request)
@@ -92098,7 +92147,7 @@ pub(crate) struct ResidentMapUpdateHolderOwnerFlight {
     flat_promotion_order: Vec<usize>,
     current_result_semantic_ordinal: Option<usize>,
     pending_point: Option<dreamvm_gc::PreparedProcessRegionMapUpdatePoint>,
-    prepared_action: Option<Result<MapUpdateSettlementAction, MapUpdateSettlementFailure>>,
+    prepared_action: Option<Result<MapUpdateSettlementProgress, MapUpdateSettlementFailure>>,
     stage: ResidentMapUpdateStage,
 }
 impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
