@@ -6718,7 +6718,7 @@ pub(crate) enum PendingResidentSendFlight {
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
     },
-    Retired(PendingResidentSendOutcome),
+    Retired(PendingResidentSendOutcomeFlight),
     Prepared {
         admission: Option<crate::process_kernel::PreparedSelectedSendAdmissionFlight>,
         completion: PendingResidentSendCompletionFlight,
@@ -6885,7 +6885,10 @@ impl PendingResidentSend {
             }
             Self::Retired(value) => {
                 let inverse = None;
-                (PendingResidentSendFlight::Retired(value), inverse)
+                (
+                    PendingResidentSendFlight::Retired(value.into_owner_transfer()),
+                    inverse,
+                )
             }
             Self::Prepared {
                 admission,
@@ -7049,7 +7052,7 @@ impl PendingResidentSendFlight {
             }
             Self::Retired(value) => {
                 assert!(inverse.is_none());
-                PendingResidentSend::Retired(value)
+                PendingResidentSend::Retired(value.restore())
             }
             Self::Prepared {
                 admission,
@@ -8349,5 +8352,99 @@ impl<P: SchedulingPolicy> Task<P> {
     ) {
         self.pending_resident_materialization
             .apply_nested_terminal_reservations(visitor);
+    }
+}
+
+/// Original committed send outcome while its complete Task owner is withdrawn.
+pub(crate) enum PendingNativeFiberSendSuccessFlight {
+    DistPending {
+        receipt: dreamvm_term::Ref,
+    },
+    EffectDone,
+    Deliver(dreamvm_process::FiberDeliver),
+    ContinueMultiCall(PendingResidentFiberMultiCallFlight),
+    Wait {
+        wait: PendingResidentFiberReceive,
+        park: dreamvm_process::FiberPark,
+    },
+}
+impl PendingNativeFiberSendSuccess {
+    pub(crate) fn into_owner_transfer(self) -> PendingNativeFiberSendSuccessFlight {
+        match self {
+            Self::DistPending { receipt } => {
+                PendingNativeFiberSendSuccessFlight::DistPending { receipt }
+            }
+            Self::EffectDone => PendingNativeFiberSendSuccessFlight::EffectDone,
+            Self::Deliver(deliver) => PendingNativeFiberSendSuccessFlight::Deliver(deliver),
+            Self::ContinueMultiCall(pending) => {
+                PendingNativeFiberSendSuccessFlight::ContinueMultiCall(
+                    pending.into_owner_transfer(),
+                )
+            }
+            Self::Wait { wait, park } => PendingNativeFiberSendSuccessFlight::Wait { wait, park },
+        }
+    }
+}
+impl PendingNativeFiberSendSuccessFlight {
+    pub(crate) fn restore(self) -> PendingNativeFiberSendSuccess {
+        match self {
+            Self::DistPending { receipt } => PendingNativeFiberSendSuccess::DistPending { receipt },
+            Self::EffectDone => PendingNativeFiberSendSuccess::EffectDone,
+            Self::Deliver(deliver) => PendingNativeFiberSendSuccess::Deliver(deliver),
+            Self::ContinueMultiCall(pending) => {
+                PendingNativeFiberSendSuccess::ContinueMultiCall(pending.restore())
+            }
+            Self::Wait { wait, park } => PendingNativeFiberSendSuccess::Wait { wait, park },
+        }
+    }
+}
+
+pub(crate) enum PendingResidentSendOutcomeFlight {
+    BeamContinue,
+    MailboxAwaitStarted,
+    BeamYield,
+    RuntimeDebuggerContinue,
+    NativeFiber(PendingNativeFiberSendSuccessFlight),
+    RustHostComplete,
+    RustlerNifComplete,
+    NifInitContinue(ResidentNifInitRequest),
+    InetControl(Box<PendingResidentInetControl>),
+}
+impl PendingResidentSendOutcome {
+    fn into_owner_transfer(self) -> PendingResidentSendOutcomeFlight {
+        match self {
+            Self::BeamContinue => PendingResidentSendOutcomeFlight::BeamContinue,
+            Self::MailboxAwaitStarted => PendingResidentSendOutcomeFlight::MailboxAwaitStarted,
+            Self::BeamYield => PendingResidentSendOutcomeFlight::BeamYield,
+            Self::RuntimeDebuggerContinue => {
+                PendingResidentSendOutcomeFlight::RuntimeDebuggerContinue
+            }
+            Self::NativeFiber(outcome) => {
+                PendingResidentSendOutcomeFlight::NativeFiber(outcome.into_owner_transfer())
+            }
+            Self::RustHostComplete => PendingResidentSendOutcomeFlight::RustHostComplete,
+            Self::RustlerNifComplete => PendingResidentSendOutcomeFlight::RustlerNifComplete,
+            Self::NifInitContinue(request) => {
+                PendingResidentSendOutcomeFlight::NifInitContinue(request)
+            }
+            Self::InetControl(pending) => PendingResidentSendOutcomeFlight::InetControl(pending),
+        }
+    }
+}
+impl PendingResidentSendOutcomeFlight {
+    fn restore(self) -> PendingResidentSendOutcome {
+        match self {
+            Self::BeamContinue => PendingResidentSendOutcome::BeamContinue,
+            Self::MailboxAwaitStarted => PendingResidentSendOutcome::MailboxAwaitStarted,
+            Self::BeamYield => PendingResidentSendOutcome::BeamYield,
+            Self::RuntimeDebuggerContinue => PendingResidentSendOutcome::RuntimeDebuggerContinue,
+            Self::NativeFiber(outcome) => {
+                PendingResidentSendOutcome::NativeFiber(outcome.restore())
+            }
+            Self::RustHostComplete => PendingResidentSendOutcome::RustHostComplete,
+            Self::RustlerNifComplete => PendingResidentSendOutcome::RustlerNifComplete,
+            Self::NifInitContinue(request) => PendingResidentSendOutcome::NifInitContinue(request),
+            Self::InetControl(pending) => PendingResidentSendOutcome::InetControl(pending),
+        }
     }
 }

@@ -5949,3 +5949,9 @@ restore. Destination restoration preadmits all nested holders before Task
 consumes the heap installation receipt. Retained pending tickets remain
 separate from their nested cancellation-only closing reservations throughout
 this conversion.
+
+Committed native-send outcomes preserve every original multicall phase when
+their Task transfers. The outcome custody reuses the existing unprepared
+source and scatter/request transfers, including retained deadlines, monitor
+progress, replies and timer state. Restoration rejoins the same outcome phase
+before ordinary terminal settlement consumes it; it does not replay a send.
