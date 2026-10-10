@@ -1022,20 +1022,30 @@ pub(crate) fn lower_integer_body(
                 };
                 // Two i61 operands cannot overflow i64 under addition/subtraction;
                 // their mathematical result still must fit the selected i61 tag.
-                let lower = check_lower.then(|| {
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::SignedGreaterThanOrEqual, value, FIXNUM_MIN)
-                });
-                let upper = check_upper.then(|| {
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX)
-                });
-                let fits = match (lower, upper) {
-                    (Some(lower), Some(upper)) => builder.ins().band(lower, upper),
-                    (Some(bound), None) | (None, Some(bound)) => bound,
-                    (None, None) => builder.ins().iconst(I8, 1),
+                let fits = match (check_lower, check_upper) {
+                    (true, true) => {
+                        // Wrapping translation maps exactly [MIN, MAX] to
+                        // [0, MAX - MIN]. Every other i64 bit pattern maps
+                        // outside that unsigned interval, including values
+                        // whose translation crosses the signed i64 boundary.
+                        let biased = builder.ins().iadd_imm(value, -FIXNUM_MIN);
+                        builder.ins().icmp_imm(
+                            IntCC::UnsignedLessThanOrEqual,
+                            biased,
+                            FIXNUM_MAX - FIXNUM_MIN,
+                        )
+                    }
+                    (true, false) => {
+                        builder
+                            .ins()
+                            .icmp_imm(IntCC::SignedGreaterThanOrEqual, value, FIXNUM_MIN)
+                    }
+                    (false, true) => {
+                        builder
+                            .ins()
+                            .icmp_imm(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX)
+                    }
+                    (false, false) => builder.ins().iconst(I8, 1),
                 };
                 let accepted = builder.create_block();
                 let deopt = exit_block(
@@ -1778,6 +1788,33 @@ mod tests {
     use cranelift_object::{ObjectBuilder, ObjectModule};
     use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
+
+    #[test]
+    fn unsigned_small_interval_preserves_signed_and_wrapping_boundaries() {
+        let check = |value: i64| {
+            let translated = value.wrapping_sub(FIXNUM_MIN) as u64;
+            assert_eq!(
+                translated <= (FIXNUM_MAX - FIXNUM_MIN) as u64,
+                (FIXNUM_MIN..=FIXNUM_MAX).contains(&value),
+                "interval membership for {value}"
+            );
+        };
+        // Exercise both acceptance endpoints, the full i64 extremes and the
+        // signed wrap in the biased value, not only reachable small sums.
+        for value in [i64::MIN, i64::MAX, FIXNUM_MIN, FIXNUM_MAX, 0] {
+            for delta in -2..=2 {
+                check(value.wrapping_add(delta));
+            }
+        }
+        for bit in 0..63 {
+            let power = 1_i64 << bit;
+            for value in [power, -power] {
+                for delta in -2..=2 {
+                    check(value.wrapping_add(delta));
+                }
+            }
+        }
+    }
 
     #[test]
     fn constant_arithmetic_preserves_required_signed_boundary_checks() {

@@ -46,7 +46,10 @@ The shared native-statepoint must-initialized producer uses exact semantic CFG o
 rejects unproved argument or Y term roles, and excludes allocation's NonValue
 definitions. Generated bodies keep unboxed integers in SSA, guard canonical
 small-integer bounds, charge call and return reductions before polling, and
-publish tagged current words only on exits. Non-tail calls store the saved Y
+publish tagged current words only on exits. When both small bounds remain
+required, wrapping unsigned interval membership checks both together. Existing
+operation-local constant proofs can omit an independently impossible half bound;
+original deopt, debit and poll behavior is unchanged. Non-tail calls store the saved Y
 word and exact semantic call-return coordinate in bounded parent records.
 Generated reload arms consume the same current words described by per-site
 emitter facts. Internal backward branches without a recursive poll refuse.
