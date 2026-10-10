@@ -95980,6 +95980,26 @@ mod tests {
             roots.push(commit.exported_root);
             context_ordinal = roots.len() - 1;
         }
+        // The two original commits consume the fixture's spare directory
+        // slots. Reserve another slot through the canonical stopped growth
+        // before requiring the additional fused cohort to fit without moving.
+        let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                roots.into_boxed_slice(),
+                B5Growth {
+                    young_capacity: descriptor.young_capacity,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity + 1,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| {
+                panic!("fused cursor fixture growth: {:?}", failure.rejection)
+            });
+        owner = grown.owner;
+        roots = grown.roots.into_vec();
         // The fused source loan preserves original refusal and alias custody.
         let original = roots[context_ordinal];
         let before = owner_projection_state(&owner);
