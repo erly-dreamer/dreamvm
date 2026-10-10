@@ -2008,3 +2008,35 @@ layout and staging join force whole-owner replacement for physically fitting
 float results. The selected correction uses that original writer and retains
 all rejection and moving fallback rules. Raw diagnostic build, identity,
 sampler and stderr records use `term-build-replacement-diagnostic-` outside Git.
+
+## Same-child native tail attribution
+
+The frozen ordinary borrowed-send executable runs the maintained zero-parent
+tail-chain input of 100,000,000. An owned-child debugger stops at the current
+selected invocation call, records the actual entry and body addresses and
+their anonymous executable mapping, then resumes that same inferior under
+user-cycle sampling at 999 Hz on CPU 2. The normal result is 100,000,000. Both
+debugger and sampler terminate; the flushed profile contains 246 samples and
+reports no lost events. Sampling starts at first native entry and includes the
+remaining execution and exit. Debugger stops and sample attachment make this
+an attribution diagnostic, not a qualified timing or counter result.
+
+Period-weighted leaf attribution places 28.77 percent in the body-address
+portion of the captured mapping, 0.51 percent in its entry adapter/remainder
+and 70.72 percent outside that selected text. Distinct named outside leaves
+include ArcSwap local-node access at 12.39 percent and trace-lifecycle request
+at 11.91 percent. These are self shares, not nested caller shares. Unnamed
+outside samples and exit work remain outside the selected-text classification;
+the full outside share is not assigned to a particular Rust bridge.
+
+Source shows that the trace coordinator's ordinary request query acquires its
+state mutex even in Open phase. The scheduler makes separate observations
+before owner transfer service, ordinary ingress and process selection; work
+between them prevents treating them as one immutable query. Notification debt
+cannot substitute for phase because flushing debt may leave exclusion active.
+The selected correction makes the original sole phase atomic, with transitions
+still mutex serialized and active queries freshly joining generation under
+the lock. Admission, acknowledgements, cancellation, takeover and publication
+remain with their original authority. It does not change reduction budgets or
+native epoch checks. Raw capture, maps, profile and leaf records use
+`tail-same-child-` outside Git.

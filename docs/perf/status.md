@@ -477,11 +477,14 @@ The maintained mutual-recursion and tail-chain fixtures already execute
 complete fused native regions. Retained resume performs no compilation.
 Their execution gaps cannot be attributed to cold compiler admission alone.
 Existing mutual CPU counters use argument 40, while the short wall row uses
-32; their ratios must not be transferred between inputs. Native publication
-reconstructs canonical parent frames on yields, but its current CPU share is
-unmeasured and the zero-parent tail-chain needs separate body/bridge
-attribution. Those source facts do not justify another arithmetic tweak or
-parent-frame optimization without current evidence.
+32; their ratios must not be transferred between inputs. A same-child native
+tail diagnostic now attributes 28.77 percent of sampled user-cycle periods to
+the captured generated body, 0.51 percent to its adapter/remainder and 70.72
+percent outside that selected executable mapping. ArcSwap access and trace
+lifecycle query are prominent distinct self leaves. This zero-parent workload
+supports investigating scheduler and resume work before body tuning; it does
+not attribute the whole outside share to parent reconstruction or one bridge.
+Sampling begins at first native entry and is diagnostic, not qualified timing.
 
 ## Historical baseline
 
