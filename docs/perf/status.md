@@ -241,8 +241,10 @@ repeat whole-source analysis instead of advancing the canonical scanner.
 The correction distinguishes unsupported admission from allocation and
 inconsistent semantic failures, and reuses a complete no-definitions result
 across heads of the exact weak callable generation. Neither diagnostic is a
-qualified timing result; the unchanged differential remains the correctness
-and completion check for this repair.
+qualified timing result. The unchanged binary differential now passes in
+26.433 seconds under its original 60-second limit; the integrated send reset
+differential and affected source-generation refusal laws also pass. Other
+broad-sweep failures still need their own affected observations.
 
 Construction has a related operation-boundary mismatch. Ordinary cons, tuple
 and binary-match dispatch returns typed requests to owning settlement even

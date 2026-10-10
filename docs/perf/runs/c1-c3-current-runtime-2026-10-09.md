@@ -1578,7 +1578,8 @@ The consumer now joins the original OwnerLocal arrival and Inbox authority.
 It qualifies and copies the receiver graph in one stopped-peer loan, retaining
 the original arrival checks, root publication, cancellation and wake ordering.
 The existing real-BEAM delivery, receive, mailbox-cap and collection checks
-pass. Trace differentials still need the integrated consumer replay.
+pass. The pinned-OTP sequential trace reset differential also passes with
+the integrated ordinary consumer.
 
 The normal release SHA-256 is
 `16ea200c13ce5cba5785609f50493c8e64e0b5fc43a38d08e98480ebf4a9ad9a`.
@@ -1627,3 +1628,13 @@ Raw records are `binary-module-frame-pointer-callers.txt`,
 `binary-module-source-preparation-outcomes.log`, and
 `binary-module-exact-lowering-refusals.log`, outside Git. Instrumentation is
 confined to the committed private diagnostic branch and frozen executables.
+
+The unchanged `binary_module_matches_otp` differential now passes in 26.433
+seconds, compared with the quiet prior timeout at its original 60-second
+limit. The integrated send reset differential passes in 6.607 seconds. The
+focused source-wide no-definitions, reload and transient-refusal laws pass.
+These are affected correctness and completion observations, not a qualified
+normal-release speedup campaign. The remaining broad-sweep failures are not
+assumed fixed by this result. Raw affected logs are
+`native-refusal-affected-laws.log` and
+`native-refusal-binary-and-ownerlocal-trace.log`, outside Git.
