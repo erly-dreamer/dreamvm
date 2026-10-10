@@ -2,38 +2,27 @@
 
 ## Status and outcome
 
-Status: Selected contract for C0. The inactive P1 loader, private caller-scoped
-accounting, P2 `TextArtifact` seal, and bounded VM-local P3 store are
-implemented. The P3 request remains unreachable. The code-server half of P4
-retains the original `CommittedGenerationSeal` only after the complete
-load publication transaction and issues one exact generation admission. Idle
-admission retains no callable activation count. The service binding directory, `BindingOpen`,
-`CodeBinding`, and production adoption remain absent. The owning work is the
-[runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
-Production adoption belongs to C4 and C5.
+Status: Selected contract. The P1 loader, P2 `TextArtifact` seal, bounded
+VM-local P3 store and exact-generation P4 binding directory supply the
+execution-word integer default candidate selected by ADR 0053. Ordinary
+scheduled execution consumes the production C3 `RunLease` and selected C1
+heap and roots. Integrated native acceptance and performance recovery remain
+open. ADR 0054 separately selects the scoped term-control product; its source
+plan and physical producer are implemented, with actual invocation pending.
+The [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
+owns the broader convergence gates.
 
-ADR 0050 fixes the current-versus-selected disposition for this contract:
-
-- current production before Slice 5b executes only `LegacyOwningAbi12`
-  through default-on `LegacyPerHookBindingV1`;
-- Slice 5b deletes that owning-term admission and makes every generated route
-  interpreter-only, with the legacy tag retained solely to reject stale
-  artifacts;
-- P3 and P4 proofs may proceed while unreachable, but no native binding opens
-  for execution until C1, the complete C3 resident cutover with production
-  `RunLease`, and the minimum C5 packet are authority; and
-- the initial C5 packet selects a new exact product whose first local call
-  consumes production `RunLease`. That product is initially default-off and
-  inherits none of ADR 0024's evidence.
+ADR 0050 deletes owning-term native admission and invocation. The historical
+tag remains solely for stale-artifact rejection. Neither selected product
+inherits the replaced bridge's execution or safety evidence.
 
 The code server owns current and old generation lifecycle and each exact
 module/literal owner. The VM-local service owns a binding directory keyed by
 exact capabilities received after the code-server commit. Its bindings lease
 the code-server literal owner and compatible text. Activations and
 continuations own every outstanding `CodeBindingLease` minted from those
-entries. Rows below that describe the legacy bridge or broad route conversion
-are current-state inventory, not permission to retain legacy admission after
-5b or to delay a durable holder until C2.
+entries. Broader route conversion remains subject to its own source, statepoint
+and lifecycle qualification; it cannot restore legacy admission.
 
 [ADR 0042](../../decisions/0042-native-execution-products-and-generation-bindings.md)
 closes the compatibility and lifetime rules that native producers, artifact
@@ -57,11 +46,12 @@ VM-neutral source and closed graph plan
   -> activation-owned binding lease and purge
 ```
 
-The arrows are authority transitions, not claims that the named types exist in
-production. The per-hook execution bridge is retired.
+The arrows describe the required authority transitions. The per-hook execution
+bridge is deleted.
 [ADR 0053](../../decisions/0053-execution-word-integer-native-product.md) selects
-the exact replacement integer product and artifact commitments; production
-invocation remains gated on its root, lease, lifetime and execution evidence.
+the exact integer product and artifact commitments.
+[ADR 0054](../../decisions/0054-scoped-term-control-native-product.md) defines
+the distinct scoped term-control product and its pending activation gates.
 
 ## Authorities that must not collapse
 
@@ -104,13 +94,12 @@ C4 text ownership crosses four boundaries in order:
 | P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, synchronized close, terminal outcome, one-VM, two-VM, exact retained-byte lifetime, bounded container-capacity, and typed-unavailable overhead evidence pass | Host-wide sharing, eviction, complete process-memory accounting, or native publication |
 | P4 | Exact-generation `CodeBinding` published in the service directory through one consumed `BindingOpen` | Code-server-owned committed-generation capability, late revalidation, atomic publication, stale-result rejection, and activation- and continuation-owned lease conservation | Service ownership of generation lifecycle or outstanding leases; publication by compile request, digest, address, or current-code lookup |
 
-P1 through P3 now complete the first three rows without adding generated-code
-runtime reachability. P4 is intentionally split at its authority boundary.
-The code server implements the first prerequisite: exact generation records,
-complete-transaction receipts, and one retained unissued seal. The service
-directory half remains absent. In particular, the construction pairing cannot
-query or extract that seal, and no product can bind until C5 selects an
-eligible product and the exact literal/material-owner schema exists.
+The code server owns exact generation records, complete-transaction receipts
+and the retained committed seal. The selected service implements the binding
+directory and consumes the code server's exact generation admission. Its
+construction pairing cannot query or extract that seal. An idle admission
+retains no callable activation count. Every executable product still needs
+its own statepoint and literal/material-owner qualification.
 The private consumer validates the unpublished draft into a declared
 `TextArtifactDescriptor`, then joins every field to the closed `TextArtifact`
 and actual maps. It moves both maps and the final-owner terminal into one outer
@@ -151,9 +140,9 @@ memory. Fixed slot vectors record requested payload bytes. Receipt `Arc`
 allocations, hash-map buckets, free-slot vectors, allocator rounding, and
 container overhead retain bounded counts or capacities but typed-unavailable
 byte measurements. P3 therefore does not claim complete physical or RSS
-conservation. The request has no production caller, so P3 does not compile or
-map beside the legacy hook and exposes no lookup, address, binding,
-publication, or invocation route.
+conservation. Production integer requests use this sole store and its worker;
+no legacy hook compiles or maps beside it. A stored artifact alone grants no
+generation binding or invocation authority.
 
 One native service construction also creates an opaque, move-only provenance
 pair. The concrete backend retains one half and the same VM's code server
@@ -201,40 +190,28 @@ silently excluded from an exact category.
 P2's public descriptor exposes identities and checked offsets only and cannot
 claim observed physical authority. The private join compares it with immutable
 draft facts and actual `TrackedMap` logical and mapped lengths, then
-revalidates material digests and patched relocation bytes. No invocation
-adapter consumes this artifact. In the current pre-5b era,
-`LegacyOwningAbi12` records the typed platform-unwind disposition
-`NotRegisteredForProduct`; after 5b that tag is rejection-only. Future
-registered unwind tables must be
+revalidates material digests and patched relocation bytes. Invocation requires
+the separate exact-generation and original execution loans. The selected
+closed products retain typed `NotRegisteredForProduct` platform-unwind
+disposition. Future registered unwind tables must be
 artifact-owned, registered before leaseability, deregistered after the last
 code lease, and destroyed before unmap. Platform unwind state is distinct from
 BEAM unwind and statepoint reconstruction.
 
-The C4 A+B artifact-key-v2, manifest-v1, and static catalog-selection work does
-not itself prove P1 through P4. P1 and P2 now supply separate inactive evidence.
-A linked process-image pointer is not an independently owned artifact and
-remains in the current legacy bridge only until 5b makes it nonexecutable.
+Artifact-key-v2, manifest-v1 and static catalog selection do not themselves
+prove P1 through P4. A linked process-image pointer is not an independently
+owned artifact and cannot enter the selected execution service.
 
 ## Closed execution-product selection
 
 The persistent and runtime selector is a closed typed identity, not a bag of
-version tests. Its complete current pre-5b executable set is:
+version tests. The selected products are:
 
 | Product | Executable | Meaning |
 | --- | --- | --- |
-| `LegacyOwningAbi12` | Yes | Current owning-term path with the native ABI 1.2 contract |
-
-Native ABI major 2 and the `ExecutionWordV1` family are reservations only.
-They do not define another row. In particular, C0 does not select an ABI minor,
-runtime/code/frame provider tuple, canonical statepoint identity, serialized
-tag, or executable combination for them.
-
-Slice 5b leaves the executable set empty and treats `LegacyOwningAbi12` only
-as a stale-artifact rejection tag. After C1 and the completed C3 resident
-cutover, the initial C5 packet may add one differently named exact product
-with a real statepoint verifier and production `RunLease` consumption. It is
-initially default-off and receives no product identity, feature activation, or
-evidence from the current row.
+| `LegacyOwningAbi12` | No | Historical artifact rejection only |
+| `ExecutionWordIntegerAbi20` | Default candidate | Exact Small-only product under ADR 0053 |
+| `ScopedTermControlAbi30` | Invocation pending | Distinct scoped term product under ADR 0054, activation remains default-off |
 
 The product selector has no wildcard, range, inferred default, unknown-as-old,
 or `Other` case. A decoder may report an unknown tag, but cannot construct an
@@ -243,9 +220,9 @@ executable value from it.
 `LegacyOwningAbi12` directly identifies the legacy contract. It does not carry
 a fake statepoint fingerprint. The rejection-only
 `BackendDataflowAuditPacketV1` compares compiler observations; it does not
-certify execution and is not a persistent product dimension. A future
-statepoint product remains unrepresentable until the statepoint owner selects
-a real canonical fingerprint and runtime verifier. Zero bytes, an empty hash,
+certify execution and is not a persistent product dimension. Each selected
+statepoint product requires its real canonical fingerprint and runtime
+verifier. Zero bytes, an empty hash,
 an absent optional, or a version-only placeholder is not that identity.
 
 ### Product equality and layout-prefix support
@@ -372,32 +349,19 @@ old-code call retains its old binding. External and dynamic calls resolve the
 current generation through ordinary VM dispatch. Sharing one `TextArtifact`
 does not merge these paths.
 
-## Current bridge and deletion ledger
+## Lifetime and deletion requirements
 
-C0 gives the current aggregate one name so later code cannot preserve pieces
-of it without accounting for them:
+The owning-term per-hook cache, private ABI 1.2 execution contexts, retained
+static binding, raw-address registry and retirement backstops are deleted.
+Source history retains their implementation; no selector or fallback may
+restore their runtime authority. Artifact-key-v1 classification and the
+historical product tag supply typed stale-artifact fallback only.
 
-```text
-LegacyPerHookBindingV1
-  = per-hook JitCache
-  + CompiledFunction and private ABI 1.2 contexts
-  + retained-static per-hook binding
-  + PublishedNativeTarget and dispatch publication
-  + raw-address and retirement backstops
-```
-
-This is a documentation name, not a production type or new compatibility
-layer. It remains the only executable product path during the current C4
-artifact-selection slice. Slice 5b deletes its production admission and
-invocation instead of waiting for the service to cover every route.
-
-| Bridge or ceiling | Current disposition | 5b and native-switch disposition |
-| --- | --- | --- |
-| `LegacyPerHookBindingV1` | Retain unchanged and classify as default-on `LegacyOwningAbi12` | Slice 5b deletes every production admission and invocation route and leaves only rejection-only artifact identity. After C1, completed C3 with production `RunLease`, and minimum C5, the narrow default-off replacement may open; every excluded route remains structurally interpreter-only. Delete residual bridge source and scaffolding at that native switch rather than converting every route. |
-| Artifact-key-v1 executable selection | Typed inactive fallback; it cannot prove the selected persistent product | Key-v2 production, canonical decode, manifest-v1 join, stale fallback, malformed-current, and duplicate-current rejection are active; retain key-v1 prefix classification only for source-addressable fallback |
-| Raw source identity used as generation shorthand | Forbid in contracts and new identities | Remove from cache and publication authority after two identical loads in one VM and identical loads in two VMs prove separate bindings while sharing eligible text |
-| Per-hook retained static binding | Keep inside the current named bridge | Slice 5b makes it nonexecutable. Later AOT either enters the service with independently owned backing and the new exact product or remains interpreter-only; raw linked text never waits as a legacy fallback. |
-| Raw-address registry and retirement graveyard | Keep only as current pre-5b safety backstops | Slice 5b removes their production publishers and consumers. The later native switch deletes residual source after active, yielded, suspended, purge, tracing, deopt, and shutdown lease conservation passes for the service. |
+Raw source equality cannot stand in for generation identity. The selected
+service joins actual compatible artifact identity to the code server's exact
+current or old generation capability. Broader AOT adoption requires an
+independently owned artifact through that same service; raw linked text is
+not a legacy fallback.
 
 The code-lifetime evidence row is not closed by constructing a `BindingOpen`
 type. Evidence exercises ordinary loader publication, reload, purge, tracing,
@@ -416,17 +380,16 @@ select the interpreter. The matrix includes:
 - exact lease, binding, text, committed-page, reserved-space, and retained
   retired-text conservation.
 
-C1 Slice 5b deletes the bridge's production admission and makes every route
-structurally unable to publish native code. After the complete C3 resident
-cutover, C5 joins the narrow new binding lease to production statepoint,
-execution-word, and consumed-`RunLease` admission. It does not reopen excluded
-routes merely to delete legacy source.
+The selected integer path joins its binding lease to production statepoint,
+execution-word and consumed-`RunLease` admission. Every additional product
+must qualify that join independently. Deletion of the legacy bridge does not
+require reopening excluded execution routes.
 
 A linked retained-static entry cannot use the new transaction until it gains
 an independently owned backing that passes P1 and P2. Wrapping its raw address
-or process-image slice is not a transition. It remains part of current
-`LegacyPerHookBindingV1` only until 5b, then is nonexecutable evidence until a
-later conforming AOT object enters the service.
+or process-image slice is not a transition. Historical retained-static
+artifacts remain nonexecutable until a conforming AOT object enters the
+service.
 
 ## Boundary with statepoints and term ownership
 
@@ -450,20 +413,13 @@ dispatch authority.
 
 ## Documentation and activation boundary
 
-The C0 slice selected architecture and deletion evidence. Later C4 slices now
-implement `NativeExecutionProduct`, artifact-key-v2, manifest-v1 joining, P1,
-P2, the unreachable P3 store, and the code-server generation-seal half of P4.
-They do not:
+The selected integer default candidate implements actual P1 through P4 and
+scheduled invocation. Its broader acceptance remains subject to integrated
+correctness and performance recovery. The term-control producer and scoped
+consumer do not establish machine execution; ADR 0054 governs their actual
+invocation and promotion evidence. Neither product admits the historical
+owning-term tag or changes the term schemas owned by ADR 0041.
 
-- implement `BindingOpen`, `CodeBinding`, or a service binding directory;
-- activate ABI major 2 or an `ExecutionWordV1` native product;
-- make the P3 request or a generation-seal consumer production-reachable;
-- treat `LegacyOwningAbi12` as eligible for a new binding;
-- change a public guide, SDK, or application workflow; or
-- alter term or runtime boundary schemas owned by ADR 0041.
-
-Slice 5b first removes legacy execution and leaves an interpreter-only era.
-Remaining text ownership, binding, and statepoint production status changes
-only after the later C4 proof, completed C3 resident cutover, C5 implementation
-and evidence, bridge deletion, and documentation updates required by the
-ceiling-removal plan.
+Public guides, SDKs and application workflows describe current behavior.
+Maintainer contracts record candidate qualification and broader convergence
+gates without exposing construction history as a user workflow.
