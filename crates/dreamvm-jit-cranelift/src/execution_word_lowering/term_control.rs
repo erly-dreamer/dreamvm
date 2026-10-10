@@ -420,11 +420,11 @@ mod tests {
             features: std::collections::BTreeSet::new(),
             capabilities: std::collections::BTreeSet::new(),
             helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
-            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs)
                 .expect("actual BIF ABI"),
         };
         let prepared = crate::compiler::term_text_provider::PreparedTermTextArtifactBuild::prepare(
-            &module, function, &bif_table, runtime,
+            &module, function, &bifs, runtime,
         )
         .expect("exact prepared term artifact");
         let key = prepared.key().clone();
@@ -438,11 +438,11 @@ mod tests {
                 .0,
             dreamvm_native_code::Fingerprint::new(*emitted.packet.fingerprint())
         );
-        assert_eq!(emitted.artifact.manifest.definitions().len(), 3);
+        assert_eq!(emitted.artifact.manifest().definitions().len(), 3);
         emitted
             .artifact
-            .manifest
-            .validate_object(&emitted.artifact.object)
+            .manifest()
+            .validate_object(emitted.artifact.object())
             .expect("exact manifest object");
         let geometry = super::super::term_entry_adapter::term_prefix_geometry();
         assert_eq!((geometry.runtime.size(), geometry.runtime.align()), (40, 8));
