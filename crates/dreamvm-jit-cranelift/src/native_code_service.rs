@@ -2796,14 +2796,14 @@ mod tests {
                 "jit_callext_a",
                 "run",
                 vec![erly_etf::Term::Integer(2), erly_etf::Term::Integer(0)],
-                Some(erly_etf::Term::Integer(3)),
+                Some(erly_etf::Term::SmallInteger(3)),
                 false,
             ),
             (
                 "jit_callext_native_a",
                 "hot",
                 vec![erly_etf::Term::Integer(7)],
-                Some(erly_etf::Term::Integer(17)),
+                Some(erly_etf::Term::SmallInteger(17)),
                 false,
             ),
             (
