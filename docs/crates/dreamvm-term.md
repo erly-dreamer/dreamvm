@@ -419,6 +419,9 @@ miss preserves the original batch for complete-root import. Successful fits
 preserve all resident coordinates and binary accounting, publish initialized
 lengths last, and retain prepared backing owners until original roles and
 contained final backing retirement complete.
+The same fitting writer admits original PID and reference records using its
+existing typed record layouts and marker validation. Shape and byte-tail
+misses retain complete-root fallback.
 
 A stopped root admission borrows one lazy direct-layout view of its exact
 resident owner. Each word still checks the scan stamp and its own direct or

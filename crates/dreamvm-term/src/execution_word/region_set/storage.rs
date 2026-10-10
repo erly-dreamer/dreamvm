@@ -32243,6 +32243,9 @@ impl RegionSetOwner {
                             && fun.source_children.is_empty()
                             && fun.destination_children.is_empty()
                     }
+                    Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_),
+                    )) => true,
                     _ => false,
                 }) || plan.binary_inputs.iter().any(|input| {
                     matches!(
@@ -32277,7 +32280,9 @@ impl RegionSetOwner {
                                     ) | (
                                         FragmentObjectShape::FlatMap
                                             | FragmentObjectShape::HamtMap
-                                            | FragmentObjectShape::Fun,
+                                            | FragmentObjectShape::Fun
+                                            | FragmentObjectShape::Pid
+                                            | FragmentObjectShape::Ref,
                                         FragmentCopyPlacement::Cold { .. }
                                     )
                                 ))
@@ -77663,6 +77668,158 @@ mod tests {
         assert_eq!(LiveB5Source::open(&second.owner).unwrap().base, base);
         assert_eq!(second.existing_roots[0], retained);
         second.owner.close();
+    }
+
+    #[test]
+    fn ordinary_owned_inbox_pid_ref_fit_preserves_identity_and_aliases() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input(2, DirectStartShape::Cons),
+                old: direct_input(0, DirectStartShape::Cons),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let retained = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let grown = owner
+            .grow_stopped(
+                vec![retained].into_boxed_slice(),
+                B5Growth {
+                    young_capacity: 64,
+                    old_capacity: 0,
+                    cold_capacity: 8,
+                },
+            )
+            .unwrap_or_else(|_| panic!("the original receiver reserves a typed tail"));
+        let mut owner = grown.owner;
+        let identity = owner.owner_identity().unwrap();
+        let bytes = owner.requested_bytes().unwrap();
+        let retained = grown.roots[0];
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 31,
+            old_binary_words: 37,
+        };
+        let mut owned = Some(
+            fragments
+                .sealed_pid_ref_graph()
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .collect::<Vec<_>>(),
+        );
+        let original_seat = owned.as_ref().unwrap().as_ptr();
+        let before = owner_projection_state(&owner);
+        let refusal = owner
+            .try_install_same_vm_owned_term_import_batch_inner(
+                &domain.lease,
+                &mut owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                base,
+                OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
+                    FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+                )),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            refusal.rejection,
+            RegionSetFragmentInstallRejection::PreparationPanicked
+        );
+        assert_eq!(owned.as_ref().unwrap().as_ptr(), original_seat);
+        assert_eq!(owner_projection_state(&owner), before);
+        let commit = owner
+            .try_install_same_vm_owned_term_import_batch(
+                &domain.lease,
+                &mut owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                base,
+            )
+            .unwrap()
+            .unwrap()
+            .expect("the original PID and ref records fit");
+        assert!(owned.is_none());
+        assert_eq!(
+            commit.report.replacement_young_binary_words,
+            base.young_binary_words
+        );
+        assert_eq!(
+            commit.report.replacement_old_binary_words,
+            base.old_binary_words
+        );
+        let exported = &commit.exported_roots;
+        assert_eq!(owner.owner_identity().unwrap(), identity);
+        assert_eq!(owner.requested_bytes().unwrap(), bytes);
+        assert_eq!(grown.roots.as_ref(), &[retained]);
+        assert!(commit.rewritten_existing_roots.is_none());
+        let scan_identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner
+            .shallow_validate_root_word(&scan_identity, retained)
+            .unwrap();
+        let source = LiveB5Source::open(&owner).unwrap();
+        for graph in exported.chunks_exact(5) {
+            assert_eq!(graph[0], graph[1]);
+            let DecodedExecutionWord::Direct(tuple) = graph[0].decode().unwrap() else {
+                panic!("the imported tuple stays direct");
+            };
+            let (space, index, _) = source
+                .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert_eq!(
+                source
+                    .word(space, index + 1)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap(),
+                graph[2]
+            );
+            assert_eq!(
+                source
+                    .word(space, index + 2)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap(),
+                graph[3]
+            );
+            assert_eq!(
+                source
+                    .word(space, index + 3)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap(),
+                graph[2]
+            );
+            let DecodedExecutionWord::External(pid) = graph[2].decode().unwrap() else {
+                panic!("the imported PID retains its qualified descriptor");
+            };
+            assert_eq!(
+                owner
+                    .descriptor_reference(NonZeroU32::new(pid.owner_slot()).unwrap())
+                    .unwrap()
+                    .kind,
+                DescriptorRecordKind::ResidentPid,
+            );
+            let DecodedExecutionWord::External(reference) = graph[3].decode().unwrap() else {
+                panic!("the imported ref retains its qualified descriptor");
+            };
+            let descriptor = owner
+                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                .unwrap();
+            match owner.project_descriptor(descriptor).unwrap() {
+                ResidentDescriptorView::Ref(value) => {
+                    assert_eq!(value.identity.local_parts(&domain.vm), Some(&[23][..]));
+                }
+                _ => panic!("the imported ref keeps its original identity"),
+            }
+        }
+        trace_b5_reachability(&source, exported).unwrap();
+        owner.close();
     }
 
     #[test]
