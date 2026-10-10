@@ -1418,3 +1418,24 @@ External records are `native-entry-preflight-source-identity.txt`,
 `native-entry-preflight-default-release-build.log`,
 `{ring,gen_server,fib}-native-entry-preflight.log`,
 `parser-one-pass-native-entry-preflight.log` and their replay files.
+
+Corrected-build diagnostic profiles collect 799 parser and 786 gen_server
+cycle samples with the existing DWARF stack method. Parser no longer has
+the regressed build's dominant allocator/origin signature: Index removal
+and admission contribute 4.70 and 2.41 percent of self samples. Gen_server's
+largest individual symbol is ArcSwap local debt bookkeeping at 8.96
+percent; dispatch, identity projection, term lending, root admission and
+allocation remain distributed. Caller unwinding is still limited, and
+these short samples cannot assign an inclusive cost or prove a redesign
+choice. They support tracing repeated original publication/lending
+boundaries before further graph-copy specialization.
+
+Source review also finds a retry path for saturated native preparation
+refusals, but its wrappers mix stable source refusal, resource failure
+and compiler invariants. No actual hot rejected source has been identified
+on the corrected parser. Blanket refusal caching is therefore unsupported.
+
+The associated external files are
+`native-entry-preflight-{parser,gen-server}-profile.data`,
+`native-entry-preflight-{parser,gen-server}-profile.log` and
+`native-entry-preflight-{parser,gen-server}-profile-callers.txt`.
