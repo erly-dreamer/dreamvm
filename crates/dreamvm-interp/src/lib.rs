@@ -16392,7 +16392,7 @@ enum ResidentDataConstructionAnswer {
 
 enum ResidentBinaryMatchOperation {
     Start,
-    Match(Box<[BsMatchCommand]>),
+    Match { instruction_ip: usize },
     Tail,
     Position,
     SetPosition,
@@ -16983,6 +16983,8 @@ impl ResidentBinaryMatchAnswer {
     fn prepare_plan(
         &self,
         arguments: &[ProcessWord],
+        owner: &ExecutionModuleDispatchBorrow,
+        resume_ip: usize,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<PreparedResidentBinaryMatchPlan, ResidentStatelessBifFailure> {
         if arguments.len() < self.input_count
@@ -17136,7 +17138,17 @@ impl ResidentBinaryMatchAnswer {
                 }
                 true
             }
-            ResidentBinaryMatchOperation::Match(commands) => {
+            ResidentBinaryMatchOperation::Match { instruction_ip } => {
+                if *instruction_ip != resume_ip {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                // The original cohort retains this exact immutable execution
+                // owner across replay. A source coordinate grants no authority.
+                let Some(Instruction::BsMatch { commands, .. }) =
+                    owner.module().instructions.get(*instruction_ip)
+                else {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                };
                 for command in commands.iter() {
                     let matched = match command {
                         BsMatchCommand::NeverMatches => false,
@@ -31037,7 +31049,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_resident_stateless_operand_iter<'operand, I>(
+    fn prepare_resident_stateless_operand_iter<I>(
         &mut self,
         target: ResidentBifTarget,
         site: ResidentStatelessBifSite,
@@ -31049,7 +31061,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         immediate: Option<&LiteralImmediateResolver<'_>>,
     ) -> Result<(), InterpError>
     where
-        I: ExactSizeIterator<Item = &'operand Operand> + Clone,
+        I: ExactSizeIterator + Clone,
+        I::Item: std::borrow::Borrow<Operand>,
     {
         if self.resident_stateless_bif.is_some() {
             return self.validate_resident_stateless_bif_replay(
@@ -31073,12 +31086,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // only coordinates that the holder will actually retain.
         let literal_count = operands
             .clone()
-            .filter(|operand| match operand {
-                Operand::Literal(value) => immediate
-                    .and_then(|resolve| resolve(value.as_ref()))
-                    .is_none(),
-                Operand::Register(_) => false,
-            })
+            .filter(
+                |operand| match std::borrow::Borrow::<Operand>::borrow(operand) {
+                    Operand::Literal(value) => immediate
+                        .and_then(|resolve| resolve(value.as_ref()))
+                        .is_none(),
+                    Operand::Register(_) => false,
+                },
+            )
             .count();
         let mut activated = Vec::new();
         activated
@@ -31092,7 +31107,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::HolderAllocation.into());
         }
         for (ordinal, operand) in operands.enumerate() {
-            match operand {
+            match std::borrow::Borrow::<Operand>::borrow(&operand) {
                 Operand::Register(Register::X(index)) => {
                     let register = *index;
                     let index = usize::from(register);
@@ -31634,28 +31649,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .len()
             .checked_add(destinations.len())
             .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
-        let mut operands = Vec::new();
-        operands
-            .try_reserve_exact(total)
-            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        if operands.capacity() != total {
-            return Err(ResidentStatelessBifFailure::HolderAllocation.into());
-        }
-        operands.extend_from_slice(inputs);
-        operands.extend(destinations.iter().copied().map(Operand::Register));
         let answer = ResidentBinaryMatchAnswer {
             operation,
             input_count: inputs.len(),
             destinations: destinations.into_boxed_slice(),
         };
-        let result = self.prepare_resident_stateless_operands(
+        let operands = (0..total).map(|ordinal| {
+            if ordinal < inputs.len() {
+                std::borrow::Cow::Borrowed(&inputs[ordinal])
+            } else {
+                std::borrow::Cow::Owned(Operand::Register(
+                    answer.destinations[ordinal - inputs.len()],
+                ))
+            }
+        });
+        let result = self.prepare_resident_stateless_operand_iter(
             ResidentBifTarget::BinaryMatch,
             ResidentStatelessBifSite::Bif,
             answer.destinations[0],
             fail,
             false,
             owner,
-            &operands,
+            operands,
+            None,
         );
         if matches!(
             &result,
@@ -44087,7 +44103,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .binary_match
                         .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                    match answer.prepare_plan(&holder.arguments, scope)? {
+                    match answer.prepare_plan(
+                        &holder.arguments,
+                        &holder.owner,
+                        holder.resume_ip,
+                        scope,
+                    )? {
                         PreparedResidentBinaryMatchPlan::Matched(plan) => {
                             let mut arguments = Vec::new();
                             arguments
@@ -79874,7 +79895,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 destinations,
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
-                ResidentBinaryMatchOperation::Match(commands.clone().into_boxed_slice()),
+                ResidentBinaryMatchOperation::Match {
+                    instruction_ip: self.process.ip,
+                },
             )?;
             self.finish_resident_stateless_bif_replay()
         }

@@ -9,6 +9,12 @@ unique receipt. Source rollback reuses its original inverse buffers. Scheduler
 seating, complete inventory and RunLease remain separate required authorities;
 this candidate does not enable production movement.
 
+Ordinary `bs_match` retains its instruction coordinate in the original
+stateless cohort. Command metadata is borrowed from that cohort's exact
+immutable execution-module owner after validating the stopped instruction
+coordinate and opcode. Replay retains the same owner; destination snapshots,
+alias ordering and fresh match-context publication remain unchanged.
+
 Writable settlement and initialization requests keep their ordinary lexical
 markers. Their inert transfer custody retains only the original scalar
 generation, resume position and register extents, without projection or writer
