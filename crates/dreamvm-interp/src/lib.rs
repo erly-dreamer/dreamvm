@@ -31442,7 +31442,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
-        let cost = P::CostModel::cost(instruction);
         let fitting = owner.belongs_to_vm(identity_domain)
             && !request.operands.iter().any(|operand| {
                 matches!(
@@ -31512,7 +31511,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .get()
                     .checked_add(1)
                     .and_then(core::num::NonZeroU64::new);
-                self.fcalls = self.fcalls.saturating_sub(cost as i32);
                 self.ip += 1;
                 return Ok(true);
             }
@@ -31550,6 +31548,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             )
         };
         if fitting? {
+            // The scheduler received an uncharged construction request. Direct
+            // dispatch uses the same fitting operation with its original paid debit.
+            let cost = P::CostModel::cost(&owner.module().instructions[request.resume_ip]);
+            self.fcalls = self.fcalls.saturating_sub(cost as i32);
             return Ok(None);
         }
         // The failed fitting attempt publishes nothing. Canonical admission
@@ -31610,7 +31612,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if *dst != request.destination || elements.len() != request.arity {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
-        let cost = P::CostModel::cost(instruction);
         let fitting = owner.belongs_to_vm(identity_domain)
             && !elements.iter().any(|operand| {
                 matches!(operand, Operand::Literal(value) if matches!(**value, ModuleValue::Image(_)))
@@ -31699,7 +31700,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .get()
                     .checked_add(1)
                     .and_then(core::num::NonZeroU64::new);
-                self.fcalls = self.fcalls.saturating_sub(cost as i32);
                 self.ip += 1;
                 return Ok(true);
             }
@@ -31737,6 +31737,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             )
         };
         if fitting? {
+            // The scheduler received an uncharged construction request. Direct
+            // dispatch uses the same fitting operation with its original paid debit.
+            let cost = P::CostModel::cost(&owner.module().instructions[request.resume_ip]);
+            self.fcalls = self.fcalls.saturating_sub(cost as i32);
             return Ok(None);
         }
         let owner = self
