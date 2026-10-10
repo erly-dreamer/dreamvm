@@ -28,13 +28,14 @@ non-default, pointer-free tool diagnostic and the xtask corpus command supply
 the representative evidence behind the selected fixed envelope without
 making the service request seam runtime-reachable. Concurrency limits remain
 explicit conservative admission policy rather than measured corpus facts.
-The backend now retains the move-only half of one construction pairing while
-the same VM's code server retains its other half. The code server implements
-the P4 committed-generation seal prerequisite, but neither that seal nor the
-pairing is visible to this crate. The service has no binding directory,
-`BindingOpen`, generation query, address, publication, or invocation surface.
-`LegacyOwningAbi12` is ineligible for any runtime binding. A selected C5
-product and its resident runtime material projection remain typed blockers.
+The backend retains the move-only half of one construction pairing while the
+same VM's code server retains its other half. P4 uses exact one-shot generation
+claims and late admission qualification. A bounded per-generation service
+binding directory retains shared artifacts and weak callable identities;
+only active invocation retains an ordinary callable lease. The direct
+`execution-word-jit` feature compiles the private resident execution bridge and
+fresh paired factory. It remains off by default pending qualification under
+ADR 0053. `LegacyOwningAbi12` is ineligible for runtime binding.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
@@ -69,10 +70,12 @@ native debit. Original exception behavior and unexecuted actions stay with
 bytecode reconstruction; no exception result is fabricated. Runtime still must
 mint its one-use interpreter resume permit beside the real exit, exact binding
 and RunLease. No additional phase metadata or caller boolean is introduced.
-The draft has no persistent product, whole-function statepoint certificate, runtime root
-provider, binding or invocation surface. Independent validation of current and
-parent storage, typed resume integration, exact code bindings and the production
-RunLease remain necessary before product selection.
+The selected producer seals the original semantic IR and current/parent packet
+before codegen rewrites the Context. Completed returns also qualify actual
+term and scalar store instructions, source selector, terminal status and
+reduction receipt. The private feature bridge joins these artifacts with exact
+generation bindings and the original RunLease and typed interpreter lender.
+Activation still requires the safety, BEAM and performance qualification.
 
 Pointer-free object lowering describes the historical owning-term ABI through
 private scalar layout records. Literal and select materials are external ETF
@@ -98,9 +101,9 @@ Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 ## Purpose
 
 `dreamvm-jit-cranelift` lowers supported `dreamvm-ir::DreamModule` regions
-to closed native objects with Cranelift. Admission and artifact inspection
-remain available, while executable compiler, binding, helper, and invocation
-owners are absent. BEAM semantics and reduction costs remain canonical
+to closed native objects with Cranelift. Admission, artifact inspection and the selected prepared producer remain
+available. The default-off private bridge supplies actual binding and invocation
+consumers under the original resident execution loan. BEAM semantics and reduction costs remain canonical
 interpreter definitions. Unsupported regions produce typed admission errors.
 
 Applications normally reach the JIT through `dreamvm` or the `dreamvm-native`

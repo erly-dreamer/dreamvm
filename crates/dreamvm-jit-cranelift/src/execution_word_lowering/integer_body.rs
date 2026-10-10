@@ -188,6 +188,7 @@ impl IntegerBodyDraft {
         IntegerRecursionBeforeInstructionRejection,
     > {
         use IntegerRecursionBeforeInstructionRejection as Error;
+        self.verify_completed_returns()?;
         let function = &self.context.func;
         let mut emissions = Vec::new();
         emissions
@@ -360,6 +361,110 @@ impl IntegerBodyDraft {
             parents,
             &emissions,
         )
+    }
+
+    // The completed return is distinct from a before-instruction cold exit.
+    // Qualify its actual store and terminal receipts before sealing the same
+    // original Context that will be handed to machine emission.
+    fn verify_completed_returns(&self) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        use IntegerRecursionBeforeInstructionRejection as Error;
+        let function = &self.context.func;
+        let entry = function.layout.blocks().next().ok_or(Error::Publication)?;
+        let parameters = function.dfg.block_params(entry);
+        for exit in self
+            .exits
+            .iter()
+            .filter(|exit| exit.exit == IntegerBodyExit::Return)
+        {
+            let node = self.semantic_site(exit.source).ok_or(Error::Binding)?;
+            if !node
+                .actions()
+                .iter()
+                .any(|action| action.kind == ControlFlowEdgeKind::Return)
+                || exit.reload_block.is_some()
+                || !exit
+                    .term_stores
+                    .iter()
+                    .any(|(value, _)| value.value == StatepointValue::TermRegister(Register::X(0)))
+            {
+                return Err(Error::Publication);
+            }
+            let publication = self
+                .publications
+                .iter()
+                .find(|site| site.source == exit.source)
+                .ok_or(Error::Binding)?;
+            if exit.term_stores.len() != publication.values.len() {
+                return Err(Error::Publication);
+            }
+            for ((value, store), expected) in exit.term_stores.iter().zip(&publication.values) {
+                let InstructionData::Store { args, offset, .. } = function.dfg.insts[*store] else {
+                    return Err(Error::Publication);
+                };
+                let (base, position) = match value.location {
+                    StatepointLocation::RunningXBank {
+                        index: index @ 0..=1,
+                    } => (parameters[0], i32::from(index) * 8),
+                    StatepointLocation::ActivationWordSpill { word: 0, .. } => (parameters[1], 0),
+                    _ => return Err(Error::Publication),
+                };
+                if value != expected
+                    || function.layout.inst_block(*store) != Some(exit.block)
+                    || args[1] != base
+                    || i32::from(offset) != position
+                    || !is_any_selected_tagged_small(function, args[0])
+                {
+                    return Err(Error::Publication);
+                }
+            }
+            for (position, store) in exit.scalar_stores {
+                let InstructionData::Store { args, offset, .. } = function.dfg.insts[store] else {
+                    return Err(Error::Publication);
+                };
+                if function.layout.inst_block(store) != Some(exit.block)
+                    || args[1] != parameters[4]
+                    || i32::from(offset) != position
+                {
+                    return Err(Error::Publication);
+                }
+                if position == METADATA_SOURCE
+                    && integer_constant(function, args[0])
+                        != Some(
+                            selector_for(exit.source.offset.index())
+                                .map_err(|_| Error::Publication)?
+                                as u64,
+                        )
+                {
+                    return Err(Error::Publication);
+                }
+                if position == METADATA_INTERRUPT && args[0] != parameters[6] {
+                    return Err(Error::Publication);
+                }
+            }
+            let terminal = function
+                .layout
+                .block_insts(exit.block)
+                .last()
+                .ok_or(Error::Publication)?;
+            let results = function.dfg.inst_args(terminal);
+            if function.dfg.insts[terminal].opcode() != Opcode::Return
+                || results.len() != 1
+                || integer_constant(function, results[0]) != Some(0)
+            {
+                return Err(Error::Publication);
+            }
+            let debit = self
+                .debits
+                .iter()
+                .find(|debit| debit.source == exit.source)
+                .ok_or(Error::Phase)?;
+            if debit.amount != StandardCost::cost(&Instruction::Return) {
+                return Err(Error::Phase);
+            }
+            // The ordinary publication loop independently checks this site's
+            // subtraction and after-debit reload branch below.
+        }
+        Ok(())
     }
 
     /// Join actual emitted parent stores, loads and dispatch with the canonical
@@ -1630,6 +1735,33 @@ mod tests {
     use cranelift_object::{ObjectBuilder, ObjectModule};
     use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
+
+    #[test]
+    fn real_fib_completed_return_seal_rejects_wrong_source_store() {
+        let mut body = draft("fib", "fib");
+        body.before_instruction_schema()
+            .expect("real return receipts qualify");
+        let returned = body
+            .exits
+            .iter()
+            .find(|exit| exit.exit == IntegerBodyExit::Return)
+            .expect("real fib has a completed return");
+        let source_store = returned
+            .scalar_stores
+            .iter()
+            .find(|(offset, _)| *offset == METADATA_SOURCE)
+            .expect("actual source store")
+            .1;
+        let InstructionData::Store { offset, .. } = &mut body.context.func.dfg.insts[source_store]
+        else {
+            panic!("emitter records an actual store");
+        };
+        *offset = METADATA_PARENT_COUNT.into();
+        assert!(matches!(
+            body.before_instruction_schema(),
+            Err(IntegerRecursionBeforeInstructionRejection::Publication)
+        ));
+    }
 
     fn draft(fixture: &str, head: &str) -> IntegerBodyDraft {
         let bif_table = BifTable::new();

@@ -96,11 +96,11 @@ impl SelectedNativeExecutor for Executor {
         };
         run(
             lease,
-            Continuation {
+            Box::new(Continuation {
                 request,
                 binding,
                 scratch,
-            },
+            }),
         )
     }
 }
@@ -114,23 +114,25 @@ impl SelectedNativeContinuation for Continuation {
         self: Box<Self>,
         lease: SelectedNativeRunLease<'store>,
     ) -> SelectedNativeRunResult<'store> {
-        run(lease, *self)
+        run(lease, self)
     }
 }
 fn run<'store>(
     mut lease: SelectedNativeRunLease<'store>,
-    mut continuation: Continuation,
+    mut continuation: Box<Continuation>,
 ) -> SelectedNativeRunResult<'store> {
-    let result = lease.with_native_local_call_entry(&continuation.request, |mut loan| {
-        execute(
-            &continuation.binding,
-            &continuation.request,
-            &mut continuation.scratch,
-            &mut loan,
-        )
-    });
+    let result = {
+        let Continuation {
+            request,
+            binding,
+            scratch,
+        } = continuation.as_mut();
+        lease.with_native_local_call_entry(request, |mut loan| {
+            execute(binding, request, scratch, &mut loan)
+        })
+    };
     let outcome = match result {
-        Ok(Ok(true)) => SelectedNativeOutcome::Yield(Box::new(continuation)),
+        Ok(Ok(true)) => SelectedNativeOutcome::Yield(continuation),
         Ok(Ok(false)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure,
     };
