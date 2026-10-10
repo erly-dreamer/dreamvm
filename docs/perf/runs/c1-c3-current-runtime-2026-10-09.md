@@ -1070,3 +1070,29 @@ External raw records include `message-native-arithmetic-source-identity.txt`,
 `parser-one-pass-message-native-arithmetic.log` and their exact replay files.
 Affected correctness records are `send-detach-native-bounds-focused.log` and
 `immediate-return-corrected-focused.log`. No row here meets its recovery bar.
+
+### Integrated correctness diagnosis
+
+The integrated gate reports only the workspace clippy stage red, with test
+lint failures in `dreamvm-process`. The prepared correction moves unchanged
+migration tests after production items and preserves explicit refusal matching.
+Other gate stages pass. Its affected clippy recheck remains pending.
+
+The complete workspace nextest run reports 8,880 passes and two failures.
+The active-once TCP fixture returns its expected payload but takes about
+17 seconds against its original timing bound. The same unchanged test also
+takes about 17 seconds alone, so workspace contention does not explain it.
+Its stopwatch includes setup and close; the result does not locate a wakeup
+delay. The TLS close/receive differential passes its first seven fresh-VM
+shapes, then reaches the unchanged 90-second bound on `recv_after_close`
+without output. Current SSL uses OTP BEAM controllers. The old native
+read-half lock explanation in that test's comments is obsolete. Boot,
+handshake, close and subsequent controller-call completion need separate
+diagnosis before assigning a cause or accepting either boundary.
+
+The parser source-loan and native cold-exit layout checkpoints follow this
+frozen sweep. Their affected checks and performance measurements are pending;
+the preceding integrated result does not validate those new edits. External
+records are `message-native-arithmetic-gate.log`,
+`message-native-arithmetic-workspace-nextest.log` and
+`tcp-active-idle-quiet-rerun.log`.
