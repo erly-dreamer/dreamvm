@@ -131,7 +131,7 @@ for removal. If the representation itself requires the dominant cost, the
 design must be corrected within the sole-authority contract. The current
 structural acceptance does not waive that performance requirement.
 
-The current ordinary send path already owns a complete lexical scope: the
+The current direct-send consumer provides a complete lexical scope: the
 sender heap and distinct stopped receiver remain borrowed through Inbox
 preadmission, staging, guarded installation and arrival publication. Its
 direct-copy adapter nevertheless turns the qualified traversal into generic
@@ -188,6 +188,17 @@ seat, root, arrival and containment contracts. The real send, receive,
 mailbox-cap and collection checks pass. The combined corrected candidate establishes no additional messaging win;
 its measurement does not isolate the direct-copy contribution.
 
+A frame-pointer diagnostic now recovers runtime caller chains. Ring spends
+11.76 percent of sampled cycles under source detachment; gen_server spends
+6.49 percent there. Source review finds that the producer's direct-copy gate
+requires no sequential trace destination, although every ordinary local PID
+has that destination. Destination description is not token activity. The
+correction admits tokenless sends using the original current-token predicate;
+active tokens retain canonical propagation, and direct tokenless Inbox
+delivery retains Reset. Affected OTP checks and normal-release measurement are
+pending. The earlier direct-copy measurements therefore do not test normal
+local sends through that intended consumer and cannot reject its design.
+
 A further concrete projection mismatch is the identity adapter's source
 reconstruction. The original owner lender already supplies a qualified,
 immutable B5 view. PID and reference callbacks reopen the complete cold
@@ -197,7 +208,7 @@ descriptors. The reviewed correction reuses the original lexical view and
 checked selected descriptor, while retaining standalone refusal order and
 the original identity lifecycle consumers. This is an implementation cost,
 not required by receiver-owned graph copying. Existing affected identity,
-relocation, resource and publication laws pass. Workload measurement remains
+relocation, resource and publication laws pass. The affected measurements are
 complete. Matched quiet-host samples overlap for ring and gen_server; parser
 and fib establish no gain. No recovery row qualifies.
 
