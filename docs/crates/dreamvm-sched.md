@@ -5857,11 +5857,19 @@ the complete production evacuation drains consume that acknowledgement.
 
 ### Original resident body allocation during owner transfer
 
-The complete resident migration carrier, source withdrawal and target seating
-join currently have unit-law consumers only and compile under `cfg(test)`.
-Production native entry and suspension use the original active resident and
-RunLease instead. Shared materialization and containment custody remain in the
-ordinary implementation; this qualification grants no new movement authority.
+The Store migration carrier preserves either the original active BEAM Task or
+an ordinary pending BEAM spawn plan. Pending transfer retains the original
+spawn intent and sequence-trace metadata without activating an interpreter.
+Its source inverse retains the original pending-plan singleton storage; target
+restoration preadmits a fresh singleton before installing the original heap.
+The complete Process and terminal holders remain unchanged. Root admission
+borrows the original Task with the BEAM Store proof, or no Task with the exact
+taskless Store proof for the classified pending plan. Bound residents and
+non-BEAM pending plans remain outside this transfer boundary. The original
+source seat, destination seat and acknowledgement still govern movement;
+carrier preparation alone grants no execution or route publication authority.
+Pending ticket traversal always includes the original metadata terminal
+cohorts and visits Task cohorts only when an original Task exists.
 
 The Store owns one boxed resident body with one optional complete payload.
 Ordinary seating allocates that box once. Whole owner withdrawal takes the
