@@ -3,14 +3,9 @@
 %% `Workers` processes each perform `PerWorker` counters:add/3 against the
 %% SAME index of one write_concurrency counter array. This is the LiveView-diff
 %% shape for section A flags (all ops SeqCst, no distinct write_concurrency
-%% backend). DREAM's fixed-residency fallback admits these ordinary children
-%% on the evaluator owner. The +S1 and +S4 rows therefore exercise the same
-%% one-owner concurrent counter correctness, with +S4 also measuring the cost
-%% of configured but idle physical owners. They do not prove N-owner atomic
-%% contention.
-%%
-%% True per-owner contention requires directed child admission after the final
-%% ResidentStore owns placement.
+%% backend). Ordinary BEAM births select currently online scheduler homes.
+%% Compare +S1 and +S4 with the same input and establish actual placement and
+%% useful CPU/time scaling before claiming cross-owner contention benefits.
 %%
 %% Sum = Workers * PerWorker exactly, so the answer {Workers, PerWorker, Sum}
 %% is a deterministic differential and a lost-update check in one.

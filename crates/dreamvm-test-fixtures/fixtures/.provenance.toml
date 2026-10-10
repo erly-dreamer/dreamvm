@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-09T22:50:26Z"
-git_commit       = "11c5a5b3f36e234c929357e7d8cc0a03b188b740"
+generated_at     = "2026-10-10T10:12:17Z"
+git_commit       = "f98d639881d50fe62d80badc40caf0025814e24c"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -390,7 +390,7 @@ statem_state_timeout_postpone = "ff75f85b18489bc8df2dd03dc55600864a2a7eab59b0167
 statistics_profile_probe = "dd912f1f44b93a7b55a27deaadc8655f72df52182890e280b142d49a8c647dd0"
 string_differential = "67f3e65ac86b494b0ba725c0ee612171a76df0ecb9d21436c183c34cc63d3bc1"
 subsys_binparse = "16ea442354e145df6db33a3d1b047d6a7951ac472b77cab57fbac5dc455a2ee9"
-subsys_counters = "570c6c44c2110f71a8013bc36d5faf2b7b81b25630e9c644f18203a2b7e7c14a"
+subsys_counters = "5eb283dfeedb766725dac5e19ff0ebc34551315a615a89d089112ede8847566c"
 subsys_etf = "add143d2129b760e1286cc81ef27296d41a06f6dc81a814ee1eda9567586ea20"
 subsys_socket = "d2bd8b6f44271e80ba09202a14eca1aa060304e2e26ad16724c9f401a41d0234"
 subsys_timers = "30df41dabff485192f5b69f2b64d05e51abfcd23722015ec5449df8a739f0f9d"
