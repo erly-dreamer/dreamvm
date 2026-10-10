@@ -2616,3 +2616,11 @@ on its original home queue before stopping the original call. It retains the
 original PID and opaque operation observation. Normal PID control forwarding
 requalifies the current owner after movement; queue admission grants no Task or
 heap authority. Refusal returns the original prepared control unchanged.
+
+### Original migration directory qualification
+
+The move-only PID migration capability can compare its original directory
+owner with a borrower-provided directory. This passive identity check neither
+resolves a route nor lends process or arrival authority. Store arrival gate
+completion uses it before taking the original claim, so matching numeric PID,
+generation, epoch and home cannot substitute a foreign movement capability.

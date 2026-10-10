@@ -5877,6 +5877,18 @@ carrier preparation alone grants no execution or route publication authority.
 Pending ticket traversal always includes the original metadata terminal
 cohorts and visits Task cohorts only when an original Task exists.
 
+Destination installation seats the original complete body behind a rootless
+arrival gate. The slot remains parked, with queue and pending discovery
+withheld, while the original directory phase publishes and the original
+arrival claim restamps. A typed restamp refusal preserves that exact installed
+slot and its claim. Successful completion releases the preadmitted membership
+and mints the destination acknowledgement. Source restoration likewise keeps
+the original Migrating membership until restamping completes, so its linked
+queue gap can evolve with neighboring residents without admitting an Action.
+The current queue plan is qualified before restamping, and no fallible step
+follows release. The body and all roots remain in the original canonical Store
+slot throughout this boundary; the gate carries no execution authority.
+
 The Store owns one boxed resident body with one optional complete payload.
 Ordinary seating allocates that box once. Whole owner withdrawal takes the
 payload while retaining the original empty allocation locally, without roots

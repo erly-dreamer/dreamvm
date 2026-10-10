@@ -1030,6 +1030,16 @@ pub struct PidMigration {
 }
 
 impl PidMigration {
+    /// Qualify the original directory retained by this movement capability.
+    ///
+    /// This compares owner identity only. It does not resolve a route, publish
+    /// a phase, or grant access to the moved process or its arrival claim.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn belongs_to_directory(&self, directory: &PidDirectory) -> bool {
+        core::ptr::eq(self.owner.as_ref(), directory)
+    }
+
     /// Restamp the moved resident claim after exact route publication.
     ///
     /// Call only after destination seating or source restoration, before

@@ -1401,6 +1401,7 @@ struct ResidentSlot {
     body: Option<ResidentBodyOwner>,
     membership: Membership,
     slot_generation: SlotGeneration,
+    migration_arrival_pending: bool,
 }
 
 impl ResidentSlot {
@@ -1413,6 +1414,7 @@ impl ResidentSlot {
             body: None,
             membership: Membership::Vacant { free_next: next },
             slot_generation: SlotGeneration::INITIAL,
+            migration_arrival_pending: false,
         }
     }
 
@@ -1425,6 +1427,7 @@ impl ResidentSlot {
             body,
             membership,
             slot_generation,
+            migration_arrival_pending,
         } = self;
         let _: &ResidentKey = key;
         let _: &Option<DirectoryGeneration> = directory_generation;
@@ -1433,6 +1436,7 @@ impl ResidentSlot {
         let _: &Option<ResidentBodyOwner> = body;
         let _: &Membership = membership;
         let _: &SlotGeneration = slot_generation;
+        let _: &bool = migration_arrival_pending;
         let _: fn(&ResidentBody) = ResidentBody::assert_gc_field_contract;
         let _: fn(&Membership) = Membership::assert_gc_field_contract;
     }
@@ -2638,11 +2642,61 @@ impl PreparedMigrationResidentSeat<'_> {
         })
     }
 
-    /// Install the already requalified complete original body, then publish
-    /// the pinned route. No fallible step follows body ownership publication.
+    /// Seat the original body behind its arrival gate, then publish its route.
+    /// Queue and pending discovery remain withheld until restamp succeeds.
     #[allow(
         clippy::result_large_err,
-        reason = "refusal retains original body and route guard"
+        reason = "refusal retains original target seat, body and route guard"
+    )]
+    pub(crate) fn install<'route>(
+        self,
+        body: ResidentBodyOwner,
+        activation: dreamvm_process::PreparedPidMigrationActivation<'route>,
+    ) -> Result<
+        ResidentMigrationArrivalInstallation,
+        (
+            ResidentSeatError,
+            Self,
+            ResidentBodyOwner,
+            dreamvm_process::PreparedPidMigrationActivation<'route>,
+        ),
+    > {
+        if !activation.matches_destination_seat(
+            &self.seat.store.directory,
+            &body.process.pid,
+            self.seat.address.directory,
+            self.seat.address.route.expect("movement has a route epoch"),
+            self.seat.store.home,
+        ) || !body.execution.attachments_match(
+            &self.seat.store.identity_domain,
+            &self.pid,
+            self.seat.address.directory,
+        ) || body.process.scheduler_binding().is_some()
+            || !body.execution.is_migratable_beam()
+        {
+            return Err((ResidentSeatError::AdmissionMismatch, self, body, activation));
+        }
+        let directory = Arc::clone(&self.seat.store.directory);
+        let home = self.seat.store.home;
+        let address = self.seat.address;
+        let membership = self.membership;
+        let pid = self.pid;
+        self.seat.publish_migration_gated(body);
+        activation.publish();
+        Ok(ResidentMigrationArrivalInstallation {
+            directory,
+            pid,
+            home,
+            address,
+            membership,
+            _thread_bound: PhantomData,
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "unit-law refusal preserves the original body and route guard"
     )]
     pub(crate) fn publish<'route>(
         self,
@@ -2695,6 +2749,27 @@ impl PreparedMigrationResidentSeat<'_> {
             address,
         })
     }
+}
+
+/// Exact target seat waiting for its original arrival claim to restamp.
+/// The complete body stays in the Store and cannot run or service Actions.
+#[cfg(feature = "beam")]
+#[must_use = "arrival custody must complete before destination acknowledgement"]
+pub(crate) struct ResidentMigrationArrivalInstallation {
+    directory: Arc<PidDirectory>,
+    pid: Pid,
+    home: usize,
+    address: ResidentAddress,
+    membership: ResidentMigrationMembership,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Original source placeholder retained through route restoration and restamp.
+#[cfg(feature = "beam")]
+#[must_use = "source arrival custody must complete before original membership resumes"]
+pub(crate) struct ResidentMigrationArrivalRestoration {
+    source: ResidentMigrationSource,
+    address: ResidentAddress,
 }
 
 impl ResidentAddress {
@@ -3161,10 +3236,24 @@ impl PreparedResidentSeat<'_> {
         Ok(self.publish_validated(body, enqueue))
     }
 
+    #[cfg(feature = "beam")]
+    fn publish_migration_gated(self, body: ResidentBodyOwner) -> ResidentAddress {
+        self.publish_with_arrival_gate(body, None, true)
+    }
+
     fn publish_validated(
         self,
         body: ResidentBodyOwner,
         enqueue: Option<EnqueuePlan>,
+    ) -> ResidentAddress {
+        self.publish_with_arrival_gate(body, enqueue, false)
+    }
+
+    fn publish_with_arrival_gate(
+        self,
+        body: ResidentBodyOwner,
+        enqueue: Option<EnqueuePlan>,
+        migration_arrival_pending: bool,
     ) -> ResidentAddress {
         let Self {
             store,
@@ -3202,6 +3291,7 @@ impl PreparedResidentSeat<'_> {
         slot.slot_generation = next_slot_generation;
         slot.body = Some(body);
         slot.membership = Membership::Parked;
+        slot.migration_arrival_pending = migration_arrival_pending;
         let _ = store.index.insert(address.key, slot_id);
         if limited {
             let _ = store.limited_residents.insert(slot_id);
@@ -3384,7 +3474,8 @@ impl ResidentStore {
                 && slot.directory_generation == Some(address.directory)
                 && slot.resident_generation == address.resident
                 && slot.slot_generation == address.slot_generation
-                && matches!(slot.membership, Membership::Migrating { .. })
+                && (slot.migration_arrival_pending
+                    || matches!(slot.membership, Membership::Migrating { .. }))
         })
     }
 
@@ -3431,6 +3522,9 @@ impl ResidentStore {
             let slot = &self.arena[slot_id.index()];
             // In-flight bodies are owned by the source migration token, not
             // available for a second withdrawal from the retained index row.
+            if slot.migration_arrival_pending {
+                return Err(ResidentSeatError::RecoveryPending);
+            }
             if matches!(slot.membership, Membership::Migrating { .. }) {
                 continue;
             }
@@ -3575,6 +3669,62 @@ impl ResidentStore {
         clippy::result_large_err,
         reason = "refusal retains original seat and unique body"
     )]
+    pub(crate) fn restore_migration_gated(
+        &mut self,
+        source: ResidentMigrationSource,
+        body: ResidentBodyOwner,
+        restoration: &dreamvm_process::PreparedPidMigrationRestoration<'_>,
+    ) -> Result<
+        ResidentMigrationArrivalRestoration,
+        (
+            ResidentSeatError,
+            ResidentMigrationSource,
+            ResidentBodyOwner,
+        ),
+    > {
+        let validate = || {
+            let origin = self.migration_origin(&source)?;
+            if body.process.pid != source.pid {
+                return Err(ResidentSeatError::ProcessIdentity);
+            }
+            let epoch = Some(restoration.epoch());
+            if !restoration.matches_source_seat(
+                &self.directory,
+                &source.pid,
+                source.address.directory,
+                restoration.epoch(),
+                self.home,
+            ) || !body.execution.attachments_match(
+                &self.identity_domain,
+                &source.pid,
+                source.address.directory,
+            ) {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            Ok((origin, epoch))
+        };
+        let (origin, epoch) = match validate() {
+            Ok(validated) => validated,
+            Err(error) => return Err((error, source, body)),
+        };
+        // Preserve the original Migrating membership until the original
+        // arrival fence is consumed. Linked neighbors may still evolve its gap.
+        let mut address = source.address;
+        address.route = epoch;
+        let slot = &mut self.arena[address.slot.index()];
+        slot.body = Some(body);
+        slot.route_epoch = epoch;
+        slot.migration_arrival_pending = true;
+        let _ = origin;
+        Ok(ResidentMigrationArrivalRestoration { source, address })
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains original seat and unique body"
+    )]
+    #[cfg(test)]
     pub(crate) fn restore_migration(
         &mut self,
         source: ResidentMigrationSource,
@@ -3674,6 +3824,7 @@ impl ResidentStore {
     ) {
         let slot = &mut self.arena[source.address.slot.index()];
         slot.body = Some(body);
+        slot.migration_arrival_pending = false;
         slot.route_epoch = epoch;
         slot.membership = match origin {
             LeaseOrigin::Parked => Membership::Parked,
@@ -3696,6 +3847,198 @@ impl ResidentStore {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "beam")]
+    fn validate_migration_arrival_installation(
+        &self,
+        directory: &Arc<PidDirectory>,
+        pid: &Pid,
+        address: ResidentAddress,
+    ) -> Result<(), ResidentSeatError> {
+        self.require_home()?;
+        let slot = self
+            .arena
+            .get(address.slot.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if !Arc::ptr_eq(directory, &self.directory)
+            || self.index.get(&address.key) != Some(&address.slot)
+            || slot.key != address.key
+            || slot.directory_generation != Some(address.directory)
+            || slot.route_epoch != address.route
+            || slot.resident_generation != address.resident
+            || slot.slot_generation != address.slot_generation
+            || !slot.migration_arrival_pending
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if &body.process.pid != pid
+            || body.process.scheduler_binding().is_some()
+            || !body
+                .execution
+                .attachments_match(&self.identity_domain, pid, address.directory)
+        {
+            return Err(ResidentSeatError::ProcessIdentity);
+        }
+        let route = self
+            .directory
+            .resolve_route(pid)
+            .map_err(ResidentSeatError::Route)?;
+        if !body.execution.matches_migration_route(&route, self.home)
+            || self.validate_route(pid, address.directory, Some(&route))? != address.route
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    fn finish_installed_arrival_claim(
+        &mut self,
+        address: ResidentAddress,
+        migration: &mut dreamvm_process::PidMigration,
+    ) -> Result<(), ResidentSeatError> {
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_mut()
+            .expect("qualified arrival installation retains its original body");
+        let mut claim = body.process.take_arrival_owner_claim();
+        let result = migration.finish_arrival_transfer(claim.as_mut());
+        if let Some(claim) = claim {
+            body.process.restore_arrival_owner_claim(claim);
+        }
+        result.map_err(ResidentSeatError::Route)
+    }
+
+    /// Release destination discovery only after the original arrival restamp.
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact original installation gate"
+    )]
+    pub(crate) fn finish_migration_installation(
+        &mut self,
+        installation: ResidentMigrationArrivalInstallation,
+        migration: &mut dreamvm_process::PidMigration,
+    ) -> Result<
+        ResidentMigrationDestinationAck,
+        (ResidentSeatError, ResidentMigrationArrivalInstallation),
+    > {
+        let prepare = || {
+            self.validate_migration_arrival_installation(
+                &installation.directory,
+                &installation.pid,
+                installation.address,
+            )?;
+            if !migration.belongs_to_directory(&self.directory)
+                || installation.home != self.home
+                || migration.pid() != &installation.pid
+                || migration.generation() != installation.address.directory
+                || Some(migration.epoch()) != installation.address.route
+                || migration.destination() != self.home
+                || !matches!(
+                    self.arena[installation.address.slot.index()].membership,
+                    Membership::Parked
+                )
+            {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            if installation.membership.queued {
+                let body = self.arena[installation.address.slot.index()]
+                    .body
+                    .as_ref()
+                    .expect("qualified installation has its body");
+                Ok(Some(self.prevalidate_enqueue(
+                    body.execution.priority(&body.process),
+                    false,
+                )?))
+            } else {
+                Ok(None)
+            }
+        };
+        let enqueue = match prepare() {
+            Ok(plan) => plan,
+            Err(error) => return Err((error, installation)),
+        };
+        if let Err(error) = self.finish_installed_arrival_claim(installation.address, migration) {
+            return Err((error, installation));
+        }
+        for (kind, present) in ResidentMigrationMembership::KINDS
+            .into_iter()
+            .zip(installation.membership.pending)
+        {
+            if present {
+                self.pending_index_mut(kind)
+                    .insert_prepared(installation.address);
+            }
+        }
+        self.arena[installation.address.slot.index()].migration_arrival_pending = false;
+        if let Some(enqueue) = enqueue {
+            self.enqueue_prevalidated(installation.address.slot, enqueue);
+        }
+        Ok(ResidentMigrationDestinationAck {
+            directory: installation.directory,
+            pid: installation.pid,
+            home: installation.home,
+            address: installation.address,
+        })
+    }
+
+    /// Release the original source membership after phase restoration and restamp.
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact original source gate"
+    )]
+    pub(crate) fn finish_migration_restoration(
+        &mut self,
+        restoration: ResidentMigrationArrivalRestoration,
+        migration: &mut dreamvm_process::PidMigration,
+    ) -> Result<(), (ResidentSeatError, ResidentMigrationArrivalRestoration)> {
+        let prepare = || {
+            self.validate_migration_arrival_installation(
+                &restoration.source.directory,
+                &restoration.source.pid,
+                restoration.address,
+            )?;
+            if !migration.belongs_to_directory(&self.directory)
+                || migration.pid() != &restoration.source.pid
+                || migration.source() != self.home
+                || migration.generation() != restoration.address.directory
+                || Some(migration.epoch()) != restoration.address.route
+            {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            let Membership::Migrating { transfer, origin } =
+                self.arena[restoration.address.slot.index()].membership
+            else {
+                return Err(ResidentSeatError::StaleDirectory);
+            };
+            if transfer != restoration.source.transfer {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            if let LeaseOrigin::Queued(gap) = origin {
+                self.prevalidate_gap(restoration.address.slot, gap)?;
+            }
+            Ok(origin)
+        };
+        let origin = match prepare() {
+            Ok(origin) => origin,
+            Err(error) => return Err((error, restoration)),
+        };
+        if let Err(error) = self.finish_installed_arrival_claim(restoration.address, migration) {
+            return Err((error, restoration));
+        }
+        let body = self.arena[restoration.address.slot.index()]
+            .body
+            .take()
+            .expect("qualified restoration retains its original body");
+        self.reseat_migration_body(restoration.source, body, origin, restoration.address.route);
+        Ok(())
     }
 
     /// Release the source placeholder after the actual destination seats the body.
@@ -4664,6 +5007,9 @@ impl ResidentStore {
             .arena
             .get(slot_id.index())
             .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.migration_arrival_pending {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
         let body = slot
             .body
             .as_ref()
