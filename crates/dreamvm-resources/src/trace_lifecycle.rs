@@ -4,15 +4,16 @@
 //! process word, callback, or alternate membership authority. Runtime owners
 //! must join the admission and boundary protocol before enabling the consumer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 enum Phase {
-    Open,
-    Gathering,
-    Exclusive,
-    Terminal,
+    Open = 0,
+    Gathering = 1,
+    Exclusive = 2,
+    Terminal = 3,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -58,7 +59,6 @@ struct DisableAllSpec {
 }
 
 struct State {
-    phase: Phase,
     generation: u64,
     admitted: usize,
     acknowledged: Vec<OwnerControlSlot>,
@@ -69,6 +69,8 @@ struct State {
 /// The same per-VM coordinator borrowed by lifecycle publication owners.
 #[doc(hidden)]
 pub struct TraceLifecycleControl {
+    // Sole phase representation. Transitions remain serialized by state.
+    phase: AtomicU8,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
     wake_pending: AtomicBool,
@@ -128,6 +130,16 @@ pub struct TraceLifecycleExclusive {
 }
 
 impl TraceLifecycleControl {
+    fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Acquire) {
+            0 => Phase::Open,
+            1 => Phase::Gathering,
+            2 => Phase::Exclusive,
+            3 => Phase::Terminal,
+            _ => unreachable!("the coordinator stores only its private phase variants"),
+        }
+    }
+
     /// Construct at VM assembly with the actual total scheduler topology.
     ///
     /// # Panics
@@ -135,8 +147,8 @@ impl TraceLifecycleControl {
     pub fn new(owners: usize) -> Self {
         assert_ne!(owners, 0, "trace exclusion needs an actual runtime owner");
         Self {
+            phase: AtomicU8::new(Phase::Open as u8),
             state: Mutex::new(State {
-                phase: Phase::Open,
                 generation: 0,
                 admitted: 0,
                 acknowledged: vec![OwnerControlSlot::default(); owners],
@@ -171,7 +183,7 @@ impl TraceLifecycleControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(
-            state.phase,
+            self.phase(),
             Phase::Open,
             "topology changes only during assembly"
         );
@@ -207,7 +219,7 @@ impl TraceLifecycleControl {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match state.phase {
+        match self.phase() {
             Phase::Open => {
                 state.admitted = state
                     .admitted
@@ -234,7 +246,7 @@ impl TraceLifecycleControl {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match state.phase {
+        match self.phase() {
             Phase::Open => {}
             Phase::Gathering | Phase::Exclusive => return Err(TraceLifecycleRefusal::Busy),
             Phase::Terminal => return Err(TraceLifecycleRefusal::Terminal),
@@ -246,7 +258,7 @@ impl TraceLifecycleControl {
         state.generation = generation;
         state.disable_all = None;
         state.acknowledged.fill(OwnerControlSlot::default());
-        state.phase = Phase::Gathering;
+        self.phase.store(Phase::Gathering as u8, Ordering::Release);
         drop(state);
         self.wake_pending.store(true, Ordering::Release);
         Ok(TraceLifecycleReservation {
@@ -258,11 +270,18 @@ impl TraceLifecycleControl {
     /// Observe the exact pause request at an owner control boundary.
     /// This coordinate authorizes neither lifecycle publication nor trace mutation.
     pub fn request(self: &Arc<Self>) -> Option<TraceLifecycleRequest> {
+        // This is the original phase, not notification debt or an admission
+        // receipt. A concurrent Open observation grants no owner ACK, so a
+        // newly published Gathering cannot become exclusive until this owner
+        // observes and acknowledges its exact generation at a later boundary.
+        if matches!(self.phase(), Phase::Open | Phase::Terminal) {
+            return None;
+        }
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(state.phase, Phase::Gathering | Phase::Exclusive).then(|| TraceLifecycleRequest {
+        matches!(self.phase(), Phase::Gathering | Phase::Exclusive).then(|| TraceLifecycleRequest {
             owner: Arc::downgrade(self),
             generation: state.generation,
         })
@@ -288,10 +307,12 @@ impl TraceLifecycleControl {
     /// Immediate shutdown supersedes reversible admission without waiting for it.
     /// The existing VM shutdown consumer still owns domain sealing and cleanup.
     pub fn take_over_for_halt(&self) {
-        self.state
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .phase = Phase::Terminal;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.phase.store(Phase::Terminal as u8, Ordering::Release);
+        drop(state);
         self.wake_pending.store(true, Ordering::Release);
     }
 }
@@ -315,7 +336,7 @@ impl TraceLifecycleRequest {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.generation == self.generation
-            && state.phase == Phase::Gathering
+            && owner.phase() == Phase::Gathering
             && state.admitted != 0
     }
 }
@@ -336,7 +357,7 @@ impl TraceLifecycleOwnerGrant {
         let mut state = owner.state.lock().expect("trace lifecycle lock poisoned");
         if state.generation != request.generation
             || state.topology != self.topology
-            || !matches!(state.phase, Phase::Gathering | Phase::Exclusive)
+            || !matches!(owner.phase(), Phase::Gathering | Phase::Exclusive)
             || state.disable_all.is_none()
             || self.index >= state.acknowledged.len()
             || state.acknowledged[self.index].acknowledged != request.generation
@@ -364,7 +385,7 @@ impl TraceLifecycleOwnerGrant {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.phase != Phase::Exclusive
+        if owner.phase() != Phase::Exclusive
             || state.generation != request.generation
             || state.topology != self.topology
             || state.acknowledged[self.index].acknowledged != request.generation
@@ -408,7 +429,7 @@ impl TraceLifecycleOwnerGrant {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.phase != Phase::Exclusive
+        if owner.phase() != Phase::Exclusive
             || state.generation != request.generation
             || state.topology != self.topology
             || state.disable_all.is_none()
@@ -452,7 +473,7 @@ impl TraceLifecycleOwnerGrant {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.phase != Phase::Exclusive
+        if owner.phase() != Phase::Exclusive
             || state.generation != request.generation
             || state.topology != self.topology
             || state.acknowledged[self.index].acknowledged != request.generation
@@ -482,7 +503,7 @@ impl TraceLifecycleOwnerGrant {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.topology != self.topology
-            || state.phase != Phase::Gathering
+            || owner.phase() != Phase::Gathering
             || state.generation != request.generation
             || state.admitted != 0
         {
@@ -504,7 +525,7 @@ impl TraceLifecycleReservation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.phase != Phase::Gathering
+        if self.owner.phase() != Phase::Gathering
             || state.generation != self.generation
             || state.disable_all.is_some()
         {
@@ -521,12 +542,12 @@ impl TraceLifecycleReservation {
     /// Returns the original reservation while owners or admitted producers remain.
     pub fn try_exclusive(self) -> Result<TraceLifecycleExclusive, Self> {
         let ready = {
-            let mut state = self
+            let state = self
                 .owner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.phase == Phase::Gathering
+            if self.owner.phase() == Phase::Gathering
                 && state.generation == self.generation
                 && state.admitted == 0
                 && state
@@ -534,7 +555,9 @@ impl TraceLifecycleReservation {
                     .iter()
                     .all(|slot| slot.acknowledged == self.generation)
             {
-                state.phase = Phase::Exclusive;
+                self.owner
+                    .phase
+                    .store(Phase::Exclusive as u8, Ordering::Release);
                 true
             } else {
                 false
@@ -558,7 +581,9 @@ impl TraceLifecycleExclusive {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.phase != Phase::Exclusive || state.generation != self.reservation.generation {
+        if self.reservation.owner.phase() != Phase::Exclusive
+            || state.generation != self.reservation.generation
+        {
             return None;
         }
         state.disable_all.map(|spec| (spec.session_id, spec.mask))
@@ -579,7 +604,9 @@ impl TraceLifecycleExclusive {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.phase != Phase::Exclusive || state.generation != self.reservation.generation {
+        if self.reservation.owner.phase() != Phase::Exclusive
+            || state.generation != self.reservation.generation
+        {
             return Err(TraceLifecycleVisitFailure::Revoked);
         }
         if state.acknowledged.iter().any(|slot| slot.failed) {
@@ -616,7 +643,9 @@ impl TraceLifecycleExclusive {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.phase != Phase::Exclusive || state.generation != self.reservation.generation {
+        if self.reservation.owner.phase() != Phase::Exclusive
+            || state.generation != self.reservation.generation
+        {
             return None;
         }
         Some(publish())
@@ -644,7 +673,7 @@ impl TraceLifecyclePermit {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !matches!(state.phase, Phase::Open | Phase::Gathering) {
+        if !matches!(self.owner.phase(), Phase::Open | Phase::Gathering) {
             return None;
         }
         Some(publish())
@@ -672,15 +701,15 @@ impl Drop for TraceLifecyclePermit {
 
 impl Drop for TraceLifecycleReservation {
     fn drop(&mut self) {
-        let mut state = self
+        let state = self
             .owner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let release = state.generation == self.generation
-            && matches!(state.phase, Phase::Gathering | Phase::Exclusive);
+            && matches!(self.owner.phase(), Phase::Gathering | Phase::Exclusive);
         if release {
-            state.phase = Phase::Open;
+            self.owner.phase.store(Phase::Open as u8, Ordering::Release);
         }
         drop(state);
         if release {
@@ -697,6 +726,7 @@ mod tests {
     fn admission_and_exact_owner_boundaries_precede_exclusion() {
         let control = Arc::new(TraceLifecycleControl::new(2));
         let mut owners = control.try_set_owners(2).expect("actual owner grants");
+        assert!(control.request().is_none());
         let prior = control
             .try_admit()
             .unwrap_or_else(|_| panic!("open admission"));
@@ -708,7 +738,11 @@ mod tests {
             control.try_admit(),
             Err(TraceLifecycleRefusal::Busy)
         ));
-        let request = control.request().expect("accepted request");
+        control.flush_wake_after_restore();
+        let request = control
+            .request()
+            .expect("accepted request survives wake flush");
+        assert!(request.matches_reservation(&reservation));
         assert!(!owners[0].acknowledge(&request));
         assert!(!owners[1].acknowledge(&request));
         let reservation = match reservation.try_exclusive() {
@@ -765,6 +799,7 @@ mod tests {
             Some(1)
         );
         exclusive.release();
+        assert!(control.request().is_none());
         assert!(control.try_admit().is_ok());
     }
 
@@ -779,6 +814,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("first request"));
         let stale = control.request().expect("first coordinate");
         drop(first);
+        assert!(control.request().is_none());
         let second = control
             .try_reserve()
             .unwrap_or_else(|_| panic!("second request"));
@@ -807,6 +843,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("owner restored"));
         assert!(owners[0].process_visit(&request, 1).is_some());
         control.take_over_for_halt();
+        assert!(control.request().is_none());
         assert_eq!(
             owners[0]
                 .commit_process_visit(&request, 0, 1, || panic!("revoked row must not publish"))

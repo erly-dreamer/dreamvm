@@ -1090,3 +1090,16 @@ Node-down events and their scheduler-shard projections retain the displaced
 connection epoch and the original physical-replacement fact. Delayed cleanup
 retains that fact even after the replacement also closes. The token qualifies cleanup without retaining a controller
 or granting transport authority; synthetic events may carry no epoch.
+
+The trace lifecycle coordinator stores its sole phase in a private atomic.
+All phase transitions, admission, generation, topology, owner acknowledgements,
+and publication claims remain serialized by its original state mutex. The
+ordinary owner-boundary request query can observe Open or Terminal without
+locking; an active observation locks and rechecks the exact phase and generation.
+A concurrent Open observation grants no acknowledgement, so the new request
+cannot become exclusive until that owner observes and acknowledges its actual
+generation at another boundary. Scheduler observations remain fresh at each
+existing boundary. The separate wake flag is only notification debt and cannot
+stand in for an active request. Notification still follows restoration of owner
+loans. This removes the cold query lock without changing trace admission,
+interruption, cancellation, or shutdown semantics.
