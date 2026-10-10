@@ -6580,7 +6580,17 @@ impl Scheduler {
                                         selected_receive_removal_retry
                                             .replace(Some((erl_pid.clone(), attempt)));
                                     }
+                                    let awaiting_online = matches!(
+                                        &request,
+                                        PendingResidentMaterialization::SchedulerOnline(_)
+                                    );
                                     task.pending_resident_materialization.set(Some(request));
+                                    if awaiting_online {
+                                        // The original completion control, not a
+                                        // runnable Retry, resumes this stopped call.
+                                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                        finish_slot!(RunResult::Waiting(erl_pid));
+                                    }
                                     break (
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,

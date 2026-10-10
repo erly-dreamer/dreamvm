@@ -267,6 +267,11 @@ impl PendingSchedulerOnline {
         }
     }
 
+    /// Qualify only the completion control for this original stopped call.
+    pub(crate) fn matches_completion(&self, identity: &SchedulerOnlineOperationIdentity) -> bool {
+        self.completion.identity.same_operation(identity)
+    }
+
     pub(crate) fn previous(&mut self) -> Result<Option<usize>, mpsc::error::TryRecvError> {
         if self.previous.is_none() {
             self.previous = self.completion.poll()?;
