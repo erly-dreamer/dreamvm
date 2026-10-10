@@ -2955,6 +2955,126 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_scheduler_term_control_preserves_compound_return_and_guard_failure() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+        let atom = |name| Term::Atom(erly_symbols::Atom::known(name));
+        let key = atom("key");
+        for (input, expected) in [
+            (
+                Term::Map(vec![(
+                    key.clone(),
+                    Term::Tuple(vec![atom("type"), Term::SmallInteger(41)]),
+                )]),
+                Some(Term::Tuple(vec![
+                    Term::Tuple(vec![atom("updated"), Term::SmallInteger(41)]),
+                    Term::SmallInteger(1),
+                    atom("true"),
+                ])),
+            ),
+            (
+                Term::Map(vec![]),
+                Some(Term::Tuple(vec![
+                    Term::Tuple(vec![atom("inserted"), atom("none")]),
+                    Term::SmallInteger(1),
+                    atom("true"),
+                ])),
+            ),
+            (atom("not_map"), None),
+        ] {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let plan = production_plan(&bifs);
+            let module = lowered_fixture_module("map_ops_test", &bifs);
+            let source = match module.metadata.source_identity {
+                BeamSourceIdentity::RawBeam(source) => source,
+                _ => panic!("real fixture source"),
+            };
+            let (construction, provider) =
+                execution_word_invocation::build_selected((*plan).clone());
+            let service = provider.upgrade().expect("original service owner");
+            let waiter =
+                pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+            drop(service);
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut scheduler = Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .expect("original scheduler construction");
+            let activated = scheduler
+                .activate_portable_module(module)
+                .expect("original callable publication");
+            let function = scheduler
+                .atom_table()
+                .intern("term_control_replay")
+                .expect("entry atom");
+            let entry = scheduler
+                .prepare_selected_direct_entry(function, &[input, key.clone()])
+                .expect("original direct entry");
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(activated, entry)
+                .expect("ordinary boot entry");
+            execution_word_invocation::observation::begin(source, 256);
+            let mut finished = false;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, reason, value) if owner == pid => {
+                        if let Some(expected) = &expected {
+                            assert!(matches!(reason, SchedulerExitReason::Normal));
+                            assert_eq!(
+                                dreamvm_etf::owned_to_etf(value).expect("original compound result"),
+                                *expected
+                            );
+                        } else {
+                            let SchedulerExitReason::Abnormal(reason) = reason else {
+                                panic!("original function_clause terminal")
+                            };
+                            let Term::Tuple(fields) =
+                                dreamvm_etf::owned_to_etf(reason).expect("original reason")
+                            else {
+                                panic!("original exception shape")
+                            };
+                            assert_eq!(fields.first(), Some(&atom("function_clause")));
+                        }
+                        finished = true;
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        assert!(expected.is_none(), "compound call raised {error:?}");
+                        let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                        else {
+                            panic!("original owned exception: {error:?}")
+                        };
+                        let (_, _, reason, _) = exception.into_parts();
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(reason).expect("original exception reason"),
+                            atom("function_clause")
+                        );
+                        finished = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(finished, "original scheduler step bound");
+            let counts = execution_word_invocation::observation::snapshot();
+            assert!(
+                counts.calls > 0,
+                "actual generated term invocation: {counts:?}"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_generated_external_caller_resumes_after_normal_return() {
