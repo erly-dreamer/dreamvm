@@ -112,6 +112,11 @@ removal of the structural ceilings. Prioritize the current profiles and the
 same-host historical comparison before smaller metadata or memory differences.
 Restore generated execution against the new C1/C3 contracts through the existing
 native-code plan. See the [current runtime evidence](../perf/runs/c1-c3-current-runtime-2026-10-09.md).
+The next proposed coverage boundary couples generated tuple/type control to
+canonical map operations under the original lender. The
+[scoped term-control proposal](../design/native/scoped-term-control-proposal.md)
+specifies the operation and suspension boundary; product selection and actual
+performance qualification remain required.
 
 The complete v0.8 baseline exposes order-of-magnitude gaps in Phoenix scheduler
 saturation, socket-list construction, process and message protocols,
