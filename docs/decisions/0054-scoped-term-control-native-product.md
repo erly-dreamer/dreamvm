@@ -78,10 +78,11 @@ encodings refuse. Changing a discriminator cannot qualify another product's
 fingerprints: the producer must independently join the actual term plan and
 provider layout before admission.
 
-The plan fingerprint uses `DREAM.term-control.plan.v1` followed by a zero byte.
+The plan fingerprint uses `DREAM.term-control.plan.v2` followed by a zero byte.
 It binds the full semantic execution fingerprint from
 `DREAM.term-control.execution.v1`, entry ordinal and ordered original sites,
-including primitive family, successors, debit and poll obligations. The owned
+including primitive family, successors, debit and poll obligations, plus the
+source-derived grouped read spans and their exact terminal edges. The owned
 plan and independent source/publication checks remain required; its digest
 does not qualify runtime terms or replace an interruption receipt. Unsupported
 semantic IR refuses instead of producing a placeholder fingerprint.
