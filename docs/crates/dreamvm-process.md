@@ -2484,3 +2484,12 @@ counts. The inert transfer carrier exposes no root visitor or send operation.
 Refusal conserves the exact source without repeating trace or detach effects.
 Its lower session rejoins the original seated heap; complete resident custody
 and destination admission remain scheduler responsibilities.
+
+### Deferred builder custody during complete owner transfer
+
+The existing deferred-message map retains each original `Send` builder box,
+its scalar slice progress and its exact mailbox placeholder. Whole process
+transfer moves that map unchanged. Any retained inert execution words remain
+in the complete process root inventory, and neither the builder nor its map
+authorizes a separate heap rebind. Source refusal returns the same holders;
+no builder is reconstructed or dropped as a migration eligibility shortcut.

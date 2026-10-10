@@ -3822,7 +3822,9 @@ pub struct ProcessRareState {
     /// this native process body's async or thread execution home.
     pub native_pending_messages: Option<PendingMessageTracker>,
     /// Owner-heap mailbox builders keyed by the id carried in the matching
-    /// arrival-ordered `Signal::DeferredMessage` placeholder.
+    /// arrival-ordered `Signal::DeferredMessage` placeholder. Original builders
+    /// move with the whole process; their inert words stay in the complete
+    /// inventory and grant no independent heap or execution authority.
     pub deferred_message_builders: HashMap<u64, Box<dyn DeferredMessageBuilder>>,
     /// Next process-local deferred-message id.
     pub next_deferred_message_id: u64,

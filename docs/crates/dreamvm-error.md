@@ -130,7 +130,12 @@ identity before publishing the structured reason and top frame.
 built in the receiving mailbox residency. Selected builders expose their
 actual `ExecutionWord` fields through an exact root visitor, and the signal
 drain publishes a completed message at the original arrival position. It is
-not an async future or a detached Fragment owner.
+not an async future or a detached Fragment owner. Builders require `Send`,
+without `Sync`, and retain no lexical heap capability. The same original
+boxed builder and scalar slice progress may travel only with the complete
+resident and its exact original heap installation. Retained execution words
+remain in the existing process inventory; moving their bits grants no root,
+projection or execution authority.
 
 ## Mailbox await
 

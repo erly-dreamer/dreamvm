@@ -5221,10 +5221,14 @@ impl PreparedDeferredMessageBuild {
 /// Implementations retain source-free input and may retain partially built
 /// process words. Every retained process word must be exposed as a mutable
 /// root so a collection between slices can relocate it; detached owned values
-/// are not process GC roots. Builders are intentionally not `Send`;
-/// lifecycle state pins the process to its scheduler until all builders finish.
+/// are not process GC roots. Builders require `Send`, but not `Sync`. Their
+/// retained data must carry no scheduler-local projection or heap capability.
+/// Moving a builder grants no access to its process words: those slots remain
+/// part of the complete process inventory and can resume only after the same
+/// original heap and all resident holders install under the new owner. The
+/// original builder, including its slice progress, moves without reconstruction.
 #[doc(hidden)]
-pub trait DeferredMessageBuilder: 'static {
+pub trait DeferredMessageBuilder: Send + 'static {
     /// Prepare one bounded selected construction slice without changing the
     /// retained source or any resident root.
     fn prepare_selected(
@@ -5261,6 +5265,59 @@ pub trait DeferredMessageBuilder: 'static {
     /// scheduler uses it only for capacity planning, then checks it against the
     /// subsequent single mutable enumeration before collection can proceed.
     fn term_root_count(&self) -> usize;
+}
+
+#[cfg(test)]
+mod deferred_builder_owner_tests {
+    use super::DeferredMessageBuilder;
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct RetainedBuilder {
+        progress: Cell<u64>,
+        observed: Arc<AtomicU64>,
+    }
+
+    impl DeferredMessageBuilder for RetainedBuilder {
+        fn commit_selected_yield(&mut self) {
+            let next = self.progress.get() + 1;
+            self.progress.set(next);
+            self.observed.store(next, Ordering::Release);
+        }
+
+        fn execution_word_roots_mut(
+            &mut self,
+        ) -> Box<dyn Iterator<Item = &mut dreamvm_term::ExecutionWord> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn term_root_count(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn deferred_builder_moves_original_progress_without_requiring_sync() {
+        let observed = Arc::new(AtomicU64::new(0));
+        let builder: Box<dyn DeferredMessageBuilder> = Box::new(RetainedBuilder {
+            progress: Cell::new(17),
+            observed: Arc::clone(&observed),
+        });
+        let original = &*builder as *const dyn DeferredMessageBuilder as *const () as usize;
+        let builder = std::thread::spawn(move || {
+            let mut builder = builder;
+            builder.commit_selected_yield();
+            builder
+        })
+        .join()
+        .expect("rootless deferred builder custody returns from its new thread");
+        assert_eq!(observed.load(Ordering::Acquire), 18);
+        assert_eq!(
+            &*builder as *const dyn DeferredMessageBuilder as *const () as usize,
+            original,
+        );
+    }
 }
 
 /// OTP source: `erts/emulator/beam/error.h`, line 207:
