@@ -45672,7 +45672,7 @@ impl RegionSetOwner {
                 plan.descriptor_inputs.len(),
             )?
         {
-            trace_b5_reachability(&source, existing_roots)
+            validate_b5_reachability_for_fitting_append(&source, existing_roots)
                 .map_err(map_fragment_import_scan_rejection)?;
             let fragments = core::slice::from_ref(fragment);
             let literal_origins = source.prepare_nonmoving_literal_origins(
@@ -46443,7 +46443,7 @@ impl RegionSetOwner {
             )?
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            trace_b5_reachability(&source, existing_roots)
+            validate_b5_reachability_for_fitting_append(&source, existing_roots)
                 .map_err(map_fragment_import_scan_rejection)?;
             let literal_origins =
                 source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
