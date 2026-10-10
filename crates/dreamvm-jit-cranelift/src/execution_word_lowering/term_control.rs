@@ -3,10 +3,11 @@
 //! No word bank, product entry, helper address or execution authority is minted.
 //! A future scoped runtime consumer must own pending requests and every debit.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::{
     Context,
     ir::{
-        AbiParam, Inst, InstBuilder, Signature,
+        AbiParam, Block, Inst, InstBuilder, Signature,
         types::{I32, I64},
     },
     isa::CallConv,
@@ -25,6 +26,7 @@ pub(crate) struct TermControlCall {
     pub(crate) call: Inst,
     pub(crate) debit: u32,
     pub(crate) poll: u32,
+    branches: [Inst; 5],
 }
 
 /// The original source plan and generated control remain owned together.
@@ -32,6 +34,8 @@ pub(crate) struct TermControlDraft {
     pub(crate) plan: TermControlPlan,
     pub(crate) context: Context,
     pub(crate) calls: Vec<TermControlCall>,
+    source_blocks: Vec<Block>,
+    exits: [Block; 5],
 }
 
 impl TermControlDraft {
@@ -53,7 +57,9 @@ impl TermControlDraft {
             .iter()
             .filter(|site| matches!(site.flow, TermControlFlow::Operation { .. }))
             .count();
-        if self.calls.len() != operation_count {
+        if self.calls.len() != operation_count
+            || self.source_blocks.len() != self.plan.sites().len()
+        {
             return Err(TermControlRejection::Semantic);
         }
         let function = &self.context.func;
@@ -129,18 +135,109 @@ impl TermControlDraft {
             {
                 return Err(TermControlRejection::Semantic);
             }
+            let TermControlFlow::Operation {
+                operation,
+                success,
+                failure,
+            } = site.flow
+            else {
+                return Err(TermControlRejection::Semantic);
+            };
+            if function.layout.inst_block(receipt.call) != Some(self.source_blocks[ordinal])
+                || function.layout.inst_block(receipt.branches[0])
+                    != Some(self.source_blocks[ordinal])
+            {
+                return Err(TermControlRejection::Semantic);
+            }
+            let targets = [
+                success.map_or(self.exits[0], |target| self.source_blocks[target as usize]),
+                failure.map_or(self.exits[4], |target| self.source_blocks[target as usize]),
+                self.exits[1],
+                self.exits[2],
+                if matches!(
+                    operation,
+                    TermControlOperation::MapLookup | TermControlOperation::MapUpdate
+                ) {
+                    self.source_blocks[ordinal]
+                } else {
+                    self.exits[3]
+                },
+            ];
+            let outcome = function.dfg.inst_results(receipt.call)[0];
+            for (index, branch) in receipt.branches.iter().enumerate() {
+                let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[*branch] else {
+                    return Err(TermControlRejection::Semantic);
+                };
+                let ValueDef::Result(compare, _) = function.dfg.value_def(*arg) else {
+                    return Err(TermControlRejection::Semantic);
+                };
+                let InstructionData::IntCompare {
+                    cond: IntCC::Equal, ..
+                } = function.dfg.insts[compare]
+                else {
+                    return Err(TermControlRejection::Semantic);
+                };
+                let operands = function.dfg.inst_args(compare);
+                let next = if index == 4 {
+                    self.exits[3]
+                } else {
+                    function
+                        .layout
+                        .inst_block(receipt.branches[index + 1])
+                        .ok_or(TermControlRejection::Semantic)?
+                };
+                if operands.len() != 2
+                    || operands[0] != outcome
+                    || constant(operands[1]) != Some(index as i64)
+                    || blocks[0].block(&function.dfg.value_lists) != targets[index]
+                    || blocks[1].block(&function.dfg.value_lists) != next
+                {
+                    return Err(TermControlRejection::Semantic);
+                }
+            }
+        }
+        for (site, block) in self.plan.sites().iter().zip(&self.source_blocks) {
+            if let TermControlFlow::Direct(target) = site.flow {
+                let last = function
+                    .layout
+                    .block_insts(*block)
+                    .last()
+                    .ok_or(TermControlRejection::Semantic)?;
+                let InstructionData::Jump { destination, .. } = &function.dfg.insts[last] else {
+                    return Err(TermControlRejection::Semantic);
+                };
+                if destination.block(&function.dfg.value_lists)
+                    != self.source_blocks[target as usize]
+                {
+                    return Err(TermControlRejection::Semantic);
+                }
+            }
+        }
+        for (block, exit) in self.exits.iter().zip([
+            BODY_RETURN,
+            BODY_PENDING,
+            BODY_TERMINAL,
+            BODY_PROTOCOL_FAILURE,
+            BODY_DEOPT,
+        ]) {
+            let last = function
+                .layout
+                .block_insts(*block)
+                .last()
+                .ok_or(TermControlRejection::Semantic)?;
+            if function.dfg.insts[last].opcode() != Opcode::Return {
+                return Err(TermControlRejection::Semantic);
+            }
+            let args = function.dfg.inst_args(last);
+            if args.len() != 1 || constant(args[0]) != Some(exit) {
+                return Err(TermControlRejection::Semantic);
+            }
         }
         Ok(())
     }
 }
 
 // Private draft protocol, not persistent product or integer exit vocabulary.
-const HELPER_SUCCESS: u32 = 0;
-const HELPER_FAILURE: u32 = 1;
-const HELPER_PENDING: u32 = 2;
-const HELPER_TERMINAL: u32 = 3;
-// A completed map point may retain the original opcode and advanced holder.
-const HELPER_REPEAT_ORIGINAL_OPCODE: u32 = 4;
 const BODY_RETURN: i64 = 0;
 const BODY_PENDING: i64 = 1;
 const BODY_TERMINAL: i64 = 2;
@@ -311,30 +408,16 @@ pub(crate) fn lower_term_control(
                     helper_address,
                     &[runtime, code, frame, site_value, debit_value, poll_value],
                 );
-                calls.push(TermControlCall {
-                    ordinal: ordinal as u32,
-                    call,
-                    debit,
-                    poll,
-                });
                 let outcome = builder.inst_results(call)[0];
-                let mut completion = Switch::new();
-                completion.set_entry(
-                    HELPER_SUCCESS.into(),
+                let targets = [
                     match success {
                         Some(target) => blocks[target as usize],
                         None if operation == TermControlOperation::Return => returned,
                         None => invalid,
                     },
-                );
-                completion.set_entry(
-                    HELPER_FAILURE.into(),
                     failure.map_or(deopt, |target| blocks[target as usize]),
-                );
-                completion.set_entry(HELPER_PENDING.into(), pending);
-                completion.set_entry(HELPER_TERMINAL.into(), terminal);
-                completion.set_entry(
-                    HELPER_REPEAT_ORIGINAL_OPCODE.into(),
+                    pending,
+                    terminal,
                     if matches!(
                         operation,
                         TermControlOperation::MapLookup | TermControlOperation::MapUpdate
@@ -343,8 +426,27 @@ pub(crate) fn lower_term_control(
                     } else {
                         invalid
                     },
-                );
-                completion.emit(&mut builder, outcome, invalid);
+                ];
+                let mut branches = [call; 5];
+                for (index, target) in targets.into_iter().enumerate() {
+                    let next = if index == 4 {
+                        invalid
+                    } else {
+                        builder.create_block()
+                    };
+                    let equal = builder.ins().icmp_imm(IntCC::Equal, outcome, index as i64);
+                    branches[index] = builder.ins().brif(equal, target, &[], next, &[]);
+                    if index != 4 {
+                        builder.switch_to_block(next);
+                    }
+                }
+                calls.push(TermControlCall {
+                    ordinal: ordinal as u32,
+                    call,
+                    debit,
+                    poll,
+                    branches,
+                });
             }
         }
     }
@@ -365,6 +467,8 @@ pub(crate) fn lower_term_control(
         plan,
         context,
         calls,
+        source_blocks: blocks,
+        exits: [returned, pending, terminal, invalid, deopt],
     };
     draft.verify_operation_receipts(module)?;
     Ok(draft)
