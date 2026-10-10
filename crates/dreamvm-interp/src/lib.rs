@@ -12018,6 +12018,10 @@ pub struct GetMapElementsSettlementRequest {
 
 // Actual opcode progress has no resident word, strong source owner or loan.
 // The original holder inventories the selection and every semantic source.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "escape moves the original semantic admission without a new allocation"
+)]
 enum GetMapElementsOpcodeProgress {
     Service {
         allocation_retry: bool,
