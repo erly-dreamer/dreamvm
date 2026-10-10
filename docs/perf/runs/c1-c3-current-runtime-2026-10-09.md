@@ -1110,6 +1110,19 @@ keep cold socket setup CPU cost visible as a separate performance owner.
 External records are `ssl-close-recv-quiet-rerun.log` and
 `tcp-active-stage-diagnostic.log`. Temporary fixture substitution is restored.
 
+A subsequent bounded last-shape probe on the original sweep's debug CLI and
+pinned OTP completes with `recv_after_close -> {error,closed}` on both. DREAM's
+markers place SSL application startup at 335 ms, pair creation at 483 ms,
+close completion at 13 ms and direct receive completion at 3 ms. Its first
+main marker appears about 10.9 seconds into the VM clock. This quiet probe
+does not reproduce the loaded failure or assign its cause to controller
+monitor delivery. The selected closing/dead-route and monitor-await source
+review finds no concrete lost-DOWN path. Keep stage capture available if the
+failure recurs during required acceptance, rather than widening deadlines or
+repeatedly launching the full workspace. External records are
+`ssl-stage-probe-source-identity.txt`, `ssl-stage-dream-debug.log` and
+`ssl-stage-otp.log`.
+
 The corrected real TCP fixture starts the peer's unchanged 800 ms delay after
 active-once is armed and returns monotonic milliseconds around only the
 active receive. DREAM reports 803 ms against pinned OTP's 801 ms; whole DREAM
