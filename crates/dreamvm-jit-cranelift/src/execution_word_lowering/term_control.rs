@@ -7,7 +7,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::{
     Context,
     ir::{
-        AbiParam, Block, Inst, InstBuilder, Signature,
+        AbiParam, Block, FuncRef, Inst, InstBuilder, Signature,
         types::{I32, I64},
     },
     isa::CallConv,
@@ -26,7 +26,7 @@ pub(crate) struct TermControlCall {
     pub(crate) call: Inst,
     pub(crate) debit: u32,
     pub(crate) poll: u32,
-    branches: [Inst; 5],
+    branches: [Inst; 7],
 }
 
 /// The original source plan and generated control remain owned together.
@@ -35,7 +35,8 @@ pub(crate) struct TermControlDraft {
     pub(crate) context: Context,
     pub(crate) calls: Vec<TermControlCall>,
     source_blocks: Vec<Block>,
-    exits: [Block; 5],
+    exits: [Block; 7],
+    direct_thunk: Option<FuncRef>,
 }
 
 impl TermControlDraft {
@@ -75,7 +76,12 @@ impl TermControlDraft {
             .layout
             .blocks()
             .flat_map(|block| function.layout.block_insts(block))
-            .filter(|inst| function.dfg.insts[*inst].opcode() == Opcode::CallIndirect)
+            .filter(|inst| {
+                matches!(
+                    function.dfg.insts[*inst].opcode(),
+                    Opcode::CallIndirect | Opcode::Call
+                )
+            })
             .count();
         if actual_calls != self.calls.len() {
             return Err(TermControlRejection::Semantic);
@@ -104,21 +110,33 @@ impl TermControlDraft {
                 || receipt.debit != StandardCost::cost(instruction)
                 || receipt.debit != site.opcode_debit
                 || receipt.poll != u32::from(site.poll_before_operation)
-                || function.dfg.insts[receipt.call].opcode() != Opcode::CallIndirect
+                || function.dfg.insts[receipt.call].opcode()
+                    != if self.direct_thunk.is_some() {
+                        Opcode::Call
+                    } else {
+                        Opcode::CallIndirect
+                    }
             {
                 return Err(TermControlRejection::Semantic);
             }
-            let InstructionData::CallIndirect { sig_ref, .. } = function.dfg.insts[receipt.call]
-            else {
-                return Err(TermControlRejection::Semantic);
+            let signature = match (self.direct_thunk, &function.dfg.insts[receipt.call]) {
+                (None, InstructionData::CallIndirect { sig_ref, .. }) => {
+                    &function.dfg.signatures[*sig_ref]
+                }
+                (Some(expected), InstructionData::Call { func_ref, .. })
+                    if expected == *func_ref =>
+                {
+                    &function.dfg.signatures[function.dfg.ext_funcs[*func_ref].signature]
+                }
+                _ => return Err(TermControlRejection::Semantic),
             };
-            let signature = &function.dfg.signatures[sig_ref];
+            let pointer_parameters = if self.direct_thunk.is_some() { 4 } else { 3 };
             if signature.call_conv != CallConv::SystemV
-                || signature.params.len() != 6
-                || signature.params[..3]
+                || signature.params.len() != pointer_parameters + 3
+                || signature.params[..pointer_parameters]
                     .iter()
                     .any(|param| param != &AbiParam::new(I64))
-                || signature.params[3..]
+                || signature.params[pointer_parameters..]
                     .iter()
                     .any(|param| param != &AbiParam::new(I32))
                 || signature.returns.as_slice() != [AbiParam::new(I32)]
@@ -163,6 +181,15 @@ impl TermControlDraft {
                     self.exits[3]
                 },
             ];
+            let targets = [
+                targets[0],
+                targets[1],
+                targets[2],
+                targets[3],
+                targets[4],
+                self.exits[5],
+                self.exits[6],
+            ];
             let outcome = function.dfg.inst_results(receipt.call)[0];
             for (index, branch) in receipt.branches.iter().enumerate() {
                 let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[*branch] else {
@@ -178,7 +205,7 @@ impl TermControlDraft {
                     return Err(TermControlRejection::Semantic);
                 };
                 let operands = function.dfg.inst_args(compare);
-                let next = if index == 4 {
+                let next = if index == 6 {
                     self.exits[3]
                 } else {
                     function
@@ -219,6 +246,8 @@ impl TermControlDraft {
             BODY_TERMINAL,
             BODY_PROTOCOL_FAILURE,
             BODY_DEOPT,
+            BODY_BUDGET,
+            BODY_EPOCH,
         ]) {
             let last = function
                 .layout
@@ -243,6 +272,8 @@ const BODY_PENDING: i64 = 1;
 const BODY_TERMINAL: i64 = 2;
 const BODY_PROTOCOL_FAILURE: i64 = 3;
 const BODY_DEOPT: i64 = 4;
+const BODY_BUDGET: i64 = 5;
+const BODY_EPOCH: i64 = 6;
 
 #[cfg(test)]
 mod tests {
@@ -302,6 +333,44 @@ mod tests {
                 cranelift_codegen::ir::Opcode::CallIndirect
             );
         }
+        use cranelift_module::default_libcall_names;
+        use cranelift_object::{ObjectBuilder, ObjectModule};
+        let isa = cranelift_native::builder()
+            .expect("native fixture target")
+            .finish(cranelift_codegen::settings::Flags::new(
+                cranelift_codegen::settings::builder(),
+            ))
+            .expect("native fixture ISA");
+        let mut object = ObjectModule::new(
+            ObjectBuilder::new(isa, "term-fixture", default_libcall_names())
+                .expect("actual object producer"),
+        );
+        let packet = emit_term_control_definitions(
+            &mut object,
+            &module,
+            function,
+            "term_fixture",
+            dreamvm_native_code::AbiVersion::new(3, 0),
+        )
+        .expect("actual closed entry/body/thunk graph");
+        assert_eq!(packet.fingerprint(), draft.plan.fingerprint());
+        let geometry = super::super::term_entry_adapter::term_prefix_geometry();
+        assert_eq!((geometry.runtime.size(), geometry.runtime.align()), (40, 8));
+        assert_eq!((geometry.code.size(), geometry.code.align()), (32, 8));
+        assert_eq!((geometry.frame.size(), geometry.frame.align()), (40, 8));
+        assert_eq!(
+            (
+                geometry.operation,
+                geometry.interrupt,
+                geometry.packet,
+                geometry.lender,
+                geometry.source_ordinal
+            ),
+            (24, 32, 24, 24, 32)
+        );
+        let bytes = object.finish().emit().expect("actual machine object");
+        assert!(!bytes.is_empty());
+
         // Changing a real emitted debit while retaining the source receipt is refused.
         use cranelift_codegen::ir::{InstructionData, ValueDef};
         let debit_value = draft.context.func.dfg.inst_args(draft.calls[0].call)[5];
@@ -359,6 +428,8 @@ pub(crate) fn lower_term_control(
     let terminal = builder.create_block();
     let invalid = builder.create_block();
     let deopt = builder.create_block();
+    let budget = builder.create_block();
+    let epoch = builder.create_block();
     let mut blocks = Vec::new();
     blocks
         .try_reserve_exact(plan.sites().len())
@@ -427,16 +498,19 @@ pub(crate) fn lower_term_control(
                         invalid
                     },
                 ];
-                let mut branches = [call; 5];
+                let targets = [
+                    targets[0], targets[1], targets[2], targets[3], targets[4], budget, epoch,
+                ];
+                let mut branches = [call; 7];
                 for (index, target) in targets.into_iter().enumerate() {
-                    let next = if index == 4 {
+                    let next = if index == 6 {
                         invalid
                     } else {
                         builder.create_block()
                     };
                     let equal = builder.ins().icmp_imm(IntCC::Equal, outcome, index as i64);
                     branches[index] = builder.ins().brif(equal, target, &[], next, &[]);
-                    if index != 4 {
+                    if index != 6 {
                         builder.switch_to_block(next);
                     }
                 }
@@ -456,6 +530,8 @@ pub(crate) fn lower_term_control(
         (terminal, BODY_TERMINAL),
         (invalid, BODY_PROTOCOL_FAILURE),
         (deopt, BODY_DEOPT),
+        (budget, BODY_BUDGET),
+        (epoch, BODY_EPOCH),
     ] {
         builder.switch_to_block(block);
         let exit = builder.ins().iconst(I32, exit);
@@ -468,8 +544,102 @@ pub(crate) fn lower_term_control(
         context,
         calls,
         source_blocks: blocks,
-        exits: [returned, pending, terminal, invalid, deopt],
+        exits: [returned, pending, terminal, invalid, deopt, budget, epoch],
+        direct_thunk: None,
     };
     draft.verify_operation_receipts(module)?;
     Ok(draft)
+}
+
+/// Emit the closed entry, body and operation thunk in one original object.
+/// No artifact admission, installation or invocation is performed here.
+#[allow(
+    clippy::result_large_err,
+    reason = "retain original typed module and source refusal"
+)]
+pub(crate) fn emit_term_control_definitions(
+    object: &mut cranelift_object::ObjectModule,
+    module: &DreamModule,
+    function: &FunctionIr,
+    entry_name: &str,
+    version: dreamvm_native_code::AbiVersion,
+) -> Result<TermControlPlan, super::term_entry_adapter::TermEntryAdapterError> {
+    use cranelift_codegen::ir::{InstructionData, Opcode};
+    use cranelift_module::{Linkage, Module};
+    let mut draft = lower_term_control(module, function)?;
+    let mut thunk_context = object.make_context();
+    thunk_context.func.signature.call_conv = CallConv::SystemV;
+    thunk_context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 4]);
+    thunk_context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I32); 3]);
+    thunk_context
+        .func
+        .signature
+        .returns
+        .push(AbiParam::new(I32));
+    let thunk = object.declare_function(
+        &format!("{entry_name}_operation"),
+        Linkage::Local,
+        &thunk_context.func.signature,
+    )?;
+    let thunk_ref = object.declare_func_in_func(thunk, &mut draft.context.func);
+    for receipt in &draft.calls {
+        let InstructionData::CallIndirect { args, .. } =
+            draft.context.func.dfg.insts[receipt.call].clone()
+        else {
+            return Err(TermControlRejection::Semantic.into());
+        };
+        draft.context.func.dfg.insts[receipt.call] = InstructionData::Call {
+            opcode: Opcode::Call,
+            func_ref: thunk_ref,
+            args,
+        };
+    }
+    draft.direct_thunk = Some(thunk_ref);
+    draft.verify_operation_receipts(module)?;
+    let body = object.declare_function(
+        &format!("{entry_name}_body"),
+        Linkage::Local,
+        &draft.context.func.signature,
+    )?;
+    let mut adapter =
+        super::term_entry_adapter::emit_term_entry_adapter(object, body, entry_name, version)?;
+    let mut helper_signature = Signature::new(CallConv::SystemV);
+    helper_signature.params.extend([AbiParam::new(I64); 3]);
+    helper_signature.params.extend([AbiParam::new(I32); 3]);
+    helper_signature.returns.push(AbiParam::new(I32));
+    let helper_signature = thunk_context.func.import_signature(helper_signature);
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut thunk_context.func, &mut frontend);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let params: [cranelift_codegen::ir::Value; 7] = builder
+        .block_params(entry)
+        .try_into()
+        .map_err(|_| TermControlRejection::Semantic)?;
+    let call = builder
+        .ins()
+        .call_indirect(helper_signature, params[0], &params[1..]);
+    let result = builder.inst_results(call)[0];
+    builder.ins().return_(&[result]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    // The only dynamic edge is the runtime-installed operation under original
+    // context handles. No other imports or helper outcomes are introduced.
+    if thunk_context.func.dfg.inst_args(call) != params {
+        return Err(TermControlRejection::Semantic.into());
+    }
+    // Verification consumes original CLIF before machine legalization mutates it.
+    object.define_function(thunk, &mut thunk_context)?;
+    object.define_function(body, &mut draft.context)?;
+    object.define_function(adapter.function, &mut adapter.context)?;
+    Ok(draft.plan)
 }

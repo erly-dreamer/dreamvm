@@ -2026,3 +2026,14 @@ constants to bound source instructions and the owned plan. This is not yet a
 complete branch or publication seal. Canonical helper custody, grouped source
 projection, actual context layout, and distinct product admission remain
 prerequisites for runtime activation.
+
+The inactive general-term object now emits a closed entry, clause body, and
+operation thunk. Only the thunk calls the installed scoped operation pointer.
+The entry consumes actual private Rust contexts through owning ABI offsets: a
+header, helper pointer and original epoch reference; a header and exact plan
+reference; and a header, original typed lender reference and source ordinal.
+It checks an explicit distinct version and exact declared geometry before
+loading body inputs. No termword banks or duplicate reduction state are added.
+Budget and epoch stops remain distinct from original request, Return, deopt,
+protocol and entry refusal. The service-bearing invocation scope and original
+result escrow must still complete before the product can be activated.
