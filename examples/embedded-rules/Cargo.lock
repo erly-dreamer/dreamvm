@@ -1285,6 +1285,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-mailbox",
+ "dreamvm-native-statepoint",
  "dreamvm-nif",
  "dreamvm-persistent-term",
  "dreamvm-port",
@@ -1401,6 +1402,15 @@ name = "dreamvm-native-code"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-loader",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "dreamvm-native-statepoint"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-ir",
  "sha2",
  "thiserror",
 ]
