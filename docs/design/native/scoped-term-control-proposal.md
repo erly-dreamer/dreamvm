@@ -33,8 +33,8 @@ target:
 
 ```text
 entry(runtime_context*, code_context*, frame_context*) -> u32
-operation(runtime_context*, code_context*, frame_context*, site_ordinal:u32)
-    -> u32
+operation(runtime_context*, code_context*, frame_context*, site_ordinal:u32,
+          opcode_debit:u32, poll_before_operation:u32) -> u32
 ```
 
 Every context has the existing checked ABI header. Layout offsets come from
@@ -44,6 +44,12 @@ Refused and original pending semantic operation. The operation result
 distinguishes completed successor, pending original operation and terminal
 failure. These are separate enums; an operation result is not an entry exit.
 Their exact numbers and meanings enter the layout digest before publication.
+
+The debit and poll operands are constants from the emitted source plan. The
+original scoped lender checks them against the sealed site and actual runtime
+cost model before effects. They are observations to qualify, not permission
+to change the budget or omit an interrupt observation. The poll operand has
+only the boolean encodings zero and one.
 
 The runtime context contains the original interrupt word and one scoped
 canonical operation function pointer. The function pointer is installed only
