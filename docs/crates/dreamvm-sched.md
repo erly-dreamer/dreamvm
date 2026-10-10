@@ -6025,3 +6025,8 @@ before consuming the unique heap receipt. Source refusal revalidates their
 original inverses and refills the original body and rare-state allocations.
 Opaque flight facts admit the canonical destination seat without projecting
 process words or granting execution.
+
+Direct selected PID sends consume the process-owned route classification
+without a preceding local-identity observation. Foreign destinations retain
+the original distribution admission, missing local destinations retain dead
+send semantics, and route or storage refusal retains the whole send target.

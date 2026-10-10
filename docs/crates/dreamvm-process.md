@@ -2531,3 +2531,9 @@ preparation as receive removal. Its original recipe, cursor, generation and
 identities remain intact; source inverse retains the untouched fresh allocation
 and target preadmission supplies equivalent fresh storage. This uncommitted
 preparation neither transports nor substitutes an arbitrary live rare state.
+
+Direct selected PID sends classify local, missing, and foreign destinations
+from the canonical directory route observation. The original resolved route
+feeds ingress preparation, which still validates its generation and epoch.
+Lifecycle delivery callers retain their existing foreign-as-missing behavior;
+standalone routing keeps its original owner-local fallback.

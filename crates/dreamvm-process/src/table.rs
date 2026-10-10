@@ -7025,6 +7025,19 @@ pub fn contain_prepared_selected_owner_exit(
     commit_selected_owner_exit(owner, prepared)
 }
 
+/// The canonical destination classification for one direct PID send.
+///
+/// Local missing destinations remain distinct from foreign identities, which
+/// require distribution admission. A live local route retains its original
+/// generation pin and exact ingress preparation.
+#[doc(hidden)]
+pub enum PreparedDirectPidDeliveryRoute {
+    /// This PID is not classified as local by the canonical directory.
+    Foreign,
+    /// The original local destination, or an absent local destination.
+    Local(Option<PreparedResidentDeliveryRoute>),
+}
+
 impl ProcessState {
     /// Fail the next selected owner-exit monitor-tag reservation on this
     /// thread before the resident close becomes visible.
@@ -7052,7 +7065,25 @@ impl ProcessState {
         &self,
         target: &Pid,
     ) -> Result<Option<PreparedResidentDeliveryRoute>, ()> {
-        match self.pid_directory.resolve_route(target) {
+        self.prepare_direct_pid_delivery_route(target)
+            .map(|route| match route {
+                PreparedDirectPidDeliveryRoute::Foreign => None,
+                PreparedDirectPidDeliveryRoute::Local(route) => route,
+            })
+    }
+
+    /// Classify and prepare a direct PID destination from one canonical route
+    /// observation. Publication still revalidates the original ingress epoch.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller retains its whole send transaction on admission refusal"
+    )]
+    pub fn prepare_direct_pid_delivery_route(
+        &self,
+        target: &Pid,
+    ) -> Result<PreparedDirectPidDeliveryRoute, ()> {
+        let route = match self.pid_directory.resolve_route(target) {
             Err(crate::PidMigrationError::RoutesDisabled) => {
                 Ok(self.pid_directory.live_set().contains(target).then(|| {
                     PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::OwnerLocal(
@@ -7068,13 +7099,15 @@ impl ProcessState {
                     })
                 })
                 .map_err(|_| ()),
-            Err(
-                crate::PidMigrationError::ForeignPid
-                | crate::PidMigrationError::NotLive
-                | crate::PidMigrationError::StaleGeneration,
-            ) => Ok(None),
+            Err(crate::PidMigrationError::ForeignPid) => {
+                return Ok(PreparedDirectPidDeliveryRoute::Foreign);
+            }
+            Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
+                Ok(None)
+            }
             Err(_) => Err(()),
-        }
+        }?;
+        Ok(PreparedDirectPidDeliveryRoute::Local(route))
     }
 
     /// Prepare a print event route while retaining storage and route-contract failures.

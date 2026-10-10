@@ -1735,24 +1735,21 @@ fn prepare_selected_send_destination_in(
     let dead_direct_pid = matches!(&target, PendingResidentSendTarget::Pid(_));
     let alias_target = matches!(&target, PendingResidentSendTarget::Alias(_));
     let destination = match &target {
-        PendingResidentSendTarget::Pid(pid) => {
-            if pid.local_parts(state.identity_domain()).is_some() {
-                match state.prepare_resident_delivery_route(pid) {
-                    Ok(Some(route)) => {
-                        let mut roots = Vec::new();
-                        if roots.try_reserve_exact(2).is_err() {
-                            return Err(target);
-                        }
-                        Destination::LocalPid {
-                            route,
-                            priority: policy.priority,
-                            roots,
-                        }
-                    }
-                    Ok(None) => Destination::Dead,
-                    Err(()) => return Err(target),
+        PendingResidentSendTarget::Pid(pid) => match state.prepare_direct_pid_delivery_route(pid) {
+            Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Local(Some(route))) => {
+                let mut roots = Vec::new();
+                if roots.try_reserve_exact(2).is_err() {
+                    return Err(target);
                 }
-            } else {
+                Destination::LocalPid {
+                    route,
+                    priority: policy.priority,
+                    roots,
+                }
+            }
+            Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Local(None)) => Destination::Dead,
+            Err(()) => return Err(target),
+            Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Foreign) => {
                 let admission = match state.prepare_owned_dist_send(
                     DistSendTarget::Pid {
                         pid: pid.clone(),
@@ -1765,7 +1762,7 @@ fn prepare_selected_send_destination_in(
                 };
                 Destination::Remote { admission }
             }
-        }
+        },
         PendingResidentSendTarget::RemotePidGenCall {
             target: pid,
             reply_ref,
