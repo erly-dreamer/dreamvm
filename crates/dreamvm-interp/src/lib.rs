@@ -87966,7 +87966,7 @@ mod tests {
             Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
             dreamvm_process::ProcessLimit::DEFAULT,
             domain.clone(),
-            activation.lease.clone(),
+            activation._term_owner.acquire_scheduler_lease().unwrap(),
         );
         let providers = ProcessBifTable::new();
         for (left, right, immediate) in [
