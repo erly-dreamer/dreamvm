@@ -603,3 +603,40 @@ The executable SHA-256 is
 `d13fb94521bdeccbddc7bcfb0151425459d5e2f5945bd948a1e5061b67051e03`.
 Raw measurements and profiles remain outside Git under `no-hybrid-inverse`
 and `current-selected-macro` names. JIT default acceptance remains pending.
+
+
+## Same-source native qualification after passive observation cleanup
+
+The current source removes temporary weak-reference creation from exact
+callable matching, compares cheap row fields first, and prunes expired cold
+observations only on admission misses. Direct message append also avoids
+constructing an unused replacement layout. Both compositions below contain
+these changes; the only build difference is the owning backend's direct
+`execution-word-jit` feature. Three rounds use the existing interleaved
+harness, real fixtures, CPU 2 and the pinned OTP single-scheduler command.
+
+| Command time | Selected native | Same-source interpreter | Pre-arc | OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fib 35 | 0.245 s | 15.059 s | 0.098 s | 0.138 s | 0.138 s |
+| Ring, processes 1000, hops 100000 | 2.507 s | 2.483 s | 0.161 s | 0.111 s | 0.161 s |
+| Gen_server, requests 10000 | 1.634 s | 1.621 s | 0.202 s | 0.098 s | 0.202 s |
+
+Every command returns the same answer. Fib selected samples are 0.233,
+0.245 and 0.332 seconds; interpreter samples are 14.974, 15.059 and
+15.117 seconds. The selected median is 98.37 percent lower, qualifying
+ADR 0053's required same-source improvement on this maintained realistic
+workload. It still exceeds the recovery ceiling by 1.78 times. This result
+does not accept the overall performance goal or the default candidate.
+
+Ring selected samples are 2.491, 2.507 and 2.536 seconds versus interpreter
+2.447, 2.483 and 2.729 seconds. Gen_server samples are 1.633, 1.634 and
+1.701 seconds versus interpreter 1.554, 1.621 and 1.626 seconds. These
+small differences do not establish a meaningful selected speedup. The
+remaining ceiling ratios are 15.57 for ring and 8.09 for gen_server.
+Mix overhead and integrated correctness acceptance remain pending.
+
+The selected executable SHA-256 is
+`851bc0831ec7cbd6d55878496ba276c40016d6a343a0e2bf805a590374207b08`.
+The same-source interpreter executable SHA-256 is
+`c3debe59055fb39af865b240ea7c9794335b19449c7e6da8d677e634023c6e8e`.
+Raw commands and samples remain outside Git under `cold-observation` names.

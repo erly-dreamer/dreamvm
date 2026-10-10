@@ -133,7 +133,12 @@ existing workload protocol. This realistic end-to-end benchmark qualifies the
 ADR 0009 measurement requirement instead of introducing a separate Criterion
 process; the required improvement remains at least 20 percent. Historical
 interpreter timings and integrated speedups alone do not qualify the paired
-comparison. Measured numbers will be recorded here only after that comparison.
+comparison. The qualified comparison records 0.245 seconds selected versus 15.059
+seconds for the same-source interpreter, a 98.37 percent reduction with exact
+Fibonacci results. The full samples and executable identities are in the
+[current runtime evidence](../perf/runs/c1-c3-current-runtime-2026-10-09.md).
+This closes only the bounded algorithm measurement requirement; integrated
+acceptance and overall recovery remain pending.
 
 After these gates close, this bounded selection explicitly permits the audited
 integer invocation bridge as the default exception to ADR 0009's safe-default
