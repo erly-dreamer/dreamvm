@@ -1,15 +1,14 @@
 # dreamvm-jit-cranelift
 
-The inactive term-control draft now emits an actual clause CFG from the
-native-statepoint owner's exact tuple/map source plan. Its private System V
-body accepts scoped runtime/code/frame handles, an original helper address
-and a source ordinal. Actual indirect call instructions remain paired with
-their original sites. Generated code reads or writes no termword bank. This
-checkpoint does not choose a product, context prefix, runtime helper or
-invocation route. The combined real map fixture is the first compiler
-consumer. Grouped source projections, canonical runtime operation settlement,
-intermediate debit/poll receipts, owned packet fingerprint and independent
-emission verification remain necessary parts of the complete coupled cut.
+ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
+Its prepared producer emits a closed entry, clause body and operation thunk
+from the native-statepoint owner's exact tuple/map source plan. Generated
+code reads or writes no termword bank. The original interpreter lender owns
+canonical operations, grouped tuple reads, debit and poll receipts, and
+move-only pending and Return requests. The scheduler lends its existing
+workspace, term lease, identity, atoms and epoch through that same scope.
+The combined real map fixture qualifies source and physical emission;
+actual scheduler invocation and measured performance acceptance remain open.
 
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains
