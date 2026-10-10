@@ -1572,6 +1572,10 @@ struct ProductionBuildRequest {
         reason = "only tests add a smaller variant; production moves its prepared request inline"
     )
 )]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Both bounded cold prepared products retain their original payload; boxing adds a separate allocation and accounting owner"
+)]
 enum WorkerBuild {
     Production(ProductionBuildRequest),
     #[cfg(feature = "scoped-term-control-jit")]
@@ -3312,9 +3316,9 @@ mod tests {
                             let SchedulerExitReason::Abnormal(reason) = reason else {
                                 panic!("original function_clause terminal")
                             };
-                            let Term::Tuple(fields) =
-                                dreamvm_etf::owned_to_etf(reason).expect("original reason")
-                            else {
+                            let reason =
+                                dreamvm_etf::owned_to_etf(reason).expect("original reason");
+                            let Term::Tuple(fields) = &reason else {
                                 panic!("original exception shape")
                             };
                             assert_eq!(fields.first(), Some(&atom("function_clause")));

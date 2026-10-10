@@ -842,7 +842,10 @@ fn execute_term<'services, 'scope, 'loan, 'heap, 'plan>(
     #[cfg(test)]
     observation::record_term(
         source,
-        packet.execution().source.entry.0 as usize,
+        packet.sites()[packet.entry() as usize]
+            .source
+            .offset
+            .index(),
         packet.execution().function.arity,
         resumed,
         result.status,
