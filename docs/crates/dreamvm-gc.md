@@ -819,3 +819,8 @@ The detached reply law also checks that a subsequent cold-reference mailbox
 import preserves original coordinates when fitting and rejects original words
 when it actually replaces the owner. These are test
 contract corrections; the public import API is unchanged.
+
+The BsMatch fitting join forwards one exact source loan to the canonical term
+owner. It charges the original tail commit and retains the original prepared
+plan, local roots and publication identity on a capacity miss. Neither the
+preparation closure nor the returned miss supplies moving-root authority.

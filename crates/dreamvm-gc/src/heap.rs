@@ -11749,3 +11749,64 @@ impl ProcessTermScope<'_> {
             .validate_pinned_term_owner_restore(lease, flight)
     }
 }
+
+impl ProcessTermScope<'_> {
+    /// Prepare one binary-match cohort while borrowing its exact original source.
+    ///
+    /// # Errors
+    /// Rejects source or tail preparation before heap mutation. The inner error
+    /// retains the original command refusal; a capacity miss retains its plan.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        clippy::result_large_err,
+        reason = "the original prepared capacity miss remains move-only and inline"
+    )]
+    pub fn try_binary_match_source_tail_build<E>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        word: dreamvm_term::ExecutionWord,
+        prepare: impl FnOnce(
+            Result<
+                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                dreamvm_term::RegionSetTermBuildRejection,
+            >,
+        ) -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, E>,
+    ) -> Result<
+        Result<Option<ProcessRegionTermTailBuildAttempt>, E>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        let base = self.heap.region_set_binary_vheap_base();
+        match self
+            .heap
+            .region_set
+            .try_binary_match_source_tail_build(lease, word, base, prepare)?
+        {
+            Err(error) => Ok(Err(error)),
+            Ok(None) => Ok(Ok(None)),
+            Ok(Some(Err((identity, plan, local_roots)))) => {
+                Ok(Ok(Some(ProcessRegionTermTailBuildAttempt::NeedsInventory(
+                    PreparedProcessRegionTermTailBuild {
+                        identity,
+                        local_roots,
+                        plan,
+                    },
+                ))))
+            }
+            Ok(Some(Ok(commit))) => {
+                self.heap.account_constructed_words(commit.allocation_words);
+                self.heap.settle_region_set_binary_usage(
+                    commit.replacement_young_binary_words,
+                    commit.replacement_old_binary_words,
+                );
+                Ok(Ok(Some(ProcessRegionTermTailBuildAttempt::Appended(
+                    ProcessBuiltTerm {
+                        cohort_outputs: commit.cohort_outputs,
+                        word: commit.exported_root,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                ))))
+            }
+        }
+    }
+}

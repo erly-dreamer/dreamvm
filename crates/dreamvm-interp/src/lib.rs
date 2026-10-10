@@ -17043,6 +17043,23 @@ impl ResidentBinaryMatchAnswer {
                 .first()
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?,
         )?;
+        self.prepare_plan_from_source(arguments, owner, resume_ip, Some(scope), source)
+    }
+
+    fn prepare_plan_from_source(
+        &self,
+        arguments: &[ProcessWord],
+        owner: &ExecutionModuleDispatchBorrow,
+        resume_ip: usize,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+        source: Option<PreparedResidentBinaryMatchSource>,
+    ) -> Result<PreparedResidentBinaryMatchPlan, ResidentStatelessBifFailure> {
+        if arguments.len() < self.input_count
+            || self.destinations.is_empty()
+            || arguments.len() != self.input_count + self.destinations.len()
+        {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
         let Some(mut source) = source else {
             return if matches!(self.operation, ResidentBinaryMatchOperation::Start) {
                 Ok(PreparedResidentBinaryMatchPlan::Mismatch)
@@ -17074,6 +17091,8 @@ impl ResidentBinaryMatchAnswer {
             ResidentBinaryMatchOperation::SetPosition => {
                 let mut position = None;
                 scope
+                    .as_deref_mut()
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?
                     .with_term_ref(
                         *arguments
                             .get(1)
@@ -17088,7 +17107,14 @@ impl ResidentBinaryMatchAnswer {
                 true
             }
             ResidentBinaryMatchOperation::Skip { unit } => {
-                let Some(bits) = Self::dynamic_bits(arguments, scope, *unit)? else {
+                let Some(bits) = Self::dynamic_bits(
+                    arguments,
+                    scope
+                        .as_deref_mut()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                    *unit,
+                )?
+                else {
                     return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
                 };
                 if !source.skip(bits) {
@@ -17112,7 +17138,14 @@ impl ResidentBinaryMatchAnswer {
                 let bits = if *all {
                     source.bits_remaining()
                 } else {
-                    let Some(bits) = Self::dynamic_bits(arguments, scope, *unit)? else {
+                    let Some(bits) = Self::dynamic_bits(
+                        arguments,
+                        scope
+                            .as_deref_mut()
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                        *unit,
+                    )?
+                    else {
                         return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
                     };
                     bits
@@ -17124,7 +17157,14 @@ impl ResidentBinaryMatchAnswer {
                 true
             }
             ResidentBinaryMatchOperation::GetInteger { unit, flags } => {
-                let Some(bits) = Self::dynamic_bits(arguments, scope, *unit)? else {
+                let Some(bits) = Self::dynamic_bits(
+                    arguments,
+                    scope
+                        .as_deref_mut()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                    *unit,
+                )?
+                else {
                     return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
                 };
                 let Some(value) = source.get_integer(bits, Self::flags(*flags)) else {
@@ -17134,7 +17174,14 @@ impl ResidentBinaryMatchAnswer {
                 true
             }
             ResidentBinaryMatchOperation::GetFloat { unit, flags } => {
-                let Some(bits) = Self::dynamic_bits(arguments, scope, *unit)? else {
+                let Some(bits) = Self::dynamic_bits(
+                    arguments,
+                    scope
+                        .as_deref_mut()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                    *unit,
+                )?
+                else {
                     return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
                 };
                 let Some(value) = source.get_float(bits, Self::flags(*flags)) else {
@@ -31650,7 +31697,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentBinaryMatchRequest,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
-        mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+        _resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
     ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
         if self.next_resident_stateless_bif_generation != request.generation
             || self.ip != request.resume_ip
@@ -31769,33 +31816,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Err(error);
             }
         };
-        let plan = match answer.prepare_plan(&arguments, &owner, request.resume_ip, heap)? {
-            PreparedResidentBinaryMatchPlan::Mismatch => {
-                self.next_resident_stateless_bif_generation = generation
-                    .get()
-                    .checked_add(1)
-                    .and_then(core::num::NonZeroU64::new);
-                self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
-                if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                }
-                self.ip = resolve_label(owner.module(), *fail)?;
-                return Ok(None);
+        let attempt = heap
+            .try_binary_match_source_tail_build(
+                lease,
+                arguments[0],
+                |source| -> Result<_, ResidentStatelessBifFailure> {
+                    let source = source.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                    match answer.prepare_plan_from_source(
+                        &arguments,
+                        &owner,
+                        request.resume_ip,
+                        None,
+                        source,
+                    )? {
+                        PreparedResidentBinaryMatchPlan::Mismatch => Ok(None),
+                        PreparedResidentBinaryMatchPlan::Matched(plan) => Ok(Some(plan)),
+                    }
+                },
+            )
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+        let Some(attempt) = attempt else {
+            self.next_resident_stateless_bif_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+            self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
+            if *fail == Label::NO_FAIL {
+                return Err(InterpError::GuardFailedNoBranch);
             }
-            PreparedResidentBinaryMatchPlan::Matched(plan) => plan.into_transaction_plan(),
+            self.ip = resolve_label(owner.module(), *fail)?;
+            return Ok(None);
         };
-        let mut pins = Vec::new();
-        pins.try_reserve_exact(1)
-            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        pins.push(
-            heap.with_term_ref(arguments[0], |value| value.pin())
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-        );
-        match heap
-            .try_term_tail_build(lease, plan, pins, |atom| resolve_atom.resolve(atom))
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-        {
+        match attempt {
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
                 if built.cohort_len() != Some(prepared_destinations.len()) {
                     return Err(ResidentStatelessBifFailure::TerminalInstall.into());

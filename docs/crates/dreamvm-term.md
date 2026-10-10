@@ -1210,3 +1210,12 @@ writer. Signed, resolved little-endian and wider extraction retain the existing
 arbitrary-width path. Unaligned reads use the original source bit reader, and
 failed extent checks leave the cursor unchanged. No source qualification or
 cursor ownership changes accompany this arithmetic allocation reduction.
+
+The single-source BsMatch tail transaction retains its original opened source
+through command preparation and immutable tail preflight. Exact root, backing
+identity, window, cursor and range comparisons let the original writer reuse
+that lexical qualification. The shared preflight remains the only staging
+algorithm for ordinary and fused tails; source loans end before original
+descriptor handoff and commit. Misses return owned preparation and local roots,
+while moving installation requalifies them normally. Domain admission, writable
+checks, sealed shapes, capacity, fault checks and accounting remain unchanged.

@@ -14574,7 +14574,16 @@ impl RegionSetTermRef<'_> {
         &self,
         source: &LiveB5Source<'_>,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
+        self.prepare_binary_match_source_with_window(source, &mut None)
+    }
+
+    fn prepare_binary_match_source_with_window(
+        &self,
+        source: &LiveB5Source<'_>,
+        qualification: &mut Option<(ExecutionWord, ValidatedBinaryWindow, Option<(u64, u64)>)>,
+    ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
         let source_word = self.word;
+        let mut binary_word = source_word;
         let mut context_window = None;
         let mut cursor = None;
         if let DecodedExecutionWord::External(reference) = source_word
@@ -14621,6 +14630,7 @@ impl RegionSetTermRef<'_> {
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
             );
             cursor = Some((context.bit_position, context.bit_end));
+            binary_word = context.source;
         }
 
         let (space, object_start, window) = if let Some(window) = context_window {
@@ -14730,6 +14740,7 @@ impl RegionSetTermRef<'_> {
             }
             _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
         };
+        *qualification = Some((binary_word, window, cursor));
         Ok(Some(PreparedResidentBinaryMatchSource {
             root_alias_eligible,
             original_context_cursor: cursor,
@@ -26399,6 +26410,34 @@ enum PreparedTermBuildTailRecord {
 }
 
 /// Initialized unpublished facts for one fitting resident term tail.
+// Exact immutable preflight output. It stays private and is consumed by the
+// original owner commit immediately after its source loan ends.
+struct PreparedTermBuildTailStage {
+    base: NonNull<u8>,
+    allocation: Layout,
+    direct: DirectLayout,
+    descriptor: CanonicalDescriptor,
+    young_end: usize,
+    cold_end: usize,
+    words: BuildVec<ObjectStorageWord>,
+    records: BuildVec<(
+        DescriptorRecordPlan,
+        Option<PreparedTermBuildTailRecord>,
+        ColdDescriptorSlot,
+    )>,
+    pending_magic: BuildVec<(usize, usize)>,
+    exported_root: ExecutionWord,
+    replacement_young_binary_words: usize,
+}
+
+struct QualifiedBinaryMatchSource<'loan, 'owner> {
+    source: &'loan LiveB5Source<'owner>,
+    root: ExecutionWord,
+    binary_word: ExecutionWord,
+    window: ValidatedBinaryWindow,
+    cursor: Option<(u64, u64)>,
+}
+
 struct PreparedTermBuildTail<'plan> {
     base: NonNull<u8>,
     allocation: Layout,
@@ -28895,7 +28934,84 @@ impl RegionSetOwner {
         plan: &mut PreparedTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        if plan.active_writable_alias.is_some()
+        if !Self::term_tail_plan_supported(plan) {
+            return Ok(None);
+        }
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let stage =
+            Self::prepare_term_tail_in_source(lease, roots, plan, binary_base, &source, None)?;
+        drop(source);
+        Ok(stage.map(|stage| self.finish_prepared_term_tail_stage(plan, binary_base, stage)))
+    }
+
+    fn finish_prepared_term_tail_stage(
+        &mut self,
+        plan: &mut PreparedTermBuild,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        stage: PreparedTermBuildTailStage,
+    ) -> RegionSetTermBuildCommit {
+        let PreparedTermBuildTailStage {
+            base,
+            allocation,
+            direct,
+            descriptor,
+            young_end,
+            cold_end,
+            words,
+            mut records,
+            pending_magic,
+            exported_root,
+            replacement_young_binary_words,
+        } = stage;
+        // Each hole was checked against one distinct Magic node and its exact
+        // ordinal above. All allocations, projections and arithmetic are done.
+        // This move-only fill and the audited commit cannot refuse or replay.
+        for (ordinal, node_index) in pending_magic {
+            let record = records
+                .get_mut(ordinal)
+                .expect("every pending magic record has its checked ordinal");
+            assert!(
+                record.1.is_none(),
+                "only a checked magic record remains unfilled"
+            );
+            let TermBuildNode::MagicRef { descriptor } = &mut plan.nodes[node_index] else {
+                unreachable!("a prepared magic node retains its sealed kind");
+            };
+            record.1 =
+                Some(PreparedTermBuildTailRecord::Resident(
+                    ResidentDescriptorInput::MagicRef(descriptor.take().expect(
+                        "a checked magic node retains its payload until the final handoff",
+                    )),
+                ));
+        }
+        self.commit_prepared_term_tail(PreparedTermBuildTail {
+            base,
+            allocation,
+            direct,
+            descriptor,
+            young_end,
+            cold_end,
+            words,
+            starts: &plan.direct_starts,
+            records,
+        });
+        let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
+        RegionSetTermBuildCommit {
+            cohort_outputs,
+            rewritten_existing_roots: None,
+            exported_root,
+            constructed_objects: plan.nodes.len(),
+            constructed_words: plan.direct_words,
+            allocation_words: plan.allocation_words,
+            replacement_young_binary_words,
+            replacement_old_binary_words: binary_base.old_binary_words,
+            retirement_incident: false,
+        }
+    }
+
+    fn term_tail_plan_supported(plan: &PreparedTermBuild) -> bool {
+        !(plan.active_writable_alias.is_some()
             || !plan.nodes.iter().all(|node| {
                 matches!(
                     node,
@@ -28929,12 +29045,17 @@ impl RegionSetOwner {
                                     ObjectKind::BitBinary
                                 }))
                 )
-            })
-        {
-            return Ok(None);
-        }
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_term_build_relocation_rejection)?;
+            }))
+    }
+
+    fn prepare_term_tail_in_source(
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        plan: &mut PreparedTermBuild,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        source: &LiveB5Source<'_>,
+        qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
+    ) -> Result<Option<PreparedTermBuildTailStage>, RegionSetTermBuildRejection> {
         let descriptor = source.descriptor;
         let young_end = descriptor
             .young_len
@@ -29097,9 +29218,9 @@ impl RegionSetOwner {
                     if offset != words.len() {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    words.extend(term_build_binary_view_words(
+                    words.extend(term_build_binary_view_words_with_loan(
                         &source, plan, roots, *value, expected, *kind, *bit_start, *bit_len,
-                        &mut work,
+                        &mut work, qualified,
                     )?);
                     None
                 }
@@ -29510,7 +29631,7 @@ impl RegionSetOwner {
                     {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    let source_word = resolve_term_build_match_context_source(
+                    let source_word = resolve_term_build_match_context_source_with_loan(
                         plan,
                         roots,
                         &[],
@@ -29523,6 +29644,7 @@ impl RegionSetOwner {
                         descriptor.cold_len,
                         RelocationWordLocation::Root(roots.len()),
                         &mut work,
+                        qualified,
                     )?;
                     Some(ResidentDescriptorInput::MatchContext(
                         ResidentMatchContextDescriptor::new(source_word, *bit_position, *bit_end)
@@ -29593,28 +29715,7 @@ impl RegionSetOwner {
             .young_binary_words
             .checked_add(plan.young_binary_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        // Each hole was checked against one distinct Magic node and its exact
-        // ordinal above. All allocations, projections and arithmetic are done.
-        // This move-only fill and the audited commit cannot refuse or replay.
-        for (ordinal, node_index) in pending_magic {
-            let record = records
-                .get_mut(ordinal)
-                .expect("every pending magic record has its checked ordinal");
-            assert!(
-                record.1.is_none(),
-                "only a checked magic record remains unfilled"
-            );
-            let TermBuildNode::MagicRef { descriptor } = &mut plan.nodes[node_index] else {
-                unreachable!("a prepared magic node retains its sealed kind");
-            };
-            record.1 =
-                Some(PreparedTermBuildTailRecord::Resident(
-                    ResidentDescriptorInput::MagicRef(descriptor.take().expect(
-                        "a checked magic node retains its payload until the final handoff",
-                    )),
-                ));
-        }
-        let tail = PreparedTermBuildTail {
+        Ok(Some(PreparedTermBuildTailStage {
             base: source.base,
             allocation: source.allocation,
             direct: source.direct,
@@ -29622,22 +29723,10 @@ impl RegionSetOwner {
             young_end,
             cold_end,
             words,
-            starts: &plan.direct_starts,
             records,
-        };
-        drop(source);
-        self.commit_prepared_term_tail(tail);
-        let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
-        Ok(Some(RegionSetTermBuildCommit {
-            cohort_outputs,
-            rewritten_existing_roots: None,
+            pending_magic,
             exported_root,
-            constructed_objects: plan.nodes.len(),
-            constructed_words: plan.direct_words,
-            allocation_words: plan.allocation_words,
             replacement_young_binary_words,
-            replacement_old_binary_words: binary_base.old_binary_words,
-            retirement_incident: false,
         }))
     }
 
@@ -29891,6 +29980,135 @@ impl RegionSetOwner {
                     cold_len: cold_end,
                     ..descriptor
                 });
+        }
+    }
+
+    /// Prepare and append one binary-match cohort under the original source loan.
+    /// The closure retains no heap access; a miss returns only owned preparation.
+    ///
+    /// # Errors
+    /// Rejects source, plan, domain, storage or tail validation before mutation.
+    /// The inner error is the original command preparation refusal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        clippy::result_large_err,
+        reason = "the exact prepared miss remains inline without an additional allocation"
+    )]
+    pub fn try_binary_match_source_tail_build<E>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        word: ExecutionWord,
+        base: RegionSetFragmentInstallVHeapBase,
+        prepare: impl FnOnce(
+            Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermBuildRejection>,
+        ) -> Result<Option<PreparedTermBuildCohortPlan>, E>,
+    ) -> Result<
+        Result<
+            Option<
+                Result<
+                    RegionSetTermBuildCommit,
+                    (
+                        RegionRootScanIdentity,
+                        PreparedTermBuild,
+                        RegionSetPinnedRootScratch,
+                    ),
+                >,
+            >,
+            E,
+        >,
+        RegionSetTermBuildRejection,
+    > {
+        let projection = (|| {
+            let decoded = word
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if matches!(decoded, DecodedExecutionWord::NonValue) {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_term_build_relocation_rejection)?;
+            self.validate_decoded_owner_term_in_source(decoded, Some(&source))
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            Ok(source)
+        })();
+        let source = match projection {
+            Ok(source) => source,
+            Err(rejection) => {
+                return match prepare(Err(rejection)) {
+                    Err(error) => Ok(Err(error)),
+                    Ok(_) => Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+                };
+            }
+        };
+        let term = RegionSetTermRef {
+            owner: self,
+            word,
+            source: Some(&source),
+            _thread_bound: PhantomData,
+        };
+        let mut qualification = None;
+        let prepared_source = term
+            .prepare_binary_match_source_with_window(&source, &mut qualification)
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm);
+        let portable = match prepare(prepared_source) {
+            Ok(Some(plan)) => plan.into_transaction_plan(),
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+        // BsMatch creates no atoms. Reject a foreign recipe rather than run an
+        // atom resolver callback while the original source loan is retained.
+        let mut plan = portable
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| Err::<AtomIndex, _>(()),
+                0,
+                1,
+            )
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let mut roots = BuildVec::new_in(capture_allocator());
+        roots
+            .try_reserve_exact(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        roots.push(word);
+        let roots = RegionSetPinnedRootScratch(roots.into_boxed_slice());
+        let qualified =
+            qualification.map(|(binary_word, window, cursor)| QualifiedBinaryMatchSource {
+                source: &source,
+                root: word,
+                binary_word,
+                window,
+                cursor,
+            });
+        let stage = if Self::term_tail_plan_supported(&plan) {
+            Self::prepare_term_tail_in_source(
+                lease,
+                &roots,
+                &mut plan,
+                base,
+                &source,
+                qualified.as_ref(),
+            )?
+        } else {
+            None
+        };
+        drop(source);
+        match stage {
+            Some(stage) => Ok(Ok(Some(Ok(
+                self.finish_prepared_term_tail_stage(&mut plan, base, stage)
+            )))),
+            None => {
+                if let Some(words) = plan
+                    .cohort_outputs
+                    .as_mut()
+                    .and_then(|outputs| outputs.words.as_mut())
+                {
+                    words.fill(ExecutionWord::nil());
+                }
+                Ok(Ok(Some(Err((identity, plan, roots)))))
+            }
         }
     }
 
@@ -54874,6 +55092,50 @@ fn resolve_term_build_atom(
         .ok_or(RegionSetTermBuildRejection::AtomIdentity)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the exact lexical source and original writer inputs stay explicit"
+)]
+fn qualify_term_build_binary_view_source_with_loan(
+    source: &LiveB5Source<'_>,
+    plan: &PreparedTermBuild,
+    roots: &[ExecutionWord],
+    value: usize,
+    expected: &BinaryViewSourceExpectation,
+    bit_start: u64,
+    bit_len: u64,
+    qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
+) -> Result<(ExecutionWord, ValidatedBinaryWindow), RegionSetTermBuildRejection> {
+    if let Some(qualified) = qualified {
+        let same_root = match plan.values.get(value) {
+            Some(PreparedTermBuildValue::ExistingRoot(ordinal)) => {
+                roots.get(*ordinal) == Some(&qualified.root)
+            }
+            _ => false,
+        };
+        if same_root && core::ptr::eq(source, qualified.source) {
+            let window = qualified.window;
+            let lease = window
+                .lease
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if qualified.cursor != expected.context_cursor
+                || window.bit_start != Some(expected.bit_start)
+                || window.bit_len != expected.bit_len
+                || window.active_writable_epoch.is_some()
+                || lease.writable_active
+                || lease.root_identity != expected.owner.root_identity()
+                || bit_start
+                    .checked_add(bit_len)
+                    .is_none_or(|end| end > window.bit_len)
+            {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            return Ok((qualified.binary_word, window));
+        }
+    }
+    qualify_term_build_binary_view_source(source, plan, roots, value, expected, bit_start, bit_len)
+}
+
 fn qualify_term_build_binary_view_source(
     source: &LiveB5Source<'_>,
     plan: &PreparedTermBuild,
@@ -55062,8 +55324,29 @@ fn term_build_binary_view_words(
     bit_len: u64,
     work: &mut B5RelocationWork,
 ) -> Result<[ObjectStorageWord; 6], RegionSetTermBuildRejection> {
-    let (_, window) = qualify_term_build_binary_view_source(
-        source, plan, roots, value, expected, bit_start, bit_len,
+    term_build_binary_view_words_with_loan(
+        source, plan, roots, value, expected, kind, bit_start, bit_len, work, None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the exact lexical source and original writer inputs stay explicit"
+)]
+fn term_build_binary_view_words_with_loan(
+    source: &LiveB5Source<'_>,
+    plan: &PreparedTermBuild,
+    roots: &[ExecutionWord],
+    value: usize,
+    expected: &BinaryViewSourceExpectation,
+    kind: ObjectKind,
+    bit_start: u64,
+    bit_len: u64,
+    work: &mut B5RelocationWork,
+    qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
+) -> Result<[ObjectStorageWord; 6], RegionSetTermBuildRejection> {
+    let (_, window) = qualify_term_build_binary_view_source_with_loan(
+        source, plan, roots, value, expected, bit_start, bit_len, qualified,
     )?;
     let lease = window
         .lease
@@ -55115,11 +55398,47 @@ fn resolve_term_build_match_context_source(
     location: RelocationWordLocation,
     work: &mut B5RelocationWork,
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+    resolve_term_build_match_context_source_with_loan(
+        plan,
+        roots,
+        imported,
+        value,
+        expected,
+        source,
+        destination_base,
+        destination,
+        first_direct_index,
+        first_descriptor_index,
+        location,
+        work,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the exact lexical source and original writer inputs stay explicit"
+)]
+fn resolve_term_build_match_context_source_with_loan(
+    plan: &PreparedTermBuild,
+    roots: &[ExecutionWord],
+    imported: &[ExecutionWord],
+    value: usize,
+    expected: Option<&BinaryViewSourceExpectation>,
+    source: &LiveB5Source<'_>,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    location: RelocationWordLocation,
+    work: &mut B5RelocationWork,
+    qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
+) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
     if let Some(expected) = expected {
         if expected.context_cursor.is_none() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let (word, _) = qualify_term_build_binary_view_source(
+        let (word, _) = qualify_term_build_binary_view_source_with_loan(
             source,
             plan,
             roots,
@@ -55127,6 +55446,7 @@ fn resolve_term_build_match_context_source(
             expected,
             0,
             expected.bit_len,
+            qualified,
         )?;
         source
             .rewrite_execution_word(word, location, destination_base, destination, work)
@@ -95660,6 +95980,48 @@ mod tests {
             roots.push(commit.exported_root);
             context_ordinal = roots.len() - 1;
         }
+        // The fused source loan preserves original refusal and alias custody.
+        let original = roots[context_ordinal];
+        let before = owner_projection_state(&owner);
+        let usage = owner.scan_binary_vheap(&roots).unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: usage.young_words,
+            old_binary_words: usage.old_words,
+        };
+        let refused =
+            owner.try_binary_match_source_tail_build(&domain.lease, original, base, |source| {
+                assert!(source.unwrap().is_some());
+                Err::<Option<PreparedTermBuildCohortPlan>, _>(())
+            });
+        assert!(matches!(refused, Ok(Err(()))));
+        assert_eq!(owner_projection_state(&owner), before);
+        let attempt =
+            owner.try_binary_match_source_tail_build(&domain.lease, original, base, |source| {
+                let mut source = source.unwrap().unwrap();
+                assert!(source.skip(32));
+                PreparedTermBuildCohortPlan::build(1, |builder, local| {
+                    let context =
+                        builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
+                    builder.select_cohort_results(&[context])
+                })
+                .map(Some)
+            });
+        let commit = match attempt {
+            Ok(Ok(Some(Ok(commit)))) => commit,
+            _ => panic!("the original fitting cursor cohort must append"),
+        };
+        let after = owner_projection_state(&owner);
+        assert_eq!(after.base_address, before.base_address);
+        assert!(commit.rewritten_existing_roots.is_none());
+        let old_position = owner
+            .with_owner_term_ref(original, |term| term.binary_match_position().unwrap())
+            .unwrap();
+        let new_position = owner
+            .with_owner_term_ref(commit.exported_root, |term| {
+                term.binary_match_position().unwrap()
+            })
+            .unwrap();
+        assert_eq!(new_position, old_position.map(|position| position + 32));
         owner.close();
     }
 

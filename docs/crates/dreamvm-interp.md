@@ -2958,3 +2958,10 @@ registered supervisor in the original VM identity domain and shared observable
 liveness authority. It requires no owner-local resident body. Both synchronous
 and queued duplicates build the original PID-bearing already-started result
 through the existing selected result holder.
+
+Ordinary BsMatch reserves its original destinations before one lexical source
+preparation and fitting publication. Commands advance a private cursor and
+produce the same sealed cohort. Source refusal, mismatch and successful
+publication retain their original error/debit and destination ordering. A
+capacity miss enters the existing stateless moving path, which requalifies the
+original request instead of retaining a source loan across collection or yield.
