@@ -5838,3 +5838,8 @@ field owns an opaque spare that cannot be populated without consuming it;
 source rollback retains that exact spare, while a target preadmits another
 empty spare before consuming the heap receipt. Rootful terminal cleanup owners
 never enter this spare protocol.
+
+Local spawn, name-registry and mailbox-await materializations retain their
+exact issuing call in inert custody. Their phases, outcomes, trace cursors,
+reply aliases and timeout identities move unchanged. Mailbox seed retirement
+keeps the original contained recipe and call destruction protocol.

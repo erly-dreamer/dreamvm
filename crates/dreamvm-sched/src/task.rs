@@ -5020,6 +5020,199 @@ mod tests {
 }
 
 
+
+pub(crate) struct PendingResidentLocalSpawnFlight {
+    call: Option<dreamvm_interp::ResidentProcessBifCallTransfer>,
+    request: dreamvm_process::SelectedLocalSpawnRequest,
+    phase: PendingResidentLocalSpawnPhase,
+}
+impl PendingResidentLocalSpawn {
+    fn into_owner_transfer(self) -> PendingResidentLocalSpawnFlight {
+        let Self {
+            call,
+            request,
+            phase,
+        } = self;
+        let call = call.map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer);
+        PendingResidentLocalSpawnFlight {
+            call,
+            request,
+            phase,
+        }
+    }
+}
+impl PendingResidentLocalSpawnFlight {
+    fn restore(self) -> PendingResidentLocalSpawn {
+        let Self {
+            call,
+            request,
+            phase,
+        } = self;
+        let call = call.map(dreamvm_interp::ResidentProcessBifCallTransfer::restore);
+        PendingResidentLocalSpawn {
+            call,
+            request,
+            phase,
+        }
+    }
+}
+pub(crate) struct PendingResidentNameRegistryFlight {
+    operation: Option<dreamvm_process::name_registry::SelectedNameRegistryOperation>,
+    port_home: Option<PendingResidentPortNameHome>,
+    expected_target: Option<dreamvm_process::RegName>,
+    documents_ready: bool,
+    call: Option<dreamvm_interp::ResidentProcessBifCallTransfer>,
+    failure: Option<dreamvm_process::name_registry::SelectedNameRegistryRejection>,
+    retired_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    result: dreamvm_term::AtomIndex,
+    events: Vec<Option<PendingResidentNameRegistryTrace>>,
+    next: usize,
+    port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
+}
+impl PendingResidentNameRegistry {
+    fn into_owner_transfer(self) -> PendingResidentNameRegistryFlight {
+        let Self {
+            operation,
+            port_home,
+            expected_target,
+            documents_ready,
+            call,
+            failure,
+            retired_routes,
+            result,
+            events,
+            next,
+            port_batch,
+        } = self;
+        let call = call.map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer);
+        PendingResidentNameRegistryFlight {
+            operation,
+            port_home,
+            expected_target,
+            documents_ready,
+            call,
+            failure,
+            retired_routes,
+            result,
+            events,
+            next,
+            port_batch,
+        }
+    }
+}
+impl PendingResidentNameRegistryFlight {
+    fn restore(self) -> PendingResidentNameRegistry {
+        let Self {
+            operation,
+            port_home,
+            expected_target,
+            documents_ready,
+            call,
+            failure,
+            retired_routes,
+            result,
+            events,
+            next,
+            port_batch,
+        } = self;
+        let call = call.map(dreamvm_interp::ResidentProcessBifCallTransfer::restore);
+        PendingResidentNameRegistry {
+            operation,
+            port_home,
+            expected_target,
+            documents_ready,
+            call,
+            failure,
+            retired_routes,
+            result,
+            events,
+            next,
+            port_batch,
+        }
+    }
+}
+
+pub(crate) enum PendingResidentMailboxAwaitCallFlight {
+    Process(dreamvm_interp::ResidentProcessBifCallTransfer),
+    Stateless(dreamvm_interp::PreparedResidentStatelessBifTargetTransfer),
+}
+impl PendingResidentMailboxAwaitCall {
+    fn into_owner_transfer(self) -> PendingResidentMailboxAwaitCallFlight {
+        match self {
+            Self::Process(call) => {
+                PendingResidentMailboxAwaitCallFlight::Process(call.into_owner_transfer())
+            }
+            Self::Stateless(call) => {
+                PendingResidentMailboxAwaitCallFlight::Stateless(call.into_owner_transfer())
+            }
+        }
+    }
+}
+impl PendingResidentMailboxAwaitCallFlight {
+    fn restore(self) -> PendingResidentMailboxAwaitCall {
+        match self {
+            Self::Process(call) => PendingResidentMailboxAwaitCall::Process(call.restore()),
+            Self::Stateless(call) => PendingResidentMailboxAwaitCall::Stateless(call.restore()),
+        }
+    }
+}
+
+pub(crate) struct PendingResidentMailboxAwaitSeedFlight {
+    call: Option<PendingResidentMailboxAwaitCallFlight>,
+    target: Option<Pid>,
+    timeout_ms: Option<u64>,
+    recipe: Option<Box<dyn dreamvm_error::MailboxResumeRecipe + Send>>,
+    reply_alias: dreamvm_term::Ref,
+    monitor_ref: dreamvm_term::Ref,
+    timeout_ref: Option<dreamvm_term::Ref>,
+    timeout_deadline: Option<u64>,
+}
+impl PendingResidentMailboxAwaitSeed {
+    fn into_owner_transfer(mut self) -> PendingResidentMailboxAwaitSeedFlight {
+        PendingResidentMailboxAwaitSeedFlight {
+            call: self
+                .call
+                .take()
+                .map(PendingResidentMailboxAwaitCall::into_owner_transfer),
+            target: self.target.take(),
+            timeout_ms: self.timeout_ms,
+            recipe: self.recipe.take(),
+            reply_alias: self.reply_alias.clone(),
+            monitor_ref: self.monitor_ref.clone(),
+            timeout_ref: self.timeout_ref.take(),
+            timeout_deadline: self.timeout_deadline,
+        }
+    }
+}
+impl PendingResidentMailboxAwaitSeedFlight {
+    fn restore(mut self) -> PendingResidentMailboxAwaitSeed {
+        PendingResidentMailboxAwaitSeed {
+            call: self
+                .call
+                .take()
+                .map(PendingResidentMailboxAwaitCallFlight::restore),
+            target: self.target.take(),
+            timeout_ms: self.timeout_ms,
+            recipe: self.recipe.take(),
+            reply_alias: self.reply_alias.clone(),
+            monitor_ref: self.monitor_ref.clone(),
+            timeout_ref: self.timeout_ref.take(),
+            timeout_deadline: self.timeout_deadline,
+        }
+    }
+}
+impl Drop for PendingResidentMailboxAwaitSeedFlight {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.recipe.take());
+            drop(self.call.take());
+            drop(self.target.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
 // Materialization flight preserves every original purpose and its admitted seat.
 pub(crate) enum PendingResidentMaterializationFlight {
     Operand(OperandMaterializationRequest),
@@ -5037,7 +5230,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
     WritableConstructionException(dreamvm_interp::WritableConstructionSettlementRequestTransfer),
     WritableInitialization(dreamvm_interp::WritableInitializationRequestTransfer),
     DistSpawn(PendingResidentDistSpawn),
-    LocalSpawn(PendingResidentLocalSpawn),
+    LocalSpawn(PendingResidentLocalSpawnFlight),
     NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
     ClassicBirth(PendingResidentClassicBirth),
     PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
@@ -5045,7 +5238,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
     PortHome(crate::port_home_operation::PendingResidentPortHome),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
-    NameRegistry(PendingResidentNameRegistry),
+    NameRegistry(PendingResidentNameRegistryFlight),
     RootlessTrace(crate::process_kernel::PendingSelectedRootlessTrace),
     FailedNativeBuild(PendingNativeBuildRetirement),
     FiberEval(PendingResidentFiberEval),
@@ -5054,7 +5247,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
     FiberTimerArm(PendingResidentFiberTimerArm),
     FiberGenCall(PendingResidentFiberGenCall),
     FiberMultiCall(PendingResidentFiberMultiCall),
-    MailboxAwaitStart(PendingResidentMailboxAwaitSeed),
+    MailboxAwaitStart(PendingResidentMailboxAwaitSeedFlight),
     Send(PendingResidentSend),
     InetControl(PendingResidentInetControl),
     ReceiveRemoval(PendingResidentReceiveRemoval),
@@ -5095,7 +5288,9 @@ impl PendingResidentMaterialization {
                 )
             }
             Self::DistSpawn(value) => PendingResidentMaterializationFlight::DistSpawn(value),
-            Self::LocalSpawn(value) => PendingResidentMaterializationFlight::LocalSpawn(value),
+            Self::LocalSpawn(value) => {
+                PendingResidentMaterializationFlight::LocalSpawn(value.into_owner_transfer())
+            }
             Self::NativeSpawn(value) => PendingResidentMaterializationFlight::NativeSpawn(value),
             Self::ClassicBirth(value) => PendingResidentMaterializationFlight::ClassicBirth(value),
             Self::PrimitivePortConnect(value) => {
@@ -5109,7 +5304,9 @@ impl PendingResidentMaterialization {
                 PendingResidentMaterializationFlight::TracePatternSource(value)
             }
             Self::CallTrace(value) => PendingResidentMaterializationFlight::CallTrace(value),
-            Self::NameRegistry(value) => PendingResidentMaterializationFlight::NameRegistry(value),
+            Self::NameRegistry(value) => {
+                PendingResidentMaterializationFlight::NameRegistry(value.into_owner_transfer())
+            }
             Self::RootlessTrace(value) => {
                 PendingResidentMaterializationFlight::RootlessTrace(value)
             }
@@ -5129,7 +5326,7 @@ impl PendingResidentMaterialization {
                 PendingResidentMaterializationFlight::FiberMultiCall(value)
             }
             Self::MailboxAwaitStart(value) => {
-                PendingResidentMaterializationFlight::MailboxAwaitStart(value)
+                PendingResidentMaterializationFlight::MailboxAwaitStart(value.into_owner_transfer())
             }
             Self::Send(value) => PendingResidentMaterializationFlight::Send(value),
             Self::InetControl(value) => PendingResidentMaterializationFlight::InetControl(value),
@@ -5169,7 +5366,7 @@ impl PendingResidentMaterializationFlight {
                 PendingResidentMaterialization::WritableInitialization(value.restore())
             }
             Self::DistSpawn(value) => PendingResidentMaterialization::DistSpawn(value),
-            Self::LocalSpawn(value) => PendingResidentMaterialization::LocalSpawn(value),
+            Self::LocalSpawn(value) => PendingResidentMaterialization::LocalSpawn(value.restore()),
             Self::NativeSpawn(value) => PendingResidentMaterialization::NativeSpawn(value),
             Self::ClassicBirth(value) => PendingResidentMaterialization::ClassicBirth(value),
             Self::PrimitivePortConnect(value) => {
@@ -5181,7 +5378,9 @@ impl PendingResidentMaterializationFlight {
                 PendingResidentMaterialization::TracePatternSource(value)
             }
             Self::CallTrace(value) => PendingResidentMaterialization::CallTrace(value),
-            Self::NameRegistry(value) => PendingResidentMaterialization::NameRegistry(value),
+            Self::NameRegistry(value) => {
+                PendingResidentMaterialization::NameRegistry(value.restore())
+            }
             Self::RootlessTrace(value) => PendingResidentMaterialization::RootlessTrace(value),
             Self::FailedNativeBuild(value) => {
                 PendingResidentMaterialization::FailedNativeBuild(value)
@@ -5193,7 +5392,7 @@ impl PendingResidentMaterializationFlight {
             Self::FiberGenCall(value) => PendingResidentMaterialization::FiberGenCall(value),
             Self::FiberMultiCall(value) => PendingResidentMaterialization::FiberMultiCall(value),
             Self::MailboxAwaitStart(value) => {
-                PendingResidentMaterialization::MailboxAwaitStart(value)
+                PendingResidentMaterialization::MailboxAwaitStart(value.restore())
             }
             Self::Send(value) => PendingResidentMaterialization::Send(value),
             Self::InetControl(value) => PendingResidentMaterialization::InetControl(value),

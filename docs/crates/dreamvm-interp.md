@@ -15,6 +15,12 @@ generation, resume position and register extents, without projection or writer
 authority. Restored requests still pass the original resident holder's
 validation before settlement.
 
+Process-call and materialized-target custody reuses the same exact rootless
+interpreter conversion as the whole carrier. It preserves the original
+generation, module ownership and destination coordinates. It exposes no
+arguments or executable words, and restoration still requires the original
+resident consumer's validation before use.
+
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
 bytes and absolute filename through complete-root result publication. Missing

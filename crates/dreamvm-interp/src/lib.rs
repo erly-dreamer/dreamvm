@@ -95751,3 +95751,67 @@ impl WritableInitializationRequestTransfer {
         }
     }
 }
+
+/// Inert custody of one exact original rootless process-call coordinate.
+///
+/// The carrier preserves the original operation generation and code ownership.
+/// It exposes no arguments, roots, projection or invocation authority. The
+/// original resident consumer validates its restored coordinate before use.
+#[doc(hidden)]
+#[must_use = "original call custody must restore or retire"]
+pub struct ResidentProcessBifCallTransfer {
+    inner: ResidentProcessBifCallOwnerFlight,
+}
+
+impl ResidentProcessBifCall {
+    /// Retain the exact original coordinate as inert owner-transfer custody.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> ResidentProcessBifCallTransfer {
+        let storage = (self.materialized_target.as_ref().map(|_| ()),);
+        let inner = <Self as crate::resident_owner_transfer::Custody>::withdraw(self, storage);
+        ResidentProcessBifCallTransfer { inner }
+    }
+}
+
+impl ResidentProcessBifCallTransfer {
+    /// Restore the same coordinate for the original resident validation path.
+    #[doc(hidden)]
+    pub fn restore(self) -> ResidentProcessBifCall {
+        let storage = (self.inner.materialized_target.as_ref().map(|_| ()),);
+        <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::restore(
+            self.inner, storage,
+        )
+    }
+}
+
+/// Inert custody of one exact original rootless process-call coordinate.
+///
+/// The carrier preserves the original operation generation and code ownership.
+/// It exposes no arguments, roots, projection or invocation authority. The
+/// original resident consumer validates its restored coordinate before use.
+#[doc(hidden)]
+#[must_use = "original call custody must restore or retire"]
+pub struct PreparedResidentStatelessBifTargetTransfer {
+    inner: PreparedResidentStatelessBifTargetOwnerFlight,
+}
+
+impl PreparedResidentStatelessBifTarget {
+    /// Retain the exact original coordinate as inert owner-transfer custody.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> PreparedResidentStatelessBifTargetTransfer {
+        let storage = ();
+        let inner = <Self as crate::resident_owner_transfer::Custody>::withdraw(self, storage);
+        PreparedResidentStatelessBifTargetTransfer { inner }
+    }
+}
+
+impl PreparedResidentStatelessBifTargetTransfer {
+    /// Restore the same coordinate for the original resident validation path.
+    #[doc(hidden)]
+    pub fn restore(self) -> PreparedResidentStatelessBifTarget {
+        let storage = ();
+        <PreparedResidentStatelessBifTarget as crate::resident_owner_transfer::Custody>::restore(
+            self.inner, storage,
+        )
+    }
+}
