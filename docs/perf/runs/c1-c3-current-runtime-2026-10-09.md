@@ -2102,3 +2102,27 @@ isolated CPU saving. The remaining rebuild gap cannot be explained by removing
 that leaf alone. General dispatch, allocation ownership, slot execution and
 semantic operation boundaries remain distributed across the profile. Raw
 captures and reports use `float-trace-phase-profile-` outside Git.
+
+### Current construction callers and quantum integration
+
+A frame-pointer diagnostic build of the same construction source runs the
+existing paired Mix round with 199-Hz user-cycle sampling. Artifact and no-op
+checks pass without lost samples. Frame pointers are enabled only for caller
+attribution; these observations supply no replacement command-time result.
+Heap rewriting accounts for 10.78 percent of rebuild self samples and 18.31
+percent of no-op self samples. Its no-op callers include persistent-term
+result settlement (9.47 percent) and ETS settlement (4.13 percent). Both use
+the existing fused ImportedTermBuild path, not map snapshot construction.
+Rebuild also reaches this boundary through file trap returns. The next cut
+therefore joins fitting imports and generated results in one canonical tail
+transaction, preserving retained-graph validation. Inclusive parent shares
+include descendants and are not independent removable costs. Raw captures
+and reports use `float-trace-phase-frame-callers-` outside Git.
+
+The integrated tokenless receive and retained native quantum changes pass
+the focused process/native laws and affected real-BEAM receive, send,
+monitor and cross-scheduler checks. Native control retirement occurs after
+the original source loan ends; yield resumes retain the same quantum until
+ordinary schedule-out. These checks establish affected behavior, not a
+performance gain or broad candidate acceptance. Normal release measurements
+of the integrated changes remain pending.
