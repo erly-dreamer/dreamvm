@@ -192,8 +192,9 @@ pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationEscape, NativeTermControlInvocationScope,
-    NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationEscape,
+    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
+    NativeTermControlStep, NativeTermReturnRequest,
 };
 
 mod selected_atomic_load;
@@ -57567,7 +57568,11 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::result_large_err, reason = "original lexical inputs and move-only pending custody remain explicit")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::result_large_err,
+    reason = "original lexical inputs and move-only pending custody remain explicit"
+)]
 fn shared_selected_equality<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &ActivatedExecutionModule,
@@ -60288,31 +60293,88 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     #[allow(clippy::too_many_arguments)]
     fn selected_semantic_pair_with_resident_operands(
-        &mut self, left_coordinate: &Operand, resident_left: Option<ProcessWord>,
-        right_coordinate: &Operand, resident_right: Option<ProcessWord>,
-        ip: usize, fcalls: &mut i32, purpose: PreparedLexicalSemanticPurpose,
+        &mut self,
+        left_coordinate: &Operand,
+        resident_left: Option<ProcessWord>,
+        right_coordinate: &Operand,
+        resident_right: Option<ProcessWord>,
+        ip: usize,
+        fcalls: &mut i32,
+        purpose: PreparedLexicalSemanticPurpose,
     ) -> Result<PreparedLexicalSemanticResult, InterpError> {
-        let Self { process, cur_module, proc_ctx, .. } = self;
-        let proc_ctx = proc_ctx.as_deref_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
-        let terms = proc_ctx.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
-        let context = proc_ctx.lexical_semantics.as_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        let Self {
+            process,
+            cur_module,
+            proc_ctx,
+            ..
+        } = self;
+        let proc_ctx = proc_ctx
+            .as_deref_mut()
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        let terms = proc_ctx
+            .term_context
+            .ok_or(InterpError::MissingLexicalTermLender)?;
+        let context = proc_ctx
+            .lexical_semantics
+            .as_mut()
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
         proc_ctx.resident_ops.with_term_domain_lease(|lease| {
-            shared_selected_semantic_pair(process, cur_module.activated_module(), terms, context, lease,
-                left_coordinate, resident_left, right_coordinate, resident_right, ip, fcalls, purpose)
+            shared_selected_semantic_pair(
+                process,
+                cur_module.activated_module(),
+                terms,
+                context,
+                lease,
+                left_coordinate,
+                resident_left,
+                right_coordinate,
+                resident_right,
+                ip,
+                fcalls,
+                purpose,
+            )
         })
     }
 
     fn selected_equality(
-        &mut self, left: &Operand, right: &Operand, ip: usize, fcalls: &mut i32,
+        &mut self,
+        left: &Operand,
+        right: &Operand,
+        ip: usize,
+        fcalls: &mut i32,
         purpose: PreparedLexicalSemanticPurpose,
     ) -> Result<bool, InterpError> {
-        let Self { process, cur_module, proc_ctx, .. } = self;
-        let proc_ctx = proc_ctx.as_deref_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
-        let terms = proc_ctx.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
-        let context = proc_ctx.lexical_semantics.as_mut().ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        let Self {
+            process,
+            cur_module,
+            proc_ctx,
+            ..
+        } = self;
+        let proc_ctx = proc_ctx
+            .as_deref_mut()
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
+        let terms = proc_ctx
+            .term_context
+            .ok_or(InterpError::MissingLexicalTermLender)?;
+        let context = proc_ctx
+            .lexical_semantics
+            .as_mut()
+            .ok_or(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip })?;
         let domain = proc_ctx.services.identity_domain();
         proc_ctx.resident_ops.with_term_domain_lease(|lease| {
-            shared_selected_equality(process, cur_module.activated_module(), terms, context, lease, domain, left, right, ip, fcalls, purpose)
+            shared_selected_equality(
+                process,
+                cur_module.activated_module(),
+                terms,
+                context,
+                lease,
+                domain,
+                left,
+                right,
+                ip,
+                fcalls,
+                purpose,
+            )
         })
     }
 

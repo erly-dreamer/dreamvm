@@ -266,6 +266,10 @@ pub struct SelectedNativeRunScope<'scope, 'heap> {
     epoch: &'scope std::sync::atomic::AtomicU64,
 }
 impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "borrow the original runtime services and quantum read allowance"
+    )]
     pub(crate) fn new(
         process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
