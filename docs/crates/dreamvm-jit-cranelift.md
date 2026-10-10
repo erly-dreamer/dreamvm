@@ -1824,3 +1824,10 @@ this feature. Runtime identity obtains its activation feature fact from the
 compiled backend, and the corpus diagnostic records it independently of the
 historical `unsafe-jit` inspection feature. Neither feature observation nor an
 empty initial reservation certifies runtime P3 storage or qualification.
+
+Actual CLI boot-driver admission joins the same exact current callable lease
+as ordinary published direct spawn before its private candidate becomes live.
+The real native recursion and capacity-deoptimization laws exercise that entry
+producer. A committed tail-cycle fixture additionally qualifies overflow
+deoptimization through the original bytecode bignum operation; its host-private
+entry is an internal execution law, not an exported OTP-call differential.

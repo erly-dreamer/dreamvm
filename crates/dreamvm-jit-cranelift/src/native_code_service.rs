@@ -2457,7 +2457,9 @@ mod tests {
         let entry = scheduler
             .prepare_selected_direct_entry(function, &[erly_etf::Term::Integer(n)])
             .expect("original direct entry");
-        let pid = scheduler.spawn_activated_module(activated, entry, Default::default());
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original CLI boot-driver entry");
         execution_word_invocation::observation::begin(source, capacity);
         for _ in 0..10000 {
             match scheduler.run_one() {
@@ -2508,6 +2510,82 @@ mod tests {
             "real bounded parent bank deopt: {counts:?}"
         );
         assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    // This real BEAM law uses host direct entry into a private function.
+    // It qualifies native overflow deopt, not exported OTP entry behavior.
+    fn real_scheduler_tailchain_overflow() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("jit_tailchain", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider
+            .upgrade()
+            .expect("original construction retains service");
+        let waiter = pending(service.request_module(
+            &module,
+            Arc::new(bifs.clone()),
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original joined callable publication");
+        let function = scheduler.atom_table().intern("pong").expect("pong atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                function,
+                &[
+                    erly_etf::Term::Integer(2),
+                    erly_etf::Term::BigInt((dreamvm_term::fixnum::FIXNUM_MAX - 1).into()),
+                ],
+            )
+            .expect("original direct entry");
+        let pid = scheduler.spawn_activated_module(activated, entry, Default::default());
+        execution_word_invocation::observation::begin(source, 256);
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    let actual =
+                        dreamvm_etf::owned_to_etf(value).expect("original selected result");
+                    assert_eq!(
+                        actual,
+                        erly_etf::Term::BigInt((dreamvm_term::fixnum::FIXNUM_MAX + 1).into())
+                    );
+                    let counts = execution_word_invocation::observation::snapshot();
+                    assert!(counts.calls > 0, "actual generated call: {counts:?}");
+                    assert!(counts.exits[3] > 0, "actual overflow deopt: {counts:?}");
+                    assert_eq!(counts.exits[4], 0);
+                    return;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("real native fib raised {error:?}")
+                }
+                _ => {}
+            }
+        }
+        panic!("real native fib did not finish within its bounded scheduler steps")
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

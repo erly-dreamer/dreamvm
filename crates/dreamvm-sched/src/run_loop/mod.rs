@@ -3300,6 +3300,14 @@ impl Scheduler {
         module: Arc<ActivatedExecutionModule>,
         entry: EntryPoint,
     ) -> Result<DreamPid, DirectSpawnError> {
+        let callable = self
+            .env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit_current_module(module.module().module_name())
+            .filter(|lease| std::ptr::eq(lease.module(), module.as_ref()));
+        let entry_owner = callable.as_ref().map(|_| Arc::clone(&module));
         let preparation =
             BootDriverPreparation::snapshot(&self.env.atom_table, &self.kernel.services);
         let scheduler_count = self.scheduler_count() as usize;
@@ -3312,6 +3320,16 @@ impl Scheduler {
             SpawnOpts::default(),
         )?;
         reserved.prepare_boot_driver(preparation);
+        if let Some(callable) = callable {
+            reserved
+                .task
+                .interp
+                .seed_callable_dispatch_module(
+                    entry_owner.expect("the admitted callable retains its original module"),
+                    callable,
+                )
+                .expect("fresh boot entry uses the exact admitted generation");
+        }
         #[cfg(all(test, feature = "fault-inject"))]
         if direct_admission_failpoint(
             DirectAdmissionFailpoint::BeforePublication,
