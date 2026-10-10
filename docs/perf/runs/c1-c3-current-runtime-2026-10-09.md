@@ -2176,3 +2176,14 @@ fused result replacement, but this combined measurement does not isolate a
 single edit. Required retained graph validation and unsupported generated
 families remain; their remaining costs need current attribution. Raw build,
 identity, samples and host records use `receive-native-import-` outside Git.
+
+A further existing Mix round profiles the same frozen normal executable with
+199-Hz user-cycle leaf sampling. Artifact and no-op checks pass with no lost
+samples. Rewriting accounts for 6.17 percent of rebuild self samples and 2.94
+percent of no-op, compared with 10.15 and 18.30 percent in the preceding
+normal-source capture. These are sampled shares, not isolated saved cycles.
+The large no-op decrease agrees with the wall-time result and means rewriting
+is no longer its dominant named leaf. Origin-index admission and removal,
+dispatch and graph work remain distributed costs. Inclusive attribution or
+removing one more small leaf cannot establish recovery of the remaining gap.
+Raw captures and reports use `receive-native-import-profile-` outside Git.
