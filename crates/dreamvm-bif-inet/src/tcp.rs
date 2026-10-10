@@ -1616,11 +1616,13 @@ fn selected_tcp_listen_option(
                     return Err(ExceptionSpec::ExitBadarg);
                 }
                 if name.as_str() == "recbuf" {
+                    config.push_kernel(ConnectKernelOpt::RecvBuffer(bytes))?;
                     config.recbuf = Some(bytes);
                     if !config.soft.buffer_explicit && bytes > config.soft.buffer as usize {
                         config.soft.buffer = u32::try_from(bytes).unwrap_or(u32::MAX);
                     }
                 } else {
+                    config.push_kernel(ConnectKernelOpt::SendBuffer(bytes))?;
                     config.sndbuf = Some(bytes);
                 }
             }

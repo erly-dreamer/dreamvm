@@ -67,6 +67,13 @@ argument; validated names contribute recursive parser frames before the
 ordinary bounded caller stack. Allocation refusal retains the same parser
 progress and never takes a second statistics snapshot.
 
+Classic TCP birth parsing retains `recbuf` and `sndbuf` in the existing
+ordered kernel-option recipe as well as the listener construction inputs.
+Connect applies that recipe to the original socket before connecting, including
+DNS retries and local sockets. Repeated options retain their original order.
+The public option contract is unchanged. Existing classic sendfile close and
+inet option differentials exercise the resulting kernel buffer behavior.
+
 The classic birth API parses listen, connect, accept and UDP-open
 arguments before host effects. Its owned future retains the original caller,
 accounting and delivery routes, and returns the same unpublished resource
