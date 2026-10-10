@@ -137,8 +137,41 @@ after the active borrower has restored its owner.
 
 ## First complete producer and consumer
 
+### Generated work, not an opcode forwarding loop
+
+Do not implement the callback as a generic execute-bytecode-step function.
+The compiler emits the clause CFG, scalar comparisons of returned family,
+arity and tag classifications, branch destinations and reduction/epoch polls.
+An exact block obligation groups its ordered canonical register moves and
+read projections. The runtime executes that typed obligation directly through
+the existing owning primitives, not by redispatching the original opcode.
+Its intermediate fail edges and debit receipts remain individually described
+in the packet; grouping cannot skip a fault or reorder an aliased write.
+
+For the first map/tuple region, one read helper opens the original immutable
+semantic source and classifies the map, performs its dynamic-key membership
+read, and classifies/projects the selected tuple under that same source loan
+where the canonical source API permits it. It returns a scalar branch outcome
+and publishes only the original instruction destinations. The generated CFG
+chooses the next clause or update. A fitting write helper uses original map
+update preparation and commit, dropping immutable source loans before mutable
+handoff. It then returns directly to generated control in the same outer
+execution loan. Read preparation and write commit cannot share a source guard
+across mutation merely because they share an outer lender.
+
+Canonical map hashing/comparison, tuple field projection, tuple construction
+and map commit remain runtime primitives. They retain exact compound-key
+continuations. This removes bytecode opcode dispatch and scheduler handoff
+between fitting operations, and can share source qualification across adjacent
+immutable projections. It does not eliminate semantic traversal or map copy.
+If the implementation instead opens a fresh operation/owner boundary for
+each guard or move, it has not implemented the intended region contract.
+The first fixture and actual compiler workload must measure the complete cut;
+no speedup follows from the ABI design alone.
+
 Use the existing real `map_ops_test` fixture's `get_key/2`, `assoc_key/3` and
-`assoc_guarded/3` contracts as the spine. Add one combined exported function
+`assoc_guarded/3`, `exact_key/3` and `get_pair_guarded/4` contracts as the
+spine. Add one combined exported function
 to that same fixture, with this semantic shape, and regenerate through the
 pinned provenance workflow:
 
