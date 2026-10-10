@@ -111,13 +111,24 @@ to Float. The retained native tail already executes its full zero-parent
 region, so missing broader JIT coverage does not explain that row's residual.
 Broader coverage remains necessary for other workloads.
 
-Source also identifies a separate construction boundary: generated
-multi-Fragment outputs, including persistent-term snapshot assembly, bypass
-the general fitting graph-append branches. Complete relocation requires whole
-roots once selected, but the result lifetime alone does not require selecting
-relocation. Fresh no-op attribution to the actual output variant and capacity
-refusal must establish whether this is a material caller before another writer
-cut. Fitting term builds, including Float, stage new nodes without traversing
+Ordinary generic opcode BIF invocation and fitting settlement already run
+under the same original term borrower. The canonical callback executes once;
+only declined or escaping outcomes reach scheduler settlement. Pre-callback
+cohort admission preserves argument roots and resource, exception and async
+escape custody. Reusing empty retired storage can reduce allocation without
+inventing another callback path. Removing request matching or same-IP replay
+alone does not establish removal of a heap lease boundary. Similarly, ordinary
+Small, Nil and class readers already avoid full cold-directory construction;
+that remembered cost is not a current explanation for the application gap.
+
+Current caller attribution selects fused imported-term results from ETS,
+persistent-term lookup and file returns. The integrated fitting tuple/cons
+result cut avoids whole-owner replacement for supported imported graphs.
+Snapshot assembly and unsupported generated families retain replacement;
+the profile does not select snapshot assembly as the current dominant caller.
+Complete relocation requires whole roots once selected, but the result
+lifetime alone does not require selecting relocation. Fitting term builds,
+including Float, stage new nodes without traversing
 the retained graph. Fitting Fragment imports differ: they initialize
 heap-sized visited marks and traverse all reachable retained objects before
 appending the imported graph. Merely adding generated-output append would
