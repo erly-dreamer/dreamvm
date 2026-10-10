@@ -56201,9 +56201,10 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Settle one original map operation under its existing lexical term lender.
     ///
-    /// The caller retains the original execution owner and a clear lexical
-    /// semantic workspace without an instruction barrier. An escaped request
-    /// retains its produced progress and pending custody for ordinary settlement.
+    /// The caller must enforce a clear lexical semantic workspace without an
+    /// instruction barrier while retaining the original execution owner.
+    /// This method cannot check that workspace. An escaped request retains its
+    /// produced progress and pending custody for ordinary settlement.
     ///
     /// # Errors
     ///
@@ -56218,6 +56219,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         clippy::result_large_err,
         reason = "escape preserves original move-only request custody"
     )]
+    #[doc(hidden)]
     pub fn try_settle_lexical_map_update(
         &mut self,
         request: MapUpdateSettlementRequest,
@@ -56379,9 +56381,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Settle one original map operation under its existing lexical term lender.
     ///
-    /// The caller retains the original execution owner and a clear lexical
-    /// semantic workspace without an instruction barrier. An escaped request
-    /// retains its produced progress and pending custody for ordinary settlement.
+    /// The caller must enforce a clear lexical semantic workspace without an
+    /// instruction barrier while retaining the original execution owner.
+    /// This method cannot check that workspace. An escaped request retains its
+    /// produced progress and pending custody for ordinary settlement.
     ///
     /// # Errors
     ///
@@ -56396,6 +56399,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         clippy::result_large_err,
         reason = "escape preserves original move-only request custody"
     )]
+    #[doc(hidden)]
     pub fn try_settle_lexical_get_map_elements(
         &mut self,
         mut request: GetMapElementsSettlementRequest,
