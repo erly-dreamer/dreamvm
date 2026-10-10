@@ -281,3 +281,92 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         })
     }
 }
+
+/// One sealed term plan borrowed beside its original execution owner.
+/// No term values or independent execution state are retained here.
+#[doc(hidden)]
+pub struct NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy> {
+    original: &'scope mut NativeLocalCallLoan<'loan, 'heap, P>,
+    plan: &'plan dreamvm_native_statepoint::TermControlPlan,
+    binding: dreamvm_ir::CompilerExecutionBinding<'loan, 'plan>,
+}
+
+impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
+    /// Bind the exact sealed term plan to this original admitted callable.
+    ///
+    /// # Errors
+    /// Refuses a different function or module before any operation effects.
+    pub fn with_term_control_plan<'plan, R>(
+        &mut self,
+        plan: &'plan dreamvm_native_statepoint::TermControlPlan,
+        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'plan, P>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        let request = self.request;
+        let binding = plan
+            .execution()
+            .bind(request.owner.module())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if state.generation != request.generation
+            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+            || state.source.function != plan.execution().source
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(callback(NativeTermControlLoan {
+            original: self,
+            plan,
+            binding,
+        }))
+    }
+}
+
+impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
+    /// Qualify a helper's exact sealed site and phase before effects.
+    ///
+    /// The debit and poll arguments are observations of the emitted packet,
+    /// never permission to execute or change the original reduction budget.
+    ///
+    /// # Errors
+    /// Refuses mismatched constants, source, cost or current holder identity.
+    pub fn qualify_site(
+        &self,
+        ordinal: u32,
+        opcode_debit: u32,
+        poll_before_operation: bool,
+    ) -> Result<&dreamvm_native_statepoint::TermControlSite, NativeLocalCallEntryRefusal> {
+        let site = self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let instruction = self
+            .binding
+            .resolve_instruction(site.source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let state = self
+            .original
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if site.opcode_debit != opcode_debit
+            || site.poll_before_operation != poll_before_operation
+            || opcode_debit != P::CostModel::cost(instruction)
+            || site.source.offset.index() != self.original.process.ip
+            || site.source.function != state.source.function
+            || state.generation != self.original.request.generation
+            || !Arc::ptr_eq(&state.owner.0, &self.original.request.owner.0)
+            || self.original.published
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        Ok(site)
+    }
+}

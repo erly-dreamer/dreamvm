@@ -3083,3 +3083,10 @@ opcode cursor. Heap-check misses retain the original live extent. Return
 continues through original native terminal and caller custody rather than
 popping a second frame. This consumer remains inactive until the sealed
 source, poll and debit packet and exact pending-result seating join it.
+
+The scoped term plan binds once to the retained admitted callable using the
+original CompilerExecutionBinding. Each helper ordinal and debit/poll argument
+must match the immutable sealed site, actual cost model and current original
+holder source. This lexical binding carries no terms or independent reduction
+state. It is not a publication permit: the original paid-phase, pending Task
+seating and canonical Return continuation still govern activation.
