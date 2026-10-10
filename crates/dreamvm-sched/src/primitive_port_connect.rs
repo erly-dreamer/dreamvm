@@ -307,7 +307,6 @@ impl PendingResidentPrimitivePortConnectFlight {
 }
 
 impl PendingResidentPrimitivePortConnectFlight {
-    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -325,7 +324,6 @@ impl PendingResidentPrimitivePortConnectFlight {
     }
 }
 impl PendingResidentPrimitivePortConnect {
-    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -394,7 +392,6 @@ impl PendingResidentPrimitivePortConnectFlight {
 }
 
 impl PendingResidentPrimitivePortConnectFlight {
-    #[cfg(test)]
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -412,7 +409,6 @@ impl PendingResidentPrimitivePortConnectFlight {
     }
 }
 impl PendingResidentPrimitivePortConnect {
-    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),

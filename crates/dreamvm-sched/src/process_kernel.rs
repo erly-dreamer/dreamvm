@@ -13376,26 +13376,22 @@ impl PendingTerminalFlight {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) struct ResidentBodyTerminalsForward {
     pending: Option<PendingTerminalForward>,
     deferred: Option<PreparedTerminalOwnerForward>,
 }
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) struct ResidentBodyTerminalsInverse {
     pending: Option<PendingTerminalInverse>,
     deferred: Option<PreparedTerminalOwnerInverse>,
 }
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) struct ResidentBodyTerminalsFlight {
     pending: Option<PendingTerminalFlight>,
     deferred: Option<PreparedTerminalOwnerFlight>,
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) fn prepare_resident_body_terminal_transfer(
     pending: &Option<PendingSelectedResidentTerminal>,
     deferred: &Option<PreparedSelectedResidentTerminal>,
@@ -13419,7 +13415,6 @@ pub(crate) fn prepare_resident_body_terminal_transfer(
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) fn into_resident_body_terminal_transfer(
     pending: Option<PendingSelectedResidentTerminal>,
     deferred: Option<PreparedSelectedResidentTerminal>,
@@ -13455,7 +13450,6 @@ pub(crate) fn into_resident_body_terminal_transfer(
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl ResidentBodyTerminalsFlight {
     pub(crate) fn prepare_owner_restore_storage(
         &self,
@@ -13524,7 +13518,6 @@ impl ResidentBodyTerminalsFlight {
 /// or heap installation permission. In particular, a Closing claim remains a
 /// Closing claim and its source Store address still requires exact rebind.
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) struct BeamResidentTerminalDetachedRootAuthority<'roots> {
     pending: &'roots mut Option<PendingSelectedResidentTerminal>,
     deferred: &'roots mut Option<PreparedSelectedResidentTerminal>,
@@ -13532,7 +13525,6 @@ pub(crate) struct BeamResidentTerminalDetachedRootAuthority<'roots> {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl BeamResidentTerminalDetachedRootAuthority<'_> {
     pub(crate) fn retain(&self) {
         let Self {
@@ -13546,7 +13538,6 @@ impl BeamResidentTerminalDetachedRootAuthority<'_> {
 
 /// Retain the exact original holders without traversing residents or roots.
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) fn retain_beam_terminal_detached_roots<'roots>(
     pending: &'roots mut Option<PendingSelectedResidentTerminal>,
     deferred: &'roots mut Option<PreparedSelectedResidentTerminal>,
@@ -13566,7 +13557,6 @@ pub(crate) fn retain_beam_terminal_detached_roots<'roots>(
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl TerminalCleanupAdmission {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13597,7 +13587,6 @@ impl TerminalCleanupAdmission {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PendingSelectedResidentTerminal {
     fn assert_detached_terminal_field_contract(&self) {
         match self {
@@ -13659,7 +13648,6 @@ impl PendingSelectedResidentTerminal {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedSelectedRelationshipTraceEvent {
     fn assert_detached_terminal_field_contract(&self) {
         match self {
@@ -13684,7 +13672,6 @@ impl PreparedSelectedRelationshipTraceEvent {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedResidentTerminal {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { cleanup } = self;
@@ -13695,7 +13682,6 @@ impl PreparedResidentTerminal {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedResidentTerminalRecord {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13740,7 +13726,6 @@ impl PreparedResidentTerminalRecord {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedResidentTerminalCleanupOwner {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { storage } = self;
@@ -13751,7 +13736,6 @@ impl PreparedResidentTerminalCleanupOwner {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedResidentTerminalCleanup {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13825,7 +13809,6 @@ impl PreparedResidentTerminalCleanup {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedSelectedResidentTerminal {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { prepared } = self;
@@ -13836,7 +13819,6 @@ impl PreparedSelectedResidentTerminal {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedSelectedResidentCloseState {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -13881,7 +13863,6 @@ impl PreparedSelectedResidentCloseState {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedSelectedRelationshipTrace {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { storage } = self;
@@ -13892,7 +13873,6 @@ impl PreparedSelectedRelationshipTrace {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl PreparedSelectedRelationshipTraceState {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
@@ -16495,13 +16475,12 @@ pub(crate) struct BeamResidentRootAuthorities<'scope> {
 }
 
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) enum BeamOwnerTransferInventoryRefusal {
     NativeOwner(TasklessGcBlock),
     Inventory(crate::root_inventory::RootInventoryAdmissionError),
 }
 
-#[cfg(all(test, feature = "beam"))]
+#[cfg(feature = "beam")]
 impl core::fmt::Debug for BeamOwnerTransferInventoryRefusal {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -16517,7 +16496,6 @@ impl core::fmt::Debug for BeamOwnerTransferInventoryRefusal {
 /// The Store supplies the exact withdrawn-body proof; this module supplies the
 /// actual State and native-owner absence. No flight exposes a root visitor.
 #[cfg(feature = "beam")]
-#[cfg(test)]
 fn admit_beam_owner_transfer_inventory(
     state: &ProcessState,
     hosts: &HostAttachmentStore,
@@ -16551,6 +16529,34 @@ fn admit_beam_owner_transfer_inventory(
         deferred_owner_exit,
         pending_relationship_trace,
     );
+    let (task, store) = match (task, store) {
+        (Some(task), crate::resident_store::ResidentBodyTransferStoreRootAuthority::Running(store)) => {
+            (task, store)
+        }
+        (None, crate::resident_store::ResidentBodyTransferStoreRootAuthority::Pending(store)) => {
+            let plan = RootCountPlan::taskless(process);
+            let scope = RootScope::split_taskless(
+                process,
+                TasklessResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store,
+                },
+                TasklessNativeOwnerAuthority {
+                    absence: NativeOwnerAbsence {
+                        host_attachments: hosts,
+                        fibers,
+                    },
+                },
+            );
+            let result = RunningRootInventory::new(scope, plan)
+                .admit(admission)
+                .map(drop)
+                .map_err(BeamOwnerTransferInventoryRefusal::Inventory);
+            detached.retain();
+            return result;
+        }
+        _ => unreachable!("the original Store joins execution and its exact root authority"),
+    };
     let root_plan = task.owner_transfer_root_plan(process);
     let native_owner = TaskNativeOwnerAuthority {
         absence: NativeOwnerAbsence {
@@ -105894,7 +105900,6 @@ impl PendingSelectedRevokedSpawn {
     }
 }
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) enum PendingReservationProvenance<'a> {
     Active,
     Closing(
@@ -105904,7 +105909,6 @@ pub(crate) enum PendingReservationProvenance<'a> {
 }
 #[cfg(feature = "beam")]
 impl PreparedTerminalOwnerFlight {
-    #[cfg(test)]
     fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -105934,9 +105938,7 @@ impl PreparedTerminalOwnerFlight {
     }
 }
 #[cfg(feature = "beam")]
-#[cfg(test)]
 impl ResidentBodyTerminalsFlight {
-    #[cfg(test)]
     pub(crate) fn visit_pending_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -105962,7 +105964,6 @@ impl ResidentBodyTerminalsFlight {
     }
 }
 #[cfg(feature = "beam")]
-#[cfg(test)]
 fn apply_terminal_owner_pending_reservations(
     owner: &mut PreparedResidentTerminalCleanupOwner,
     visitor: &mut impl FnMut(&mut PreparedPendingResident),
@@ -105975,7 +105976,6 @@ fn apply_terminal_owner_pending_reservations(
     }
 }
 #[cfg(feature = "beam")]
-#[cfg(test)]
 pub(crate) fn apply_body_terminal_pending_reservations(
     pending: &mut Option<PendingSelectedResidentTerminal>,
     deferred: &mut Option<PreparedSelectedResidentTerminal>,

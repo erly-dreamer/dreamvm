@@ -329,3 +329,119 @@ impl PendingSchedulerOnlineFlight {
         }
     }
 }
+
+/// Original complete resident flight on the scheduler-owned movement lane.
+/// The source's empty inverse allocations stay with its canonical placeholder.
+pub(crate) struct MigrationOffer {
+    pub(crate) flight: crate::resident_store::ResidentBodyOwnerTransfer,
+    pub(crate) migration: dreamvm_process::PidMigration,
+    pub(crate) membership: crate::resident_store::ResidentMigrationMembership,
+    pub(crate) origin: crate::resident_store::ResidentMigrationPendingOrigin,
+    pub(crate) reply: MigrationReply,
+}
+
+/// One preadmitted reply, conserved through target preparation and refusal.
+pub(crate) struct MigrationReply {
+    pub(crate) sender: Sender<MigrationEnvelope>,
+    pub(crate) batch: PreparedOwnedBatch<MigrationEnvelope>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+}
+
+pub(crate) enum MigrationEnvelope {
+    Offer(MigrationOffer),
+    Refused {
+        flight: crate::resident_store::ResidentBodyOwnerTransfer,
+        migration: dreamvm_process::PidMigration,
+    },
+    Installed(crate::resident_store::ResidentMigrationDestinationAck),
+}
+
+pub(crate) struct MigrationRoute {
+    pub(crate) sender: Sender<MigrationEnvelope>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+}
+
+/// Source-thread-only rollback custody for the original empty Store seat.
+pub(crate) struct SourceMigration {
+    pub(crate) seat: crate::resident_store::ResidentMigrationSource,
+    pub(crate) phase: SourceMigrationPhase,
+}
+
+pub(crate) enum SourceMigrationPhase {
+    Awaiting(crate::resident_store::ResidentBodyOwnerRollbackStorage),
+    Restore {
+        custody: crate::resident_store::ResidentBodyOwnerRefusedCustody,
+        inverse: crate::resident_store::ResidentBodyOwnerRollbackStorage,
+        proof: SourceReseatProof,
+    },
+    Reseat {
+        body: crate::resident_store::ResidentBodyOwner,
+        proof: SourceReseatProof,
+    },
+}
+
+pub(crate) enum SourceReseatProof {
+    Unstarted {
+        route: dreamvm_process::ResolvedPidRoute,
+        fence: dreamvm_process::ArrivalOwnerTransferFence,
+    },
+    Moving(dreamvm_process::PidMigration),
+}
+
+/// A refused installed heap remains on its actual destination thread until
+/// exact undo succeeds. Neither this custody nor a restored body is transport.
+pub(crate) enum TargetMigration {
+    Reply(MigrationReply),
+    Undo {
+        custody: crate::resident_store::ResidentBodyOwnerRefusedCustody,
+        migration: dreamvm_process::PidMigration,
+        reply: MigrationReply,
+    },
+    Publish {
+        body: crate::resident_store::ResidentBodyOwner,
+        migration: dreamvm_process::PidMigration,
+        membership: crate::resident_store::ResidentMigrationMembership,
+        reply: MigrationReply,
+    },
+}
+
+pub(crate) struct MigrationHome {
+    pub(crate) home: usize,
+    pub(crate) receiver: dreamvm_resources::cross_sched::Receiver<MigrationEnvelope>,
+    pub(crate) routes: Arc<[MigrationRoute]>,
+    pub(crate) source: Option<SourceMigration>,
+    pub(crate) target: Option<TargetMigration>,
+}
+
+impl MigrationHome {
+    pub(crate) fn prepare_reply(&self) -> Result<MigrationReply, ()> {
+        let route = self.routes.get(self.home).ok_or(())?;
+        Ok(MigrationReply {
+            sender: route.sender.clone(),
+            batch: PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?,
+            wake: Arc::clone(&route.wake),
+        })
+    }
+}
+
+impl MigrationReply {
+    /// A target writes exactly one result into the source's original reply seat.
+    /// Queue refusal retains that same completed result for the target retry.
+    pub(crate) fn complete(mut self, result: MigrationEnvelope) -> Result<(), Self> {
+        self.batch.push_prepared(result);
+        self.retry()
+    }
+
+    pub(crate) fn retry(mut self) -> Result<(), Self> {
+        match self.sender.commit_prepared(self.batch) {
+            Ok(()) => {
+                self.wake.notify_one();
+                Ok(())
+            }
+            Err(batch) => {
+                self.batch = batch;
+                Err(self)
+            }
+        }
+    }
+}
