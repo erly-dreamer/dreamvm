@@ -3018,3 +3018,9 @@ issuing reentry. No pre-call X bank is retained. X0 comes from the actual callee
 X1 is clobbered, and all ancestor terms remain in the ordinary root inventory.
 Frame drop retires the backend control immediately during unwind. These
 attachments move with the existing complete stopped interpreter owner.
+
+Fresh selected integer entry checks its actual X argument prefix through the
+original current lexical lender before consulting the backend readiness probe
+or creating a scheduler request. Non-Small inputs retain ordinary bytecode
+without binding or caller-control admission. This applies the existing product
+input restriction, not a cached eligibility or alternate execution authority.

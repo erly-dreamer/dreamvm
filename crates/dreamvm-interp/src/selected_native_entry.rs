@@ -423,6 +423,28 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(probe) = ctx.native_local_entry_probe else {
             return Ok(DispatchStep::Continue);
         };
+        // The selected product accepts only Small arguments at a fresh entry.
+        // Read them through the original current lender before service work or
+        // allocating a request. This grants no native eligibility or binding.
+        if !(1..=2).contains(&arity) {
+            return Ok(DispatchStep::Continue);
+        }
+        let Some(terms) = ctx.term_context else {
+            return Ok(DispatchStep::Continue);
+        };
+        for index in 0..arity {
+            let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
+                return Ok(DispatchStep::Continue);
+            };
+            let mut small = false;
+            if terms
+                .with_term_ref(word, &mut |term| small = term.as_small().is_some())
+                .is_err()
+                || !small
+            {
+                return Ok(DispatchStep::Continue);
+            }
+        }
         let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
         else {
             return Ok(DispatchStep::Continue);

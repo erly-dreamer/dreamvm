@@ -88159,7 +88159,8 @@ mod tests {
             None,
         );
         for fitting in [true, false] {
-            let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128)
+            let mut heap =
+                dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128)
                     .unwrap();
             let mut process = heap.with_term_scope(|scope| {
                 Process::new_in_term_scope(
@@ -88238,6 +88239,8 @@ mod tests {
                     .unwrap_or_else(|_| panic!("original float argument admission"))
                     .build()
                     .unwrap()
+                    .into_parts()
+                    .0
                     .into_cohort()
                     .unwrap();
                 for (index, value) in built.into_values().enumerate() {
@@ -88315,7 +88318,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() {

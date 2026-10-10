@@ -205,12 +205,7 @@ fn run<'store>(
         .artifact
         .as_ref()
         .and_then(|artifact| artifact.statepoints.as_ref())
-        .is_some_and(|packet| {
-            packet
-                .sites()
-                .iter()
-                .any(|site| packet.external_call(site.source()).is_some())
-        });
+        .is_some_and(|packet| packet.has_external_calls());
     if external_calls && continuation.external.is_none() {
         let Ok(prepared) = lease.prepare_external_caller(&continuation.request) else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);

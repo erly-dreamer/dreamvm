@@ -328,6 +328,7 @@ mod tests {
             PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
                 .expect("actual integer provider prepares");
         let key = prepared.key().clone();
+        assert!(!prepared.statepoints().has_external_calls());
         let fingerprint = *prepared.statepoints().fingerprint();
         let emitted = prepared
             .emit(1024 * 1024)
@@ -380,6 +381,7 @@ mod tests {
         let prepared =
             PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
                 .expect("actual integer provider prepares");
+        assert!(prepared.statepoints().has_external_calls());
         assert_eq!(
             prepared
                 .statepoints()

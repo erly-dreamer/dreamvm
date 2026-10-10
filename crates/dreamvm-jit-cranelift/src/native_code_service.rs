@@ -3147,10 +3147,22 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert!(
-                !binding_witnesses.is_empty(),
-                "actual selected binding admission"
-            );
+            if expected.is_some() || unwind {
+                assert!(
+                    !binding_witnesses.is_empty(),
+                    "actual selected binding admission"
+                );
+            } else {
+                assert!(
+                    binding_witnesses.is_empty(),
+                    "non-Small entry must decline before binding"
+                );
+                let counts = execution_word_invocation::observation::snapshot();
+                assert_eq!(
+                    counts.calls, 0,
+                    "non-Small entry must decline before invocation"
+                );
+            }
             service.close();
             await_closed(&service);
             assert!(

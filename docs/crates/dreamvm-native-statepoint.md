@@ -370,3 +370,9 @@ clobbered X1 and no additional paid debit. The initial emitter admits only
 zero-cost successor instructions. The local parked-parent component covers
 local CallReturn records; external calls reconstruct into ordinary interpreter
 frames. No obligation resolves a callee or admits a generation.
+
+The owned selected packet retains whether its verified reachable actions
+contain an external call. This immutable fact derives from the same actions
+bound by the canonical fingerprint at ownership attachment, with no caller
+setter. Runtime invocation reads it directly instead of rescanning every
+publication source. Exact external-site lookup still qualifies actual exits.

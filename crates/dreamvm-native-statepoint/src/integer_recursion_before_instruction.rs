@@ -294,6 +294,7 @@ pub struct OwnedIntegerRecursionStatepoints {
     parent_directory: Vec<(u64, usize)>,
     maximum_records: u32,
     fingerprint: [u8; 32],
+    external_calls: bool,
 }
 
 /// Sealed owned descriptors awaiting the move of their exact semantic IR.
@@ -345,7 +346,17 @@ impl IntegerRecursionStatepointOwnership {
         if actual != self.fingerprint {
             return Err(IntegerRecursionBeforeInstructionRejection::Binding);
         }
+        // The exact canonical actions were verified above. Retain their
+        // presence once rather than searching every publication on each run.
+        let external_calls = execution
+            .iter()
+            .flat_map(|ir| ir.instructions())
+            .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
+            .try_fold(false, |present, node| {
+                checked_external_call(node).map(|action| present || action.is_some())
+            })?;
         Ok(OwnedIntegerRecursionStatepoints {
+            external_calls,
             execution,
             sites: self.sites,
             parent_directory: self.parent_directory,
@@ -425,6 +436,11 @@ impl OwnedIntegerRecursionStatepoints {
     /// Exact cold-exit reconstruction descriptors in emitted order.
     pub fn sites(&self) -> &[IntegerRecursionBeforeInstructionSite] {
         &self.sites
+    }
+    /// Whether the exact sealed actions contain an external dispatch obligation.
+    /// This derived immutable fact grants no entry or callee binding authority.
+    pub const fn has_external_calls(&self) -> bool {
+        self.external_calls
     }
     /// Exact external dispatch obligation at a certified publication source.
     /// The returned action grants neither callee resolution nor frame admission.

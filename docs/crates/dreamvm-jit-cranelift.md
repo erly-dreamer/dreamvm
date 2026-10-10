@@ -1972,3 +1972,9 @@ interpreter frame retires it on unwind. Normal Return consumes that retirement
 and requests reentry with actual X0 and restored live Y. Tail dispatch retires
 caller control. Preparation/refusal retains ordinary bytecode semantics. This
 source candidate has no accepted execution or performance qualification yet.
+
+Fresh integer argument nomination declines through the original interpreter
+lender before backend work when inputs are not Small. External control storage
+is required only for packets whose sealed actions contain external obligations;
+local recurrence resumes read that immutable packet fact without a site scan.
+Return-value and publication qualification continue through their exact loans.
