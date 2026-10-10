@@ -792,3 +792,20 @@ Raw source and input identities and command output remain outside Git as
 `ring-integrated-correctness.log`, `gen_server-integrated-correctness.log`,
 `fib-integrated-correctness.log` and
 `integrated-correctness-binary-parse.log`.
+
+Fresh user-cycle profiles use the same executable and existing larger core
+inputs: ring with 750,000 hops and gen_server with 300,000 calls. They return
+750 and 300,000 respectively. Sampling at 199 Hz records 3,614 and 8,115
+samples with no loss. ArcSwap local-node access has 10.94 and 9.91 percent
+self share; PID projection has 4.15 and 3.23 percent. Origin admission and
+removal total 6.82 and 4.48 percent. Root admission remains visible in both.
+These are coarse leaf shares, not predicted recoverable costs. Requested
+DWARF caller stacks are empty in runtime samples, so these profiles do not
+identify which ArcSwap caller owns the dominant share. An inline hash
+directory experiment is not justified from these leaves alone.
+
+Raw data and reports remain outside Git as
+`integrated-correctness-ring-profile.data` and
+`integrated-correctness-gen-server-profile.data`, with adjacent `.txt` and
+`.log` files. These diagnostic profiles do not provide new command-time
+qualification or a claim about scaling.
