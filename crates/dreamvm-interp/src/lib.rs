@@ -88111,7 +88111,7 @@ mod tests {
                 .resolve_function(&erly_symbols::Atom::known("add"), 2)
                 .unwrap();
             process.seed_activated_dispatch_module(Arc::clone(&module));
-            heap.with_term_scope(|mut scope| {
+            let pending = heap.with_term_scope(|mut scope| {
                 let mut prior = scope.nil();
                 if fitting {
                     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -88162,6 +88162,7 @@ mod tests {
                         .with_term_ref(prior, &mut |value| arity = Some(value.tuple_arity()))
                         .unwrap();
                     assert_eq!(arity.unwrap().unwrap(), Some(1));
+                    None
                 } else {
                     let Err(InterpError::StatelessBifSettlementReady {
                         request,
@@ -88178,9 +88179,12 @@ mod tests {
                             ..
                         }
                     ));
-                    drop(ctx);
-                    drop(terms);
-                    // The whole-owner adapter transports this exact receipt,
+                    Some(invocation)
+                }
+            });
+            if let Some(invocation) = pending {
+                heap.with_term_scope(|mut scope| {
+                    // A fresh lexical loan transports this exact receipt,
                     // not a reconstructed callback or portable build plan.
                     use crate::resident_owner_transfer::Custody;
                     let (forward, inverse) =
@@ -88200,8 +88204,8 @@ mod tests {
                             ..
                         }
                     ));
-                }
-            });
+                });
+            }
         }
     }
 
