@@ -640,3 +640,25 @@ The selected executable SHA-256 is
 The same-source interpreter executable SHA-256 is
 `c3debe59055fb39af865b240ea7c9794335b19449c7e6da8d677e634023c6e8e`.
 Raw commands and samples remain outside Git under `cold-observation` names.
+
+
+### Fresh Mix after passive observation cleanup
+
+The same frozen selected executable completes three rounds of the existing
+Mix sampler, scheduler count one and CPU 2. Rebuild samples are 70.658,
+70.449 and 70.571 seconds, giving a 70.571-second median versus the prior
+selected 99.516-second median. No-op samples are 6.707, 6.662 and 6.720
+seconds, giving a 6.707-second median versus 7.513 seconds. This integrated
+cut reduces rebuild time by 29.09 percent and no-op time by 10.73 percent.
+The comparison uses separate runs on the same quiet host; it does not isolate
+passive lookup from the included direct-append planning deletion.
+
+Fresh pinned OTP medians are 0.357 seconds for rebuild and 0.227 seconds
+for no-op. Existing qualified pre-arc ceilings remain 4.539 and 1.078
+seconds. Remaining ratios are 15.55 and 6.22. Each rebuild produces the
+exact reference artifact set; each no-op compiles zero sources and preserves
+its immediately preceding manifest. These checks do not assert cross-engine
+BEAM byte identity or application execution equivalence. The same-current-
+source interpreter Mix control remains pending, so the older interpreter
+snapshot alone cannot isolate remaining JIT overhead. Raw output remains
+outside Git as `cold-observation-selected-macro.log`.
