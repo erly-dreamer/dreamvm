@@ -553,3 +553,53 @@ The executable SHA-256 is
 `d40d57ff6c6aef7ee0c91ad5104bb3b99ac063aecaa69a778d316d6fa9f51e93`.
 Raw commands and samples remain outside Git under `single-qualification`
 names. Performance recovery and default native activation remain unaccepted.
+
+## Unused hybrid inverse table and fresh Mix comparison
+
+Ordinary detach avoids the unused node-to-hybrid dependency table while
+retaining complete graph discovery and the existing hybrid path. Focused
+hybrid, fault, deep-graph and writable-pin laws pass. Three matched rounds
+show no speedup: ring medians are 2.574 seconds versus 2.533 seconds for the
+preceding selected candidate; gen_server medians are 1.697 versus 1.692
+seconds. Ring samples are 2.566, 2.574 and 2.575 seconds versus 2.515,
+2.533 and 2.710 seconds. Gen_server samples are 1.681, 1.697 and 1.714
+seconds versus 1.671, 1.692 and 1.732 seconds. This deletion of unused
+planning work carries no measured CPU gain claim.
+
+The frozen selected executable also runs the existing fresh-VM Mix sampler,
+with three alternating paired rounds, scheduler count one and CPU 2. Oracle
+provisioning builds dependencies before measurement. Each rebuild compiles
+the committed Plug+Bandit app; the following no-op retains that exact tree.
+
+| Fresh-VM Mix command | Selected candidate | Qualified pre-arc | Pinned OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| App rebuild | 99.516 s | 4.539 s | 0.361 s | 4.539 s |
+| No-op control | 7.513 s | 1.078 s | 0.228 s | 1.078 s |
+
+Rebuild candidate samples are 99.439, 99.582 and 99.516 seconds; OTP samples
+are 0.366, 0.357 and 0.361 seconds. No-op samples are 7.512, 7.535 and
+7.513 seconds versus 0.228, 0.228 and 0.227 seconds. Each rebuild produces
+the exact reference artifact set, and each no-op compiles no source and leaves
+its immediately preceding manifest unchanged. This boundary does not assert
+cross-engine byte identity or application execution equivalence. The pre-arc
+reference reuses the earlier qualified same-host sampler; it is not paired in
+this new run. The earlier accepted interpreter snapshot's rebuild and no-op
+medians are 68.801 and 6.335 seconds, also not interleaved here. The new
+selected composition clearly does not demonstrate recovery or default
+performance acceptance.
+
+A separate one-round diagnostic wraps the same sampler's DREAM commands in
+user-cycle sampling at 199 Hz. Its profiled wall times do not replace the
+unprofiled measurements. The rebuild profile has about 19,000 samples with
+none lost: passive callable-generation matching accounts for 25.85%, weak
+lifetime observation for 4.71%, and heap execution-word relocation for 16.44%.
+The no-op profile shows the same classes at 9.27%, 1.79% and 14.45%.
+Source review finds temporary weak-reference creation on every passive match
+and a full expired-row sweep before every known cold hit. Those repeated
+observations are the next bounded correction. Heap replacement remains a
+separate substantial cost; the leaf profile does not identify every caller.
+
+The executable SHA-256 is
+`d13fb94521bdeccbddc7bcfb0151425459d5e2f5945bd948a1e5061b67051e03`.
+Raw measurements and profiles remain outside Git under `no-hybrid-inverse`
+and `current-selected-macro` names. JIT default acceptance remains pending.

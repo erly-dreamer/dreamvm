@@ -22,8 +22,7 @@ comparison records:
 A subsequent single-qualification cut gives a small matched ring gain;
 gen_server overlaps variation and fib has a large upper sample spread. The
 fresh OTP startup reference is also lower. Earlier integrated send and
-unsupported-preparation cuts improve matched ring
-and gen_server command time by about 17% and 8%. They repair the intermediate
+unsupported-preparation cuts improve matched ring and gen_server command time by about 17% and 8%. They repair the intermediate
 gen_server regression. Actual native execution, yield/resume, deoptimization,
 reload, purge, trace interruption and collection with ordinary ancestor roots
 pass. No measured row meets its ceiling; recovery and default JIT activation
@@ -33,8 +32,8 @@ custody and PID qualification alongside generated code. The
 references, source decisions and qualification.
 
 The [current-runtime measurement](runs/c1-c3-current-runtime-2026-10-09.md)
-records the original accepted interpreter-only release defaults and pinned OTP 29.0.5 on
-a quiet host. It is a focused baseline, not a refresh of every historical row.
+records the original accepted interpreter-only release defaults and pinned
+OTP 29.0.5 on a quiet host. It is a focused baseline, not a refresh of every historical row.
 
 | Workload | Instruction ratio | Cycle ratio |
 | --- | ---: | ---: |
@@ -43,15 +42,21 @@ a quiet host. It is a focused baseline, not a refresh of every historical row.
 | Socket receive, list | 78.72 | 76.64 |
 | ETF round-trip | 177.81 | 461.69 |
 
-A fresh-VM Mix app rebuild takes 68.801 seconds versus OTP's 0.359 seconds;
-its no-op control takes 6.335 seconds versus 0.227 seconds. Binary parsing
-reaches its existing correctness-run timeout. Fib has a large gap but a
-startup-sensitive OTP net; the report preserves its qualified values.
+The latest selected fresh-VM Mix app rebuild takes 99.516 seconds versus
+OTP's 0.361 seconds and the qualified pre-arc 4.539 seconds. Its no-op
+control takes 7.513 seconds versus OTP's 0.228 and pre-arc 1.078 seconds.
+This is worse than the earlier accepted interpreter snapshot, which is not
+interleaved in the new run. Passive weak-generation matching and repeated
+expiry scans dominate substantial parts of the selected rebuild profile;
+heap relocation is another large cost. Default native acceptance stays
+pending while these regressions are addressed. The unused hybrid inverse
+table deletion shows no measured message gain. Binary parsing reaches its
+existing correctness-run timeout in the original baseline.
 
 The C1 authority and deletion boundary is closed. The C1/C3 performance
 objective remains open: these results do not demonstrate removal of the
 structural performance ceilings or improvement over the pre-arc product.
-The same-host reconstructed pre-arc comparison finds that original interpreter product
+The same-host reconstructed pre-arc comparison finds the original interpreter product
 19.04 times slower on ring, 8.98 times slower on gen_server and 171.93 times
 slower on fib command time. Fib is also 5.90 times slower than the old
 interpreter. Mix rebuild time grows from 4.539 to 68.801 seconds. These
