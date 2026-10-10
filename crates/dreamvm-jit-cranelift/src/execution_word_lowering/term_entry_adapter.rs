@@ -83,6 +83,77 @@ pub(crate) fn term_prefix_geometry() -> TermPrefixGeometry {
     }
 }
 
+/// Requirements derived from the exact owning prefix types consumed by emission.
+pub(crate) fn term_provider_requirements() -> dreamvm_native_code::ArtifactAbiRequirements {
+    use dreamvm_native_code::{AbiRequirement, HELPER_CATALOG_VERSION, NativeHelper};
+    let geometry = term_prefix_geometry();
+    let requirement = |kind, minimum_layout| AbiRequirement {
+        kind,
+        minimum_version: AbiVersion::new(3, 0),
+        minimum_layout,
+    };
+    dreamvm_native_code::ArtifactAbiRequirements::new(
+        requirement(AbiKind::RUNTIME_CTX, geometry.runtime),
+        requirement(AbiKind::CODE_CTX, geometry.code),
+        requirement(AbiKind::NATIVE_FRAME, geometry.frame),
+        HELPER_CATALOG_VERSION,
+        NativeHelper::COUNT as u32,
+    )
+}
+
+/// Commit actual field offsets, signatures and separate scalar protocols.
+pub(crate) fn term_provider_layout_fingerprint() -> dreamvm_native_code::Fingerprint {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"DREAM.scoped-term-control.provider-layout.v1\0");
+    digest.update(ABI_MAGIC);
+    let geometry = term_prefix_geometry();
+    for requirement in [
+        term_provider_requirements().runtime_ctx(),
+        term_provider_requirements().code_ctx(),
+        term_provider_requirements().native_frame(),
+    ] {
+        for value in [
+            u64::from(requirement.kind.get()),
+            u64::from(requirement.minimum_version.major()),
+            u64::from(requirement.minimum_version.minor()),
+            u64::from(requirement.minimum_layout.size()),
+            u64::from(requirement.minimum_layout.align()),
+        ] {
+            digest.update(value.to_le_bytes());
+        }
+    }
+    for offset in [
+        AbiHeader::magic_offset(),
+        AbiHeader::kind_offset(),
+        AbiHeader::version_offset() + AbiVersion::major_offset(),
+        AbiHeader::version_offset() + AbiVersion::minor_offset(),
+        AbiHeader::layout_offset() + AbiLayout::size_offset(),
+        AbiHeader::layout_offset() + AbiLayout::align_offset(),
+        geometry.operation,
+        geometry.interrupt,
+        geometry.packet,
+        geometry.lender,
+        geometry.source_ordinal,
+    ] {
+        digest.update((offset as u64).to_le_bytes());
+    }
+    // SystemV; entry contexts3, body contexts4+ordinal, thunk pointer+helper6;
+    // pointer widths64, scalar widths32. Vocabulary lengths bind separate roles.
+    for value in [1u64, 3, 5, 7, 6, 64, 32, 8, 7, 8] {
+        digest.update(value.to_le_bytes());
+    }
+    for protocol in [
+        b"helper:success,fail,pending,terminal,repeat,budget,epoch,deopt".as_slice(),
+        b"body:return,pending,terminal,protocol,deopt,budget,epoch".as_slice(),
+        b"entry:return,pending,terminal,protocol,deopt,budget,epoch,refused".as_slice(),
+    ] {
+        digest.update((protocol.len() as u64).to_le_bytes());
+        digest.update(protocol);
+    }
+    dreamvm_native_code::Fingerprint::new(digest.finalize().into())
+}
+
 pub(crate) struct TermEntryAdapterDraft {
     pub(crate) context: Context,
     pub(crate) function: FuncId,

@@ -3427,6 +3427,9 @@ fn artifact_abi_requirements(key: &PersistentArtifactKey) -> ArtifactAbiRequirem
         NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
             crate::execution_word_lowering::entry_adapter::integer_provider_requirements()
         }
+        NativeExecutionProduct::ScopedTermControlAbi30 => {
+            crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
+        }
     }
 }
 

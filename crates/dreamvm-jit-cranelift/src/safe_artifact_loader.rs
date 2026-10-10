@@ -190,6 +190,8 @@ enum SafeArtifactLoadError {
         "selected integer artifact ABI or layout commitment differs from this physical provider"
     )]
     IntegerProductCommitment,
+    #[error("selected term artifact ABI or layout differs from this physical provider")]
+    TermProductCommitment,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -4293,6 +4295,20 @@ fn load_parts_with_hooks(
                 || manifest.abi() != integer_provider_requirements()
             {
                 return Err(SafeArtifactLoadError::IntegerProductCommitment);
+            }
+        }
+        NativeExecutionProduct::ScopedTermControlAbi30 => {
+            use crate::execution_word_lowering::term_entry_adapter::{
+                term_provider_layout_fingerprint, term_provider_requirements,
+            };
+            let (_, layout) = manifest
+                .key()
+                .scoped_term_control_fingerprints()
+                .map_err(|_| SafeArtifactLoadError::TermProductCommitment)?;
+            if layout != term_provider_layout_fingerprint()
+                || manifest.abi() != term_provider_requirements()
+            {
+                return Err(SafeArtifactLoadError::TermProductCommitment);
             }
         }
     }
