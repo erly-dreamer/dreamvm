@@ -3108,3 +3108,15 @@ deopts at debugger-bearing markers. The invocation counts actual direct,
 operation and repeated-point attempts against the original slot step cap and
 uses the original yield strategy and allocation-pressure observation. No
 qualification is retained across an invocation boundary.
+
+The ordered resident tuple read span keeps one qualified immutable source
+through the original tagged-tuple guard, a fitting heap check, and the
+selected child projection. Each operation retains its original charge,
+poll, source and publication order. Heap refusal or interruption ends the
+view before original same-source dispatch resumes; no projection occurs
+before the intervening check. The destination reserves at the projection
+site, and its child backing qualifies before the write. Success reports
+the sealed terminal successor, while guard failure keeps the original
+branch. Intermediate sites remain individually resumable with a fresh
+view. The span does not retain a source across generated helper returns
+or extend the map lookup's backing loan into tuple mutation.

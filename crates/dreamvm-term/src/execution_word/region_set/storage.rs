@@ -14630,7 +14630,8 @@ impl RegionSetTermRef<'_> {
         arity: usize,
         tag: &AtomIndex,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+        let source = self
+            .semantic_source()
             .map_err(map_live_semantic_rejection)?;
         lexical_is_tagged_tuple(&source, arity, tag.atom().as_str())
             .map_err(map_live_semantic_rejection)

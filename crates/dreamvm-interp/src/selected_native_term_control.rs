@@ -26,6 +26,50 @@ pub enum NativeTermControlResult {
     Return(NativeTermReturnRequest),
 }
 
+fn charge_and_poll_term_site<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    epoch: &std::sync::atomic::AtomicU64,
+    site: &dreamvm_native_statepoint::TermControlSite,
+    steps: u32,
+) -> Result<Option<NativeTermControlResult>, NativeLocalCallEntryRefusal> {
+    let debit =
+        i32::try_from(site.opcode_debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+    let state = process
+        .native_local_call
+        .active
+        .as_ref()
+        .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+    let already_paid = match state.paid {
+        None => false,
+        Some(paid) if state.source == site.source && paid == site.opcode_debit => true,
+        Some(_) => return Err(NativeLocalCallEntryRefusal::Publication),
+    };
+    if !already_paid {
+        process.fcalls = process.fcalls.saturating_sub(debit);
+    }
+    let state = process
+        .native_local_call
+        .active
+        .as_mut()
+        .expect("qualified original native holder");
+    state.source = site.source;
+    state.resume = site.source.offset.index() as u64 + 1;
+    state.paid = Some(site.opcode_debit);
+    if P::ALLOW_PREEMPTION
+        && (P::YieldStrategy::should_yield(process.fcalls)
+            || steps >= SLOT_STEP_CAP
+            || dreamvm_gc::young_alloc_pressure())
+    {
+        return Ok(Some(NativeTermControlResult::BudgetBeforeInstruction));
+    }
+    if site.poll_before_operation
+        && epoch.load(std::sync::atomic::Ordering::Acquire) != state.observed
+    {
+        return Ok(Some(NativeTermControlResult::EpochBeforeInstruction));
+    }
+    Ok(None)
+}
+
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     /// Consume one exact term-control site under the original process heap loan.
     ///
@@ -421,55 +465,11 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        let debit =
-            i32::try_from(opcode_debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
-        let state = self
-            .original
-            .process
-            .native_local_call
-            .active
-            .as_ref()
-            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        let already_paid = match state.paid {
-            None => false,
-            Some(paid) if state.source == site.source && paid == opcode_debit => true,
-            Some(_) => return Err(NativeLocalCallEntryRefusal::Publication),
-        };
-        if !already_paid {
-            self.original.process.fcalls = self.original.process.fcalls.saturating_sub(debit);
-        }
-        let state = self
-            .original
-            .process
-            .native_local_call
-            .active
-            .as_mut()
-            .expect("qualified original native holder");
-        state.source = site.source;
-        state.resume = site.source.offset.index() as u64 + 1;
-        state.paid = Some(opcode_debit);
-        if P::ALLOW_PREEMPTION
-            && (P::YieldStrategy::should_yield(self.original.process.fcalls)
-                || steps >= SLOT_STEP_CAP
-                || dreamvm_gc::young_alloc_pressure())
+        let epoch = Arc::clone(self.original.process.code_load_epoch());
+        if let Some(stop) =
+            charge_and_poll_term_site(self.original.process, epoch.as_atomic(), &site, steps)?
         {
-            return Ok(NativeTermControlResult::BudgetBeforeInstruction);
-        }
-        if poll_before_operation
-            && self
-                .original
-                .code_epoch()
-                .load(std::sync::atomic::Ordering::Acquire)
-                != self
-                    .original
-                    .process
-                    .native_local_call
-                    .active
-                    .as_ref()
-                    .expect("qualified original native holder")
-                    .observed
-        {
-            return Ok(NativeTermControlResult::EpochBeforeInstruction);
+            return Ok(stop);
         }
         let result = match self.original.consume_term_control_site(
             &site,
@@ -907,6 +907,288 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         };
         self.output = Some(result);
         Ok(step)
+    }
+
+    /// Consume the sealed tagged-tuple, heap-check and child-read success span.
+    ///
+    /// Each original instruction polls and publishes in source order. A heap
+    /// miss drops the immutable read loan before handing its exact source back
+    /// to ordinary dispatch. Success names the sealed successor after the read.
+    ///
+    /// # Errors
+    /// Refuses a different span or source before its first operation effects.
+    ///
+    /// # Panics
+    /// Panics if the exclusively borrowed original native holder disappears.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::result_large_err,
+        reason = "one ordered original read span retains move-only escape custody"
+    )]
+    pub fn invoke_tuple_read_span(
+        &mut self,
+        ordinal: u32,
+        opcode_debit: u32,
+        poll_before_operation: bool,
+    ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::TermControlFlow;
+        if self.output.is_some()
+            || self.loan.original.published
+            || !self.workspace.is_clear()
+            || self.workspace.has_instruction_barrier()
+            || !self.lease.belongs_to_vm(self.identity_domain)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let first = *self
+            .loan
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let TermControlFlow::Operation {
+            success: Some(heap_ordinal),
+            failure,
+            ..
+        } = first.flow
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let heap = *self
+            .loan
+            .plan
+            .sites()
+            .get(heap_ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let TermControlFlow::Operation {
+            success: Some(read_ordinal),
+            ..
+        } = heap.flow
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let read = *self
+            .loan
+            .plan
+            .sites()
+            .get(read_ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let TermControlFlow::Operation {
+            success: Some(next_ordinal),
+            ..
+        } = read.flow
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let instruction = |site: &dreamvm_native_statepoint::TermControlSite| {
+            self.loan
+                .binding
+                .resolve_instruction(site.source)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)
+        };
+        let Instruction::IsTaggedTuple {
+            fail,
+            src: Operand::Register(source),
+            arity,
+            tag,
+        } = instruction(&first)?
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let Instruction::TestHeap { heap_need, live } = instruction(&heap)? else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let Instruction::GetTupleElement {
+            src: Operand::Register(read_source),
+            index,
+            dst,
+        } = instruction(&read)?
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        if source != read_source
+            || heap.source.offset.index() != first.source.offset.index() + 1
+            || read.source.offset.index() != heap.source.offset.index() + 1
+            || self
+                .loan
+                .plan
+                .sites()
+                .get(next_ordinal as usize)
+                .is_none_or(|next| next.source.offset.index() != read.source.offset.index() + 1)
+            || [first, heap, read].iter().any(|site| {
+                site.source.function != first.source.function
+                    || !site.poll_before_operation
+                    || site.opcode_debit != 0
+                    || self
+                        .loan
+                        .binding
+                        .resolve_instruction(site.source)
+                        .is_none_or(|actual| P::CostModel::cost(actual) != site.opcode_debit)
+            })
+            || first.opcode_debit != opcode_debit
+            || first.poll_before_operation != poll_before_operation
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let (fail, source, arity, tag, heap_need, live, index, destination) = (
+            *fail, *source, *arity, *tag, *heap_need, *live, *index, *dst,
+        );
+        if let Some(stop) = self.advance_original_direct_sources(ordinal)? {
+            let step = match stop {
+                NativeTermControlResult::BudgetBeforeInstruction => NativeTermControlStep::Yield,
+                NativeTermControlResult::EpochBeforeInstruction => NativeTermControlStep::Interrupt,
+                _ => NativeTermControlStep::BeforeInstructionDeopt,
+            };
+            self.output = Some(stop);
+            return Ok(step);
+        }
+        self.loan
+            .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
+        let owner = self.loan.original.request.owner.shared_dispatch_borrow();
+        let epoch = Arc::clone(self.loan.original.process.code_load_epoch());
+        let process = &mut *self.loan.original.process;
+        self.steps = self.steps.saturating_add(1);
+        if let Some(stop) =
+            charge_and_poll_term_site(process, epoch.as_atomic(), &first, self.steps)?
+        {
+            let step = if matches!(stop, NativeTermControlResult::BudgetBeforeInstruction) {
+                NativeTermControlStep::Yield
+            } else {
+                NativeTermControlStep::Interrupt
+            };
+            self.output = Some(stop);
+            return Ok(step);
+        }
+        let word = match source {
+            Register::X(index) if usize::from(index) < X_REG_COUNT => process
+                .x_regs
+                .get(usize::from(index))
+                .copied()
+                .unwrap_or(process.nil_word),
+            Register::Y(index) if usize::from(index) < process.y_top => {
+                process.y_stack[process.y_top - 1 - usize::from(index)]
+            }
+            _ => {
+                self.output = Some(NativeTermControlResult::Pending(
+                    InterpError::RegisterOutOfBounds { reg: source },
+                ));
+                return Ok(NativeTermControlStep::Terminal);
+            }
+        };
+        let steps = &mut self.steps;
+        let result = self
+            .loan
+            .original
+            .scope
+            .with_term_ref(word, |term| -> Result<_, InterpError> {
+                if !term
+                    .is_tagged_tuple(arity as usize, owner.atom(tag))
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?
+                {
+                    if fail == Label::NO_FAIL {
+                        return Err(InterpError::GuardFailedNoBranch);
+                    }
+                    process.ip = resolve_label(owner.module(), fail)?;
+                    process
+                        .native_local_call
+                        .active
+                        .as_mut()
+                        .expect("original native holder")
+                        .paid = None;
+                    return Ok((failure.ok_or(InterpError::MalformedLexicalOperand)?, None));
+                }
+                process.ip += 1;
+                process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .expect("original native holder")
+                    .paid = None;
+                *steps = steps.saturating_add(1);
+                if let Some(stop) =
+                    charge_and_poll_term_site(process, epoch.as_atomic(), &heap, *steps)
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                {
+                    return Ok((heap_ordinal, Some(stop)));
+                }
+                process.record_gc_live(live);
+                if !dreamvm_gc::request_young_capacity(heap_need as usize) {
+                    return Ok((
+                        heap_ordinal,
+                        Some(NativeTermControlResult::HeapCheckPending),
+                    ));
+                }
+                process.ip += 1;
+                process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .expect("original native holder")
+                    .paid = None;
+                *steps = steps.saturating_add(1);
+                if let Some(stop) =
+                    charge_and_poll_term_site(process, epoch.as_atomic(), &read, *steps)
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                {
+                    return Ok((read_ordinal, Some(stop)));
+                }
+                let prepared_destination = process.reserve_operand_destination(destination)?;
+                let continuation_ip = process
+                    .ip
+                    .checked_add(1)
+                    .ok_or(TupleElementProjectionFailure::DestinationReservation)?;
+                let mut output = process.nil_word;
+                match term.project_tuple_element_into(index as usize, &mut output) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(ProcessImpl::<P>::tuple_element_source_error(false)),
+                    Err(
+                        dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                            ..
+                        },
+                    ) => return Err(ProcessImpl::<P>::tuple_element_source_error(true)),
+                    Err(_) => return Err(InterpError::MalformedLexicalOperand),
+                }
+                process.commit_tuple_element_projection(
+                    PreparedTupleElementProjectionTarget {
+                        continuation_ip,
+                        prepared_destination,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                    output,
+                );
+                process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .expect("original native holder")
+                    .paid = None;
+                Ok((next_ordinal, None))
+            })
+            .map_err(|_| InterpError::MalformedLexicalOperand)
+            .and_then(core::convert::identity);
+        match result {
+            Ok((terminal, None)) if failure == Some(terminal) => {
+                Ok(NativeTermControlStep::BranchFailure { ordinal: terminal })
+            }
+            Ok((terminal, None)) => Ok(NativeTermControlStep::Success { ordinal: terminal }),
+            Ok((_, Some(stop))) => {
+                let step = match stop {
+                    NativeTermControlResult::BudgetBeforeInstruction => {
+                        NativeTermControlStep::Yield
+                    }
+                    NativeTermControlResult::EpochBeforeInstruction => {
+                        NativeTermControlStep::Interrupt
+                    }
+                    _ => NativeTermControlStep::BeforeInstructionDeopt,
+                };
+                self.output = Some(stop);
+                Ok(step)
+            }
+            Err(error) => {
+                self.output = Some(NativeTermControlResult::Pending(error));
+                Ok(NativeTermControlStep::Terminal)
+            }
+        }
     }
 
     /// Transfer the original one-shot output after generated execution stops.
