@@ -11454,7 +11454,22 @@ impl GuardedResidentStagedPublication<'_> {
     /// A miss keeps this exact prepared front armed for the ordinary consumer.
     /// Qualification reads the current payload under the original heap loan;
     /// no inventory, import, collection or callback can run on this branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a miss without consuming the prepared publication if its source
+    /// is not the exact copied-message family, its token is not reset, or its
+    /// current payload fails qualification under this heap loan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a qualified copied-message publication changes family or the
+    /// canonical nonmoving installer violates its no-further-refusal contract.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "a miss leaves the original prepared front armed for its canonical consumer"
+    )]
     pub fn try_install_same_owner_message(
         &mut self,
         heap: &mut ProcessTermScope<'_>,

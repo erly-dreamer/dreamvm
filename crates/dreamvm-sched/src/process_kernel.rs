@@ -8794,6 +8794,8 @@ fn publish_same_owner_message_front(
     };
     let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
     let Some(front) = drain.claim_front() else {
+        // The canonical empty probe atomically quiets ingress and consumes its
+        // claim. Dropping this now-disarmed drain does not seal admission.
         return;
     };
     if !front.is_same_owner_arrival(locator) {
@@ -97949,6 +97951,145 @@ mod tests {
             .claim_resident_home()
             .expect("the unit fixture starts on its final owner thread");
         kernel
+    }
+
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    #[test]
+    fn owner_local_copied_front_publishes_before_action_without_passing_an_older_arrival() {
+        for older_arrival in [false, true] {
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "selected_send_destinations",
+            ))
+            .unwrap();
+            let portable =
+                dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .unwrap();
+            let module = scheduler
+                .activate_portable_module(Arc::new(portable))
+                .unwrap();
+            let receiver = scheduler.spawn_activated_module(
+                Arc::clone(&module),
+                crate::EntryPoint {
+                    function: scheduler.atom_table().intern("receive_two").unwrap(),
+                    args: Vec::new(),
+                },
+                SpawnOpts::default(),
+            );
+            let mut waiting = false;
+            for _ in 0..32 {
+                if matches!(scheduler.run_one(), RunResult::Waiting(ref pid) if pid == &receiver) {
+                    waiting = true;
+                    break;
+                }
+            }
+            assert!(waiting, "the original BEAM receiver parks before arrival");
+            if older_arrival {
+                assert!(scheduler.kernel.test_deliver_owned_message(
+                    &receiver,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("older_arrival")),
+                ));
+                assert_eq!(
+                    scheduler
+                        .kernel
+                        .with_resident(&receiver, |process| process.inbox.message_len()),
+                    Some(0),
+                    "the older accepted FIFO row is not yet a mailbox message",
+                );
+            }
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler.atom_table().intern("bang_wait").unwrap(),
+                    &[erly_etf::Term::Pid(receiver.to_erly()), erly_etf::Term::Nil],
+                )
+                .unwrap();
+            let sender = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+            let address = scheduler
+                .kernel
+                .residents
+                .observe(&sender)
+                .unwrap()
+                .unwrap();
+            let limit = std::sync::atomic::AtomicU64::new(0);
+            let driven = scheduler
+                .kernel
+                .drive_selected_beam(
+                    None,
+                    usize::MAX,
+                    Some((&sender, address)),
+                    false,
+                    &Cell::new(true),
+                    &limit,
+                    None,
+                    |scope| {
+                        let (_task, mut source, mut resident) = scope.into_parts();
+                        assert_eq!(&resident.process().pid, &sender);
+                        let route = resident
+                            .context
+                            .state
+                            .prepare_resident_delivery_route(&receiver)
+                            .unwrap()
+                            .unwrap();
+                        let mut containment = resident
+                            .prepare_running_process_bif_postpublication_containment()
+                            .unwrap();
+                        let message = source.nil();
+                        assert!(
+                            resident
+                                .try_running_same_owner_send_copy(
+                                    &mut containment,
+                                    &mut source,
+                                    route,
+                                    false,
+                                    message,
+                                )
+                                .is_err(),
+                            "the original owner accepts this copied arrival exactly once"
+                        );
+                        assert!(containment.terminal.holder_drop_panic.is_none());
+                        // Inspect before the outer Action fold. The original peer
+                        // loan is complete and restored, with no receiver opcode.
+                        resident
+                            .context
+                            .residents
+                            .with_stopped_peer_terms(&receiver, |process, _, _| {
+                                assert_eq!(
+                                    process.inbox.message_len(),
+                                    usize::from(!older_arrival)
+                                );
+                                assert_eq!(process.inbox.resident_root_counts(), (1, 0));
+                                assert_eq!(process.has_staged_arrival(), older_arrival);
+                            })
+                            .unwrap()
+                            .unwrap();
+                    },
+                    |_, _, _| {},
+                )
+                .unwrap()
+                .unwrap();
+            assert!(driven.prepared_terminal.is_none());
+            assert!(
+                scheduler.kernel.test_resident_has_pending_action(&receiver),
+                "accepted copied publication retains its original Action until wake and signal folding"
+            );
+            assert!(matches!(
+                scheduler
+                    .kernel
+                    .drain_selected_resident_staging(&receiver, None),
+                ResidentStagedDrainOutcome::Drained {
+                    retirement_incident: false
+                }
+            ));
+            assert_eq!(
+                scheduler.kernel.with_resident(&receiver, |process| {
+                    (process.inbox.message_len(), process.has_staged_arrival())
+                }),
+                Some((1 + usize::from(older_arrival), false))
+            );
+            assert!(!scheduler.kernel.test_resident_has_pending_action(&receiver));
+        }
     }
 
     #[cfg(feature = "beam")]
