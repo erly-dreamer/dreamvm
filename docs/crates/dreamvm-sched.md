@@ -6035,3 +6035,8 @@ Store route validation compares its original route with the same fresh
 canonical observation used to classify resolution failure. Exact equality
 checks generation, epoch, phase, home, and arrival-cell identity before the
 existing resident checks; validation does not perform another route lookup.
+
+The selected executor supplies the interpreter's explicit readiness probe.
+The ordinary slot context borrows that same VM-owned executor; absent providers
+leave nomination disabled. Readiness is only a tentative observation, while
+the existing actual RunLease consumer still qualifies binding and invocation.

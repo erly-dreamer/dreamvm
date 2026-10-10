@@ -1505,7 +1505,7 @@ impl NativeCodeService {
     fn request_module(
         &self,
         module: &DreamModule,
-        bif_table: Arc<BifTable>,
+        bif_table: &BifTable,
         declaration: VmNativeTextPrebuildDeclaration,
     ) -> NativeTextRequest {
         let source = match module.metadata.source_identity {
@@ -1524,8 +1524,7 @@ impl NativeCodeService {
                 return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
             }
         }
-        let prepared = match canonical_integer_build(&module, &bif_table, self.inner.plan.runtime())
-        {
+        let prepared = match canonical_integer_build(module, bif_table, self.inner.plan.runtime()) {
             Some(prepared) => prepared,
             None => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
         };
@@ -1586,6 +1585,46 @@ impl NativeCodeService {
     #[cfg(test)]
     fn disconnect_worker(&self) {
         lock(&self.sender).take();
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn integer_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let Some(head) = module.functions.iter().find(|head| {
+            head.arity == arity && module.label_offsets.get(&head.entry) == Some(&entry_ip)
+        }) else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        let Some(index) = state.find_entry(source) else {
+            return false;
+        };
+        let EntryState::Owned { product, .. } = &state.entry(index).state else {
+            return false;
+        };
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return false;
+        };
+        let identity = dreamvm_native_code::NativeFunctionIdentity::new(
+            head.entry.0,
+            dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
+        );
+        artifact.statepoints.is_some()
+            && artifact
+                .text
+                .as_ref()
+                .is_some_and(|text| text.integer_entry_bytes(identity).is_some())
     }
 
     /// Bind the retained original packet to this exact callable generation.
@@ -2457,11 +2496,7 @@ mod tests {
         let service = provider
             .upgrade()
             .expect("original construction retains service");
-        let waiter = pending(service.request_module(
-            &module,
-            Arc::new(bifs.clone()),
-            declaration(plan.limits()),
-        ));
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
         drop(service);
@@ -2556,11 +2591,7 @@ mod tests {
         let service = provider
             .upgrade()
             .expect("original construction retains service");
-        let waiter = pending(service.request_module(
-            &module,
-            Arc::new(bifs.clone()),
-            declaration(plan.limits()),
-        ));
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
         drop(service);
@@ -2577,6 +2608,24 @@ mod tests {
         let activated = scheduler
             .activate_portable_module(module)
             .expect("original joined callable publication");
+        {
+            let callable = scheduler
+                .code_server()
+                .admit_current_module(activated.module().module_name())
+                .expect("original callable for readiness");
+            let service = provider.upgrade().expect("original paired service");
+            let ping = activated
+                .module()
+                .resolve_function(&erly_symbols::Atom::known("ping"), 2)
+                .expect("canonical eligible head");
+            let pong = activated
+                .module()
+                .resolve_function(&erly_symbols::Atom::known("pong"), 2)
+                .expect("eligible non-head SCC member");
+            assert!(service.integer_entry_ready(&callable, ping, 2));
+            assert!(!service.integer_entry_ready(&callable, pong, 2));
+            assert!(!service.integer_entry_ready(&callable, ping, 1));
+        }
         let function = scheduler.atom_table().intern("pong").expect("pong atom");
         let entry = scheduler
             .prepare_selected_direct_entry(
@@ -2642,11 +2691,7 @@ mod tests {
         let service = provider
             .upgrade()
             .expect("original construction retains service");
-        let waiter = pending(service.request_module(
-            &module,
-            Arc::new(bifs.clone()),
-            declaration(plan.limits()),
-        ));
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
         drop(service);
@@ -2820,11 +2865,7 @@ mod tests {
         let service = provider
             .upgrade()
             .expect("original construction retains service");
-        let waiter = pending(service.request_module(
-            &module,
-            Arc::new(bifs.clone()),
-            declaration(plan.limits()),
-        ));
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
         drop(service);
@@ -2978,8 +3019,7 @@ mod tests {
             .provider
             .upgrade()
             .expect("sole owner keeps provider live");
-        let waiter =
-            pending(service.request_module(&module, Arc::clone(&bifs), declaration(plan.limits())));
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
         publish_real_binding_module(&mut harness, Arc::clone(&module));
@@ -3123,8 +3163,7 @@ mod tests {
         drop(loaded);
         drop(diagnostic.statepoints);
 
-        let waiter =
-            pending(service.request_module(&module, Arc::clone(&bif_table), declaration(limits)));
+        let waiter = pending(service.request_module(&module, &bif_table, declaration(limits)));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
 
         let owned = service.snapshot();
@@ -3330,7 +3369,7 @@ mod tests {
         let service = NativeCodeService::new_with_limits(plan(), limits);
         let request = service.request_module(
             &empty_module(BeamSourceIdentity::Synthetic),
-            bif_table,
+            &bif_table,
             declaration(limits),
         );
 
@@ -3362,7 +3401,7 @@ mod tests {
         let service = NativeCodeService::new_with_limits(plan, limits);
         let request = service.request_module(
             &empty_module(BeamSourceIdentity::RawBeam(source(15))),
-            bif_table,
+            &bif_table,
             declaration(limits),
         );
         assert!(matches!(

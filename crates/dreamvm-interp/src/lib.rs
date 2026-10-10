@@ -188,8 +188,9 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use selected_native_entry::{
-    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryRefusal,
-    NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan,
+    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryProbe,
+    NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest, NativeLocalCallKind,
+    NativeLocalCallLoan,
 };
 
 mod selected_atomic_load;
@@ -961,7 +962,8 @@ pub struct ProcessBifCtx<'a> {
     pub prepared_code: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
     /// Nomination by the actual selected native execution consumer.
     #[doc(hidden)]
-    pub native_local_entry_available: bool,
+    pub native_local_entry_probe: Option<&'a dyn NativeLocalCallEntryProbe>,
+
     /// Code-generation epoch owned by this VM and shared by all scheduler slots.
     pub code_load_epoch: Arc<CodeLoadEpoch>,
 
@@ -1254,7 +1256,7 @@ impl<'a> ProcessBifCtx<'a> {
             native_entry_lookup: None,
             atom_table,
             prepared_code: Arc::new(dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry::new()),
-            native_local_entry_available: false,
+            native_local_entry_probe: None,
             code_load_epoch: Arc::new(CodeLoadEpoch::new()),
 
             resident_ets_registry: None,

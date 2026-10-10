@@ -2,8 +2,8 @@
 use super::*;
 use crate::execution_word_lowering::entry_adapter::IntegerEntryInputs;
 use dreamvm_interp::{
-    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryRequest,
-    NativeLocalCallLoan,
+    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryProbe,
+    NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
 use dreamvm_sched::{
     SelectedNativeContinuation, SelectedNativeExecutor, SelectedNativeOutcome,
@@ -64,6 +64,36 @@ pub(super) fn build_selected(
 struct Executor {
     service: Weak<NativeCodeService>,
 }
+impl NativeLocalCallEntryProbe for Executor {
+    fn should_nominate(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+    ) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        if service.integer_entry_ready(callable, entry_ip, arity) {
+            return true;
+        }
+        let declaration = service
+            .inner
+            .plan
+            .limits()
+            .artifact()
+            .prebuild_declaration();
+        match service.request_module(callable.module().module(), bifs, declaration) {
+            NativeTextRequest::Owned => service.integer_entry_ready(callable, entry_ip, arity),
+            NativeTextRequest::Pending(waiter) => {
+                drop(waiter);
+                false
+            }
+            NativeTextRequest::Bypass(_) => false,
+        }
+    }
+}
 impl SelectedNativeExecutor for Executor {
     fn enter<'store>(
         &self,
@@ -87,7 +117,7 @@ impl SelectedNativeExecutor for Executor {
                 .prebuild_declaration();
             match service.request_module(
                 request.callable().module().module(),
-                Arc::clone(bifs),
+                bifs.as_ref(),
                 declaration,
             ) {
                 NativeTextRequest::Owned => service.bind_callable(server, request.callable()).ok(),

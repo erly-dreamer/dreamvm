@@ -155,7 +155,7 @@ pub enum SelectedNativeLoanRefusal {
 
 /// Native provider bound to one original VM service.
 #[doc(hidden)]
-pub trait SelectedNativeExecutor: Send + Sync {
+pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
     /// Consume a committed local call boundary and return its lease once.
     fn enter<'store>(
         &self,

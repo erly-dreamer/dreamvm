@@ -2922,3 +2922,9 @@ a mismatched owner returns the original lease. Hidden and unpublished direct
 entry owners retain their explicit activated route. Native nomination therefore
 uses a real callable generation on ordinary published entry, rather than
 requiring a synthetic external-call trampoline.
+
+Native nomination first borrows the original executor's readiness probe with
+its actual callable lease, matching callee and current BIF table. A negative
+observation continues ordinary bytecode before trace scanning or minting a
+native operation nonce or control holder. The probe grants neither binding nor
+invocation authority; accepted handoffs retain their existing qualifications.

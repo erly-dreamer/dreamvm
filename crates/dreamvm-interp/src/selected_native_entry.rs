@@ -6,6 +6,19 @@ use dreamvm_native_statepoint::{
 };
 use std::sync::atomic::AtomicU64;
 
+/// Readiness observation by the original VM's selected execution consumer.
+#[doc(hidden)]
+pub trait NativeLocalCallEntryProbe: Send + Sync {
+    /// Observe an original admitted callee without granting invocation authority.
+    fn should_nominate(
+        &self,
+        callable: &CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &dreamvm_bif_erlang::BifTable,
+    ) -> bool;
+}
+
 /// Canonical scalar value of one selected integer slot.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,14 +212,22 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         target_ip: usize,
         kind: NativeLocalCallKind,
     ) -> Result<DispatchStep, InterpError> {
-        if !self
-            .proc_ctx
-            .as_deref()
-            .is_some_and(|ctx| ctx.native_local_entry_available)
-            || !matches!(
-                &self.cur_module.owner().record.kind,
-                ExecutionModuleOwnerKind::Callable(_)
-            )
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return Ok(DispatchStep::Continue);
+        };
+        let Some(probe) = ctx.native_local_entry_probe else {
+            return Ok(DispatchStep::Continue);
+        };
+        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+        else {
+            return Ok(DispatchStep::Continue);
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        let Some(function) = owner.function_at_ip(target_ip) else {
+            return Ok(DispatchStep::Continue);
+        };
+        if function.arity != arity
+            || !probe.should_nominate(callable, target_ip, arity, self.bif_table)
         {
             return Ok(DispatchStep::Continue);
         }
@@ -244,13 +265,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             || profiles
             || self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS != 0
         {
-            return Ok(DispatchStep::Continue);
-        }
-        let owner = self.cur_module.owner().dispatch_borrow();
-        let Some(function) = owner.function_at_ip(target_ip) else {
-            return Ok(DispatchStep::Continue);
-        };
-        if function.arity != arity {
             return Ok(DispatchStep::Continue);
         }
         let generation = self

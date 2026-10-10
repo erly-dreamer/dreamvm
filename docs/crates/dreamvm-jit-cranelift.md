@@ -1860,3 +1860,12 @@ argument bound before constructing its recursion SCC. Passing heads retain
 all original SCC, reachability, initialization and statepoint proofs. This
 refusal does not inspect unsupported instructions before reachability is
 known, so unreachable instructions retain their original treatment.
+
+Native local-call nomination first asks the original weak executor whether
+the open service retains the exact selected head entry and arity. Only that
+sealed entry definition is ready, even when another eligible function belongs
+to the same fused SCC. Missing products use the existing nonblocking source
+request; pending and unsupported calls remain bytecode before scheduler
+handoff. The probe borrows the actual BIF table for synchronous preparation,
+retains no binding, and grants no invocation authority. The original scoped
+consumer still performs exact generation binding and lease qualification.

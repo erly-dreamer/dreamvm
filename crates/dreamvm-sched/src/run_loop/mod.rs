@@ -6726,10 +6726,13 @@ impl Scheduler {
                                             }),
                                             process_bif_table: &slot.env.bifs.process_bif_table,
                                             native_entry_lookup: Some(slot.env.as_ref()),
-                                            native_local_entry_available: slot
+                                            native_local_entry_probe: slot
                                                 .env
                                                 .native_executor
-                                                .is_some(),
+                                                .as_deref()
+                                                .map(|executor| {
+                                                    executor as &dyn dreamvm_interp::NativeLocalCallEntryProbe
+                                                }),
                                             atom_table: &slot.env.atom_table,
                                             prepared_code: Arc::clone(
                                                 &slot.env.vm_registries.prepared_code,
