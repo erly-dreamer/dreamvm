@@ -9434,9 +9434,9 @@ fn install_native_selected_resident_inbox_publication<'roots, 'owner>(
         Ok(postcommit) => postcommit,
         Err(failure) => return Err((failure, system_task_failure)),
     };
-    let retained_zero_roots =
-        retained_zero_roots.expect("a native inbox install admits one complete process inventory");
-    retained_zero_roots.retain();
+    if let Some(zero_roots) = &retained_zero_roots {
+        zero_roots.retain();
+    }
     #[allow(
         clippy::drop_non_drop,
         reason = "release the exact inventory proof borrow before returning the committed publication"
