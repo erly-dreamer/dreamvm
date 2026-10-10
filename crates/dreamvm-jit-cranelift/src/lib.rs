@@ -115,7 +115,7 @@ pub mod native_text_corpus_diagnostic {
                         target_triple: option_env!("DREAMVM_NATIVE_TEXT_TARGET_TRIPLE"),
                         relevant_features: NativeTextCorpusFeatureBasis {
                             unsafe_jit: cfg!(feature = "unsafe-jit"),
-                            execution_word_jit: execution_word_jit_is_compiled(),
+                            execution_word_jit: crate::execution_word_jit_is_compiled(),
                             unsafe_arena: false,
                             term_heap_kernel_migration: true,
                             native_text_corpus: cfg!(feature = "native-text-corpus"),
