@@ -29,7 +29,9 @@ use dreamvm_native_code::{
     VmNativeTextReservationError, VmNativeTextRetainedActual,
 };
 
-use crate::compiler::integer_text_provider::PreparedIntegerTextArtifactBuild;
+use crate::compiler::integer_text_provider::{
+    IntegerTextProviderError, PreparedIntegerTextArtifactBuild,
+};
 use dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints;
 
 use crate::safe_artifact_loader::{
@@ -466,12 +468,20 @@ pub(crate) enum SelectedBindingError {
 #[cfg(feature = "execution-word-jit")]
 const INTEGER_COLD_OBSERVATIONS: u8 = 8;
 #[cfg(feature = "execution-word-jit")]
+#[derive(Clone, Copy)]
+enum ColdEntryPolicy {
+    Observing,
+    Pending,
+    InterpreterOnly,
+}
+#[cfg(feature = "execution-word-jit")]
 struct ColdEntryObservation {
     generation: dreamvm_code_server::CallableGenerationObserver,
     source: RawBeamSha256,
     entry_ip: usize,
     arity: u32,
     count: u8,
+    policy: ColdEntryPolicy,
 }
 enum BindingSlot {
     Free,
@@ -1590,8 +1600,9 @@ impl NativeCodeService {
             }
         }
         let prepared = match canonical_integer_build(module, bif_table, self.inner.plan.runtime()) {
-            Some(prepared) => prepared,
-            None => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
+            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
         };
         self.submit(
             source,
@@ -1668,6 +1679,9 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
+        let source_status = state
+            .find_entry(source)
+            .map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
         for slot in &mut state.cold_entries {
             if slot.as_ref().is_some_and(|row| !row.generation.is_alive()) {
                 *slot = None;
@@ -1680,6 +1694,19 @@ impl NativeCodeService {
                     && row.entry_ip == entry_ip
                     && row.arity == arity
                 {
+                    match row.policy {
+                        ColdEntryPolicy::InterpreterOnly => return false,
+                        ColdEntryPolicy::Pending => match source_status {
+                            Some(false) => return false,
+                            Some(true) => {
+                                // Positive readiness was checked separately against actual text.
+                                row.policy = ColdEntryPolicy::InterpreterOnly;
+                                return false;
+                            }
+                            None => row.policy = ColdEntryPolicy::Observing,
+                        },
+                        ColdEntryPolicy::Observing => {}
+                    }
                     row.count = row.count.saturating_add(1).min(INTEGER_COLD_OBSERVATIONS);
                     return row.count == INTEGER_COLD_OBSERVATIONS;
                 }
@@ -1694,8 +1721,35 @@ impl NativeCodeService {
             entry_ip,
             arity,
             count: 1,
+            policy: ColdEntryPolicy::Observing,
         });
         false
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn observe_cold_request_result(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        request: &NativeTextRequest,
+    ) {
+        let policy = match request {
+            NativeTextRequest::Owned
+            | NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions) => {
+                ColdEntryPolicy::InterpreterOnly
+            }
+            NativeTextRequest::Pending(_) => ColdEntryPolicy::Pending,
+            NativeTextRequest::Bypass(_) => ColdEntryPolicy::Observing,
+        };
+        let mut state = lock(&self.inner.state);
+        if let Some(row) = state.cold_entries.iter_mut().flatten().find(|row| {
+            row.entry_ip == entry_ip && row.arity == arity && row.generation.matches(callable)
+        }) {
+            if !matches!(row.policy, ColdEntryPolicy::InterpreterOnly) {
+                row.policy = policy;
+            }
+        }
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -1946,19 +2000,22 @@ fn canonical_integer_build(
     module: &DreamModule,
     bif_table: &BifTable,
     runtime: &dreamvm_native_code::RuntimeIdentity,
-) -> Option<PreparedIntegerTextArtifactBuild> {
+) -> Result<Option<PreparedIntegerTextArtifactBuild>, IntegerTextProviderError> {
     let mut after = None;
     loop {
-        let head = module
+        let Some(head) = module
             .functions
             .iter()
             .filter(|function| after.is_none_or(|entry| function.entry.0 > entry))
-            .min_by_key(|function| function.entry.0)?;
+            .min_by_key(|function| function.entry.0)
+        else {
+            return Ok(None);
+        };
         after = Some(head.entry.0);
-        if let Ok(prepared) =
-            PreparedIntegerTextArtifactBuild::prepare(module, head, bif_table, runtime.clone())
-        {
-            return Some(prepared);
+        match PreparedIntegerTextArtifactBuild::prepare(module, head, bif_table, runtime.clone()) {
+            Ok(prepared) => return Ok(Some(prepared)),
+            Err(IntegerTextProviderError::Unsupported) => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -3389,6 +3446,56 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn cold_unsupported_heads_stop_preparation_but_transient_refusals_retry() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fun_call_test", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original callable");
+        let entry = module
+            .resolve_function(&erly_symbols::Atom::known("call_local_fun"), 1)
+            .expect("unsupported multiply entry");
+        for _ in 0..7 {
+            assert!(!service.observe_cold_integer_entry(&callable, entry, 1));
+        }
+        assert!(service.observe_cold_integer_entry(&callable, entry, 1));
+        let request = service.request_module(&module, &bifs, declaration(plan.limits()));
+        assert!(matches!(
+            request,
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+        ));
+        service.observe_cold_request_result(&callable, entry, 1, &request);
+        for _ in 0..16 {
+            assert!(!service.observe_cold_integer_entry(&callable, entry, 1));
+        }
+        let transient = NativeTextRequest::Bypass(NativeTextTerminal::WorkerUnavailable);
+        service.observe_cold_request_result(&callable, entry, 1, &transient);
+        assert!(
+            !service.observe_cold_integer_entry(&callable, entry, 1),
+            "a delayed transient result cannot erase definite unsupported observation"
+        );
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let replacement = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("fresh exact generation");
+        for _ in 0..7 {
+            assert!(!service.observe_cold_integer_entry(&replacement, entry, 1));
+        }
+        assert!(service.observe_cold_integer_entry(&replacement, entry, 1));
+        // Unit-level typed transient outcome, independent of actual allocation pressure.
+        let transient = NativeTextRequest::Bypass(NativeTextTerminal::WorkerUnavailable);
+        service.observe_cold_request_result(&replacement, entry, 1, &transient);
+        assert!(service.observe_cold_integer_entry(&replacement, entry, 1));
+    }
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
@@ -3668,11 +3775,13 @@ mod tests {
         let service = NativeCodeService::new_with_limits(Arc::clone(&plan), plan.limits());
         let module = lowered_fixture_module("fib", &bif_table);
         let expected_key = canonical_integer_build(&module, &bif_table, plan.runtime())
+            .expect("canonical preparation remains defined")
             .expect("real raw fixture admits selected canonical entry")
             .key()
             .digest();
 
         let diagnostic = canonical_integer_build(&module, &bif_table, plan.runtime())
+            .expect("canonical preparation remains defined")
             .expect("canonical selected region prepares")
             .emit(usize::try_from(declaration(limits).object_bytes().get()).expect("object limit"))
             .expect("canonical selected object emits");

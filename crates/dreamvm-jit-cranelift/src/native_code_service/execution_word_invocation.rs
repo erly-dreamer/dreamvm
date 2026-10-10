@@ -90,14 +90,12 @@ impl NativeLocalCallEntryProbe for Executor {
             .limits()
             .artifact()
             .prebuild_declaration();
-        match service.request_module(callable.module().module(), bifs, declaration) {
-            NativeTextRequest::Owned => service.integer_entry_ready(callable, entry_ip, arity),
-            NativeTextRequest::Pending(waiter) => {
-                drop(waiter);
-                false
-            }
-            NativeTextRequest::Bypass(_) => false,
-        }
+        let request = service.request_module(callable.module().module(), bifs, declaration);
+        let ready = matches!(&request, NativeTextRequest::Owned)
+            && service.integer_entry_ready(callable, entry_ip, arity);
+        service.observe_cold_request_result(callable, entry_ip, arity, &request);
+        drop(request);
+        ready
     }
 }
 impl SelectedNativeExecutor for Executor {

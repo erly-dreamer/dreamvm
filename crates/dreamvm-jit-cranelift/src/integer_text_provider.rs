@@ -8,6 +8,8 @@ use dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum IntegerTextProviderError {
+    #[error("integer body has no supported recursion shape")]
+    Unsupported,
     #[error("integer body admission refused the source region")]
     Lowering,
     #[error("actual integer statepoint sealing refused")]
@@ -51,9 +53,16 @@ impl PreparedIntegerTextArtifactBuild {
         bif_table: &BifTable,
         mut runtime: RuntimeIdentity,
     ) -> Result<Self, IntegerTextProviderError> {
+        use crate::execution_word_lowering::RecursiveCallPublicationError as LoweringError;
         use IntegerTextProviderError as Error;
         let draft = lower_execution_word_integer_body(module, head, bif_table, CallConv::SystemV)
-            .map_err(|_| Error::Lowering)?;
+            .map_err(|error| match error {
+            LoweringError::NotRecursion | LoweringError::UnsupportedIntegerBody => {
+                Error::Unsupported
+            }
+            LoweringError::Storage => Error::Allocation,
+            _ => Error::Lowering,
+        })?;
         let (body, statepoints) = draft
             .into_context_and_statepoints()
             .map_err(|_| Error::Statepoints)?;

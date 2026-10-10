@@ -1887,7 +1887,13 @@ exact callable generation weakly
 and records source, head, arity and a count saturated at eight. Ready sealed
 entries bypass this policy. Expired observations are pruned; directory
 capacity or storage refusal leaves execution in bytecode. These rows grant
-no eligibility, binding or invocation authority and cache no negative result.
+no eligibility, binding or invocation authority. A completed exhaustive
+structural refusal, or an owned sealed artifact without this exact head,
+records interpreter-only preparation policy for the observed generation.
+Pending observations poll original source ownership without reserving another
+waiter; a vanished failed build retries. Transient preparation, worker and
+resource refusals remain retryable. Canonical preparation skips only the
+provider's definite unsupported result and propagates all other refusals.
 Their actual boxed payload is charged to the existing native control metadata
 gate and dropped before release. Unsupported arities are refused before
 observation or compiler work.
