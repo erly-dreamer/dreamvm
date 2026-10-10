@@ -97,7 +97,7 @@ separate these costs sufficiently to conclude that the representation meets
 the performance objective.
 
 Native recovery has a distinct coverage problem. The selected default candidate
-executes bounded integer recursion. The scalar-leaf extension nominates a
+executes bounded integer recursion. The earlier scalar-leaf extension nominates a
 callee only after the ordinary interpreter external-call transition, leaving
 the external caller interpreted. It does not restore the previous generated
 external caller or heap-BIF coverage. A fast scalar body can still pay repeated
@@ -105,6 +105,12 @@ interpreter, holder and native entry costs at each boundary. Coverage recovery
 must therefore address complete execution regions and their original root,
 debit, exception and return boundaries, rather than assume leaf nomination
 restores a workload.
+
+The current external-caller candidate retains generated control across real
+canonical external dispatch and normal Return. Its real incoming-call,
+overflow, throwing-generation, trace-interrupt, yield and purge checks pass.
+This restores bounded acyclic caller coverage; it does not establish coverage
+for the maintained recursive external-call workload or a measured CPU win.
 
 The next design decisions require complete live producer-to-consumer traces
 for these large gaps, matched against the existing caller profiles and frozen
@@ -125,6 +131,12 @@ conversions and plans. This cost is introduced by the facade and consumer,
 not required by the tagged word or receiver heap ownership. Its CPU share
 still needs qualification before attributing the wider application gap to it.
 
+The current arithmetic correction keeps fitting checked small addition,
+subtraction and multiplication in the original immediate terminal. Overflow
+and other number classes retain the existing projection and result-build path.
+Its boundary checks establish the removed conversions and plans, but workload
+measurements must establish their effect on the remaining gaps.
+
 The bounded direct-copy candidate instead changes a selected messaging cost:
 same-owner delivery copies the original lexical graph directly into the
 receiver tail, retaining ordered arrival admission and receiver-owned roots.
@@ -135,6 +147,13 @@ copying stage cannot be assumed to recover the full messaging gap. A fresh
 caller profile must distinguish remaining admission and root work from actual
 graph work. Neither this boundary nor broader native caller coverage is
 accepted on source structure alone.
+
+The complete direct-copy route now uses one stopped-peer loan for original
+Inbox preadmission, graph staging, guarded commit and miss cancellation. Wake
+qualification follows restoration. It removes a duplicate withdrawal and
+restoration introduced by the first implementation, while retaining the exact
+seat, root, arrival and containment contracts. The real send, receive,
+mailbox-cap and collection checks pass. Its total CPU cost remains unmeasured.
 
 ## Historical baseline
 
