@@ -245,6 +245,12 @@ fn prove_initialization(
             if edge.source != source {
                 continue;
             }
+            // The term clause product stops before this original tail call.
+            // Its argument uses are checked against the incoming state by the
+            // plan, but no callee or return initialization is inferred here.
+            if term_control && matches!(opcode, Instruction::CallOnly { .. }) {
+                continue;
+            }
             let Some(target) = edge.target else {
                 continue;
             };
