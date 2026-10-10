@@ -6399,7 +6399,10 @@ promotion and prepares only that point again from current inventoried words;
 it does not repeat semantic comparison or reduction charges.
 
 Scoped term-control pending outcomes rejoin the original run-slice error
-handoff and Task materialization consumers. The exact same-slot receipt stays
+handoff and Task materialization consumers. A generated pending request enters
+the original per-iteration settlement match without another Dispatcher call;
+it does not skip directly to the final slot error match. The exact same-slot
+receipt stays
 live until that handoff, and runtime control retirement still follows owner
 restoration. A paid native Return carries only its original source and owner;
 Task validates it and arms the existing ordinary return continuation. X0 and

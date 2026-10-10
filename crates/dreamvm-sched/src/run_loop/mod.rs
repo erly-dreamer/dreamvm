@@ -6859,7 +6859,10 @@ impl Scheduler {
                                 Some(operand_materialization_elapsed),
                             );
                         }
-                        if matches!(
+                        // A generated escape is the original dispatch outcome.
+                        // Feed it through the same request settlement below instead
+                        // of bypassing Task materialization at the slot terminal.
+                        let native_pending = if matches!(
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::Pending(_))
                         ) {
@@ -6868,14 +6871,10 @@ impl Scheduler {
                             else {
                                 unreachable!("matched original native pending request");
                             };
-                            break (
-                                Err(error),
-                                slot.take_default_message_wakes(),
-                                slot.take_default_signal_wakes(),
-                                std::mem::take(slot.deleted_modules_scratch),
-                                Some(operand_materialization_elapsed),
-                            );
-                        }
+                            Some(error)
+                        } else {
+                            None
+                        };
                         let pre_iteration_fcalls = task.interp.fcalls;
                         let mut fitting_send_containment = None;
                         let (
@@ -6884,7 +6883,15 @@ impl Scheduler {
                             iteration_signal_wakeups,
                             iteration_deleted_modules,
                             iteration_elapsed,
-                        ) = {
+                        ) = if let Some(error) = native_pending {
+                            (
+                                Err(error),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                None,
+                            )
+                        } else {
                             // Snapshot the read-mostly slot context handles. The cache refreshes
                             // only when a generation changed; unchanged compute slots avoid the
                             // module/init-args read locks entirely.
