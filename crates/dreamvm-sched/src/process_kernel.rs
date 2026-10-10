@@ -9197,7 +9197,7 @@ pub(crate) enum SelectedDistSpawnReplyPublication {
 #[cfg(feature = "beam")]
 struct InstalledRunningResidentInboxPublication<'roots> {
     postcommit: SchedulerResidentInboxPostcommitPublication,
-    retained_zero_roots: crate::root_inventory::RetainedZeroRoots<'roots>,
+    retained_zero_roots: Option<crate::root_inventory::RetainedZeroRoots<'roots>>,
     system_task_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 }
 
@@ -9259,7 +9259,8 @@ fn retire_obsolete_system_task_failure(
 ///
 /// The prepared variant owns all message, recipe, and identity-specific
 /// validation. Holder code supplies only its complete inventory. The heap
-/// install retains every root proof through its last fallible step; the
+/// moving install retains every admitted root proof through its last fallible
+/// step. A nonmoving fit preserves prior coordinates without admission. The
 /// withdrawn resident then binds and publishes the infallible postcommit
 /// carrier after those borrows are released.
 #[cfg(feature = "beam")]
@@ -9357,8 +9358,6 @@ where
         Ok(postcommit) => postcommit,
         Err(failure) => return Err((failure, system_task_failure)),
     };
-    let retained_zero_roots = retained_zero_roots
-        .expect("a resident inbox install admitted its complete destination inventory");
     Ok(InstalledRunningResidentInboxPublication {
         postcommit,
         retained_zero_roots,
