@@ -393,3 +393,9 @@ poll obligations. Its tuple/map consumption encoding is separate from the
 integer packet domain; it does not broaden the integer product. Unsupported
 semantic effects or instruction subsites still refuse. The digest grants no
 generation, helper, or invocation authority.
+
+The clause plan admits exact equality guards and register swaps using the
+original initialization proof. An actual local tail call is a terminal
+before-instruction escape, with no executed call debit or invented callee
+continuation. Its source commitment still retains the original call effects.
+Frames and backward control edges remain refused.

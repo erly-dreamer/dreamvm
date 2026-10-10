@@ -132,7 +132,8 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         // mutation. The plan names operations, never supplies alternate operands.
         if !matches!(
             (operation, instruction),
-            (Operation::Move, Instruction::Move { .. })
+            (Operation::Swap, Instruction::Swap { .. })
+                | (Operation::Move, Instruction::Move { .. })
                 | (Operation::MapTest, Instruction::IsMap { .. })
                 | (
                     Operation::TupleTest,
@@ -174,6 +175,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         let mut unrepresented_guard_failure = false;
         let result: Result<(), InterpError> = (|| {
             match instruction {
+                Instruction::Swap { a, b } => {
+                    self.process.swap_resident_register_words(*a, *b)?;
+                    self.process.ip += 1;
+                }
                 Instruction::Move { src, dst } => {
                     let prepared = self.process.prepare_operand(
                         src,
@@ -425,7 +430,14 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         if site.opcode_debit != opcode_debit
             || site.poll_before_operation != poll_before_operation
-            || opcode_debit != P::CostModel::cost(instruction)
+            || (if matches!(
+                site.flow,
+                dreamvm_native_statepoint::TermControlFlow::BeforeInstructionEscape
+            ) {
+                opcode_debit != 0 || !matches!(instruction, Instruction::CallOnly { .. })
+            } else {
+                opcode_debit != P::CostModel::cost(instruction)
+            })
             || site.source.offset.index() != self.original.process.ip
             || site.source.function != state.source.function
             || state.generation != self.original.request.generation
@@ -912,6 +924,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             || !matches!(
                 site.flow,
                 dreamvm_native_statepoint::TermControlFlow::Operation { .. }
+                    | dreamvm_native_statepoint::TermControlFlow::BeforeInstructionEscape
             )
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
@@ -919,6 +932,48 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         let result = if let Some(stop) = self.advance_original_direct_sources(ordinal)? {
             stop
         } else {
+            if matches!(
+                site.flow,
+                dreamvm_native_statepoint::TermControlFlow::BeforeInstructionEscape
+            ) {
+                self.loan
+                    .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
+                let process = &mut *self.loan.original.process;
+                let state = process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                if state.paid.is_some() {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                state.source = site.source;
+                state.resume = site.source.offset.index() as u64 + 1;
+                // This is the unpaid original call, not a completed helper.
+                state.paid = None;
+                let stop = if P::ALLOW_PREEMPTION
+                    && (P::YieldStrategy::should_yield(process.fcalls)
+                        || self.steps >= SLOT_STEP_CAP
+                        || dreamvm_gc::young_alloc_pressure())
+                {
+                    NativeTermControlResult::BudgetBeforeInstruction
+                } else if self.epoch.load(std::sync::atomic::Ordering::Acquire) != state.observed {
+                    NativeTermControlResult::EpochBeforeInstruction
+                } else {
+                    NativeTermControlResult::BeforeInstructionDeopt
+                };
+                let step = match stop {
+                    NativeTermControlResult::BudgetBeforeInstruction => {
+                        NativeTermControlStep::Yield
+                    }
+                    NativeTermControlResult::EpochBeforeInstruction => {
+                        NativeTermControlStep::Interrupt
+                    }
+                    _ => NativeTermControlStep::BeforeInstructionDeopt,
+                };
+                self.escape.output = Some(stop);
+                return Ok(step);
+            }
             self.steps = self.steps.saturating_add(1);
             self.loan.consume_site(
                 ordinal,

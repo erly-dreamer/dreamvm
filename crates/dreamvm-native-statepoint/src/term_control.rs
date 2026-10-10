@@ -16,6 +16,10 @@ use crate::integer_recursion_initialization::prove_term_control_initialization;
 pub enum TermControlOperation {
     /// Canonical register/literal move, with original alias ordering.
     Move,
+    /// Original exact equality or inequality guard.
+    ExactEqualityGuard,
+    /// Original register swap with canonical alias ordering.
+    Swap,
     /// Map-family predicate under the original source loan.
     MapTest,
     /// Tuple family, arity or tagged-tuple predicate.
@@ -37,6 +41,8 @@ pub enum TermControlOperation {
 /// Source CFG control, with no runtime term or generation capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TermControlFlow {
+    /// Seat the actual tail-call source without paying or executing its call.
+    BeforeInstructionEscape,
     /// A zero-cost source instruction chooses its exact successor directly.
     Direct(u32),
     /// Scoped operation completion chooses success or its original fail edge.
@@ -153,7 +159,8 @@ pub enum TermControlRejection {
 }
 
 /// Bind actual tuple/map source and produce the plan used by its emitter.
-/// Calls, frames, handlers and backward control edges refuse in this first cut.
+/// Tail calls escape before their original debit. Frames, handlers and backward
+/// control edges refuse in this cut.
 ///
 /// # Errors
 /// Returns typed source, unsupported, initialization or storage refusal.
@@ -208,6 +215,11 @@ pub fn prepare_term_control_plan(
             | Instruction::DebugLine { .. }
             | Instruction::FuncInfo { .. }
             | Instruction::Jump { .. } => None,
+            Instruction::CallOnly { .. } => None,
+            Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
+                Some(TermControlOperation::ExactEqualityGuard)
+            }
+            Instruction::Swap { .. } => Some(TermControlOperation::Swap),
             Instruction::Move { .. } => Some(TermControlOperation::Move),
             Instruction::IsMap { .. } => Some(TermControlOperation::MapTest),
             Instruction::IsTuple { .. }
@@ -226,6 +238,9 @@ pub fn prepare_term_control_plan(
         let mut success = None;
         let mut failure = None;
         for action in node.actions() {
+            if matches!(instruction, Instruction::CallOnly { .. }) {
+                continue;
+            }
             if action.source.subsite() != InstructionSubsite::Instruction {
                 return Err(TermControlRejection::Semantic);
             }
@@ -270,16 +285,20 @@ pub fn prepare_term_control_plan(
             }
             target => target.map(target_ordinal).transpose()?,
         };
-        let flow = match operation {
-            None => TermControlFlow::Direct(success.ok_or(TermControlRejection::Semantic)?),
-            Some(operation) => {
-                if success.is_none() && operation != TermControlOperation::Return {
-                    return Err(TermControlRejection::Semantic);
-                }
-                TermControlFlow::Operation {
-                    operation,
-                    success,
-                    failure,
+        let flow = if matches!(instruction, Instruction::CallOnly { .. }) {
+            TermControlFlow::BeforeInstructionEscape
+        } else {
+            match operation {
+                None => TermControlFlow::Direct(success.ok_or(TermControlRejection::Semantic)?),
+                Some(operation) => {
+                    if success.is_none() && operation != TermControlOperation::Return {
+                        return Err(TermControlRejection::Semantic);
+                    }
+                    TermControlFlow::Operation {
+                        operation,
+                        success,
+                        failure,
+                    }
                 }
             }
         };
@@ -287,7 +306,8 @@ pub fn prepare_term_control_plan(
             source: node.source,
             flow,
             opcode_debit: u32::from(operation == Some(TermControlOperation::Return)),
-            poll_before_operation: operation.is_some(),
+            poll_before_operation: operation.is_some()
+                || matches!(instruction, Instruction::CallOnly { .. }),
         });
     }
     let entry_ip = *module
@@ -378,6 +398,9 @@ pub fn prepare_term_control_plan(
         digest.update(site.opcode_debit.to_le_bytes());
         digest.update(u32::from(site.poll_before_operation).to_le_bytes());
         match site.flow {
+            TermControlFlow::BeforeInstructionEscape => {
+                digest.update(12u32.to_le_bytes());
+            }
             TermControlFlow::Direct(target) => {
                 digest.update(0u32.to_le_bytes());
                 digest.update(target.to_le_bytes());
@@ -397,6 +420,8 @@ pub fn prepare_term_control_plan(
                     TermControlOperation::TupleConstruction => 7,
                     TermControlOperation::HeapCheck => 8,
                     TermControlOperation::Return => 9,
+                    TermControlOperation::ExactEqualityGuard => 10,
+                    TermControlOperation::Swap => 11,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

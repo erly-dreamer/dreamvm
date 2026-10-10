@@ -3140,3 +3140,10 @@ or allocates normal output. Generated terminal exit transfers both once;
 the adapter must take this escrow on every exit before its lender ends.
 The closed helper stops at its first caught panic. No arbitrary payload
 destructor or unwind crosses its C ABI boundary.
+
+Scoped term tail-call escapes normalize original zero-cost source markers
+before seating the actual call coordinate. They leave the call unpaid for
+ordinary dispatch, which retains trace, intercept and callee admission.
+Register swaps reuse the canonical resident register writer. Exact compound
+guards require the original mutable lexical workspace and read allowance;
+the shared semantic consumer remains the required join before activation.
