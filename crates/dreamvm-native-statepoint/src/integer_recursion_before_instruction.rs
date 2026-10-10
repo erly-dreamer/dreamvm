@@ -904,7 +904,8 @@ impl OwnedIntegerRecursionParentRecords<'_, '_> {
         (0..self.active as usize).map(|row| row * 2)
     }
     /// Exact retained semantic actions for active parent records in stack order.
-    pub fn actions(&self) -> impl Iterator<Item = &dreamvm_ir::ExecutionAction> {
+    /// The iterator reports the active count without allocating an action copy.
+    pub fn actions(&self) -> impl ExactSizeIterator<Item = &dreamvm_ir::ExecutionAction> {
         self.words
             .chunks_exact(2)
             .take(self.active as usize)

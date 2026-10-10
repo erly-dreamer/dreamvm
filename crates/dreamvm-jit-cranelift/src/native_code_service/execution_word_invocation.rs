@@ -1,0 +1,383 @@
+//! Private selected entry under the original scheduler lease and typed loan.
+use super::*;
+use crate::execution_word_lowering::entry_adapter::IntegerEntryInputs;
+use dreamvm_interp::{
+    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryRequest,
+    NativeLocalCallLoan,
+};
+use dreamvm_sched::{
+    SelectedNativeContinuation, SelectedNativeExecutor, SelectedNativeOutcome,
+    SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeServiceBackendFactory,
+    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
+};
+use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
+
+/// Construct a fresh lifecycle owner and its weak selected executor per VM.
+#[doc(hidden)]
+pub fn selected_native_code_service_factory() -> SelectedNativeServiceFactory {
+    SelectedNativeServiceFactory::new(SelectedFactory)
+}
+struct SelectedFactory;
+struct LifecycleFactory(Arc<Mutex<Option<Weak<NativeCodeService>>>>);
+struct Lifecycle(Arc<NativeCodeService>);
+impl NativeCodeServiceLifecycle for Lifecycle {
+    fn begin_close(&self) {
+        self.0.close();
+    }
+}
+impl NativeCodeServiceBackendFactory for LifecycleFactory {
+    fn build(
+        &self,
+        plan: Arc<VmNativeTextPlan>,
+        witness: NativeCodeBackendWitness,
+    ) -> Box<dyn NativeCodeServiceLifecycle> {
+        let service = Arc::new(NativeCodeService::new(plan, witness));
+        assert!(
+            lock(&self.0).replace(Arc::downgrade(&service)).is_none(),
+            "one fresh construction"
+        );
+        Box::new(Lifecycle(service))
+    }
+}
+impl SelectedNativeServiceBackendFactory for SelectedFactory {
+    fn build(&self, plan: VmNativeTextPlan) -> SelectedNativeServiceConstruction {
+        let handoff = Arc::new(Mutex::new(None));
+        let owner =
+            NativeCodeServiceFactory::new(LifecycleFactory(Arc::clone(&handoff))).build(plan);
+        let service = lock(&handoff)
+            .take()
+            .expect("original lifecycle issues its weak provider");
+        SelectedNativeServiceConstruction::new(owner, Arc::new(Executor { service }))
+    }
+}
+struct Executor {
+    service: Weak<NativeCodeService>,
+}
+impl SelectedNativeExecutor for Executor {
+    fn enter<'store>(
+        &self,
+        mut lease: SelectedNativeRunLease<'store>,
+        request: NativeLocalCallEntryRequest,
+    ) -> SelectedNativeRunResult<'store> {
+        let Some(service) = self.service.upgrade() else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        };
+        let binding = lease.with_native_binding(|server, bifs| {
+            // An owned artifact has already completed preparation. Do not
+            // rebuild its compiler Context on an ordinary native entry hit.
+            if let Ok(binding) = service.bind_callable(server, request.callable()) {
+                return Some(binding);
+            }
+            let declaration = service
+                .inner
+                .plan
+                .limits()
+                .artifact()
+                .prebuild_declaration();
+            match service.request_module(
+                request.callable().module().module(),
+                Arc::clone(bifs),
+                declaration,
+            ) {
+                NativeTextRequest::Owned => service.bind_callable(server, request.callable()).ok(),
+                NativeTextRequest::Pending(waiter) => {
+                    drop(waiter);
+                    None
+                }
+                NativeTextRequest::Bypass(_) => None,
+            }
+        });
+        drop(service);
+        let Some(binding) = binding else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        };
+        let Some(scratch) = Scratch::new(&binding) else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        };
+        run(
+            lease,
+            Continuation {
+                request,
+                binding,
+                scratch,
+            },
+        )
+    }
+}
+struct Continuation {
+    request: NativeLocalCallEntryRequest,
+    binding: CodeBindingLease,
+    scratch: Scratch,
+}
+impl SelectedNativeContinuation for Continuation {
+    fn resume<'store>(
+        self: Box<Self>,
+        lease: SelectedNativeRunLease<'store>,
+    ) -> SelectedNativeRunResult<'store> {
+        run(lease, *self)
+    }
+}
+fn run<'store>(
+    mut lease: SelectedNativeRunLease<'store>,
+    mut continuation: Continuation,
+) -> SelectedNativeRunResult<'store> {
+    let result = lease.with_native_local_call_entry(&continuation.request, |mut loan| {
+        execute(
+            &continuation.binding,
+            &continuation.request,
+            &mut continuation.scratch,
+            &mut loan,
+        )
+    });
+    let outcome = match result {
+        Ok(Ok(true)) => SelectedNativeOutcome::Yield(Box::new(continuation)),
+        Ok(Ok(false)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
+        Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure,
+    };
+    SelectedNativeRunResult::new(lease, outcome)
+}
+struct Scratch {
+    x: [u64; 2],
+    y: [u64; 1],
+    parents: Vec<u64>,
+    typed_parents: Vec<NativeIntegerParent>,
+    metadata: [u64; 4],
+}
+impl Scratch {
+    fn new(binding: &CodeBindingLease) -> Option<Self> {
+        let packet = binding.binding.artifact.as_ref()?.statepoints.as_ref()?;
+        // This initial admission is a bounded capacity, not a claimed peak or
+        // a semantic recursion limit. A full bank deopts before its next push.
+        let capacity = usize::try_from(packet.maximum_parent_records())
+            .ok()?
+            .min(256);
+        let mut parents = Vec::new();
+        parents.try_reserve_exact(capacity.checked_mul(2)?).ok()?;
+        parents.resize(capacity * 2, 0);
+        let mut typed_parents = Vec::new();
+        typed_parents.try_reserve_exact(capacity).ok()?;
+        Some(Self {
+            x: [0; 2],
+            y: [0; 1],
+            parents,
+            typed_parents,
+            metadata: [0; 4],
+        })
+    }
+}
+fn encode(slot: NativeIntegerSlot) -> Result<u64, ()> {
+    let proof = execution_word_proof();
+    let word = match slot {
+        NativeIntegerSlot::Small(value) => proof.small(value).map_err(|_| ())?,
+        NativeIntegerSlot::Nil => proof.nil(),
+        NativeIntegerSlot::NonValue => proof.non_value(),
+    };
+    Ok(proof.execution_bits(word))
+}
+fn decode(bits: u64) -> Result<NativeIntegerSlot, ()> {
+    match execution_word_proof().classify_raw(bits).map_err(|_| ())? {
+        DecodedExecutionWord::Small(value) => Ok(NativeIntegerSlot::Small(value)),
+        DecodedExecutionWord::Nil => Ok(NativeIntegerSlot::Nil),
+        DecodedExecutionWord::NonValue => Ok(NativeIntegerSlot::NonValue),
+        DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::Direct(_)
+        | DecodedExecutionWord::External(_) => Err(()),
+    }
+}
+fn execute(
+    binding: &CodeBindingLease,
+    request: &NativeLocalCallEntryRequest,
+    scratch: &mut Scratch,
+    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+) -> Result<bool, ()> {
+    if !binding.matches_activation(loan.callable()) {
+        return Ok(false);
+    }
+    let artifact = binding.binding.artifact.as_ref().ok_or(())?;
+    let packet = artifact.statepoints.as_ref().ok_or(())?;
+    let module = request.callable().module().module();
+    let Some(head) = module.functions.iter().find(|function| {
+        module.label_offsets.get(&function.entry) == Some(&request.entry_ip())
+            && function.arity == request.arity()
+    }) else {
+        return Ok(false);
+    };
+    let identity = dreamvm_native_code::NativeFunctionIdentity::new(
+        head.entry.0,
+        dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
+    );
+    let Some(entry) = artifact
+        .text
+        .as_ref()
+        .ok_or(())?
+        .integer_entry_bytes(identity)
+    else {
+        return Ok(false);
+    };
+    let initial = match loan.frame() {
+        Ok(frame) => frame,
+        Err(_) => return Ok(false),
+    };
+    if initial.resume == 0
+        && (initial.source.offset.index() != request.entry_ip()
+            || initial.source.function.entry != head.entry
+            || initial
+                .x
+                .iter()
+                .take(request.arity() as usize)
+                .any(|slot| !matches!(slot, NativeIntegerSlot::Small(_))))
+    {
+        return Ok(false);
+    }
+    let capacity = scratch.parents.len() / 2;
+    if initial.parent_count > capacity || loan.prepare_parent_capacity(capacity).is_err() {
+        return Ok(false);
+    }
+    scratch.x = [encode(initial.x[0])?, encode(initial.x[1])?];
+    scratch.y = [encode(initial.y[0])?];
+    scratch.typed_parents.clear();
+    for index in 0..initial.parent_count {
+        let parent = loan.parent(index).map_err(|_| ())?;
+        scratch.parents[index * 2] = encode(parent.y0)?;
+        scratch.parents[index * 2 + 1] = parent.return_coordinate;
+        scratch.typed_parents.push(parent);
+    }
+    packet
+        .verify_parent_records(
+            &scratch.parents,
+            initial.parent_count as u32,
+            capacity as u32,
+        )
+        .map_err(|_| ())?;
+    if initial.resume != 0 {
+        let site = packet
+            .verify_current_frame(initial.source, 2, 1)
+            .map_err(|_| ())?;
+        if initial.resume != initial.source.offset.index() as u64 + 1
+            || initial.frame_words != site.frame_words()
+        {
+            return Err(());
+        }
+    }
+    let original_x = scratch.x;
+    let original_y = scratch.y;
+    scratch.metadata = [
+        i64::from(initial.reductions) as u64,
+        initial.observed_epoch,
+        initial.resume,
+        initial.parent_count as u64,
+    ];
+    let original_metadata = scratch.metadata;
+    let status = {
+        let mut inputs = IntegerEntryInputs::new(
+            loan.code_epoch(),
+            &mut scratch.x,
+            &mut scratch.y,
+            &mut scratch.parents,
+            &mut scratch.metadata,
+            initial.reductions,
+            initial.observed_epoch,
+            initial.resume,
+            initial.parent_count,
+        )
+        .ok_or(())?;
+        let (runtime, code, frame) = inputs.contexts();
+        // SAFETY: the sole loader sealed this exact nonempty role7 definition
+        // and its closed local SystemV body. The exact generation binding and
+        // original resident loan remain live. Actual adapter types borrow all
+        // bounded banks and the original AtomicU64 for this synchronous call.
+        // No generated pointer is retained or decoded as term ownership.
+        unsafe {
+            let entry: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u32 =
+                core::mem::transmute(entry.as_ptr());
+            entry(runtime, code, frame)
+        }
+    };
+    if status == 4 {
+        let unchanged_parents = scratch
+            .typed_parents
+            .iter()
+            .enumerate()
+            .all(|(index, parent)| {
+                encode(parent.y0).ok() == Some(scratch.parents[index * 2])
+                    && parent.return_coordinate == scratch.parents[index * 2 + 1]
+            });
+        return if scratch.x == original_x
+            && scratch.y == original_y
+            && scratch.metadata == original_metadata
+            && unchanged_parents
+        {
+            Ok(false)
+        } else {
+            Err(())
+        };
+    }
+    let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
+    if reductions > initial.reductions || scratch.metadata[1] != initial.observed_epoch {
+        return Err(());
+    }
+    let active = u32::try_from(scratch.metadata[3]).map_err(|_| ())?;
+    let verified = packet
+        .verify_parent_records(&scratch.parents, active, capacity as u32)
+        .map_err(|_| ())?;
+    if status == 0 {
+        if active != 0 {
+            return Err(());
+        }
+        let returned = packet
+            .execution()
+            .iter()
+            .flat_map(|ir| ir.instructions())
+            .find(|node| node.source.offset.index() as u64 + 1 == scratch.metadata[2])
+            .ok_or(())?;
+        if !matches!(
+            module.instructions.get(returned.source.offset.index()),
+            Some(dreamvm_ir::Instruction::Return)
+        ) {
+            return Err(());
+        }
+        loan.publish_return(decode(scratch.x[0])?, reductions)
+            .map_err(|_| ())?;
+        return Ok(false);
+    }
+    if !matches!(status, 1..=3) {
+        return Err(());
+    }
+    let source_selector = scratch.metadata[2];
+    let site = packet
+        .sites()
+        .iter()
+        .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
+        .ok_or(())?;
+    packet
+        .verify_current_frame(site.source(), 2, 1)
+        .map_err(|_| ())?;
+    scratch.typed_parents.clear();
+    for record in scratch.parents.chunks_exact(2).take(active as usize) {
+        scratch.typed_parents.push(NativeIntegerParent {
+            y0: decode(record[0])?,
+            return_coordinate: record[1],
+        });
+    }
+    let frame = NativeIntegerFrame {
+        x: [decode(scratch.x[0])?, decode(scratch.x[1])?],
+        y: [decode(scratch.y[0])?],
+        frame_words: site.frame_words(),
+        parent_count: active as usize,
+        source: site.source(),
+        resume: source_selector,
+        reductions,
+        observed_epoch: scratch.metadata[1],
+    };
+    loan.publish_before_instruction(
+        frame,
+        &scratch.typed_parents,
+        verified.actions(),
+        site.debit(),
+        site,
+    )
+    .map_err(|_| ())?;
+    // Interrupt deopts to ordinary bytecode, which processes changed code/trace
+    // policy. Only an unchanged-epoch reduction yield retains native control.
+    Ok(status == 1)
+}

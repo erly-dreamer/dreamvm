@@ -5,6 +5,11 @@
 //! constructs it once per VM behind `dreamvm-native-code`'s opaque owner, but
 //! no scheduler or legacy JIT hook can submit work to it yet.
 
+#[cfg(feature = "execution-word-jit")]
+mod execution_word_invocation;
+#[cfg(feature = "execution-word-jit")]
+pub use execution_word_invocation::selected_native_code_service_factory;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::mem::size_of;
@@ -1462,7 +1467,7 @@ impl NativeCodeService {
     #[allow(dead_code)]
     fn request_module(
         &self,
-        module: Arc<DreamModule>,
+        module: &DreamModule,
         bif_table: Arc<BifTable>,
         declaration: VmNativeTextPrebuildDeclaration,
     ) -> NativeTextRequest {
@@ -2397,11 +2402,8 @@ mod tests {
             .provider
             .upgrade()
             .expect("sole owner keeps provider live");
-        let waiter = pending(service.request_module(
-            Arc::clone(&module),
-            Arc::clone(&bifs),
-            declaration(plan.limits()),
-        ));
+        let waiter =
+            pending(service.request_module(&module, Arc::clone(&bifs), declaration(plan.limits())));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
         publish_real_binding_module(&mut harness, Arc::clone(&module));
@@ -2545,11 +2547,8 @@ mod tests {
         drop(loaded);
         drop(diagnostic.statepoints);
 
-        let waiter = pending(service.request_module(
-            Arc::clone(&module),
-            Arc::clone(&bif_table),
-            declaration(limits),
-        ));
+        let waiter =
+            pending(service.request_module(&module, Arc::clone(&bif_table), declaration(limits)));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
 
         let owned = service.snapshot();
@@ -2754,7 +2753,7 @@ mod tests {
         let limits = limits(1, 1);
         let service = NativeCodeService::new_with_limits(plan(), limits);
         let request = service.request_module(
-            empty_module(BeamSourceIdentity::Synthetic),
+            &empty_module(BeamSourceIdentity::Synthetic),
             bif_table,
             declaration(limits),
         );
@@ -2786,7 +2785,7 @@ mod tests {
         let limits = plan.limits();
         let service = NativeCodeService::new_with_limits(plan, limits);
         let request = service.request_module(
-            empty_module(BeamSourceIdentity::RawBeam(source(15))),
+            &empty_module(BeamSourceIdentity::RawBeam(source(15))),
             bif_table,
             declaration(limits),
         );

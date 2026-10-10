@@ -267,3 +267,70 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     }
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
+
+// Construct the same physical prefixes used by emission. All pointed-to
+// storage is borrowed for one synchronous call and cannot escape the loan.
+#[cfg(feature = "execution-word-jit")]
+pub(crate) struct IntegerEntryInputs<'borrow> {
+    runtime: RuntimePrefix,
+    code: CodePrefix,
+    frame: FramePrefix,
+    _borrow: core::marker::PhantomData<&'borrow mut [u64]>,
+}
+#[cfg(feature = "execution-word-jit")]
+impl<'borrow> IntegerEntryInputs<'borrow> {
+    pub(crate) fn new(
+        epoch: &'borrow AtomicU64,
+        x: &'borrow mut [u64; 2],
+        y: &'borrow mut [u64; 1],
+        parents: &'borrow mut [u64],
+        metadata: &'borrow mut [u64; 4],
+        reductions: i32,
+        observed: u64,
+        resume: u64,
+        parent_count: usize,
+    ) -> Option<Self> {
+        if parents.len() % 2 != 0
+            || parents.len() / 2 > (1 << 20)
+            || parent_count > parents.len() / 2
+        {
+            return None;
+        }
+        fn header<T>(kind: AbiKind) -> AbiHeader {
+            AbiHeader::new(
+                kind,
+                dreamvm_native_code::AbiVersion::new(2, 0),
+                dreamvm_native_code::AbiLayout::of::<T>(),
+            )
+        }
+        Some(Self {
+            runtime: RuntimePrefix {
+                header: header::<RuntimePrefix>(AbiKind::RUNTIME_CTX),
+                interrupt: epoch,
+            },
+            code: CodePrefix {
+                header: header::<CodePrefix>(AbiKind::CODE_CTX),
+            },
+            frame: FramePrefix {
+                header: header::<FramePrefix>(AbiKind::NATIVE_FRAME),
+                x: x.as_mut_ptr(),
+                y: y.as_mut_ptr(),
+                parents: parents.as_mut_ptr(),
+                parent_capacity: (parents.len() / 2) as u64,
+                metadata,
+                reductions: i64::from(reductions) as u64,
+                observed_interrupt: observed,
+                resume,
+                parent_count: parent_count as u64,
+            },
+            _borrow: core::marker::PhantomData,
+        })
+    }
+    pub(crate) fn contexts(&mut self) -> (*const u8, *const u8, *mut u8) {
+        (
+            core::ptr::from_ref(&self.runtime).cast(),
+            core::ptr::from_ref(&self.code).cast(),
+            core::ptr::from_mut(&mut self.frame).cast(),
+        )
+    }
+}

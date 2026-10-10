@@ -8,7 +8,9 @@
 //! The VM-local service builds the selected execution-word integer artifact
 //! and retains its reconstruction packet. Exact code-server generation bindings
 //! share that artifact without retaining idle callable activations. Runtime
-//! invocation is not enabled. The historical `LegacyOwningAbi12` tag remains
+//! invocation is available only through the direct default-off
+//! `execution-word-jit` feature and its original scheduler execution loan.
+//! Qualification is pending. The historical `LegacyOwningAbi12` tag remains
 //! recognizable for artifact inspection and typed stale-product rejection.
 //!
 //! Portable compound operands remain module-image coordinates. Object bytes
@@ -17,7 +19,10 @@
 //! invocation capability.
 
 // The default object-lowering build forbids unsafe code.
-#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(feature = "unsafe-jit", feature = "execution-word-jit")),
+    forbid(unsafe_code)
+)]
 
 mod artifact_material;
 #[cfg(feature = "code-lifetime-tournament")]
@@ -50,6 +55,9 @@ mod text_artifact_observation;
 
 #[doc(hidden)]
 pub use native_code_service::native_code_service_factory;
+#[cfg(feature = "execution-word-jit")]
+#[doc(hidden)]
+pub use native_code_service::selected_native_code_service_factory;
 
 /// Pointer-free access to the real text-artifact budget diagnostic.
 ///

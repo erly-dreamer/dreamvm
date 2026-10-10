@@ -1786,3 +1786,30 @@ same extraction and outside-lock retirement path. Requested owned payloads
 are charged; allocator rounding and opaque standard-library Arc control
 layout remain explicitly unavailable. This does not certify a compiler-wide
 transient allocation peak or authorize invocation.
+
+### Private resident execution bridge
+
+The direct `execution-word-jit` feature remains off by default. Its fresh
+per-VM factory constructs the original lifecycle owner and a weak executor
+paired with that same service. Owned artifact hits bind without rebuilding a
+compiler Context. Cold requests remain nonblocking and continue bytecode while
+the existing worker prepares the canonical eligible head.
+
+The private bridge consumes the scheduler's original run capsule and lends
+only the interpreter's typed small, nil and nonvalue slots. It keeps the exact
+request and service binding across reduction yields. Original interpreter
+stacks retain every current and parked-parent term and supply canonical roots.
+The bridge independently checks packet source, current extent, parent return
+actions and debit before typed publication. Completed returns must name a
+retained Return instruction and have no parked parents. Interrupt exits publish
+then continue bytecode to process changed code or trace policy. Malformed
+publication and changed refusal are protocol failures, never bytecode replay.
+
+The only generated call uses the exact sealed role-seven entry and the actual
+adapter prefix types. Its synchronous pointer loans end before publication.
+Scratch initially admits at most 256 parent records, bounded by the packet's
+hard maximum; capacity exhaustion deopts before pushing another parent. This
+is conservative admission, not a measured memory or performance claim. The
+selected semantic graph must become acyclic after deleting actual call/return
+poll nodes. Native activation and acceptance still require the ADR 0053 safety,
+BEAM and performance evidence.

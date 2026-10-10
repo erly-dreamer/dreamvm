@@ -632,6 +632,7 @@ pub(crate) fn lower_integer_body(
             return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
         }
     }
+    reject_unpolled_cycles(module, &executions, &sites)?;
     let entry_ip = *module
         .label_offsets
         .get(&head.entry)
@@ -1507,6 +1508,86 @@ fn poll(
         .brif(exhausted, yield_exit, &[], accepted, &[]);
     builder.switch_to_block(accepted);
     Ok(())
+}
+
+// Every cycle in the admitted semantic CFG must cross an actual generated
+// call/return poll. Removing those nodes must leave a DAG. This proof uses
+// qualified outcome targets, including branch forms with indirect label maps.
+fn reject_unpolled_cycles(
+    module: &DreamModule,
+    execution: &[CompilerExecutionIr],
+    sites: &BTreeMap<usize, Site>,
+) -> Result<(), RecursiveCallPublicationError> {
+    let mut vertices = Vec::new();
+    vertices
+        .try_reserve_exact(sites.len())
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    for &ip in sites.keys() {
+        if !matches!(
+            module.instructions[ip],
+            Instruction::Call { .. } | Instruction::CallOnly { .. } | Instruction::Return
+        ) {
+            vertices.push(ip);
+        }
+    }
+    let mut indegree = Vec::new();
+    indegree
+        .try_reserve_exact(vertices.len())
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    indegree.resize(vertices.len(), 0usize);
+    let mut edges = Vec::new();
+    for ir in execution {
+        for node in ir.instructions() {
+            let Ok(from) = vertices.binary_search(&node.source.offset.index()) else {
+                continue;
+            };
+            for action in node.actions() {
+                let Some(target) = action.target else {
+                    continue;
+                };
+                let Ok(to) = vertices.binary_search(&target.offset().index()) else {
+                    continue;
+                };
+                edges
+                    .try_reserve(1)
+                    .map_err(|_| RecursiveCallPublicationError::Storage)?;
+                edges.push((from, to));
+                indegree[to] = indegree[to]
+                    .checked_add(1)
+                    .ok_or(RecursiveCallPublicationError::ProofLimit)?;
+            }
+        }
+    }
+    let mut ready = Vec::new();
+    ready
+        .try_reserve_exact(vertices.len())
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    ready.extend(
+        indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(index, count)| (*count == 0).then_some(index)),
+    );
+    edges.sort_unstable();
+    let mut visited = 0;
+    while let Some(from) = ready.pop() {
+        visited += 1;
+        let first = edges.partition_point(|(source, _)| *source < from);
+        for &(_, to) in edges[first..]
+            .iter()
+            .take_while(|(source, _)| *source == from)
+        {
+            indegree[to] -= 1;
+            if indegree[to] == 0 {
+                ready.push(to);
+            }
+        }
+    }
+    if visited == vertices.len() {
+        Ok(())
+    } else {
+        Err(RecursiveCallPublicationError::UnsupportedIntegerBody)
+    }
 }
 
 fn charge(

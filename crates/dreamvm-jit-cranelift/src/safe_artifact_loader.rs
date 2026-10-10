@@ -1082,6 +1082,34 @@ pub(super) struct TextArtifact {
     final_owner: FinalOwnerTerminal,
 }
 
+#[cfg(feature = "execution-word-jit")]
+impl TextArtifact {
+    // Borrow the exact sealed selected entry extent. This is private backend
+    // text, not an invocation grant; the caller still needs its binding/loan.
+    pub(super) fn integer_entry_bytes(
+        &self,
+        identity: dreamvm_native_code::NativeFunctionIdentity,
+    ) -> Option<&[u8]> {
+        if self.descriptor.product()
+            != dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+            || identity.role() != dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry
+        {
+            return None;
+        }
+        let definition = self
+            .descriptor
+            .definitions()
+            .iter()
+            .find(|definition| definition.identity() == identity)?;
+        let start = usize::try_from(definition.text_offset()).ok()?;
+        let length = usize::try_from(definition.code_size()).ok()?;
+        if length == 0 {
+            return None;
+        }
+        self.text.bytes().get(start..start.checked_add(length)?)
+    }
+}
+
 impl fmt::Debug for TextArtifact {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
