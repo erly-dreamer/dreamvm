@@ -819,9 +819,11 @@ binary baseline remains valid because the append adds no off-heap lease or
 changes age. Capacity misses, standalone accounting without a baseline, and
 selected relocation fault probes retain the full moving transaction.
 
-HAMT point append carries the existing baseline only when its new Store
-contains no retained binary words. Unchanged Store binaries require the
-ordinary replacement accounting even when incoming origin roles are immediate.
+HAMT point append preserves the supplied old binary baseline and checked-adds
+the new young descriptor's exact Store census to its young charge. Sharing an
+immutable Store still retains its leases separately for each descriptor.
+Without a supplied baseline, binary-bearing Stores keep complete-root
+replacement accounting, even when incoming origin roles are immediate.
 
 Direct Tuple/Cons role canonicalization lazily opens the same invocation-local
 reader that subsequent rooted operand reads borrow. Each role still checks its
@@ -1157,3 +1159,10 @@ window, lease generation and inactive writer epoch. The destination receives
 a distinct context whose source edge uses the ordinary relocation resolver.
 Initial contexts, inline binaries and active writers keep their existing
 construction paths. No borrowed word or validation proof survives settlement.
+
+A fitting HAMT point with a supplied physical binary baseline can append a
+binary-bearing immutable Store. The existing exact Store census supplies the
+new young descriptor charge, checked before publication; the original old
+charge remains unchanged. Store sharing does not deduplicate descriptor lease
+charges. Without a baseline, binary-bearing points keep the complete-root
+fallback. All original route, owner, extent, fault and commit gates remain.

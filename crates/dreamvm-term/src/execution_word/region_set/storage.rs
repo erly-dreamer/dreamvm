@@ -36895,33 +36895,34 @@ impl RegionSetOwner {
                 return Err(RegionSetMapUpdatePointRejection::Allocation);
             }
         }
-        // A supplied physical baseline covers every unchanged owner record.
-        // New origin children only alias qualified resident words; the new
-        // Store must still prove that it introduces no external leases.
-        if (baseline.is_some() || no_binary_delta)
+        // A new young HAMT descriptor retains its Store leases separately,
+        // even when the immutable Store is shared with the original map.
+        // Its exact census is the only new binary charge; origin children
+        // merely alias resident words already covered by the physical baseline.
+        let append_store_words = if (baseline.is_some() || no_binary_delta)
             && !faults.is_selected()
             && new_cold_len <= source.descriptor.cold_capacity
-            // A new young HAMT descriptor separately retains its Store's
-            // external leases. Origin children do not account for leases
-            // retained separately by unchanged Store values. An empty Store
-            // has no key/value roots, hence no Fragment or nested Store edge
-            // that could retain an external lease. Its order lineage retains
-            // only scalar positions, so no census scratch is needed.
-            && (replacement_store.is_empty()
-                // This exact unchanged Store is already reachable through the
-                // current map root. Settled zero usage in both generations
-                // proves its immutable lease contribution is zero as well.
+        {
+            let words = if replacement_store.is_empty()
                 || (Arc::ptr_eq(&replacement_store, &descriptor.store)
                     && baseline.is_some_and(|base| {
                         base.young_binary_words == 0 && base.old_binary_words == 0
-                    }))
-                || replacement_store
+                    })) {
+                0
+            } else {
+                replacement_store
                     .external_lease_census()
                     .map_err(map_map_update_point_persistent_rejection)?
                     .observation
                     .retained_words
-                    == 0)
-        {
+            };
+            // Without a supplied baseline, preserve the original zero-delta
+            // proof and complete-root fallback for binary-bearing Stores.
+            (words == 0 || baseline.is_some()).then_some(words)
+        } else {
+            None
+        };
+        if let Some(append_store_words) = append_store_words {
             let last_record = source
                 .record_pointer(source.descriptor.cold_len - 1)
                 .map_err(map_map_update_point_relocation_rejection)?
@@ -36965,7 +36966,13 @@ impl RegionSetOwner {
                     .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
                 }
                 let binary_vheap_words = if let Some(baseline) = baseline {
-                    (baseline.young_binary_words, baseline.old_binary_words)
+                    (
+                        baseline
+                            .young_binary_words
+                            .checked_add(append_store_words)
+                            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?,
+                        baseline.old_binary_words,
+                    )
                 } else {
                     let scan = self
                         .scan_binary_vheap(existing_roots)
@@ -82498,8 +82505,8 @@ mod tests {
             },
         )
         .unwrap();
-        // Spare cold slots and record storage would otherwise admit the
-        // immediate-only point append, despite the unchanged binary in Store.
+        // Spare cold slots and record storage admit a nonmoving point; its
+        // new young Store edge must charge the binary beside the old map.
         let grown = owner
             .grow_stopped_inner(
                 Some(&domain.lease),
@@ -82570,7 +82577,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_ne!(owner.owner_identity().unwrap(), before);
+        assert_eq!(owner.owner_identity().unwrap(), before);
         let RegionSetMapUpdatePointCommit::Changed {
             rewritten_existing_roots,
             result_root_ordinal,
