@@ -6194,7 +6194,16 @@ An ordinary routes-disabled same-owner send can stage the selected fitting
 graph copy under one stopped-peer loan. Original local arrival storage and the
 receiver's Action ticket are admitted before that loan. The original arrival
 callback qualifies its claim and frontiers before committing the copied Inbox
-root and message batch. The peer is restored before the exact Action commits.
+root and message batch. After that guard releases, an ordinary stopped BEAM
+peer can publish the exact newly accepted FIFO front under the same process
+and heap loan. The original Message preparation and postcommit retain mailbox
+credit, bookmark, token reset and freshly selected receive-trace routes. An
+older arrival, signal, active receive candidate or unsupported receiver state
+retains the ordinary front consumer. Every postacceptance refusal keeps the
+copied row and Action; it cannot replay the sender. The peer is restored before
+the exact Action commits. That Action still owns the ordinary signal fold,
+trace service, quiescence and wake disposition. Routed arrivals retain their
+original post-restoration claim qualification and staged consumer.
 A preparation or fitting miss cancels the empty Inbox row and retains the
 original route for detached fallback. An accepted arrival is never replayed
 following a seat incident. Self sends, unsupported graphs and active sequential

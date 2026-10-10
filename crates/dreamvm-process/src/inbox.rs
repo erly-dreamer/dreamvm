@@ -11076,6 +11076,21 @@ impl GuardedResidentStagedFront<'_> {
         )
     }
 
+    /// Whether this FIFO front names the exact receiver-local copied row.
+    /// The weak Inbox brand and slot generation remain observations only.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn is_same_owner_arrival(&self, expected: &SameOwnerInboxArrival) -> bool {
+        matches!(
+            self.entry.as_ref(),
+            Some(StagedEntry::ResidentMessage(ResidentStagedMessage {
+                source: ResidentStagedMessageSource::SameOwner(actual), ..
+            })) if actual.inbox.ptr_eq(&expected.inbox)
+                && actual.slot == expected.slot
+                && actual.generation == expected.generation
+        )
+    }
+
     /// Whether this exact FIFO front is one selected introspection request.
     ///
     /// The owner samples this scalar classification before destination
@@ -11434,6 +11449,43 @@ impl GuardedResidentRootlessStagedPublication<'_> {
 }
 
 impl GuardedResidentStagedPublication<'_> {
+    /// Install an already copied receiver-local message without moving roots.
+    ///
+    /// A miss keeps this exact prepared front armed for the ordinary consumer.
+    /// Qualification reads the current payload under the original heap loan;
+    /// no inventory, import, collection or callback can run on this branch.
+    #[doc(hidden)]
+    pub fn try_install_same_owner_message(
+        &mut self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<SchedulerResidentInboxPostcommitPublication, ()> {
+        let Some(PrevalidatedResidentStagedPublication::Message(message)) =
+            self.publication.as_ref()
+        else {
+            return Err(());
+        };
+        if !matches!(message.source, ResidentStagedMessageSource::SameOwner(_))
+            || !matches!(message.token, ResidentInboxMsgToken::Nil)
+            || heap.with_term_ref(message.payload, |_| ()).is_err()
+        {
+            return Err(());
+        }
+        let PrevalidatedResidentStagedPublication::Message(message) =
+            self.take_publication()
+        else {
+            unreachable!("the qualified publication remains the original message");
+        };
+        // The canonical SameOwner installer neither imports nor moves roots.
+        // Refusing admission here cannot manufacture a root inventory.
+        Ok(message
+            .install_for_scheduler_terminal(heap, lease, atoms, |_| Err::<Rootset<'_>, ()>(()))
+            .unwrap_or_else(|_| {
+                panic!("a qualified copied message installs without further refusal")
+            }))
+    }
+
     /// Lend the prevalidated carrier to the one destination installer.
     ///
     /// # Panics

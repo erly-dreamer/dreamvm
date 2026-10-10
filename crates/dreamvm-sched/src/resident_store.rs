@@ -10556,18 +10556,26 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Borrow the stopped peer's original process and heap as one lexical owner.
-    /// No collection, execution or callback is performed by this boundary.
+    /// No collection or execution is performed by this boundary. The callback
+    /// observes whether the original BEAM Task has no active receive candidate
+    /// or terminal attachment before attempting front publication.
     pub(crate) fn with_stopped_peer_terms<R>(
         &mut self,
         pid: &Pid,
-        visit: impl for<'heap> FnOnce(&mut Process, dreamvm_gc::ProcessTermScope<'heap>) -> R,
+        visit: impl for<'heap> FnOnce(&mut Process, dreamvm_gc::ProcessTermScope<'heap>, bool) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         self.with_peer_body_mut(pid, |_, peer| {
+            let front_publication_ready = matches!(
+                &peer.execution,
+                ResidentExecution::Active(ActiveExecution::Beam(task))
+                    if !task.as_ref().interp.has_active_resident_receive_candidate()
+            ) && peer.pending_owner_exit.is_none()
+                && peer.deferred_owner_exit.is_none();
             let ResidentBodyContents { process, heap, .. } = peer
                 .contents
                 .as_mut()
                 .expect("a withdrawn peer retains its original body");
-            let value = heap.with_term_scope(|scope| visit(process, scope));
+            let value = heap.with_term_scope(|scope| visit(process, scope, front_publication_ready));
             (value, PeerDisposition::Restore)
         })
     }

@@ -1494,7 +1494,11 @@ message installer qualifies the word under its original heap scope without
 copying or collecting. Its mandatory Message postcommit transfers the pending
 root to the ordinary mailbox and retains the original bookmark, sender and
 receive-trace publication path. Receiver trace policy is observed at that front,
-not frozen at copy time. All sender live-label and traced states keep the
+not frozen at copy time. An original stopped-peer loan can consume its exact
+new row at that FIFO front after the arrival guard releases. The locator is
+qualified against the claimed front before preparation. The purpose-bound
+SameOwner installer reads the current payload and retains its prepared front
+on a miss; it cannot invoke inventory admission or move execution roots. All sender live-label and traced states keep the
 original detached path; nonmoving-copy refusal cancels the empty root slot and
 returns the original uncommitted batch before fallback.
 

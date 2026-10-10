@@ -2101,6 +2101,7 @@ impl ResidentAccess<'_> {
         visit: impl for<'heap> FnOnce(
             &mut dreamvm_process::Process,
             dreamvm_gc::ProcessTermScope<'heap>,
+            bool,
         ) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         match self {
@@ -8762,6 +8763,85 @@ fn prepare_selected_receive_trace_routes_for_drain(
     } else {
         prepare_selected_receive_trace_routes(vm, process)
     }
+}
+
+/// Publish only the newly copied FIFO front under its original stopped owner.
+/// Accepted arrivals always keep their Action for the canonical wake and
+/// signal fold after peer restoration, including every postacceptance miss.
+#[cfg(feature = "beam")]
+fn publish_same_owner_message_front(
+    process: &mut dreamvm_process::Process,
+    heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    lease: &dreamvm_term::SchedulerTermLease,
+    atoms: &dreamvm_atom_table::AtomTable,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    locator: &dreamvm_process::SameOwnerInboxArrival,
+) {
+    if process.has_selected_receive_trace_holder()
+        || process.has_pending_signals()
+        || process.flags.is_fiber
+        || process.trap_wants_mailbox
+        || !matches!(process.status, ProcessStatus::Waiting | ProcessStatus::Runnable)
+    {
+        return;
+    }
+    let Some(owner) = process.take_arrival_owner_claim() else {
+        return;
+    };
+    let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+    let Some(front) = drain.claim_front() else {
+        return;
+    };
+    if !front.is_same_owner_arrival(locator) {
+        process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+        return;
+    }
+    let routes = match prepare_selected_receive_trace_routes(vm, process) {
+        Ok(routes) => routes,
+        Err(()) => {
+            process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+            return;
+        }
+    };
+    let mut transaction = match process.prepare_running_resident_inbox(heap.nil(), front) {
+        dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => transaction,
+        dreamvm_process::ResidentStagedFrontPreparation::Retry(front)
+        | dreamvm_process::ResidentStagedFrontPreparation::Fatal(front)
+        | dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+            // The original Action retains the front and its normal terminal
+            // policy; accepting the send never becomes permission to replay it.
+            process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+            return;
+        }
+    };
+    #[cfg(feature = "test-observability")]
+    if take_test_selected_resident_action_install_retry() {
+        process.restore_arrival_owner_claim(transaction.restore_and_take_owner_claim());
+        return;
+    }
+    let postcommit = match transaction.try_install_same_owner_message(heap, lease, atoms) {
+        Ok(postcommit) => postcommit,
+        Err(()) => {
+            process.restore_arrival_owner_claim(transaction.restore_and_take_owner_claim());
+            return;
+        }
+    };
+    let receive_trace = selected_receive_trace_after_install(&postcommit, routes);
+    let incident = process
+        .prepare_scheduler_resident_inbox_postcommit(postcommit)
+        .publish();
+    if let Some(receive_trace) = receive_trace {
+        process.install_selected_receive_trace_holder(receive_trace);
+    }
+    // Keep the original suffix claim, even when currently empty. Its Action
+    // owns quiescence, receive-candidate policy and wake disposition exactly as
+    // on the ordinary staged path. A retirement incident has the same contained
+    // postcommit disposition and cannot replay this accepted arrival.
+    if incident {
+        tracing::error!(target: "dreamvm_sched::resident_delivery",
+            "copied message postcommit retirement contained a panic");
+    }
+    process.restore_arrival_owner_claim(transaction.commit_and_take_owner_claim());
 }
 
 /// Pair the immutable route snapshot with the exact postcommit inbox entry.
@@ -24466,12 +24546,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             route.prepare_owner_local_message_copy(&mut self.context)
         {
             let from = dreamvm_resources::SelectedMessageFrom::Process(self.process().pid.clone());
+            let atoms = self.context.state.arc_atom_table();
+            let receive_vm = self.vm_registries;
             let lease = self.context.state.term_domain_lease();
             let mut published = false;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let result = self.context.residents.with_stopped_peer_terms(
                     &target_pid,
-                    |peer, mut target| {
+                    |peer, mut target, front_publication_ready| {
                         let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
                             target.nil(), priority, from,
                         ) else {
@@ -24500,6 +24582,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             peer.inbox.cancel_same_owner_arrival(&locator);
                         }
                         published = accepted;
+                        if accepted && front_publication_ready {
+                            publish_same_owner_message_front(
+                                peer, &mut target, lease, &atoms, receive_vm, &locator,
+                            );
+                        }
                         accepted
                     },
                 );
@@ -24533,7 +24620,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let mut published = false;
                 let result = owner.residents.with_stopped_peer_terms(
                     target_pid,
-                    |peer, mut target| {
+                    |peer, mut target, _| {
                         let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
                             target.nil(),
                             priority,
