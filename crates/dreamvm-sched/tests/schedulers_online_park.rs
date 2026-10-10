@@ -263,7 +263,9 @@ fn reported_offline_resident_can_admit_an_online_child_on_stack() {
             .flat_map(|scheduler| scheduler.test_resident_pids())
             .filter(|pid| !baseline.contains(pid) && pid != &parent)
             .collect();
-        if !children.is_empty() {
+        // Publication precedes the original parent acknowledgement. Drive
+        // that same handshake until the admitted child has its active Task.
+        if !children.is_empty() && children.iter().all(|child| schedulers[0].has_task(child)) {
             break;
         }
     }
