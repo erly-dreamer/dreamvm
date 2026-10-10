@@ -14580,7 +14580,7 @@ impl RegionSetTermRef<'_> {
     fn prepare_binary_match_source_with_window(
         &self,
         source: &LiveB5Source<'_>,
-        qualification: &mut Option<(ExecutionWord, ValidatedBinaryWindow, Option<(u64, u64)>)>,
+        qualification: &mut Option<BinaryMatchSourceQualification>,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
         let source_word = self.word;
         let mut binary_word = source_word;
@@ -26430,6 +26430,8 @@ struct PreparedTermBuildTailStage {
     replacement_young_binary_words: usize,
 }
 
+type BinaryMatchSourceQualification = (ExecutionWord, ValidatedBinaryWindow, Option<(u64, u64)>);
+
 struct QualifiedBinaryMatchSource<'loan, 'owner> {
     source: &'loan LiveB5Source<'owner>,
     root: ExecutionWord,
@@ -29157,7 +29159,7 @@ impl RegionSetOwner {
         // No capacity miss can occur after this point. Reuse the candidate's
         // exact VM admission before cloning scalar identity records or moving
         // a magic descriptor into its final resident record.
-        retain_term_build_identities(&source, lease, &mut plan.nodes)?;
+        retain_term_build_identities(source, lease, &mut plan.nodes)?;
         let mut words = BuildVec::new_in(capture_allocator());
         words
             .try_reserve_exact(plan.direct_words)
@@ -29219,7 +29221,7 @@ impl RegionSetOwner {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
                     words.extend(term_build_binary_view_words_with_loan(
-                        &source, plan, roots, *value, expected, *kind, *bit_start, *bit_len,
+                        source, plan, roots, *value, expected, *kind, *bit_start, *bit_len,
                         &mut work, qualified,
                     )?);
                     None
@@ -29373,7 +29375,7 @@ impl RegionSetOwner {
                             roots,
                             &[],
                             *value,
-                            &source,
+                            source,
                             source.base,
                             &source.direct,
                             descriptor.young_len,
@@ -29413,7 +29415,7 @@ impl RegionSetOwner {
                             roots,
                             &[],
                             *value,
-                            &source,
+                            source,
                             source.base,
                             &source.direct,
                             descriptor.young_len,
@@ -29463,7 +29465,7 @@ impl RegionSetOwner {
                             roots,
                             &[],
                             value,
-                            &source,
+                            source,
                             source.base,
                             &source.direct,
                             descriptor.young_len,
@@ -29528,7 +29530,7 @@ impl RegionSetOwner {
                             roots,
                             &[],
                             field,
-                            &source,
+                            source,
                             source.base,
                             &source.direct,
                             descriptor.young_len,
@@ -29590,7 +29592,7 @@ impl RegionSetOwner {
                             roots,
                             &[],
                             value,
-                            &source,
+                            source,
                             source.base,
                             &source.direct,
                             descriptor.young_len,
@@ -29637,7 +29639,7 @@ impl RegionSetOwner {
                         &[],
                         *value,
                         expected.as_ref(),
-                        &source,
+                        source,
                         source.base,
                         &source.direct,
                         descriptor.young_len,
@@ -29693,7 +29695,7 @@ impl RegionSetOwner {
             roots,
             &[],
             plan.root,
-            &source,
+            source,
             source.base,
             &source.direct,
             descriptor.young_len,
@@ -29704,7 +29706,7 @@ impl RegionSetOwner {
         resolve_term_build_cohort_outputs(
             plan,
             roots,
-            &source,
+            source,
             source.base,
             &source.direct,
             descriptor.young_len,
