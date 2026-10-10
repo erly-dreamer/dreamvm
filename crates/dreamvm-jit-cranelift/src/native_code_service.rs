@@ -1638,13 +1638,6 @@ struct ProductionBuildRequest {
     prepared: PreparedIntegerTextArtifactBuild,
 }
 
-#[cfg_attr(
-    test,
-    allow(
-        clippy::large_enum_variant,
-        reason = "only tests add a smaller variant; production moves its prepared request inline"
-    )
-)]
 #[allow(
     clippy::large_enum_variant,
     reason = "Both bounded cold prepared products retain their original payload; boxing adds a separate allocation and accounting owner"

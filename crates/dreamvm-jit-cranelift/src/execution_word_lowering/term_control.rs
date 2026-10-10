@@ -369,162 +369,6 @@ const BODY_DEOPT: i64 = 4;
 const BODY_BUDGET: i64 = 5;
 const BODY_EPOCH: i64 = 6;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::lower;
-    use dreamvm_loader::parse_beam;
-
-    #[test]
-    fn actual_term_control_fixture_emits_source_bound_helper_calls_and_branches() {
-        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("map_ops_test"))
-            .expect("committed pinned BEAM fixture");
-        let mut bifs = BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let module = lower(&representation, &bifs).expect("real fixture lowering");
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                function.arity == 2
-                    && module
-                        .atom(function.name)
-                        .is_some_and(|name| name.as_str() == "term_control")
-            })
-            .expect("real combined clause function");
-        let mut draft =
-            lower_term_control(&module, function).expect("actual tuple/map CFG admission");
-        draft
-            .verify_operation_receipts(&module)
-            .expect("actual original source/debit/poll join");
-        cranelift_codegen::verify_function(
-            &draft.context.func,
-            &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
-        )
-        .expect("actual generated CFG verifies");
-        assert!(draft.plan.sites().iter().any(|site| matches!(
-            site.flow,
-            TermControlFlow::Operation {
-                operation: TermControlOperation::MapLookup,
-                ..
-            }
-        )));
-        assert!(draft.plan.sites().iter().any(|site| matches!(
-            site.flow,
-            TermControlFlow::Operation {
-                operation: TermControlOperation::MapUpdate,
-                ..
-            }
-        )));
-        let span = draft
-            .plan
-            .read_spans()
-            .first()
-            .expect("actual ordered tuple read span");
-        assert_eq!(span.heap, span.start + 1);
-        assert_eq!(span.projection, span.heap + 1);
-        assert_eq!(draft.plan.read_span(span.start), Some(span));
-        assert!(span.terminal_success > span.projection);
-        for call in &draft.calls {
-            assert!(matches!(
-                draft.plan.sites()[call.ordinal as usize].flow,
-                TermControlFlow::Operation { .. }
-            ));
-            assert_eq!(
-                draft.context.func.dfg.insts[call.call].opcode(),
-                cranelift_codegen::ir::Opcode::CallIndirect
-            );
-        }
-        use cranelift_module::default_libcall_names;
-        use cranelift_object::{ObjectBuilder, ObjectModule};
-        let isa = cranelift_native::builder()
-            .expect("native fixture target")
-            .finish(cranelift_codegen::settings::Flags::new(
-                cranelift_codegen::settings::builder(),
-            ))
-            .expect("native fixture ISA");
-        let mut object = ObjectModule::new(
-            ObjectBuilder::new(isa, "term-fixture", default_libcall_names())
-                .expect("actual object producer"),
-        );
-        let packet = emit_term_control_definitions(
-            &mut object,
-            &module,
-            function,
-            "term_fixture",
-            dreamvm_native_code::AbiVersion::new(3, 0),
-        )
-        .expect("actual closed entry/body/thunk graph");
-        assert_eq!(packet.fingerprint(), draft.plan.fingerprint());
-        let runtime = dreamvm_native_code::RuntimeIdentity {
-            otp_release: "test".to_owned(),
-            runtime_profile: "test".to_owned(),
-            runtime_archives: std::collections::BTreeMap::new(),
-            features: std::collections::BTreeSet::new(),
-            capabilities: std::collections::BTreeSet::new(),
-            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
-            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs)
-                .expect("actual BIF ABI"),
-        };
-        let prepared = crate::compiler::term_text_provider::PreparedTermTextArtifactBuild::prepare(
-            &module, function, &bifs, runtime,
-        )
-        .expect("exact prepared term artifact");
-        let key = prepared.key().clone();
-        let emitted = prepared
-            .emit(1024 * 1024)
-            .expect("closed inspected term artifact");
-        assert_eq!(emitted.packet.fingerprint(), draft.plan.fingerprint());
-        assert_eq!(
-            key.scoped_term_control_fingerprints()
-                .expect("separate term key")
-                .0,
-            dreamvm_native_code::Fingerprint::new(*emitted.packet.fingerprint())
-        );
-        assert_eq!(emitted.artifact.manifest().definitions().len(), 3);
-        emitted
-            .artifact
-            .manifest()
-            .validate_object(emitted.artifact.object())
-            .expect("exact manifest object");
-        let geometry = super::super::term_entry_adapter::term_prefix_geometry();
-        assert_eq!((geometry.runtime.size(), geometry.runtime.align()), (40, 8));
-        assert_eq!((geometry.code.size(), geometry.code.align()), (32, 8));
-        assert_eq!((geometry.frame.size(), geometry.frame.align()), (40, 8));
-        assert_eq!(
-            (
-                geometry.operation,
-                geometry.interrupt,
-                geometry.packet,
-                geometry.lender,
-                geometry.source_ordinal
-            ),
-            (24, 32, 24, 24, 32)
-        );
-        let bytes = object.finish().emit().expect("actual machine object");
-        assert!(!bytes.is_empty());
-
-        // Changing a real emitted debit while retaining the source receipt is refused.
-        use cranelift_codegen::ir::{InstructionData, ValueDef};
-        let debit_value = draft.context.func.dfg.inst_args(draft.calls[0].call)[5];
-        let ValueDef::Result(debit_instruction, _) = draft.context.func.dfg.value_def(debit_value)
-        else {
-            panic!("actual constant debit operand");
-        };
-        let InstructionData::UnaryImm { imm, .. } =
-            &mut draft.context.func.dfg.insts[debit_instruction]
-        else {
-            panic!("actual emitted debit constant");
-        };
-        *imm = cranelift_codegen::ir::immediates::Imm64::new(7);
-        assert_eq!(
-            draft.verify_operation_receipts(&module),
-            Err(TermControlRejection::Semantic)
-        );
-    }
-}
-
 /// Emit real clause branches from the original reachable source CFG.
 ///
 /// Private body inputs are the scoped runtime, code and frame handles, the
@@ -822,4 +666,160 @@ pub(crate) fn emit_prepared_term_control_definitions(
     object.define_function(body, &mut draft.context)?;
     object.define_function(adapter.function, &mut adapter.context)?;
     Ok(draft.plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::lower;
+    use dreamvm_loader::parse_beam;
+
+    #[test]
+    fn actual_term_control_fixture_emits_source_bound_helper_calls_and_branches() {
+        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("map_ops_test"))
+            .expect("committed pinned BEAM fixture");
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lower(&representation, &bifs).expect("real fixture lowering");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "term_control")
+            })
+            .expect("real combined clause function");
+        let mut draft =
+            lower_term_control(&module, function).expect("actual tuple/map CFG admission");
+        draft
+            .verify_operation_receipts(&module)
+            .expect("actual original source/debit/poll join");
+        cranelift_codegen::verify_function(
+            &draft.context.func,
+            &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+        )
+        .expect("actual generated CFG verifies");
+        assert!(draft.plan.sites().iter().any(|site| matches!(
+            site.flow,
+            TermControlFlow::Operation {
+                operation: TermControlOperation::MapLookup,
+                ..
+            }
+        )));
+        assert!(draft.plan.sites().iter().any(|site| matches!(
+            site.flow,
+            TermControlFlow::Operation {
+                operation: TermControlOperation::MapUpdate,
+                ..
+            }
+        )));
+        let span = draft
+            .plan
+            .read_spans()
+            .first()
+            .expect("actual ordered tuple read span");
+        assert_eq!(span.heap, span.start + 1);
+        assert_eq!(span.projection, span.heap + 1);
+        assert_eq!(draft.plan.read_span(span.start), Some(span));
+        assert!(span.terminal_success > span.projection);
+        for call in &draft.calls {
+            assert!(matches!(
+                draft.plan.sites()[call.ordinal as usize].flow,
+                TermControlFlow::Operation { .. }
+            ));
+            assert_eq!(
+                draft.context.func.dfg.insts[call.call].opcode(),
+                cranelift_codegen::ir::Opcode::CallIndirect
+            );
+        }
+        use cranelift_module::default_libcall_names;
+        use cranelift_object::{ObjectBuilder, ObjectModule};
+        let isa = cranelift_native::builder()
+            .expect("native fixture target")
+            .finish(cranelift_codegen::settings::Flags::new(
+                cranelift_codegen::settings::builder(),
+            ))
+            .expect("native fixture ISA");
+        let mut object = ObjectModule::new(
+            ObjectBuilder::new(isa, "term-fixture", default_libcall_names())
+                .expect("actual object producer"),
+        );
+        let packet = emit_term_control_definitions(
+            &mut object,
+            &module,
+            function,
+            "term_fixture",
+            dreamvm_native_code::AbiVersion::new(3, 0),
+        )
+        .expect("actual closed entry/body/thunk graph");
+        assert_eq!(packet.fingerprint(), draft.plan.fingerprint());
+        let runtime = dreamvm_native_code::RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: std::collections::BTreeMap::new(),
+            features: std::collections::BTreeSet::new(),
+            capabilities: std::collections::BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bifs)
+                .expect("actual BIF ABI"),
+        };
+        let prepared = crate::compiler::term_text_provider::PreparedTermTextArtifactBuild::prepare(
+            &module, function, &bifs, runtime,
+        )
+        .expect("exact prepared term artifact");
+        let key = prepared.key().clone();
+        let emitted = prepared
+            .emit(1024 * 1024)
+            .expect("closed inspected term artifact");
+        assert_eq!(emitted.packet.fingerprint(), draft.plan.fingerprint());
+        assert_eq!(
+            key.scoped_term_control_fingerprints()
+                .expect("separate term key")
+                .0,
+            dreamvm_native_code::Fingerprint::new(*emitted.packet.fingerprint())
+        );
+        assert_eq!(emitted.artifact.manifest().definitions().len(), 3);
+        emitted
+            .artifact
+            .manifest()
+            .validate_object(emitted.artifact.object())
+            .expect("exact manifest object");
+        let geometry = super::super::term_entry_adapter::term_prefix_geometry();
+        assert_eq!((geometry.runtime.size(), geometry.runtime.align()), (40, 8));
+        assert_eq!((geometry.code.size(), geometry.code.align()), (32, 8));
+        assert_eq!((geometry.frame.size(), geometry.frame.align()), (40, 8));
+        assert_eq!(
+            (
+                geometry.operation,
+                geometry.interrupt,
+                geometry.packet,
+                geometry.lender,
+                geometry.source_ordinal
+            ),
+            (24, 32, 24, 24, 32)
+        );
+        let bytes = object.finish().emit().expect("actual machine object");
+        assert!(!bytes.is_empty());
+
+        // Changing a real emitted debit while retaining the source receipt is refused.
+        use cranelift_codegen::ir::{InstructionData, ValueDef};
+        let debit_value = draft.context.func.dfg.inst_args(draft.calls[0].call)[5];
+        let ValueDef::Result(debit_instruction, _) = draft.context.func.dfg.value_def(debit_value)
+        else {
+            panic!("actual constant debit operand");
+        };
+        let InstructionData::UnaryImm { imm, .. } =
+            &mut draft.context.func.dfg.insts[debit_instruction]
+        else {
+            panic!("actual emitted debit constant");
+        };
+        *imm = cranelift_codegen::ir::immediates::Imm64::new(7);
+        assert_eq!(
+            draft.verify_operation_receipts(&module),
+            Err(TermControlRejection::Semantic)
+        );
+    }
 }
