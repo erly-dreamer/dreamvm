@@ -3012,11 +3012,17 @@ or creating a scheduler request. Non-Small inputs retain ordinary bytecode
 without binding or caller-control admission. This applies the existing product
 input restriction, not a cached eligibility or alternate execution authority.
 
-## Fitting OwnerLocal opcode sends
+## Fitting OwnerLocal sends
 
-A trace-free opcode send with its original admitted holder may complete through
+A trace-free opcode send or non-tail `erlang:send/3` PID send with its original
+admitted holder may complete through
 the slot's borrowed OwnerLocal consumer. Completion prevalidates the original
 result and continuation before publication, charges the original send cost and
 continues the same Dispatcher. A prepublication miss returns the unchanged
 request. Containment stops dispatch after completion and cannot replay the send.
-Other send targets, sequential tokens and trace routes retain owning settlement.
+The original send/3 options parser validates and charges every option before
+this consumer. It copies the original X1 payload, prepares the distinct `ok`
+completion before publication, and preserves effective priority and SEND3 cost.
+Only the original local OwnerLocal route qualifies; remote noconnect/nosuspend
+semantics retain owning settlement. Tail sends, alias replies, sequential tokens
+and trace routes retain their original owning continuation.

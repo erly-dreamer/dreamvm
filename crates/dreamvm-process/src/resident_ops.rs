@@ -417,6 +417,7 @@ trait ResidentBackend: ResidentSemanticBackend {
         _sender: &Pid,
         _target: &Pid,
         _message: ExecutionWord,
+        _priority: bool,
     ) -> FittingOwnerLocalSend {
         FittingOwnerLocalSend::Miss
     }
@@ -492,6 +493,7 @@ pub type FittingOwnerLocalSendCallback<'call, C> = dyn FnMut(
         &Pid,
         &Pid,
         ExecutionWord,
+        bool,
     ) -> FittingOwnerLocalSend
     + 'call;
 
@@ -560,9 +562,10 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         sender: &Pid,
         target: &Pid,
         message: ExecutionWord,
+        priority: bool,
     ) -> FittingOwnerLocalSend {
         match self.fitting_send.as_deref_mut() {
-            Some(send) => send(self.context, source, sender, target, message),
+            Some(send) => send(self.context, source, sender, target, message, priority),
             None => FittingOwnerLocalSend::Miss,
         }
     }
@@ -6534,6 +6537,7 @@ impl<'a> ResidentOps<'a> {
         &mut self,
         target: &Pid,
         message: ExecutionWord,
+        priority: bool,
     ) -> FittingOwnerLocalSend {
         let Some(current) = self.current else {
             return FittingOwnerLocalSend::Miss;
@@ -6543,9 +6547,13 @@ impl<'a> ResidentOps<'a> {
         };
         let mut result = FittingOwnerLocalSend::Miss;
         source.with_fitting_send_source(&mut |scope| {
-            result = self
-                .backend
-                .try_fitting_owner_local_send(scope, current.pid, target, message);
+            result = self.backend.try_fitting_owner_local_send(
+                scope,
+                current.pid,
+                target,
+                message,
+                priority,
+            );
         });
         result
     }

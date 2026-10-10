@@ -6323,3 +6323,9 @@ arrival storage, Action and containment, publishes under one stopped-peer loan,
 restores that peer and commits the original Action. The run loop retains caught
 containment until the original slot terminal. No second mutable kernel owner or
 request/result carrier is created on a successful fitting send.
+
+The borrowed local PID consumer also accepts a ready non-tail send/3 request.
+It uses the same exact current route and preserves the options parser's priority
+scalar. A foreign or nonlocal route returns the original request before any
+publication, so distribution noconnect/nosuspend policy remains at its existing
+owning consumer. Alias replies still require canonical ordered signal custody.

@@ -78364,17 +78364,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         request: SelectedSendRequest,
     ) -> Result<DispatchStep, InterpError> {
-        let target = {
+        let (target, priority) = {
             let holder = self.process.validate_selected_send_request(&request)?;
-            if holder.site != SelectedSendSite::Opcode
-                || !holder.routes.is_empty()
+            // Ready send/3 holders have already validated and charged options.
+            // Tail sends retain owning settlement until their original return
+            // continuation can be consumed in this Dispatcher.
+            if !matches!(
+                holder.site,
+                SelectedSendSite::Opcode
+                    | SelectedSendSite::External {
+                        function: "send",
+                        arity: 3,
+                        tail: false,
+                        ..
+                    }
+            ) || !holder.routes.is_empty()
                 || holder.detach.is_some()
                 || holder.badarg_prepared
             {
                 return Err(InterpError::SelectedSendRequested { request });
             }
             match &holder.target {
-                SelectedSendTarget::Pid(pid) => pid.clone(),
+                SelectedSendTarget::Pid(pid) => (pid.clone(), holder.policy.priority),
                 _ => return Err(InterpError::SelectedSendRequested { request }),
             }
         };
@@ -78388,9 +78399,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let result =
                 self.process
                     .prepare_selected_send_completion(&request, terms, ctx.atom_table)?;
+            // Completion is `ok` for send/3, while X1 remains the payload.
+            let message = self.process.selected_send_message_word(&request)?;
             let outcome = ctx
                 .resident_ops
-                .try_fitting_owner_local_send(&target, result);
+                .try_fitting_owner_local_send(&target, message, priority);
             (outcome, result)
         };
         match outcome {

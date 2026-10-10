@@ -6792,9 +6792,9 @@ impl Scheduler {
                                         // escape its one scheduler slot.
                                         let (resident_context, hosts, fibers, send_vm) =
                                             active_kernel.fitting_send_callback_parts();
-                                        let mut fitting_send = |context: &mut crate::process_kernel::ResidentCallbackContext<'_, '_>, source: &mut dreamvm_gc::ProcessTermScope<'_>, sender: &DreamPid, target: &DreamPid, message: dreamvm_term::ExecutionWord| {
+                                        let mut fitting_send = |context: &mut crate::process_kernel::ResidentCallbackContext<'_, '_>, source: &mut dreamvm_gc::ProcessTermScope<'_>, sender: &DreamPid, target: &DreamPid, message: dreamvm_term::ExecutionWord, priority: bool| {
                                             crate::process_kernel::try_dispatcher_owner_local_send(
-                                                context, source, sender, target, message,
+                                                context, source, sender, target, message, priority,
                                                 hosts, fibers, send_vm, &mut fitting_send_containment,
                                             )
                                         };

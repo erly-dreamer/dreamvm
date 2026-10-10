@@ -2631,4 +2631,5 @@ The original resident callback backend may bind one slot-local OwnerLocal send
 consumer beside its existing context. ResidentOps lends the same dynamically
 borrowed current heap to that consumer. A miss publishes nothing; it supplies
 no retained receipt or separate source, route, or heap authority. Standalone
-backends retain the owning send boundary.
+backends retain the owning send boundary. The callback receives the original
+payload and effective priority separately from the interpreter completion word.
