@@ -2633,3 +2633,11 @@ borrowed current heap to that consumer. A miss publishes nothing; it supplies
 no retained receipt or separate source, route, or heap authority. Standalone
 backends retain the owning send boundary. The callback receives the original
 payload and effective priority separately from the interpreter completion word.
+
+## Borrowed tokenless receive removal
+
+The exact current ResidentOps borrower may remove a tokenless receive candidate
+without opening a heap inventory. It freshly checks the original Inbox candidate
+and uses the same prepared removal proof and commit as owning settlement. Active
+sequential tokens, candidate trace tokens and armed receive timers retain the
+original owning path. A miss mutates no candidate or timeout state.

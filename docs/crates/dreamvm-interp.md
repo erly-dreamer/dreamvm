@@ -3026,3 +3026,11 @@ completion before publication, and preserves effective priority and SEND3 cost.
 Only the original local OwnerLocal route qualifies; remote noconnect/nosuspend
 semantics retain owning settlement. Tail sends, alias replies, sequential tokens
 and trace routes retain their original owning continuation.
+
+## Lexical tokenless receive completion
+
+Ordinary untimed tokenless `remove_message` completes inside its original
+Dispatcher loan. The original candidate generation and successor instruction are
+checked before publication; canonical removal then clears the candidate and
+advances IP without another opcode debit. Traced, timed and refused operations
+retain their original request and owning settlement.

@@ -6329,3 +6329,12 @@ It uses the same exact current route and preserves the options parser's priority
 scalar. A foreign or nonlocal route returns the original request before any
 publication, so distribution noconnect/nosuspend policy remains at its existing
 owning consumer. Alias replies still require canonical ordered signal custody.
+
+## Untimed tokenless receive boundary
+
+The running Dispatcher consumes ordinary untimed tokenless removal through its
+original ResidentOps callback borrower. Success does not construct a complete
+root inventory or an owning materialization packet because it detaches no graph
+and moves no heap coordinates. The existing run-loop settlement continues to own
+traced receives, armed timer cancellation and source-preserving refusal. The
+original candidate and service disposition remain canonical.

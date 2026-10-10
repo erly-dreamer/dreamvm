@@ -78690,22 +78690,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::RemoveMessage`].
     fn op_remove_message(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-
-        {
-            let holder = self
-                .process
-                .resident_receive_candidate
-                .as_ref()
-                .ok_or(ResidentReceiveFailure::StaleCandidate)?;
-            Err(InterpError::ResidentReceiveRemovalRequested {
-                request: ResidentReceiveRemovalRequest {
-                    generation: holder.candidate.generation(),
-                    selection_ip: holder.selection_ip,
-                    resume_ip: self.process.ip,
-                    _thread_bound: core::marker::PhantomData,
-                },
-            })
+        let holder = self
+            .process
+            .resident_receive_candidate
+            .as_ref()
+            .ok_or(ResidentReceiveFailure::StaleCandidate)?;
+        let request = ResidentReceiveRemovalRequest {
+            generation: holder.candidate.generation(),
+            selection_ip: holder.selection_ip,
+            resume_ip: self.process.ip,
+            _thread_bound: core::marker::PhantomData,
+        };
+        // Qualification precedes the irreversible mailbox removal. Both the
+        // candidate and its instruction remain under this Dispatcher loan.
+        self.process
+            .ip
+            .checked_add(1)
+            .ok_or(ResidentReceiveFailure::StaleCandidate)?;
+        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            let removed = ctx
+                .resident_ops
+                .try_remove_tokenless_current_receive(&self.process.pid, &holder.candidate);
+            if removed {
+                self.process.finish_resident_receive_removal(request);
+                return Ok(DispatchStep::Continue);
+            }
         }
+        Err(InterpError::ResidentReceiveRemovalRequested { request })
     }
 
     #[inline]

@@ -4843,6 +4843,16 @@ pub struct PreparedResidentReceiveRemoval {
     live_token: bool,
 }
 
+impl PreparedResidentReceiveRemoval {
+    fn tokenless(generation: core::num::NonZeroU64) -> Self {
+        Self {
+            generation,
+            prepared_rare: None,
+            live_token: false,
+        }
+    }
+}
+
 fn commit_prepared_resident_receive_payload_from(
     process: &mut Process,
     prepared: PreparedResidentReceiveRemoval,
@@ -6221,10 +6231,14 @@ impl ProcessTermContext<'_> {
                     }
                 };
                 Ok((
-                    PreparedResidentReceiveRemoval {
-                        generation,
-                        prepared_rare,
-                        live_token: trace.is_some(),
+                    if trace.is_none() {
+                        PreparedResidentReceiveRemoval::tokenless(generation)
+                    } else {
+                        PreparedResidentReceiveRemoval {
+                            generation,
+                            prepared_rare,
+                            live_token: true,
+                        }
                     },
                     trace,
                 ))
@@ -7475,6 +7489,50 @@ impl<'a> ResidentOps<'a> {
                 .ok_or(crate::ResidentReceiveCandidateRejection::Stale)?
                 .inbox
                 .advance_resident_receive_candidate(candidate)
+        })
+    }
+
+    /// Remove the exact current tokenless candidate inside its original loan.
+    ///
+    /// Traced candidates and armed timers retain owning settlement. A refusal
+    /// changes neither the candidate nor its process-local timeout bookkeeping.
+    ///
+    /// # Panics
+    /// Panics if the canonical commit loses its prevalidated candidate despite
+    /// the exclusive current-process loan.
+    #[doc(hidden)]
+    pub fn try_remove_tokenless_current_receive(
+        &mut self,
+        pid: &Pid,
+        candidate: &crate::ResidentReceiveCandidate,
+    ) -> bool {
+        if !self.addresses_current(pid) {
+            return false;
+        }
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            if process.receive_timer.is_some() || process.has_selected_seq_trace_token() {
+                return false;
+            }
+            let prepared =
+                process
+                    .inbox
+                    .with_resident_receive_candidate_words(candidate, |_, live_trace| {
+                        live_trace.is_none().then(|| {
+                            PreparedResidentReceiveRemoval::tokenless(candidate.generation())
+                        })
+                    });
+            let Ok(Some(prepared)) = prepared else {
+                return false;
+            };
+            // The original candidate loan has ended; the sole process remains
+            // exclusively borrowed through canonical removal and timer reset.
+            commit_prepared_resident_receive_payload_from(process, prepared);
+            let timer = process.take_armed_receive_timer();
+            debug_assert!(timer.is_none());
+            true
         })
     }
 
@@ -10824,6 +10882,67 @@ mod native_mailbox_tests {
                 identity_domain,
             )
         })
+    }
+
+    #[test]
+    fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let pid = table
+            .reserve_direct_process(SpawnOpts::default())
+            .expect("current receive reservation")
+            .publish(&mut table);
+        let key = table.local_pid_key(&pid).expect("current receive key");
+        let timer = table
+            .identity_domain()
+            .mint_ref([97, 0, 0])
+            .expect("original receive timer");
+        let payload = dreamvm_term::execution_word_proof()
+            .small(94)
+            .expect("original payload");
+        let process = table.get_mut(&pid).expect("current receive resident");
+        publish_message(
+            process,
+            payload,
+            None,
+            InboxMessageTokenPurpose::Reset,
+            false,
+        );
+        let mut selected = dreamvm_term::execution_word_proof().nil();
+        let candidate = process
+            .inbox
+            .install_current_resident_receive_candidate(&mut selected)
+            .expect("original candidate")
+            .expect("original message");
+        assert_eq!(selected, payload);
+        process.receive_timer = Some(timer.clone());
+        let roots = process.inbox.resident_root_counts();
+        let callbacks = super::tests::table_callbacks();
+        ResidentOps::with_callbacks(
+            &mut table,
+            &callbacks,
+            Some(CurrentResident::new(&pid, &key)),
+            |ops| {
+                assert!(!ops.try_remove_tokenless_current_receive(&pid, &candidate));
+            },
+        );
+        let process = table.get_mut(&pid).expect("retained receive resident");
+        assert_eq!(process.receive_timer.as_ref(), Some(&timer));
+        assert_eq!(process.inbox.resident_root_counts(), roots);
+        // The timer's existing owning path remains responsible for cancellation.
+        assert_eq!(process.take_armed_receive_timer(), Some(timer));
+        ResidentOps::with_callbacks(
+            &mut table,
+            &callbacks,
+            Some(CurrentResident::new(&pid, &key)),
+            |ops| {
+                assert!(ops.try_remove_tokenless_current_receive(&pid, &candidate));
+                assert!(!ops.try_remove_tokenless_current_receive(&pid, &candidate));
+            },
+        );
+        assert_eq!(
+            table.get(&pid).unwrap().inbox.resident_root_counts(),
+            (0, 0)
+        );
     }
 
     #[test]
