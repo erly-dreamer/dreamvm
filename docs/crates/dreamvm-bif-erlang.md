@@ -100,7 +100,7 @@ is `system_limit`, and neither query changes code-server state.
 
 The selected `erlang:'++'/2` provider retains its lexical input roots and
 copies bounded cons chunks into the destination heap. Empty-right validation
-returns the exact retained left root. Proper left spines up to 31 cells use a
+returns the exact retained left root. A singleton proper left list uses a
 synchronous original-argument terminal when the right side is nil; longer or
 declined probes use the existing continuation. Empty-left append returns the
 exact right root, and other appends preserve the right tail.
@@ -2505,11 +2505,11 @@ spine is walked once rather than once to price the call and once to answer it.
 Selected `erlang:'++'/2` retains the original left root, a left cursor, the
 right root, and a private reversed accumulator. It validates the left spine
 in bounded slices and builds bounded chunks through the resident destination.
-The entry synchronously validates at most 31 left cells when the right side is
-nil, then returns the original left argument. That bound stays below the
-continuation's 32-cells-per-reduction nil-RHS debit; longer, improper, cyclic,
-or declined probes select the existing continuation before terminal
-installation.
+When the right side is nil, the entry synchronously checks whether the left
+argument is a singleton proper list and returns its original root if so. This
+one-cell probe stays below the continuation's 32-cells-per-reduction nil-RHS
+debit. Multi-cell, improper, or declined projections select the existing
+continuation before terminal installation.
 An empty left side returns the right root even when the right side is not a
 list; an empty right side returns the original left root after full proper-list
 validation. A nonempty proper left side copies only its cells and may return

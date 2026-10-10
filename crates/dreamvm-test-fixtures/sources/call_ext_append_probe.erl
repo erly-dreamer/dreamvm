@@ -22,6 +22,8 @@ run() ->
 run_identity_cases() ->
     {
         append([], not_a_list),
+        length(append_tail(sequence(1), [])),
+        length(append(sequence(2), [])),
         length(append_tail(sequence(31), [])),
         length(append(sequence(32), [])),
         length(append(sequence(8193), [])),

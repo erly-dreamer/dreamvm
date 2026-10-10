@@ -4438,10 +4438,9 @@ impl YieldingBifContinuation for SelectedFunInfoEnvironmentContinuation {
 // ---------------------------------------------------------------------------
 
 /// Selected `erlang:'++'/2` entry. Empty-left append returns the original
-/// right argument. A proper left spine of at most 31 cells with a nil right
-/// argument returns the original left argument; other appends use a
-/// continuation that owns its source roots and copies bounded chunks into the
-/// destination process heap.
+/// right argument. A singleton proper left spine with a nil right argument
+/// returns the original left argument; other appends use a continuation that
+/// owns its source roots and copies bounded chunks into the destination heap.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -4467,15 +4466,14 @@ pub fn bif_append_op_selected<'call>(
         };
     }
 
-    // Nil-RHS append only needs to validate the left spine before returning
-    // its original root. Keep this synchronous probe below one 32-cell
-    // reduction, and leave longer, improper, cyclic, or refused walks to the
-    // existing continuation with its original roots and debit.
+    // A singleton left list with nil RHS can return its original root after
+    // checking the one-cell tail. Longer or improper left lists, and declined
+    // projections, retain the continuation's original roots and debit.
     let right_is_nil = matches!(args.with_term_ref(1, |right| right.is_nil()), Ok(true));
     if right_is_nil
         && matches!(
-            args.with_term_ref(0, |left| left.visit_list(31, |_| true)),
-            Ok(Ok(TermRefListVisit::Proper { .. }))
+            args.with_term_ref(0, |left| left.with_cons(|_head, tail| tail.is_nil())),
+            Ok(Ok(Some(true)))
         )
     {
         return match call.return_argument(args, 0) {

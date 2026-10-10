@@ -19,7 +19,7 @@ const DRIVE_BUDGET: usize = 100_000;
 const EXPECTED_OTP: &str =
     "{[1,2,3,4],tail,[1,2|tail],{error,badarg,{erlang,'++',[[1|tail],[2]]}}}\n";
 const EXPECTED_IDENTITY_CASES_OTP: &str =
-    "{not_a_list,31,32,8193,{error,badarg,{erlang,'++',[[1|tail],[]]}}}\n";
+    "{not_a_list,1,2,31,32,8193,{error,badarg,{erlang,'++',[[1|tail],[]]}}}\n";
 
 fn atom(name: &str) -> Term {
     Term::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atoms are valid"))
@@ -64,6 +64,8 @@ fn expected_identity_cases_term() -> Term {
     let error = Term::Tuple(vec![atom("error"), atom("badarg"), frame]);
     Term::Tuple(vec![
         atom("not_a_list"),
+        Term::SmallInteger(1),
+        Term::SmallInteger(2),
         Term::SmallInteger(31),
         Term::SmallInteger(32),
         Term::Integer(8_193),
