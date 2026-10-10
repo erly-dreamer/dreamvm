@@ -2774,12 +2774,13 @@ teardown. An ordinary fresh BEAM child is admitted round-robin across currently
 online homes; an explicit scheduler option selects its admission home. Siblings
 can observe run-queue depth for VM statistics but cannot remove another owner's
 token.
-Reducing `schedulers_online` does not suspend an existing owner: that worker
-continues to service local runnable work, ingress, timers, finalizers, and
-control traffic. New ordinary BEAM births select a currently online home.
-The reported online topology is therefore only partially enforced until
-owner-granted transfer can move complete unbound residents and explicitly
-bound residents park on an offline home. A pinned OTP reduction from four
+Reducing `schedulers_online` keeps the worker available for ingress, timers,
+finalizers and control traffic. Explicitly bound residents stay queued without
+execution on an offline home until it returns online. Unbound residents remain
+eligible for local execution, which diverges from OTP. New ordinary BEAM births
+select a currently online home. The reported online topology is therefore only
+partially enforced until owner-granted transfer can move complete unbound
+residents, including those still awaiting spawn execution. A pinned OTP reduction from four
 online schedulers to one moves an unbound child's execution to scheduler one,
 while a process bound to scheduler four remains suspended until that scheduler
 returns online. A shared capacity counter alone cannot preserve scheduler ID
