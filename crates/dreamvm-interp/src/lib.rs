@@ -88206,13 +88206,16 @@ mod tests {
                         .publish_into(&mut prior);
                 }
                 process.x_regs[3] = prior;
-                // Canonical descriptor growth rounds three live floats to four
-                // slots. Four live floats leave no descriptor slot for the sum.
-                let float_count = if fitting { 3 } else { 4 };
+                // BigInt is supported by the canonical nonmoving tail writer.
+                // Three records admit four slots and typed spare record bytes;
+                // four records leave no descriptor slot for the overflow sum.
+                let record_count = if fitting { 3 } else { 4 };
                 let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(0, |builder, _| {
-                    let mut values = Vec::with_capacity(float_count);
-                    for index in 0..float_count {
-                        values.push(builder.float(7.0 + index as f64)?);
+                    let mut values = Vec::with_capacity(record_count);
+                    for index in 0..record_count {
+                        let value = num_bigint::BigInt::from(dreamvm_term::fixnum::FIXNUM_MAX)
+                            + num_bigint::BigInt::from(index + 1);
+                        values.push(builder.bigint(value)?);
                     }
                     builder.select_cohort_results(&values)
                 })
@@ -88237,7 +88240,7 @@ mod tests {
                             Ok::<_, core::convert::Infallible>(roots)
                         },
                     )
-                    .unwrap_or_else(|_| panic!("original float argument admission"))
+                    .unwrap_or_else(|_| panic!("original BigInt reserve admission"))
                     .build()
                     .unwrap()
                     .into_parts()
@@ -88245,9 +88248,9 @@ mod tests {
                     .into_cohort()
                     .unwrap();
                 for (index, value) in built.into_values().enumerate() {
-                    let destination = if index == 0 { 0 } else { index + 3 };
-                    value.publish_into(&mut process.x_regs[destination]);
+                    value.publish_into(&mut process.x_regs[index + 4]);
                 }
+                process.x_regs[0] = scope.small(dreamvm_term::fixnum::FIXNUM_MAX).unwrap();
                 process.x_regs[1] = process.x_regs[0];
                 prior = process.x_regs[3];
                 let before = process.x_regs[3];
@@ -88257,14 +88260,16 @@ mod tests {
                 let result = run(&mut process, &module, &bifs, Some(&mut ctx));
                 assert_eq!(process.x_regs[3], before);
                 if fitting {
-                    let result = result.expect("float add fits without leaving dispatcher");
+                    let result = result.expect("overflow add fits without leaving dispatcher");
                     let mut number = None;
                     terms
                         .with_term_ref(result, &mut |value| number = Some(value.as_number()))
                         .unwrap();
+                    let expected = num_bigint::BigInt::from(dreamvm_term::fixnum::FIXNUM_MAX)
+                        * num_bigint::BigInt::from(2);
                     assert!(matches!(
                         number.unwrap().unwrap(),
-                        Some(dreamvm_term::RegionSetNumber::Float(value)) if value == 14.0
+                        Some(dreamvm_term::RegionSetNumber::BigInt(value)) if value == expected
                     ));
                     let mut arity = None;
                     terms
