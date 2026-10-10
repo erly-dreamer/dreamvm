@@ -8,9 +8,11 @@ divided by DREAM.
 
 Selected native execution joins original callable admission on the CLI
 boot-driver path. Qualifying ABI fingerprints only after successful lowering
-reduces matched fib 35 time from 1.245 to 0.300 seconds, still 2.17 times above
-the 0.138-second recovery ceiling. Actual native execution, yield/resume,
-deoptimization and reload/soft-purge checks pass. Selected ring is near its
+and restoring the historical cold-call threshold reduce matched fib 35 time
+from 1.245 to 0.255 seconds, still 1.85 times above the 0.138-second recovery
+ceiling. Startup falls to 0.141 seconds, above its 0.121-second ceiling.
+Actual native execution, yield/resume, deoptimization, reload, purge and trace
+interruption checks pass. Selected ring is near its
 paired interpreter baseline; gen_server still regresses. Neither meets its
 recovery ceiling. These results do not accept recovery or default JIT
 activation. The [current evidence](runs/c1-c3-current-runtime-2026-10-09.md)

@@ -393,3 +393,34 @@ or a default switch. The executable SHA-256 is
 `ada2eb6b1321b72eff55edc9cead47ab1ed828802c6b04e506146605960209cd`.
 Raw commands, samples and profiles remain outside Git under `readiness-cut`
 names. No measured row meets its recovery ceiling.
+
+## Historical cold-call threshold on original generations
+
+The selected service restores the historical eighth-call compiler trigger.
+Bounded weak rows observe original callable generations without adding an
+activation or purge pin. Ready sealed entries bypass this policy; unsupported
+arities stay in bytecode. Actual retained metadata is budgeted and released
+at close. The default lifecycle build adds no observation directory.
+Focused observation, reservation, native execution, reload, purge and actual
+trace-interruption checks pass. The ordinary product default stays unchanged.
+
+| Command time | Selected candidate | Pre-arc | OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 0.255 s | 0.101 s | 0.138 s | 0.138 s |
+| Ring, processes 1000, hops 100000 | 3.147 s | 0.160 s | 0.111 s | 0.160 s |
+| Gen_server, requests 10000 | 1.858 s | 0.207 s | 0.098 s | 0.207 s |
+| Fib 0 startup control | 0.141 s | 0.055 s | 0.121 s | 0.121 s |
+
+Three interleaved rounds return matching answers. Fib samples are 0.242,
+0.255 and 0.256 seconds; startup samples are 0.140, 0.141 and 0.146 seconds.
+Ring samples are 3.099, 3.147 and 3.185 seconds; gen_server samples are
+1.828, 1.858 and 1.866 seconds. Compared with the preceding non-interleaved
+candidate, startup improves and the message changes remain within variation.
+Paired interpreter medians are 3.235 seconds on ring and 1.775 seconds on
+gen_server. The selected gen_server regression remains. No measured row
+meets its ceiling, so neither performance recovery nor default activation is
+accepted.
+
+The executable SHA-256 is
+`24884c09b386c3129129334cb84192dd307c0e8b3c645f7559b43871ab9da379`.
+Raw commands and samples remain outside Git under `hotness-cut` names.
